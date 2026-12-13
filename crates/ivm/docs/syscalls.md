@@ -823,6 +823,25 @@ the original signed root's limits. VM gas remains chargeable after semantic reje
 local resource refusals retain the original unpublished attempt owner. Scans, nested
 calls, native instructions, events, parameters and permission operations are absent.
 
+## Node-local resource refusals (ABI v1)
+
+When the allocator, the State execution pool or an enclosing Norito decode
+scope refuses work on a node, execution must return a retryable
+`VmDeferral` to IVM or `ExecutionDeferred` to Core. Only a completed attempt
+may produce a guest-visible status, metered fault, instruction rejection or
+block verdict. Check the request against its committed bound before reserving
+memory so malformed input and protocol-limit violations keep their deterministic
+outcomes.
+
+- Map a decode error with `ivm_abi::error::trap_unless_deferred` (or
+  `preserve_execution_deferral`), never with a closure that ignores it.
+- Reserve instruction buffers with `execution_attempt::reserve_for_execution`
+  and query buffers with `execution_attempt::query_reservation`. The Core host
+  finishes each guest query’s `QueryAllocationScope` before interpreting its result.
+- Run `python3 scripts/check_execution_deferral_erasure.py --check` to check
+  the covered decoder and reservation error-mapping patterns. Each exception
+  names its reason in `scripts/execution_deferral_erasure_allowlist.json`.
+
 ## ABI Stability (ABI v1)
 
 This is the first release and ABI V1 is the only version. A definition may change

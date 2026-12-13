@@ -97,6 +97,7 @@ fn policy(blocks: u64) -> RuntimeUpgradePolicyV1 {
         approval_cushion_ms: 0,
     };
     RuntimeUpgradePolicyV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         activation: notice,
         disable: notice,
     }

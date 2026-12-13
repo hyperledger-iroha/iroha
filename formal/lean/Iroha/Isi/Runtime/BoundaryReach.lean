@@ -9,9 +9,9 @@ inductive Step (c : Crypto) : World State → World State → Prop
   | ratify {w w' a r ss} : (ratify c a r ss).run w = .ok ((), w') → Step c w w'
   | raise {w w' a f ss} : (raise c a f ss).run w = .ok ((), w') → Step c w w'
   /-- A block boundary: later height and time, longer history, any committee, policy or selection. -/
-  | block {w : World State} {h now hashes cm inst pol} : w.fam.height ≤ h → w.fam.nowMs ≤ now →
+  | block {w : World State} {h now hashes cm inst keyed pol} : w.fam.height ≤ h → w.fam.nowMs ≤ now →
       Step c w { w with fam := { w.fam with height := h, nowMs := now, hashes := hashes,
-                                            committee := cm, installed := inst, policy := pol } }
+                                            committee := cm, installed := inst, keyed := keyed, policy := pol } }
 
 def rising : List Raised → Prop
   | [] => True
@@ -156,7 +156,7 @@ theorem step_shape {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundarie
     (st : Step c w w') : Shape w'.fam.boundaries := by
   cases st with
   | @ratify w' a r ss h =>
-    obtain ⟨_, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+    obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
     exact ⟨some (r, ss), [], rfl, trivial, by simp, fun _ _ f hf => by cases hf⟩
   | @raise w' a f ss h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h

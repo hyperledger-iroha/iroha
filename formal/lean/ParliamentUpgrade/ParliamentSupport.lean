@@ -69,15 +69,14 @@ def checkTransition (cat : Catalog) (w : Pending) (prev next : Selection) : Bool
       (owner cat next && handles cat next .transition && handles cat next .credential))
 
 /-- Release support is computed over the candidate's published definitions. A missing
-definition bypasses the release-specific checks in this iteration. Failure to compute
-release support interrupts the block. -/
+definition or an incomplete check interrupts the block before this row can write. -/
 inductive Release | missing | supported | localRefusal deriving DecidableEq
 
 def withTransition (cat : Catalog) (w : Pending) (support : Nat → Release) (native : Bool)
     (prev next : Nat) (base : Checks) : Checks :=
   { base with releaseChecks := match support next with
     | .localRefusal => none
-    | .missing => some true
+    | .missing => none
     | .supported => some (native && checkTransition cat w (cat.selection prev) (cat.selection next)) }
 
 structure LiveHandlers (cat : Catalog) (s : Selection) : Prop where

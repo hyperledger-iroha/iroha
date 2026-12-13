@@ -13,20 +13,26 @@ The priced model runs separately from the release matrix in
 `scripts/formal/run_atomic_private_settlement_tlc.sh`. Its results fall
 outside the scope of `MODEL_CHECK_EVIDENCE.md`.
 
+Both runs checked the earlier module with note-pool locks. The table
+below records those results. The current module uses anchored spends.
+TODO: rerun all eleven TLC configurations and replace the status.
+
 ## What is modelled
 
 The priced settlement of `specs/private_swap.md` (sections 3, 6 and 8):
 
 - two legs, the paying leg `A` and the delivering leg `B`, each spending from
-  its own note pool, whose head is a counter of applied deltas;
+  its own note pool, whose head is a counter of applied deltas; a leg anchors
+  its spends at a retained note root and names no successor, so completion
+  appends to the note head current then;
 - one swap pool with head `<<epoch, state>>`, and two competing bundles that
   both name the initial head `<<0, "S0">>` as predecessor;
 - Prepare: each leg's committee certifies its leg and a swap statement digest,
   `"Stmt"` (the manifest's) or `"Other"` (an adversary showed it another
   statement);
 - registration by the sponsor: both Prepare certificates over `"Stmt"`, the
-  predecessor equal to the current head, and free locks; it locks both
-  note-pool heads and the swap pool head;
+  predecessor equal to the current head, and a free swap pool lock; it locks
+  the swap pool head and no note pool;
 - an LP pool update (`epoch + 1`) allowed only while the head is unlocked
   (`MaxLpUpdates`);
 - the section 8 completion rule: committees certify Commit only for the
@@ -41,14 +47,17 @@ The priced settlement of `specs/private_swap.md` (sections 3, 6 and 8):
   up to `MaxCommitteeOutages` committees become permanently unresponsive;
   `RelayerPresent = FALSE` removes the relayer.
 
-Abstracted away: the swap relation and leg proofs (a certificate is a tag),
-amounts, prices and reserves, the `LadderV1` arithmetic, note contents,
+The model assumes valid, retained note anchors, disjoint note resources and
+sufficient append capacity. It omits note reservation rows, the swap relation
+and leg proofs (a certificate is a tag), amounts, prices and reserves,
+the `LadderV1` arithmetic, note contents,
 fees, committee quorums and validator faults (modelled in
 `AtomicPrivateSettlementV1CommitteeFaults.tla`), crashes and local staged
 reservations, auditing, the market rate (any state after registration is one
 in which the rate may have moved), and the order of transactions within a
-height. The completion step relies on the registration lock and does not
-re-check the pool head.
+height. Completion relies on the swap lock in this model. The Rust
+planner also rechecks the swap predecessor and the absence of a recorded
+transition before applying the final certificate.
 
 ## Properties
 
@@ -59,7 +68,7 @@ re-check the pool head.
 | `SingleSuccessor` | invariant | a pool head never has two different successors; an applied bundle's predecessor was the head at registration and at application |
 | `OneRegistrationPerHead` | invariant | at most one registered bundle per pool head |
 | `SameSwapStatement` | invariant | a registered or completed bundle has both Prepare certificates over its manifest's swap statement |
-| `LocksExact` | invariant | a bundle holds exactly its two note-pool locks and the pool lock while registered, and none otherwise |
+| `LocksExact` | invariant | a bundle holds exactly the swap pool lock while registered, and none otherwise |
 | `LocksReleasedExactly` | action property | ending a registration frees all its locks and no other bundle's lock |
 | `NoPreExpiryAbort` | action property | a registered bundle leaves `Registered` other than by completion only after expiry |
 | `NoValueOnCommitAlone` | invariant | only completed bundles have applied anything; note heads and the pool epoch count exactly the applications and LP updates |

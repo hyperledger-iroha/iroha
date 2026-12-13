@@ -93,6 +93,7 @@ structure Context where
   /-- Canonical fingerprint of the subject's present row. A local codec refusal yields none. -/
   fingerprint : Record → Option Nat
   /-- Remaining schedule admission checks on the projected timeline, including native gates. -/
+  supportWindow : ChangeSet → Nat
   admitSchedule : ChangeSet → Admission
   /-- Remaining storage admission, receipt encoding, custody capacity, ordering and allocation. -/
   admitReceipt : Receipt → Bool
@@ -110,8 +111,8 @@ def observed (c : Context) : Option Record → Option (Option Nat)
     guard (hash != 0)
     return some hash
 
-def scheduled (a : Anchor) (cs : ChangeSet) (proposedMs : Nat) (notice : Notice) : Record :=
-  ⟨cs, .scheduled, proposedMs, a.height, a.time, notice, []⟩
+def scheduled (a : Anchor) (cs : ChangeSet) (proposedMs : Nat) (notice : Notice) (width : Nat) : Record :=
+  ⟨cs, .scheduled, proposedMs, a.height, a.time, notice, width, []⟩
 
 /-- Semantic failure discards the effect child's writes. Local refusal leaves the item pending.
 The cancel input is already looked up by the stored action's change-set ID. -/
@@ -125,7 +126,7 @@ def effect (c : Context) (action : Action) (row : Option Record) : Option (Verdi
       | .reject => some (.failed, row)
       | .accept =>
         if row.isSome then some (.failed, row)
-        else some (.enacted, some (scheduled c.atPass cs proposed notice))
+        else some (.enacted, some (scheduled c.atPass cs proposed notice (c.supportWindow cs)))
     else some (.failed, row)
   | .cancel _ => match row with
     | some r =>
@@ -199,7 +200,7 @@ theorem schedule_effect_iff {c cs proposed notice before after} :
     effect c (.schedule cs proposed notice) before = some (.enacted, after) ↔
       c.global = true ∧ cs.network = c.network ∧ cs.root = .universal ∧
       satAdd c.atPass.height 1 ≤ cs.effective ∧ c.admitSchedule cs = .accept ∧ before = none ∧
-      after = some (scheduled c.atPass cs proposed notice) := by
+      after = some (scheduled c.atPass cs proposed notice (c.supportWindow cs)) := by
   by_cases good : cs.network = c.network ∧ cs.root = .universal ∧ satAdd c.atPass.height 1 ≤ cs.effective
   · obtain ⟨hn, hr, hh⟩ := good
     cases hg : c.global <;> cases ha : c.admitSchedule cs <;> cases before <;>

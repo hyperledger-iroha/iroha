@@ -337,6 +337,203 @@ fn current_genesis_history_replays_from_reopened_stores_to_the_identical_state()
     }
 }
 
+/// A local copy of a stopped seat's Kura carries the certified successor. Safety
+/// records and the installation log stay in their original directory across restart.
+#[test]
+fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
+    use crate::{
+        snapshot::CapturedStateSnapshot, state::deserialize::StateRestoreError,
+        sumeragi::certified_chain::CertifiedChain,
+    };
+
+    // Slow debug builds can spend more than a minute publishing to four separate stores.
+    // Advance on membership and Core acknowledgement. The deadline only catches a stall.
+    const PROGRESS_LIMIT: Duration = Duration::from_secs(300);
+    let _scenario = real_node_scenario_guard();
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::node::tests::history_cutover_tests::four_seat_keyed_restart_rejoins_and_extends_the_certified_state",
+    ) {
+        return;
+    }
+    let keyed_world = || {
+        let mut world = initial_world();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        world
+    };
+    let chain = chain_with_world(4, 200, |_| Vec::new(), keyed_world);
+    let mut disks = stored_disks(&chain);
+    let registry = Arc::new(Registry::default());
+    let connect = |index: usize, disk: &Disk, state, fresh| {
+        let validator = start_validator(&chain, index, disk, fresh, state, &registry);
+        registry.0.lock().insert(
+            core_key(chain.keys[index].public_key()).unwrap(),
+            Arc::clone(&validator.node.ingress),
+        );
+        validator
+    };
+    let mut validators: Vec<_> = disks
+        .iter()
+        .enumerate()
+        .map(|(index, disk)| {
+            let state =
+                empty_state_with_world(keyed_world(), &chain.chain_id, &chain.genesis, &disk.kura);
+            connect(index, disk, state, true)
+        })
+        .collect();
+    let pay = |validators: &[Validator], amount: u32| {
+        use mv::storage::StorageReadOnly as _;
+
+        let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
+        let recipient = AssetId::new(asset.clone(), second_shard_account());
+        let balance = |validator: &Validator| {
+            validator
+                .state
+                .view()
+                .world()
+                .assets()
+                .get(&recipient)
+                .expect("the recipient owns the genesis asset")
+                .as_ref()
+                .clone()
+        };
+        let expected = balance(&validators[0]).checked_add(&amount.into()).unwrap();
+        let hash = submit_instruction(
+            &chain,
+            validators,
+            &ALICE_KEYPAIR,
+            Transfer::asset_quantity(
+                AssetId::new(asset, ALICE_ID.clone()),
+                amount,
+                second_shard_account(),
+            )
+            .into(),
+        );
+        wait_until(
+            validators,
+            PROGRESS_LIMIT,
+            "all online seats apply the transfer",
+            || committed_everywhere(validators, hash),
+        );
+        for validator in validators {
+            assert_eq!(
+                balance(validator),
+                expected,
+                "the recipient received the transfer"
+            );
+        }
+        hash
+    };
+    let root = |validator: &Validator| {
+        assert!(crate::runtime::keyed_state::selected(
+            validator.state.view().world().runtime_selection()
+        ));
+        validator
+            .state
+            .verify_replayed_state_commitment()
+            .expect("certified execution and cold published State match")
+    };
+    let parent_root = |validator: &Validator, height| {
+        let view = validator.state.view();
+        CertifiedChain::new(&view)
+            .unwrap()
+            .committed(height)
+            .unwrap()
+            .commitment()
+            .execution
+            .parent_world_state_root
+    };
+    let snapshot_payment = pay(&validators, 1);
+    let snapshots: Vec<_> = validators
+        .iter()
+        .map(|validator| {
+            CapturedStateSnapshot::capture(&validator.state).expect("quiescent height two")
+        })
+        .collect();
+    let snapshot_root = root(&validators[0]);
+    let original_payment = pay(&validators, 2);
+    let original_root = root(&validators[0]);
+    for validator in &validators {
+        assert_eq!(parent_root(validator, 3), snapshot_root);
+        assert_eq!(root(validator), original_root);
+    }
+    let tip_snapshot = CapturedStateSnapshot::capture(&validators[3].state).unwrap();
+    let disconnect = |validators: &mut Vec<Validator>, index: usize| {
+        registry
+            .0
+            .lock()
+            .remove(&core_key(chain.keys[index].public_key()).unwrap());
+        shutdown(vec![validators.remove(index)]);
+    };
+    let restore = |index: usize, disk: &mut Disk| {
+        disk.kura = replay_check::copy_store(
+            &disk.kura,
+            &store_config(&disk.kura.store_root()),
+            &LaneGeometry::default(),
+            &iroha_data_model::nexus::LaneCatalog::default(),
+            &mut |_| {},
+        )
+        .expect("copy every durable file and reopen a Strict store");
+        let mut state =
+            decode_snapshot(snapshots[index].as_json(), &disk.kura).expect("older local snapshot");
+        // Match the node fixture's original process configuration before checking the claim.
+        state.configure_test_runtime_defaults();
+        assert_eq!(state.committed_height(), 2);
+        connect(index, disk, Arc::from(state), false)
+    };
+    disconnect(&mut validators, 3);
+    assert!(matches!(
+        decode_snapshot(tip_snapshot.as_json(), &disks[3].kura),
+        Err(StateRestoreError::SuccessorRequired { height: 3 })
+    ));
+    let restarted = restore(3, &mut disks[3]);
+    assert_eq!(root(&restarted), original_root);
+    assert!(restarted.state.has_committed_entrypoint(original_payment));
+    validators.push(restarted);
+
+    // Three voters are necessary. With a different seat stopped, the next
+    // certificate requires an actual vote from the restored seat.
+    disconnect(&mut validators, 2);
+    let quorum_payment = pay(&validators, 3);
+    let quorum_root = root(&validators[0]);
+    for validator in &validators {
+        assert_eq!(parent_root(validator, 4), original_root);
+        assert_eq!(root(validator), quorum_root);
+    }
+    // Rejoin the absent seat from its shorter local history. No new work is
+    // submitted while it acquires and applies the original certified transfer.
+    validators.insert(2, restore(2, &mut disks[2]));
+    wait_until(
+        &validators,
+        PROGRESS_LIMIT,
+        "the fourth seat catches up",
+        || committed_everywhere(&validators, quorum_payment),
+    );
+    assert_eq!(root(&validators[2]), quorum_root);
+
+    shutdown(validators);
+    registry.0.lock().clear();
+    let validators: Vec<_> = disks
+        .iter_mut()
+        .enumerate()
+        .map(|(index, disk)| restore(index, disk))
+        .collect();
+    for validator in &validators {
+        assert_eq!(validator.state.committed_height(), 4);
+        assert_eq!(root(validator), quorum_root);
+        for payment in [snapshot_payment, original_payment, quorum_payment] {
+            assert!(validator.state.has_committed_entrypoint(payment));
+        }
+    }
+    pay(&validators, 4);
+    let final_root = root(&validators[0]);
+    for validator in &validators {
+        assert_eq!(parent_root(validator, 5), quorum_root);
+        assert_eq!(root(validator), final_root);
+    }
+    shutdown(validators);
+    assert_same_certified_blocks(&disks, 5);
+}
+
 /// A deliberately incompatible first-release change is a new genesis, hence a new history. A
 /// node configured for the new genesis is refused on the old store by the store's durable
 /// network binding, before a State exists and again when the empty State is anchored; a supplied

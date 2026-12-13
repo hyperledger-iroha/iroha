@@ -44,7 +44,8 @@ either shared statement, and the public barrier rejects any delta with `account_
 4. Each committee certifies availability of its payment and the shared evidence (§5). The
    manifest commits to the two certificates. Each auditor opens its local capsule.
 5. After checking local approvals and custody, both committees certify Prepare over the same
-   swap statement digest. Registration locks both note pools' heads and the swap pool's head.
+   swap statement digest. Registration locks the swap book head and reserves each
+   leg's nullifiers, outputs, recipients and space in the note tree.
 6. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
 
 ## 3. Pool
@@ -306,9 +307,14 @@ missing records, and qualify retention and recovery on a deployed network.
 - Each committee verifies its own leg and the swap proof, and derives the slot-0 pairs in the swap
   statement from the two leg statements. Both Prepare certificates bind the same swap statement.
 - Registration checks that the predecessor is the pool's current head and locks
-  `(pool_id, epoch, root)` together with the legs' note-pool heads. At most one successor per head.
-- Completion publishes both legs' deltas, the pool head `(epoch + 1, active_rank', root')` and one
-  receipt in one overlay. Abort or expiry releases exactly the registered locks.
+  `(pool_id, epoch, root)`. At most one successor per swap head. It locks no note-pool head: each
+  leg's anchor must be a retained root of its note pool inside the anchor window, and the note
+  pool must have capacity for the leg, as for an ordinary leg
+  ([anchored spends](private_settlement.md#anchored-spends-and-deferred-append)). The sixteen
+  resource rows are each leg's two nullifiers, three outputs and three recipients.
+- Completion publishes both legs' deltas, appending each leg's outputs to its note pool's current
+  head, the swap pool head `(epoch + 1, active_rank', root')` and one receipt in one overlay.
+  After expiry any account may release the exact locks of an incomplete registration (§8).
 
 ## 7. Leakage
 

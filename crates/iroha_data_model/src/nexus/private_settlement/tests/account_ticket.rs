@@ -384,3 +384,30 @@ fn account_ticket_cohort_is_independent_of_asset_pairing_and_rejects_intersectio
     assets[1] = assets[0].clone();
     assert!(private_settlement_account_pools_v1(p.network_id, &routes, &assets).is_err());
 }
+
+#[test]
+fn account_funding_path_has_an_exact_binary_and_json_shape() {
+    let funding = PrivateSettlementFundingRootV1 {
+        batch_digest: hash(1),
+        commitment: PrivacyCommitmentV1::new([2; 32]),
+        retirement_nonce: [3; 32],
+        position: 7,
+        path: core::array::from_fn(|i| [i as u8; 32]),
+        root: PrivacyRootV1::new([4; 32]),
+    };
+    let wire = norito::to_bytes(&funding).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<PrivateSettlementFundingRootV1>(&wire).unwrap(),
+        funding
+    );
+    let json = norito::json::to_json(&funding).unwrap();
+    assert_eq!(
+        norito::json::from_json::<PrivateSettlementFundingRootV1>(&json).unwrap(),
+        funding
+    );
+    for wrong in ["[[],[", "[[0],[", "[[0,"] {
+        let invalid = json.replacen("[[", wrong, 1);
+        assert_ne!(invalid, json);
+        assert!(norito::json::from_json::<PrivateSettlementFundingRootV1>(&invalid).is_err());
+    }
+}

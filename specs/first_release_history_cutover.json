@@ -246,7 +246,7 @@
   "pinned_history": {
     "manifest": "fixtures/core/first_release_history/manifest.json",
     "format": "iroha.first_release_history.pinned.v1",
-    "history_sha256": "b651ed27772c41e521c98aaa47b06aebc3832f9900edc08e02f2374f635f2668",
+    "history_sha256": "8e9e95fdc8f2f4bc43e2b774e70046f72ddf383a7282c65da528c6783e80814a",
     "generator": {
       "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
       "test": "capture_pinned_first_release_history"
@@ -1253,6 +1253,42 @@
           "set_by": "the commits that delete the section 4 APIs and the embedded layout, each listing what it removed"
         }
       ]
+    },
+    {
+      "id": "architecture_review",
+      "date": "2026-12-13",
+      "contract": "specs/first_release_history_cutover.md",
+      "section": "Deliberately incompatible change",
+      "surfaces": [
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "Private settlement registration and finalization payloads and validator support attestations."
+        },
+        {
+          "surface": "state_layout",
+          "cutover": "fresh_genesis",
+          "change": "Private settlement lock keys, prepared barriers and final receipts, and scheduled change-set support windows."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "The signed execution policy and the changed State tables affect certified roots."
+        },
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Bind Parliament TLE limits and the signer-provider policy into the execution policy digest."
+        },
+        {
+          "surface": "execution_semantics",
+          "cutover": "fresh_genesis",
+          "change": "Reserve disjoint spends, append in finalization order and evaluate support against the authenticated activation committee."
+        }
+      ],
+      "replacement": "Replace directly at first release. Preserve selected definitions on governed networks.",
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "The former synthetic history signed a different execution policy. The four-validator capture binds the account commitment, signed policy and new settlement and upgrade layouts in one history."
     }
   ],
   "declared_proof_cutovers": [
@@ -1272,6 +1308,19 @@
       "golden": {
         "path": "crates/fastpq_prover/src/backend/transcript_profile/tests.rs",
         "test": "frozen_identity_frame_and_artifact_profile_ids_are_pinned"
+      }
+    },
+    {
+      "surface": "proof",
+      "cutover": "fresh_genesis_when_stored",
+      "task": "ZK-AUDIT-37",
+      "change": "Bind the masked four-block split for IPS1 and PQS1 and the actual geometry of APX1. PQA1 carries the new PQS1 proof.",
+      "replacement": "Direct replacement in the new first-release selection. Regenerate verifier and manifest identities.",
+      "fresh_genesis": false,
+      "fresh_genesis_reason": "The proof change alone requires a new history only where earlier proofs or derived State were stored. The combined first-release capture is declared separately.",
+      "golden": {
+        "path": "crates/iroha_core_privacy/src/privacy_engines/quotient_mask_audit.rs",
+        "test": "native_note_profiles_refuse_the_retired_quotient_layout"
       }
     }
   ],

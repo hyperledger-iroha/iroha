@@ -162,6 +162,7 @@ fn genesis_projection_preserves_explicit_default_sora_topology_and_execution_pol
             )
             .expect("fixture Nexus policy");
             iroha_config::parameters::actual::execution_policy_digest_v1(
+                &config.common.chain,
                 &config.pipeline,
                 &config.oracle,
                 &config.fraud_monitoring,

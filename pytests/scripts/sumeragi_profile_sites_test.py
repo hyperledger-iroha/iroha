@@ -283,6 +283,52 @@ def test_namespace_translator_is_labelled_and_counted(gate):
     assert [name for name, _ in gate._translators(registry)] == ["sumeragi_two_mir", "sumeragi_two_mir.tc"]
 
 
+def test_input_ir_includes_both_custody_interfaces(gate):
+    declarations = {row for row in gate.input_ir_declarations() if row[3] == "input_ir interface"}
+    (applied,) = [row for row in declarations if "fn applied(" in row[2]]
+    (admit,) = [row for row in declarations if "fn admit(" in row[2]]
+    assert applied[1] == "ExecSched" and applied[3] == "input_ir interface"
+    assert admit[0].endswith("/driver/custody.rs") and admit[1] is None
+    pattern = gate._fn_pattern(*admit[:3])
+    header = ("fn driver::custody::admit(_1: &mut BodyLedger, _2: &iroha_sumeragi::Core, "
+              "_3: &dyn iroha_sumeragi::crypto::Crypto, _4: u64, _5: iroha_sumeragi::api::Event) "
+              "-> std::option::Option<iroha_sumeragi::api::Event> {")
+    assert pattern.fullmatch(header)
+    assert not pattern.fullmatch(header.replace("custody::admit(", "retirement::admit("))
+    assert not pattern.fullmatch(header.replace("BodyLedger", "OtherLedger"))
+
+
+def test_input_ir_records_custody_readers_with_their_source_paths(gate):
+    path = "crates/iroha_core/src/sumeragi/driver/"
+    reads = {(file, owner, re.search(r"\bfn\s+(\w+)\s*\(", decl)[1], role)
+             for file, owner, decl, role in gate.input_ir_declarations()}
+    assert (path + "exec.rs", "ExecSched", "applied", "input_ir body") in reads
+    assert (path + "custody.rs", None, "admit", "input_ir body") in reads
+    assert (path + "custody.rs", None, "refuses", "input_ir interface") in reads
+
+
+@pytest.mark.parametrize("name", ["admit", "refuses"])
+def test_custody_free_functions_require_exact_path_and_event_ownership(gate, name):
+    path = "crates/iroha_core/src/sumeragi/driver/custody.rs"
+    decl = f"fn {name}(ledger: &mut BodyLedger,"
+    pattern = gate._fn_pattern(path, None, decl)
+    header = gate._CUSTODY_HEADERS[name]
+    assert pattern.match(header + " {")
+    other = "_5: &" if name == "admit" else "_5: "
+    wrong = header.replace("_5: " if name == "admit" else "_5: &", other)
+    assert not pattern.match(wrong + " {")
+    with pytest.raises(gate.Unsupported, match="unsupported input_ir free function declaration"):
+        gate._fn_pattern(path, None, decl.replace("BodyLedger", "OtherLedger"))
+    with pytest.raises(gate.Unsupported, match="unreviewed input_ir free function"):
+        gate._fn_pattern(path.replace("custody", "other"), None, decl)
+    with pytest.raises(gate.Unsupported, match="unreviewed input_ir free function"):
+        gate._fn_pattern(path, None, decl.replace(name, "new_admission"))
+    sources = gate.Sources()
+    file, start, end = sources.span(gate.Item("iroha_core", header, ""))
+    assert file == path
+    assert sources.load(file)[0][start:end].startswith(f"fn {name}(")
+
+
 @pytest.mark.skipif(not os.environ.get("SUMERAGI_CORE_MIR"), reason="needs a retained iroha_core MIR")
 def test_core_section_matches(gate, discovered, sumeragi_reducer_mir):
     items, sources = discovered

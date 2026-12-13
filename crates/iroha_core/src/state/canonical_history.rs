@@ -235,7 +235,11 @@ impl<'a> CanonicalHistorySource<'a> {
     }
 
     /// Bind physical source allocations to an already admitted off-chain request.
-    pub(crate) fn with_frame_pool(mut self, budget: &AllocationBudget) -> Self {
+    ///
+    /// A warm body retains its original backing. The captured height, hashes
+    /// and native tip stay fixed when binding a cold read to this pool.
+    #[must_use]
+    pub fn with_frame_pool(mut self, budget: &AllocationBudget) -> Self {
         self.budget = budget.clone();
         self
     }

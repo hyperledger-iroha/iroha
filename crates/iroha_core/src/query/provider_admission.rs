@@ -205,6 +205,49 @@ pub(crate) fn council(
     )
     .map_err(|_| Error::Rejected)
 }
+/// The council policy an admitted envelope claimed, if the current `policy` still honours it.
+///
+/// Pausing or resuming admission is a council revision that changes only `paused`, and `paused`
+/// gates admission transitions, not admitted providers: an envelope that claims an earlier
+/// revision stays current while every later revision up to `policy` changed nothing else. Any
+/// other council change still requires the provider to renew under the new policy. The walk
+/// reads at most [`PROVIDER_ADMISSION_MAX_REVISIONS_V1`] retained council revisions, each bound
+/// to its successor by the successor's predecessor digest.
+fn honoured_policy(
+    genesis: &mut GenesisRead<'_, impl StateReadOnly>,
+    policy: &ProviderAdmissionCouncilPolicyV1,
+    claimed_revision: u64,
+) -> Result<ProviderAdmissionCouncilPolicyV1, Error> {
+    if claimed_revision == 0 || claimed_revision > policy.revision {
+        return Err(Error::Rejected);
+    }
+    let view = genesis.view;
+    let world = view.world();
+    let mut later = policy.clone();
+    while later.revision > claimed_revision {
+        let bytes = world
+            .smart_contract_state()
+            .get(&path(
+                None,
+                AdmissionHistoryPathV1::Revision(later.revision - 1),
+            ))
+            .ok_or(Error::Rejected)?;
+        let record = decode_record(bytes)?;
+        if record.revoked || record.owner.is_some() || record.network_id != later.network_id {
+            return Err(Error::Rejected);
+        }
+        if record.genesis_origin.is_some() {
+            genesis.authenticate(None, &record)?;
+        }
+        let earlier: ProviderAdmissionCouncilPolicyV1 = decode_frame(&record.material)?;
+        later
+            .validate_admission_preserving_successor(&earlier)
+            .map_err(policy_error)?;
+        later = earlier;
+    }
+    Ok(later)
+}
+
 fn active_record(
     genesis: &mut GenesisRead<'_, impl StateReadOnly>,
     provider: ProviderId,
@@ -253,6 +296,7 @@ fn active_record(
             return Err(Error::Rejected);
         }
     }
+    let policy = &honoured_policy(genesis, policy, envelope.policy_revision)?;
     if head.genesis_origin.is_some() {
         let material = genesis
             .authenticate(Some(provider), &head)?
@@ -335,7 +379,8 @@ fn read_current_provider_admission<V: StateReadOnly>(
     let Some(policy) = read_policy(view.world())? else {
         return Ok(None);
     };
-    if policy.network_id != *view.network_id().as_bytes() || policy.paused {
+    // `paused` suspends admission transitions only; admitted providers stay current.
+    if policy.network_id != *view.network_id().as_bytes() {
         return Err(Error::Rejected);
     }
     if let Some(head) = read_head(view.world(), Some(provider))?
@@ -472,15 +517,16 @@ pub fn retains_provider_identity_v1(
 ///
 /// # Errors
 /// Returns a provider-admission error if current finality or policy cannot be
-/// authenticated, the policy belongs to another network or is paused, or its
-/// council cannot be constructed.
+/// authenticated, the policy belongs to another network, or its council cannot be
+/// constructed. A paused policy still names its council: `paused` suspends admission
+/// transitions only.
 pub fn read_finalized_admission_council_v1(
     view: &impl StateReadOnly,
 ) -> Result<Option<ProviderAdmissionCouncilPolicy>, Error> {
     authenticate_current(view)?;
     read_policy(view.world())?
         .map(|policy| {
-            if policy.network_id != *view.network_id().as_bytes() || policy.paused {
+            if policy.network_id != *view.network_id().as_bytes() {
                 return Err(Error::Rejected);
             }
             council(&policy)
@@ -661,4 +707,79 @@ fn authenticate_genesis_record(
         selected = Some(material);
     }
     selected.map(Some).ok_or(invalid)
+}
+
+#[cfg(test)]
+mod paused_council_tests {
+    //! `paused` suspends admission transitions; admitted providers stay current through a pause.
+    use super::*;
+    use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
+        NOW, ProviderAdmissionTestFixtureV1 as Fixture, enact_for_test, key, raw,
+    };
+    use iroha_data_model::sorafs::provider_admission::{
+        ProviderAdmissionCouncilPolicyValidationErrorV1,
+        governance::ProviderAdmissionGovernanceActionV1 as Action,
+    };
+
+    fn successor(
+        policy: &ProviderAdmissionCouncilPolicyV1,
+        edit: impl FnOnce(&mut ProviderAdmissionCouncilPolicyV1),
+    ) -> ProviderAdmissionCouncilPolicyV1 {
+        let mut next = policy.clone();
+        next.revision += 1;
+        next.predecessor_policy_digest = Some(policy.canonical_digest().expect("valid policy"));
+        edit(&mut next);
+        next
+    }
+
+    fn configure(fixture: &mut Fixture, policy: &ProviderAdmissionCouncilPolicyV1) {
+        let action = Action::ConfigureCouncil(norito::encode_canonical(policy).expect("policy"));
+        fixture.commit(|tx| enact_for_test(&action, tx), true);
+    }
+
+    #[test]
+    fn a_paused_council_keeps_admitted_providers_current_and_refuses_transitions() {
+        let mut fixture = Fixture::new();
+        fixture.commit(|_| {}, true);
+        fixture.admit();
+        let provider = fixture.provider();
+        let admitted = |fixture: &Fixture, now| {
+            read_finalized_provider_admission_v1(&fixture.state.view(), provider, now)
+        };
+        assert!(admitted(&fixture, NOW + 2).expect("current").is_some());
+
+        let paused = successor(&fixture.policy, |policy| policy.paused = true);
+        configure(&mut fixture, &paused);
+        let record = admitted(&fixture, NOW + 3)
+            .expect("an admitted provider stays readable under a pause")
+            .expect("and stays admitted");
+        assert_eq!(record.envelope(), fixture.envelope());
+        assert!(
+            read_finalized_admission_council_v1(&fixture.state.view())
+                .expect("a paused council is still readable")
+                .is_some()
+        );
+        // Admit and Renew verify their envelope against the current policy, which refuses.
+        assert!(matches!(
+            paused.verify_envelope_policy_claim(fixture.envelope(), NOW + 3),
+            Err(ProviderAdmissionCouncilPolicyValidationErrorV1::Paused)
+        ));
+
+        let resumed = successor(&paused, |policy| policy.paused = false);
+        configure(&mut fixture, &resumed);
+        assert!(
+            admitted(&fixture, NOW + 4)
+                .expect("current after resuming")
+                .is_some()
+        );
+
+        let rotated = successor(&resumed, |policy| {
+            policy.trusted_signers = vec![raw(&key(32))];
+        });
+        configure(&mut fixture, &rotated);
+        assert!(
+            admitted(&fixture, NOW + 5).is_err(),
+            "a signer rotation still requires the provider to renew"
+        );
+    }
 }

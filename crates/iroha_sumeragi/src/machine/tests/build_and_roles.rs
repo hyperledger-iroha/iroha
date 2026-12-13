@@ -18,7 +18,9 @@ fn qc_msg(h: &mut H, qc: Qc) -> Vec<Action> {
 #[test]
 fn empty_proposals_are_rejected_at_every_view() {
     for view in [0, 1, 2, 7] {
-        let mut h = H::new(4, pick::set_b(0));
+        // A set-B member of `view` never leads it: a proposal signed with this node's key
+        // that it never made would be an uncovered own signature (SR46, §12.5).
+        let mut h = H::new(4, pick::set_b(view));
         for next in 1..=view {
             h.enter_view(next);
         }

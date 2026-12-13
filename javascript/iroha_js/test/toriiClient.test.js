@@ -11759,6 +11759,7 @@ function runtimeChangeSetRecordFixture(changeSet, status, overrides = {}) {
     approved_height: 10,
     approved_ms: 1_700_000_600_000,
     notice: { blocks: 100, ms: 86_400_000, approval_cushion_ms: 3_600_000 },
+    support_window_blocks: 10_800,
     attestations: [],
     ...overrides,
   };
@@ -11778,7 +11779,6 @@ function runtimeUpgradesSnapshotFixture(items) {
       completion_closures: [],
     },
     committee: [SAMPLE_ACCOUNT_SIGNATORY],
-    committee_digest_hex: "6b".repeat(32),
     items,
   };
 }
@@ -11876,7 +11876,7 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
       record: runtimeChangeSetRecordFixture(
         activated,
         { kind: "Activated", content: 12 },
-        { attestations: [attestation] },
+        { support_window_blocks: (1n << 63n) + 1n, attestations: [attestation] },
       ),
     },
     {
@@ -11918,7 +11918,7 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
   assert.equal(result.selectionIdHex, "5a".repeat(32));
   assert.deepEqual(result.selection, snapshot.selection);
   assert.deepEqual(result.committee, [SAMPLE_ACCOUNT_SIGNATORY]);
-  assert.equal(result.committeeDigestHex, "6b".repeat(32));
+  assert.equal(Object.hasOwn(result, "committeeDigestHex"), false);
   assert.deepEqual(
     result.items.map((item) => item.status),
     [
@@ -11939,6 +11939,9 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
     ms: 86_400_000,
     approvalCushionMs: 3_600_000,
   });
+  assert.equal(first.supportWindowBlocks, (1n << 63n) + 1n);
+  assert.equal(first.record.support_window_blocks, first.supportWindowBlocks);
+  assert.equal(result.items[1].supportWindowBlocks, 10_800);
   assert.deepEqual(first.record.change_set, activated);
   assert.equal(first.record.approved_height, 10);
   assert.equal(first.record.attestations[0].valid_until, (1n << 64n) - 1n);
@@ -11946,6 +11949,24 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
   assert.deepEqual(result.items[3].record.status, { kind: "Scheduled" });
   assert.deepEqual(result.items[3].record.change_set, scheduledWithoutContent);
   assert.equal(Object.getPrototypeOf(first.record), Object.prototype);
+});
+
+test("listRuntimeUpgrades retains the last activation height of a long support window", async () => {
+  const width = 1n << 63n;
+  const lastHeight = 12n + width - 1n;
+  const snapshot = runtimeUpgradesSnapshotFixture([{
+    id_hex: "aa".repeat(32),
+    record: runtimeChangeSetRecordFixture(
+      runtimeChangeSetFixture({ effective_height: 12 }),
+      { kind: "Activated", content: lastHeight },
+      { support_window_blocks: width },
+    ),
+  }]);
+  const client = new ToriiClient(BASE_URL, { fetchImpl: async () => runtimeSnapshotResponse(snapshot) });
+  const [item] = (await client.listRuntimeUpgrades()).items;
+  assert.equal(item.effectiveHeight, 12);
+  assert.equal(item.supportWindowBlocks, width);
+  assert.deepEqual(item.status, { kind: "Activated", height: lastHeight });
 });
 
 test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", async () => {
@@ -11989,10 +12010,25 @@ test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", asyn
     }, /status\.content must be null for a Scheduled change set/u],
     ["Cancelled without a height", (snapshot) => {
       snapshot.items[1].record.status = { kind: "Cancelled", content: null };
-    }, /status\.content must be a positive JSON safe integer/u],
+    }, /status\.content must be an unsigned 64-bit JSON integer token/u],
+    ["zero transition height", (snapshot) => {
+      snapshot.items[1].record.status = { kind: "Activated", content: 0 };
+    }, /status\.content must be positive and at most 18446744073709551615/u],
     ["unsafe effective height", (snapshot) => {
       snapshot.items[1].record.change_set.effective_height = 1n << 53n;
     }, /effective_height must be a positive JSON safe integer/u],
+    ["missing support window", (snapshot) => {
+      delete snapshot.items[0].record.support_window_blocks;
+    }, /support_window_blocks must be an unsigned 64-bit JSON integer token/u],
+    ["quoted support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = "1";
+    }, /support_window_blocks must be an unsigned 64-bit JSON integer token/u],
+    ["empty support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = 0;
+    }, /support_window_blocks must be positive and at most 18446744073709551615/u],
+    ["oversized support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = 1n << 64n;
+    }, /support_window_blocks must be positive and at most 18446744073709551615/u],
     ["incomplete notice", (snapshot) => {
       delete snapshot.items[0].record.notice.approval_cushion_ms;
     }, /notice is missing required fields: approval_cushion_ms/u],
@@ -12005,9 +12041,9 @@ test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", asyn
     ["uppercase identity", (snapshot) => {
       snapshot.items[0].id_hex = "AA".repeat(32);
     }, /id_hex must be an exact lowercase 32-byte hex string/u],
-    ["missing committee digest", (snapshot) => {
-      delete snapshot.committee_digest_hex;
-    }, /missing required fields: committee_digest_hex/u],
+    ["retired committee digest", (snapshot) => {
+      snapshot.committee_digest_hex = "6b".repeat(32);
+    }, /contains unsupported fields: committee_digest_hex/u],
     ["malformed committee key", (snapshot) => {
       snapshot.committee = ["validator-a"];
     }, /committee\[0\]/u],
@@ -12421,6 +12457,16 @@ test("retired runtime upgrade manifest and activation surface is absent", () => 
     "canceled",
     "lapsed",
     "scheduled",
+  ]);
+  assert.deepEqual(interfaceFields("ToriiRuntimeChangeSetListItem"), [
+    "effectiveHeight",
+    "idHex",
+    "notice",
+    "predecessorHex",
+    "record",
+    "status",
+    "successorHex",
+    "supportWindowBlocks",
   ]);
   assert.deepEqual(interfaceFields("ToriiRuntimeChangeSet"), [
     "effective_height",

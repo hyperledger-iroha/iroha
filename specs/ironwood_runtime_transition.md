@@ -89,7 +89,8 @@ the predecessor root from the original undo under the original selection.
 deactivation, storage replacement and binding transitions. Existing governance
 provenance, notice and **all-validator** support-attestation checks apply. No
 selection changes merely because this binary is installed. The approved change
-activates at its committed height; a missing validator attestation lapses it.
+can activate from its effective height through the last height of its frozen
+support window. Missing support at the deadline causes a lapse.
 Constructing a change set is not approval. Existing obligations and composition
 closure checks remain mandatory.
 

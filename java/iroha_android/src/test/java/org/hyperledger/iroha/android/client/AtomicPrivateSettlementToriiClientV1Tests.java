@@ -858,8 +858,7 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     body.put("proof_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("capsule_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("delta_digest", stringField(IDENTIFIERS, "payload_json"));
-    body.put("old_root", "11".repeat(32));
-    body.put("new_root", "22".repeat(32));
+    body.put("anchor_root", "11".repeat(32));
     body.put(
         "authority_digest",
         stringField(

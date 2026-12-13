@@ -29,6 +29,7 @@ def sources(gate):
     ("activated", "activation > height", "activation >= height", True),
     ("activated", "ChangeSetStatusV1::Activated(activation)", "ChangeSetStatusV1::Lapsed(activation)", True),
     ("row", "record.notice == plan.notice", "record.notice != plan.notice", True),
+    ("row", "record.support_window_blocks == std::num::NonZeroU64::MIN", "true", False),
     ("named", "plan.runtime_proposer == *authority", "plan.runtime_proposer != *authority", True),
     ("source", "verified(plan.id())?", "Some([0; 32])", False),
     ("creator", "&& !crate::runtime", "|| !crate::runtime", False),

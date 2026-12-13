@@ -1302,8 +1302,8 @@ fn validate_artifact(
         || artifact.context_id != context.pool_cut().context_id()
         || artifact.authority != *context.authority()
         || artifact.retention_height != request.0.retention_height
-        || statement.old_root != context.pool_cut().pool().root
-        || statement.old_epoch != context.pool_cut().pool().epoch
+        || statement.anchor_root != context.pool_cut().pool().root
+        || statement.anchor_epoch != context.pool_cut().pool().epoch
         || artifact.policy.policy_digest != committed.audit_policy_digest
     {
         return Err(OneCallPrivateSettlementError::Binding);

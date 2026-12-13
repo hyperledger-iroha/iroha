@@ -1,6 +1,9 @@
 // Native event regressions use a real installed compiler artifact and exact invocation binding.
 /// Hold the cache configuration for a test that compares its State's pool bytes.
 ///
+/// The caller separately pins the epoch before genesis. The cache guard
+/// cannot keep retired State generations charged during the measurement.
+///
 /// The prepared contract is retained in the State's evictable cache, so a cache-limit change
 /// made by a parallel test would release its pool credit between two readings. Writers of the
 /// configuration wait while this guard lives.
@@ -143,6 +146,7 @@ seiyaku NativeEventOrder {
 #[test]
 fn native_event_result_error_destroys_emission_graph_and_original_credit() {
     let _configuration = exclusive_cache_configuration();
+    let _retirement = crossbeam_epoch::pin();
     let source = r"
 seiyaku RejectedNativeEvent {
   error enum Reason { Refused = 1 }
@@ -156,6 +160,7 @@ seiyaku RejectedNativeEvent {
     let (state, _, mut host, mut vm) = native_event_runtime(source, "run");
     let budget = state.view().execution_budget();
     let before = budget.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     vm.run_with_host(&mut host).unwrap();
     assert_eq!(host.queued.len(), 1);
     assert!(budget.reserved_bytes() > before);
@@ -171,6 +176,7 @@ seiyaku RejectedNativeEvent {
 #[test]
 fn native_event_rejects_invalid_ordinal_boolean_and_unauthenticated_context_before_capture() {
     let _configuration = exclusive_cache_configuration();
+    let _retirement = crossbeam_epoch::pin();
     let source = r"
 seiyaku GuardedNativeEvent {
   event Changed { bool flag; }
@@ -185,6 +191,7 @@ seiyaku GuardedNativeEvent {
     vm.set_register(11, base);
     vm.set_register(12, 1);
     let before = budget.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     assert!(matches!(
         (
             &(host.prepare_syscall(ivm_sys::SYSCALL_EMIT_CONTRACT_EVENT, vm.syscall_quote())),
@@ -234,6 +241,7 @@ seiyaku GuardedNativeEvent {
 #[test]
 fn native_event_private_operands_and_foreign_program_cannot_capture() {
     let _configuration = exclusive_cache_configuration();
+    let _retirement = crossbeam_epoch::pin();
     let source = r"
 seiyaku PrivateEventOperands {
   event Changed { bool flag; }
@@ -249,6 +257,7 @@ seiyaku PrivateEventOperands {
     vm.set_zk_mode(true).unwrap();
     let budget = state.view().execution_budget();
     let before = budget.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     for register in [10, 11, 12] {
         vm.registers.set_tag(register, true);
         assert!(matches!(
@@ -284,6 +293,7 @@ seiyaku PrivateEventOperands {
 #[test]
 fn native_event_local_capacity_refusal_has_no_effect_and_retries_with_original_budget() {
     let _configuration = exclusive_cache_configuration();
+    let _retirement = crossbeam_epoch::pin();
     let source = r"
 seiyaku EventCapacity {
   event Changed { bool flag; }
@@ -298,6 +308,7 @@ seiyaku EventCapacity {
     vm.set_register(12, 1);
     let budget = state.view().execution_budget();
     let before = budget.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     let limit = budget.limit_bytes();
     budget.set_limit_bytes(before);
     let error = host

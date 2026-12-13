@@ -61,7 +61,7 @@ impl Drop for WriteLogEntry {
 ///
 /// It holds no Memory lock; later stores and clears cannot change this snapshot.
 /// Cloning is explicitly fallible and creates independently accounted storage.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct WriteLogSnapshot {
     log: WriteLog,
 }

@@ -108,16 +108,15 @@ and the published image, synchronously on every validator, charged to the execut
 capture commits the node's effective policy cells with the rest of State, so the four seats must
 agree on them or the block gets no quorum.
 
-The pool is `pipeline.ivm_execution_max_bytes`, 1 GiB by default, and it is local: it is not part
-of the execution policy digest. A seat whose pool cannot hold the two images defers the cutover
-block; it does not reject it, so it loses its vote at that height and the network keeps one chain.
+The local pool `pipeline.ivm_execution_max_bytes` defaults to 2 GiB. Startup requires at least
+1,980,760,064 bytes for a maximum-depth public VM chain. State capture demand depends on World
+size and sits outside that floor. The execution policy digest excludes this setting. A seat whose
+pool cannot hold the two images defers the cutover block and withholds its vote.
 Measured on this release with 160,000 World rows, a development build and synthetic values, the
 two captures peak at 335,783,719 charged bytes and take about 3.2 s each with 256-byte values,
-at about 704 MB with 1 KiB values, and at 1,195,943,719 bytes with 2 KiB values, which the default
-pool refuses. Taira's World averages about 1.17 KB an entry, so the default leaves little margin.
-Raise `pipeline.ivm_execution_max_bytes` to 2 GiB on all four seats in the restart that installs
-this release, and confirm each seat's own peak with the rehearsal below before the cutover is
-scheduled. The release does not change the default.
+at about 704 MB with 1 KiB values, and at 1,195,943,719 bytes with 2 KiB values. These synthetic
+captures fit within the default pool in isolation. Rehearse each seat's own peak before scheduling
+the cutover and leave room for concurrent users of the pool.
 
 `iroha3d --check-replay --rehearse-taira-keyed-state` takes both steps on a copy of a seat's store
 in a discarded overlay, with throwaway keys, through the certified handler and

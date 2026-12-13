@@ -575,8 +575,9 @@ impl PreparedStartup {
                 None => iroha_core::sumeragi::node::prepare(inputs),
             }
             .map_err(|error| {
-                Report::new(StartError::InitKura)
-                    .attach(format!("Sumeragi could not rebuild the state: {error}"))
+                Report::new(error)
+                    .change_context(StartError::InitKura)
+                    .attach("Sumeragi could not rebuild the state")
             })?;
             iroha_logger::info!(
                 height = state.committed_height(),

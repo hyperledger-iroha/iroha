@@ -28,6 +28,7 @@ pub mod runner;
 pub mod step;
 /// The durable block store of a lane instance.
 pub mod store;
+pub mod work;
 
 use std::collections::{BTreeMap, BTreeSet};
 

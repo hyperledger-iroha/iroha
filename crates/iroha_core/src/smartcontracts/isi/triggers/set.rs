@@ -2747,6 +2747,42 @@ impl TriggeringEventFilter for PipelineEventFilterBox {}
 impl TriggeringEventFilter for TimeEventFilter {}
 impl TriggeringEventFilter for ExecuteTriggerEventFilter {}
 impl<'block> SetTransaction<'block> {
+    /// Count distinct keys touched in each persistent trigger store by this child.
+    #[cfg(test)]
+    pub(crate) fn family_write_touch_count_for_testing(&self) -> usize {
+        // Destructure exhaustively so a new store requires an explicit decision.
+        let Self {
+            lifecycle_block_work: _,
+            lifecycle_journal: _,
+            lifecycle_sealed: _,
+            lifecycle_requires_transfer: _,
+            next_registration_generation: _,
+            registration_generations: _,
+            data_trigger_eligibility_generations: _,
+            data_trigger_index: _,
+            data_triggers,
+            pipeline_triggers,
+            time_triggers,
+            by_call_triggers,
+            ids,
+            active_data_trigger_ids,
+            active_pipeline_trigger_ids,
+            active_time_trigger_ids,
+            active_by_call_trigger_ids,
+            contracts,
+        } = self;
+        data_triggers.touched_entries().len()
+            + pipeline_triggers.touched_entries().len()
+            + time_triggers.touched_entries().len()
+            + by_call_triggers.touched_entries().len()
+            + ids.touched_entries().len()
+            + active_data_trigger_ids.touched_entries().len()
+            + active_pipeline_trigger_ids.touched_entries().len()
+            + active_time_trigger_ids.touched_entries().len()
+            + active_by_call_trigger_ids.touched_entries().len()
+            + contracts.touched_entries().len()
+    }
+
     /// Scheduled deadline from the original parent, including transaction preimages.
     pub(crate) fn scheduled_progress_before_block_ms(
         &self,

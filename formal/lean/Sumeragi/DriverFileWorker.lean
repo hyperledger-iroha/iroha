@@ -70,26 +70,28 @@ private theorem acceptedOwned {s : DriverPipeline.State} {w : Invocation} (fligh
     {e} (hit : accepted s.writes w.seq = some e) : e = owned w :=
   Option.some.inj (((accepted_iff ..).mp hit).1.symm.trans flight)
 
-/-- The record result comes from the file operation. Body and prune use a separate
+/-- The record result comes from the file operation. Body, prune and release use a separate
 store, whose return value is an input to this projection. The worker owns the
 entry until it reports the result, including when it must return it for retry. -/
 inductive Completion where
   | record (w : Invocation)
   | body (seq height contents : Nat) (ok : Bool)
   | prune (seq height : Nat) (ok : Bool)
+  | release (seq height contents : Nat) (ok : Bool)
 
 def Completion.entry : Completion → Entry
   | .record w => owned w
   | .body seq h v _ => ⟨seq,.body h v⟩
   | .prune seq h _ => ⟨seq,.prune h⟩
+  | .release seq h v _ => ⟨seq,.release h v⟩
 
 def Completion.ok (encode : Encode) : Completion → Bool
   | .record w => (run encode w).2
-  | .body _ _ _ ok | .prune _ _ ok => ok
+  | .body _ _ _ ok | .prune _ _ ok | .release _ _ _ ok => ok
 
 def Completion.observed (log : List Invocation) : Completion → Prop
   | .record w => w ∈ log
-  | .body .. | .prune .. => True
+  | .body .. | .prune .. | .release .. => True
 
 def Completion.finish (job : Completion) (encode : Encode) (s : DriverPipeline.State) (now : Time) :=
   if job.ok encode then completeOk s job.entry.seq
@@ -104,7 +106,7 @@ private theorem complete_record (encode : Encode) (s : DriverPipeline.State) (w 
       else (completeErr s w.seq (owned w).write now,[]) := rfl
 
 /-- An actual release identifies a successful completion of the dispatched job.
-A body or prune completion can drain effects already covered by a record. -/
+A body, prune or release completion can drain effects already covered by a record. -/
 theorem Completion.releasing {job : Completion} {encode log} {s : DriverPipeline.State} {now a}
     (seen : job.observed log) (flight : s.writes.flight = some job.entry)
     (released : a ∈ (job.finish encode s now).2) :
@@ -121,6 +123,7 @@ theorem Completion.releasing {job : Completion} {encode log} {s : DriverPipeline
     | record w => exact ⟨w,seen,rfl,ok⟩
     | body => trivial
     | prune => trivial
+    | release => trivial
 
 /-- The corresponding kernel transition needs only the matching worker job and
 its occurrence in the log. The file-store premise for the genuine success case

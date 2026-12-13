@@ -49,6 +49,15 @@ fn provider_discovery_export_contains_the_exact_current_state_schema_closure() {
         discovery::ProviderDiscoveryProofV1, history::AdmissionHistoryRecordV1,
     };
     let mut expected = ProviderDiscoveryProofV1::schema();
+    let Some(iroha_schema::Metadata::Struct(fields)) = expected.get::<ProviderDiscoveryProofV1>()
+    else {
+        panic!("provider discovery must expose its named native fields");
+    };
+    assert_eq!(fields.declarations[2].name, "council_history");
+    assert_eq!(
+        fields.declarations[2].ty,
+        std::any::TypeId::of::<Vec<Vec<u8>>>()
+    );
     AdmissionHistoryRecordV1::update_schema_map(&mut expected);
     iroha_data_model::sorafs::provider_admission::discovery::account_read::RegisteredAccountReadV1::update_schema_map(&mut expected);
     iroha_data_model::sorafs::stream_token_custody::history::StreamTokenCustodyControlIndexV1::update_schema_map(&mut expected);

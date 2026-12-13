@@ -2,11 +2,15 @@ import ParliamentUpgrade.UpgradeHistory
 
 /-! Generated from the production Rust items by `scripts/formal/parliament_activation_rust.py`.
 The observation types give meanings to external World, encoding, crypto and native calls. -/
+-- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn covers(
+-- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn support_window_end(
+-- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn in_support_window(
+-- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn has_later_height(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn counts_for(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn notice_elapsed(
--- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn committee_digest(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::fn signing_payload(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::impl SignedSupportAttestationV1
+-- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::fn member_supports(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn committee_supports(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn ready(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn apply(
@@ -14,6 +18,12 @@ The observation types give meanings to external World, encoding, crypto and nati
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::fn scheduled(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn check_attestation(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn record_attestation(
+-- Rust: crates/iroha_data_model/src/sumeragi_finality/epoch_graph.rs::pub const fn height(
+-- Rust: crates/iroha_data_model/src/sumeragi_finality/epoch_graph.rs::pub fn get(
+-- Rust: crates/iroha_data_model/src/sumeragi_finality/epoch_graph.rs::pub fn ready(
+-- Rust: crates/iroha_core/src/sumeragi/schedule.rs::pub fn scheduled_committee(
+-- Rust: crates/iroha_core/src/runtime/attestation.rs::pub fn support_committee(
+-- Rust: crates/iroha_core/src/runtime/attestation.rs::fn schedule_attempt_error(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn attest(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(
 
@@ -24,22 +34,34 @@ open Upgrade (Store Block Outcome Definitions Publications)
 /-- Rust's unsigned saturating addition, in the natural-number representation of u64. -/
 def u64SatAdd (x y : Nat) : Nat := if x + y > 2^64 - 1 then 2^64 - 1 else x + y
 
-def countsFor (a : Attestation) (id height committee : Nat) : Bool :=
-  ((((a.changeSet == id) && (a.committee == committee)) && (decide (a.validFrom ≤ height))) && (decide (height < a.validUntil)))
+def countsFor (a : Attestation) (id height : Nat) : Bool :=
+  (((a.changeSet == id) && (decide (a.validFrom ≤ height))) && (decide (height < a.validUntil)))
+
+def covers (a : Attestation) (id start finish : Nat) : Bool :=
+  ((((a.changeSet == id) && (decide (start < finish))) && (decide (a.validFrom ≤ start))) && (decide (finish ≤ a.validUntil)))
+
+/-- The Rust Option is observed only by strict comparisons with natural heights.
+An absent end admits no height, represented by an empty interval ending at zero. -/
+def supportWindowEnd (r : Record) : Nat :=
+  if validWindow r.changeSet.effective r.window then r.changeSet.effective + r.window else 0
+
+def inWindow (r : Record) (height : Nat) : Bool :=
+  decide (r.changeSet.effective ≤ height) && decide (height < supportWindowEnd r)
+
+def hasLater (r : Record) (height : Nat) : Bool :=
+  decide (u64SatAdd height 1 < supportWindowEnd r)
 
 def noticeElapsed (r : Record) (nowMs : Nat) : Bool :=
   ((decide (nowMs ≥ (u64SatAdd r.proposedMs r.notice.ms))) && (decide (nowMs ≥ (u64SatAdd r.approvedMs r.notice.cushion))))
 
-def committeeSupports (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+def committeeSupports (verify : Attestation → Bool) (committee : List Nat)
     (attestations : List Attestation) (id height : Nat) : Bool :=
-  match digest with
-  | none => false
-  | some d => committee.all fun v => attestations.any fun a =>
-      (((a.validator == v) && (countsFor a id height d)) && (verify a))
+  committee.all fun v => attestations.any fun a =>
+    (((a.validator == v) && (countsFor a id height)) && (verify a))
 
-def ready (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+def ready (verify : Attestation → Bool) (committee : List Nat)
     (id height nowMs : Nat) (r : Record) : Bool :=
-  ((((r.status == Status.scheduled) && (r.changeSet.effective == height)) && (noticeElapsed r nowMs)) && (committeeSupports verify digest committee r.attestations id height))
+  ((((r.status == Status.scheduled) && (inWindow r height)) && (noticeElapsed r nowMs)) && (committeeSupports verify committee r.attestations id height))
 
 def due (r : Record) (height : Nat) : Bool :=
   ((r.status == Status.scheduled) && (decide (r.changeSet.effective ≤ height)))
@@ -133,15 +155,15 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
 def common (x : Observations) : Bool :=
   x.capacity && x.transitions && x.migration && x.stranded.isNone
 
-/-- The callback returns true immediately for a missing definition. An encoding refusal
-escapes the row before any of its writes. The supported case runs the native filter. -/
+/-- A missing definition or an encoding refusal stops this node before any row writes.
+Only a supported selection reaches the native filter. -/
 def filterRelease (x : Observations) (candidate : Option Candidate) : Option (Option Candidate) :=
   match candidate with
   | none => some none
   | some applied =>
     match x.support with
     | .refusal => none
-    | .missing => some (if true then some applied else none)
+    | .missing => none
     | .supported => some (if nativePass x.native then some applied else none)
 
 /-- Pointwise view of inserting every published key/value into runtime_definitions. -/
@@ -157,20 +179,28 @@ structure RowResult where
   store : Store
   event : Option (Outcome × Nat × Nat × Option Nat)
 
-def runRow (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult := do
-  if !due r b.height then return ⟨.skipped, r, s, none⟩
-  let candidate := if ready b.verify b.digest b.committee id b.height b.nowMs r then
-    (apply s r x).filter (fun _ => common x) else none
-  let accepted ← filterRelease x candidate
-  match accepted with
-  | none =>
-    return ⟨.lapsed, {r with status := .lapsed b.height}, s,
-      some (.lapsed, id, b.height, none)⟩
-  | some applied =>
-    if !x.installs then none else
-      return ⟨.activated, {r with status := .activated b.height},
-        ⟨applied.selection, insertAll s.definitions applied.published⟩,
-        some (.activated, id, b.height, some r.changeSet.successor)⟩
+def runDue (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult := do
+  let canActivate := ready b.verify b.committee id b.height b.nowMs r
+  if !canActivate && hasLater r b.height then
+    if !x.predecessorEncodes then none
+    else if s.selection == r.changeSet.predecessor then return ⟨.skipped, r, s, none⟩
+    else return ⟨.lapsed, {r with status := .lapsed b.height}, s, some (.lapsed, id, b.height, none)⟩
+  else
+    let candidate := if canActivate then
+      (apply s r x).filter (fun _ => common x) else none
+    let accepted ← filterRelease x candidate
+    match accepted with
+    | none =>
+      return ⟨.lapsed, {r with status := .lapsed b.height}, s,
+        some (.lapsed, id, b.height, none)⟩
+    | some applied =>
+      if !x.installs then none else
+        return ⟨.activated, {r with status := .activated b.height},
+          ⟨applied.selection, insertAll s.definitions applied.published⟩,
+          some (.activated, id, b.height, some r.changeSet.successor)⟩
+
+def runRow (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult :=
+  if !due r b.height then some ⟨.skipped, r, s, none⟩ else runDue b id r s x
 
 /-- A retrieved row in the due worklist's lexicographic (effective height, change ID) order.
 The callback result is relative to the store left by the previous row. -/
@@ -179,11 +209,25 @@ structure Work where
   record : Record
   observations : Store → Observations
 
-def runRows (b : Block) (s : Store) : List Work → Option Store
+/-- Waiting is sticky for this pass, even if an intervening blocked row expires. -/
+def blockedRow (b : Block) (id : Nat) (r : Record) (s : Store) : RowResult :=
+  if hasLater r b.height then ⟨.skipped, r, s, none⟩
+  else ⟨.lapsed, {r with status := .lapsed b.height}, s, some (.lapsed, id, b.height, none)⟩
+
+def stepRow (b : Block) (waiting : Bool) (s : Store) (w : Work) : Option RowResult :=
+  if waiting && due w.record b.height then some (blockedRow b w.id w.record s)
+  else runRow b w.id w.record s (w.observations s)
+
+def advance (b : Block) (waiting : Bool) (w : Work) (row : RowResult) : Bool :=
+  waiting || (due w.record b.height && row.outcome == .skipped)
+
+def runRowsFrom (b : Block) (waiting : Bool) (s : Store) : List Work → Option Store
   | [] => some s
   | w :: ws => do
-    let row ← runRow b w.id w.record s (w.observations s)
-    runRows b row.store ws
+    let row ← stepRow b waiting s w
+    runRowsFrom b (advance b waiting w row) row.store ws
+
+def runRows (b : Block) (s : Store) := runRowsFrom b false s
 
 /-- Final release support is recomputed after all rows. Output and retirement are the
 two remaining fallible operations on this staged World. -/
@@ -201,12 +245,13 @@ def runBlock (catalogOk : Bool) (b : Block) (s : Store) (ws : List Work)
     let t ← runRows b s ws
     if canCommit (finish t) then some t else none
 
-/-- `check_attestation` under its production caller. Digest failure fails admission. -/
-def admits (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+/-- `check_attestation` under its production caller. The attestation names no committee. -/
+def admits (verify : Attestation → Bool) (committee : List Nat)
     (r : Record) (id : Nat) (a : Attestation) : Bool :=
   r.status == .scheduled && !(((((a.changeSet != id) || (a.predecessor != r.changeSet.predecessor)) || (a.successor != r.changeSet.successor)) || (a.network != r.changeSet.network)) || (a.root != r.changeSet.root)) &&
-    committee.contains a.validator && digest.any (fun d =>
-      a.committee == d && countsFor a id r.changeSet.effective d && verify a)
+    committee.contains a.validator && validWindow r.changeSet.effective r.window &&
+    covers a id r.changeSet.effective (r.changeSet.effective + r.window) &&
+    noRegression a r.attestations && verify a
 
 /-- The result of slice::binary_search_by, with the production comparator on validator keys. -/
 inductive Search | found (index : Nat) | vacant (index : Nat)
@@ -221,11 +266,20 @@ structure Submission where
 
 /-- Submit against the exact signed ID, producing a row and event together. All failures
 leave the transaction without a published attestation. -/
-def submit (verify : Attestation → Bool) (digest : Option Nat) (s : State)
+def submit (verify : Attestation → Bool) (s : State)
     (a : Attestation) (search : Search) : Option Submission := do
   let r ← s.records a.changeSet
-  if r.status != .scheduled || !admits verify digest s.committee r a.changeSet a then none
+  if r.status != .scheduled || !admits verify s.committee r a.changeSet a then none
   else return ⟨Iroha.Isi.Runtime.put s.records a.changeSet
     (some {r with attestations := recordAt r.attestations a search}), (a.changeSet, a.validator)⟩
+
+/-- Only the outcome of submission is observable here. Rust looks up the scheduled
+record before asking for the carrier's validated Ready slot. Either failure yields
+no publication. The caller supplies the ordered keys from that slot on success. -/
+def submitAt (verify : Attestation → Bool)
+    (committeeAt : Nat → Option (List Nat)) (s : State) (a : Attestation)
+    (search : Search) : Option Submission := do
+  let members ← committeeAt s.height
+  submit verify {s with committee := members} a search
 
 end ParliamentUpgrade.ActivationRust

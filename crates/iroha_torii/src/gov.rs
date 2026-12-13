@@ -1838,7 +1838,7 @@ fn governed_contract_invariant(message: impl Into<String>) -> crate::Error {
         message.into(),
     ))
 }
-/// Verify retained provenance with scratch funded by the original State execution pool.
+/// Verify retained provenance with scratch funded by the Torii endpoint pool.
 fn verify_governed_contract_manifest_signature(
     manifest: &iroha_data_model::smart_contract::manifest::ContractManifest,
     budget: &iroha_allocation::AllocationBudget,
@@ -1944,8 +1944,9 @@ fn is_canonical_public_entrypoint_name(name: &str) -> bool {
 /// # Errors
 /// Returns `crate::Error::Query` when the contract address is malformed or the dataspace alias
 /// encoded in the address is unknown to the current node. Manifest-frame resource refusals
-/// preserve the query budget failure under the caller's original physical allocation owner.
+/// preserve the query budget failure under the original Torii execution and decode owners.
 pub async fn handle_gov_contract_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<iroha_core::state::State>,
     contract_address: axum::extract::Path<String>,
     allocation_context: &norito::core::DecodeBudgetContext,
@@ -2077,7 +2078,7 @@ pub async fn handle_gov_contract_get(
         .with(|| {
             verify_governed_contract_manifest_signature(
                 &record.manifest,
-                &state.ivm_execution_budget(),
+                endpoint.budget(),
                 max_frame_bytes,
             )
         })

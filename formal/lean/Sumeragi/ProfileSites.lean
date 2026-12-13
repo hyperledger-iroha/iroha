@@ -184,7 +184,7 @@ theorem minimum_frame_fits (m : UInt32) :
   simp only [CompiledValidateHeight.minimumFrame]
   omega
 
-/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:781)
+/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:867)
 
 The pool translator checks `report`'s exact MIR and projects its effects away;
 no generated definition carries the cap. `n` is the committee vector's length. -/

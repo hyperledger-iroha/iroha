@@ -137,6 +137,93 @@ fn java_native_private_settlement_audit_approval_response_verify_v1(
     })
 }
 
+fn java_native_private_settlement_retained_response_v1(
+    env: &mut jni::Env<'_>,
+    response_json: jni::objects::JByteArray<'_>,
+    request_json: jni::objects::JByteArray<'_>,
+    expected_network_id: jni::objects::JByteArray<'_>,
+    requested_payload_digest: jni::objects::JByteArray<'_>,
+    verify: unsafe extern "C" fn(
+        *const u8,
+        libc::c_ulong,
+        *const u8,
+        libc::c_ulong,
+        *const u8,
+        libc::c_ulong,
+        *const u8,
+        libc::c_ulong,
+    ) -> libc::c_int,
+) -> jni::sys::jint {
+    java_private_settlement_status(|| {
+        let response = read_java_private_settlement_bytes(
+            env,
+            &response_json,
+            CONNECT_NORITO_PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1,
+        )?;
+        let request = read_java_private_settlement_bytes(
+            env,
+            &request_json,
+            CONNECT_NORITO_PRIVATE_SETTLEMENT_RETAINED_REQUEST_MAX_BYTES_V1,
+        )?;
+        let network = read_java_private_settlement_bytes(env, &expected_network_id, 32)?;
+        let payload = read_java_private_settlement_bytes(env, &requested_payload_digest, 32)?;
+        Some(unsafe {
+            verify(
+                response.as_ptr(),
+                response.len() as libc::c_ulong,
+                request.as_ptr(),
+                request.len() as libc::c_ulong,
+                network.as_ptr(),
+                network.len() as libc::c_ulong,
+                payload.as_ptr(),
+                payload.len() as libc::c_ulong,
+            )
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyRetainedProofResponseV1(
+    env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    response_json: jni::objects::JByteArray<'_>,
+    request_json: jni::objects::JByteArray<'_>,
+    expected_network_id: jni::objects::JByteArray<'_>,
+    requested_payload_digest: jni::objects::JByteArray<'_>,
+) -> jni::sys::jint {
+    crate::platform_jni::with_java_env(env, |env| {
+        java_native_private_settlement_retained_response_v1(
+            env,
+            response_json,
+            request_json,
+            expected_network_id,
+            requested_payload_digest,
+            connect_norito_private_settlement_retained_proof_response_verify_v1,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyRetainedCapsuleResponseV1(
+    env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    response_json: jni::objects::JByteArray<'_>,
+    request_json: jni::objects::JByteArray<'_>,
+    expected_network_id: jni::objects::JByteArray<'_>,
+    requested_payload_digest: jni::objects::JByteArray<'_>,
+) -> jni::sys::jint {
+    crate::platform_jni::with_java_env(env, |env| {
+        java_native_private_settlement_retained_response_v1(
+            env,
+            response_json,
+            request_json,
+            expected_network_id,
+            requested_payload_digest,
+            connect_norito_private_settlement_retained_capsule_response_verify_v1,
+        )
+    })
+}
+
 /// Compare the caller's expected approval-signature domain with the one the C
 /// export reports; 0 means the bytes are identical.
 fn java_native_private_settlement_audit_approval_signature_domain_matches_v1(

@@ -424,7 +424,11 @@ mod native_pristine_control;
 mod original_execution_recorder;
 pub use native_execution_projection::NativeExecutionProjectionV1;
 mod native_lane_state_verified;
-pub(crate) use native_lane_state::validate_sumeragi_lane_state;
+pub(crate) use native_lane_state::validate_restored_sumeragi_lane_cut;
+#[cfg(test)]
+pub(crate) use native_lane_state::{
+    validate_sumeragi_lane_retirement_holds, validate_sumeragi_lane_state,
+};
 pub use native_lane_state_verified::VerifiedSumeragiLaneState;
 mod native_execution_evidence;
 pub use iroha_data_model::sumeragi_finality::{NativeLaneStateProof, NativeLaneStateProofError};
@@ -550,7 +554,7 @@ use crate::{
     settlement::SettlementEngine,
     smartcontracts::{
         isi::{triggers::trigger_is_enabled, world::isi::apply_policy_if_due},
-        ivm::cache::{IvmCache, PreparedContractCache, ProgramSummary},
+        ivm::cache::{IvmCache, PreparedContractCache},
         triggers::{
             set::{
                 DataTriggerMatchSnapshot, ExecutableRef, Set as TriggerSet,
@@ -4653,6 +4657,7 @@ pub struct WorldData {
     pub(crate) private_settlement_pools:
         Storage<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
     /// Retained private-settlement roots and their public provenance.
+    /// TODO: Any future pruning must preserve anchors held by live registrations and local reservations.
     pub(crate) private_settlement_roots:
         Storage<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
     /// Consumed fixed-slot private-settlement nullifiers.
@@ -13425,11 +13430,6 @@ pub struct State {
     stateless_validation_cache: parking_lot::Mutex<StatelessValidationCache>,
     /// Cache for IVM trigger program summaries and runtime templates.
     trigger_ivm_cache: parking_lot::Mutex<IvmCache>,
-    /// Isolated cache for Torii contract preparation, views, and simulations.
-    ///
-    /// Keeping public query traffic separate prevents an untrusted stream of
-    /// distinct contracts from evicting consensus-path trigger runtimes.
-    contract_query_ivm_cache: parking_lot::Mutex<IvmCache>,
     /// Bounded completed native prefixes that finite finality proof walks resume from.
     ///
     /// Process-local memory only; every use rechecks the pinned frame against the
@@ -29940,11 +29940,6 @@ impl State {
                     pipeline_cache_size, execution_budget.clone(),
                 ),
             )),
-            contract_query_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
-                pipeline_cache_size, PreparedContractCache::with_execution_budget(
-                    pipeline_cache_size, execution_budget.clone(),
-                ),
-            )),
             finality_prefix_checkpoints:
                 crate::sumeragi::certified_chain::FinalityPrefixCheckpoints::new(),
             pipeline_ivm_prepared_cache: PublicationRwLock::try_new(
@@ -31612,12 +31607,17 @@ impl State {
         );
         apply_confidential_transitions(&mut wtx, &transitions, sb.zk.registry_max_delta_per_block);
         // Governed runtime change sets take effect before ordinary execution of their height.
-        let committee: Vec<iroha_crypto::PublicKey> = sb
-            .commit_topology
-            .get()
-            .iter()
-            .map(|peer| peer.public_key().clone())
-            .collect();
+        let committee =
+            crate::runtime::change_set::activation_committee(&wtx, now_h).map_err(|error| {
+                match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        StateBlockStartError::ExecutionDeferred(original)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                        StateBlockStartError::Policy(reason.to_string())
+                    }
+                }
+            })?;
         let now_ms = u64::try_from(sb._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         crate::runtime::change_set::activate_due(&mut wtx, now_h, now_ms, &committee)?;
         // Containment leases end after the height's change sets apply, so a ratification that
@@ -32241,56 +32241,6 @@ impl State {
         world.dataspace_catalog = nexus.dataspace_catalog.clone();
         world
     }
-    /// Prepare a deployed contract in the isolated Torii query cache.
-    ///
-    /// A cache hit trusts the content address established by world-state
-    /// admission and therefore performs no artifact copy, hash, parse, or
-    /// instruction decode. A miss recomputes and verifies the complete
-    /// domain-separated artifact hash before publishing the prepared value.
-    ///
-    /// # Errors
-    /// Returns [`ivm::VMError`] if `bytecode` is malformed or does not match
-    /// `code_hash`.
-    pub fn prepare_contract_query_program(
-        &self,
-        code_hash: Hash,
-        bytecode: &[u8],
-    ) -> Result<ProgramSummary, ivm::VMError> {
-        self.contract_query_ivm_cache
-            .lock()
-            .summarize_program_with_hash(code_hash, bytecode)
-    }
-    /// Prepare a query contract against the same original World view that supplied its bytes.
-    ///
-    /// # Errors
-    /// Returns original artifact admission/resource failures without substituting another root.
-    pub fn prepare_contract_query_program_in_world(
-        &self,
-        world: &impl WorldReadOnly,
-        code_hash: Hash,
-        bytecode: &[u8],
-    ) -> Result<ProgramSummary, ivm::VMError> {
-        self.contract_query_ivm_cache
-            .lock()
-            .summarize_program_with_hash_in_world(world, code_hash, bytecode)
-    }
-    #[cfg(test)]
-    /// Return contract query summary and preparation counters.
-    #[must_use]
-    pub fn contract_query_ivm_cache_stats(&self) -> crate::smartcontracts::ivm::cache::CacheStats {
-        self.contract_query_ivm_cache.lock().stats()
-    }
-    #[cfg(test)]
-    /// Return prepared-artifact and owned-runtime counters for contract queries.
-    #[must_use]
-    pub fn contract_query_prepared_cache_stats(
-        &self,
-    ) -> crate::smartcontracts::ivm::cache::PreparedContractCacheStats {
-        self.contract_query_ivm_cache
-            .lock()
-            .prepared_contract_cache()
-            .stats()
-    }
     /// Create a point-in-time snapshot tuned for query/IVM execution.
     ///
     /// This avoids taking the transactions index view and other full-snapshot
@@ -32543,10 +32493,29 @@ impl State {
         Option<iroha_data_model::block::SharedSignedBlock>,
         crate::execution_attempt::ExecutionAttemptError<CanonicalHistoryError>,
     > {
+        self.block_by_height_in(height, &self.ivm_execution_budget)
+    }
+    /// Read a committed block, funding a cold Kura body from the caller's pool.
+    ///
+    /// A cache hit retains the original allocation. The committed hash journal
+    /// supplies the expected identity regardless of the caller or pool.
+    ///
+    /// # Errors
+    /// Returns the original local refusal or canonical history error if the
+    /// read fails or the body contradicts the committed height or hash.
+    #[track_caller]
+    pub fn block_by_height_in(
+        &self,
+        height: NonZeroUsize,
+        budget: &AllocationBudget,
+    ) -> core::result::Result<
+        Option<iroha_data_model::block::SharedSignedBlock>,
+        crate::execution_attempt::ExecutionAttemptError<CanonicalHistoryError>,
+    > {
         let Some(expected) = self.block_hashes.view().get(height.get() - 1).copied() else {
             return Ok(None);
         };
-        committed_block_from_kura(&self.kura, height, expected, &self.ivm_execution_budget())
+        committed_block_from_kura(&self.kura, height, expected, budget)
     }
     /// Load a committed block hash by height from Kura's durable index.
     ///
@@ -39879,6 +39848,7 @@ pub fn compute_zk_consensus_policy_hash(
 }
 #[allow(clippy::too_many_arguments)]
 fn compute_execution_policy_digest_v1(
+    chain_id: &iroha_model_base::chain::ChainId,
     pipeline: &iroha_config::parameters::actual::Pipeline,
     oracle: &iroha_config::parameters::actual::Oracle,
     nexus: &iroha_config::parameters::actual::Nexus,
@@ -39903,6 +39873,7 @@ fn compute_execution_policy_digest_v1(
         )?;
     Ok(
         iroha_config::parameters::actual::execution_policy_digest_v1(
+            chain_id,
             pipeline,
             oracle,
             fraud_monitoring,
@@ -39968,6 +39939,7 @@ impl State {
         let settlement = self.settlement_snapshot();
         let parameters = self.world.parameters.view();
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &pipeline,
             &self.oracle,
             nexus,
@@ -40003,6 +39975,7 @@ impl StateBlock<'_> {
         );
 
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &self.pipeline,
             &self.oracle,
             &self.nexus,
@@ -40030,6 +40003,7 @@ impl StateBlock<'_> {
         iroha_config::parameters::actual::NexusConsensusPolicyDigestError,
     > {
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &self.pipeline,
             &self.oracle,
             &self.nexus,
@@ -44105,6 +44079,19 @@ impl StateTransaction<'_, '_> {
         .map(|_| ())
         .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)
     }
+    // Finalize continues a registered bundle: its exact incarnation must still exist, but it
+    // need not admit new anchors. The lane step holds retirement while the bundle is registered.
+    fn ensure_private_settlement_route_present_v1(
+        &self,
+        route: iroha_data_model::nexus::PrivateSettlementRouteV1,
+    ) -> core::result::Result<(), PrivateSettlementGlobalStateErrorV1> {
+        crate::private_settlement::protocol::private_settlement_route_incarnation_v1(
+            self.world.sumeragi_lanes(),
+            route,
+        )
+        .map(|_| ())
+        .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)
+    }
     /// Bootstrap one explicitly governed confidential settlement pool in this transaction.
     pub(crate) fn bootstrap_private_settlement_pool_v1(
         &mut self,
@@ -44153,11 +44140,12 @@ impl StateTransaction<'_, '_> {
         self.ensure_private_settlement_route_active_v1(replacement.route)?;
         let replacement_key =
             PrivateSettlementPoolKeyV1::new(replacement.route, replacement.pool_id)?;
+        // Any registered leg of the pool holds output rows in it; rotate only when none does.
         if self
             .world
             .private_settlement_staged_locks
             .range(
-                crate::private_settlement::global_state::pool_head_lock_range_v1(replacement_key),
+                crate::private_settlement::global_state::pool_output_lock_range_v1(replacement_key),
             )
             .next()
             .is_some()
@@ -44175,8 +44163,8 @@ impl StateTransaction<'_, '_> {
         let Some(plan) = plan else {
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
-        // A priced completion at this height releases its note-pool head lock; as after an
-        // ordinary receipt at this height, the pool's policy rotates only at a later height.
+        // A priced completion releases its output rows. As with an ordinary receipt,
+        // the pool's policy can rotate only at a later height.
         if crate::private_swap::planner::priced_completion_on_note_pool_at_v1(
             self.world
                 .priced_settlement_bundles
@@ -44298,7 +44286,7 @@ impl StateTransaction<'_, '_> {
             .validate_shape()
             .map_err(|_| PrivateSettlementGlobalStateErrorV1::Receipt)?;
         for (index, leg) in receipt.manifest.legs.iter().enumerate() {
-            self.ensure_private_settlement_route_active_v1(leg.route)?;
+            self.ensure_private_settlement_route_present_v1(leg.route)?;
             let authority = receipt
                 .authority_catalog
                 .authority_for_leg(&receipt.manifest, index)

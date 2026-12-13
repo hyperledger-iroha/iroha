@@ -175,9 +175,10 @@ isi! {
     /// Register one complete priced Prepare barrier and take its locks.
     ///
     /// The carrier is signed by the intent sponsor with the exact public fee
-    /// intent of the manifest. Execution reserves both note-pool heads, every
-    /// nullifier, output and recipient, and the swap pool head until the
-    /// settlement completes or expires.
+    /// intent of the manifest. Execution requires both note legs' anchors to
+    /// be retained roots of their pools, and reserves every nullifier, output
+    /// and recipient and the swap pool head until the settlement completes or
+    /// expires. No lock covers a note-pool head.
     #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito(deny_unknown_fields)]
     #[norito_schema(name = "iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1")]

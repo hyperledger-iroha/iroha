@@ -108,6 +108,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         ),
     ),
     function(
+        "crates/iroha_core/src/private_settlement/protocol.rs",
+        "private_settlement_registered_incarnations_v1",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Projects existing lane incarnation IDs from the legs of registered bundles to hold retirement while their locks are staged",
+        ),
+    ),
+    function(
         "crates/iroha_core/src/query/musubi_pin_outbox/mod.rs",
         "consume_attempt",
         1,

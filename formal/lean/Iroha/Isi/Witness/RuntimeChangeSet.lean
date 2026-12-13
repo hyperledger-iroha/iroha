@@ -5,8 +5,7 @@ import Iroha.Isi.Runtime.ChildAttest
 
 /-! Success witnesses of the change-set instructions: the support attestation of a universal change
 set, the child-administrator actions (schedule, cancel, rotate), the child support attestation and the
-Taira activations. Signatures, digests and the selection projection are the constant `true` or
-the length function. -/
+Taira activations. Signatures and the selection projection are the constant `true`. -/
 
 namespace Iroha.Isi.Witness.RuntimeChangeSet
 open Iroha.Isi.Runtime Iroha.Isi.Runtime.ChangeSets
@@ -15,13 +14,13 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨List.length, fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
 def childRoot : ChildRoot := ⟨1, 2, 3, 4⟩
 
-def policy : AdminPolicy := ⟨1, [1, 2, 3], 2, ⟨1, 1, 1⟩, ⟨2, 2, 2⟩, none, true⟩
+def policy : AdminPolicy := ⟨1, [1, 2, 3], 2, ⟨1, 1, 1⟩, ⟨2, 2, 2⟩, 2, none, true⟩
 
 def baseState : State :=
   { network := 1, height := 10, nowMs := 1000, committee := [1, 2, 3, 4], selection := 0, bindings := [],
@@ -30,16 +29,16 @@ def baseState : State :=
     admin := some ⟨childRoot, policy, 0⟩, taira := true, chain := 1, roster := [1, 2, 3, 4],
     boundary := none, receipts := fun _ => none }
 
-def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, [], []⟩
-def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, [], []⟩
+def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, false, [], []⟩
+def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, false, [], []⟩
 
-def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, []⟩
+def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, 2, []⟩
 
 def withRecord (cs : ChangeSet) : World State :=
   ⟨emptyLedger, emptyAuthz, { baseState with
     records := fun i => if i = cs.id then some (scheduledRecord cs) else none }⟩
 
-def attestation (root : Root) : Attestation := ⟨1, root, 7, 3, 4, 4, 0, 200, 2, 0⟩
+def attestation (root : Root) : Attestation := ⟨1, root, 7, 3, 4, 0, 200, 0, 2, 0⟩
 
 theorem attest_succeeds :
     (attest crypto ⟨1⟩ (attestation .universal)).succeeds (withRecord universalSet) = true := by decide +kernel

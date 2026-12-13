@@ -21,6 +21,8 @@ inductive After (stored : DriverPersistence.Entry → Prop) (k : DriverPersisten
       After stored k origin marked admits {s with writes := DriverPersistence.push s.writes (.body h v)}
   | prune {s} (past : After stored k origin marked admits s) (h : Nat) (room : s.writes.last+1 < 2^64) :
       After stored k origin marked admits {s with writes := DriverPersistence.push s.writes (.prune h)}
+  | release {s} (past : After stored k origin marked admits s) (h v : Nat) (room : s.writes.last+1 < 2^64) :
+      After stored k origin marked admits {s with writes := DriverPersistence.push s.writes (.release h v)}
   | offer {s} (past : After stored k origin marked admits s) (a) : After stored k origin marked admits (routeHeld s a).1
   | poll {s} (past : After stored k origin marked admits s) (now) : After stored k origin marked admits (DriverPipeline.poll s now).1
   | ok {s} (past : After stored k origin marked admits s) (seq)
@@ -174,6 +176,8 @@ private theorem preserved {stored k origin marked admits s} (path : After stored
   | body _ h v room ih => exact ⟨.body ih.1 h v room, ⟨DriverPersistence.coverPush ih.2.current _,
       fun e he marked' => DriverPersistence.coverPush (ih.2.held e he marked') _⟩⟩
   | prune _ h room ih => exact ⟨.prune ih.1 h room, ⟨DriverPersistence.coverPush ih.2.current _,
+      fun e he marked' => DriverPersistence.coverPush (ih.2.held e he marked') _⟩⟩
+  | release _ h v room ih => exact ⟨.release ih.1 h v room, ⟨DriverPersistence.coverPush ih.2.current _,
       fun e he marked' => DriverPersistence.coverPush (ih.2.held e he marked') _⟩⟩
   | offer _ a ih => exact ⟨.offer ih.1 a, preservedOffer ih.2 a⟩
   | @poll prev _ now ih =>

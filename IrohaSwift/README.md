@@ -2177,18 +2177,19 @@ Swift concurrency is not an option.
 
 The runtime changes only through governed change sets (`ChangeSetV1`): SORA Parliament
 schedules a change set that moves the committed selection from its predecessor to its
-successor at an effective height. `listRuntimeUpgrades()` returns the committed selection and
-its identity, the attesting committee and digest, and every recorded change set with its
-status (`scheduled`, `activated`, `lapsed` or `cancelled`) and frozen notice; each record also
-keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
+successor. `listRuntimeUpgrades()` returns the committed selection and its identity, the
+next block's committee and every recorded change set with its status (`scheduled`,
+`activated`, `lapsed` or `cancelled`), frozen notice and `supportWindowBlocks`. Each record
+also keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
 `cancelRuntimeUpgrade(idHex:)` draft the Parliament proposal for local signing. While the
 universal root commits a `runtime_provenance_policy_v1`, a proposal that schedules a change set
 needs `ToriiRuntimeChangeSetEndorsement`s from its threshold of distinct trusted release
 signers (`iroha runtime upgrade endorse` prints one); a root without that policy takes none. All three are operator routes and require the
 client's `ToriiOperatorSigningContext` (see the operator context below); without it they fail
-before any request is sent. Nothing activates a change set by request: at the start of its
-effective height it activates when every committee member attested it, its notice elapsed and
-it still applies to the committed selection, and lapses otherwise.
+before any request is sent. The support window starts at `effectiveHeight` and lasts
+`supportWindowBlocks` blocks. Activation at block start requires elapsed notice, support
+from every member of that height’s committee and a change that still applies to the
+committed selection. A change still waiting at the end of its window lapses.
 
 ```swift
 if #available(iOS 15, macOS 12, *) {

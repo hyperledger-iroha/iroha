@@ -224,7 +224,8 @@ fn decode_canonical<T>(payload: &[u8]) -> Result<T, VMError>
 where
     T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
 {
-    ivm_abi::codec::decode_canonical_norito(payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))
+    ivm_abi::codec::decode_canonical_norito(payload)
+        .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))
 }
 fn allocate_tlv(
     vm: &mut dyn crate::host::SyscallContext,
@@ -1060,6 +1061,28 @@ mod tests {
         json::{JsonConstructionNodeV1, JsonConstructionSchemaV1},
         state_value::{StateValueKindV1, StateValueNodeV1, StateValueSchemaV1},
     };
+    #[test]
+    fn canonical_json_decode_defers_local_refusal_and_traps_malformed_bytes() {
+        let name: Name = "field".parse().expect("canonical Name");
+        let bytes = encode_canonical_norito(&name).expect("encode Name");
+        let scope =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let error =
+            norito::core::with_decode_limits_scope(scope, || decode_canonical::<Name>(&bytes))
+                .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(_))
+            ),
+            "local decoder capacity cannot become malformed JSON input: {error:?}"
+        );
+        assert_eq!(decode_canonical::<Name>(&bytes).expect("decode"), name);
+        assert!(matches!(
+            decode_canonical::<Name>(&bytes[..1]),
+            Err(VMError::Trap(VmTrap::DecodeError))
+        ));
+    }
     const TWO_POW_200: &str = "1606938044258990275541962092341162602522202993782792835301376";
     const MAX_INT_V1: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047";
     const MIN_INT_V1: &str = "-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048";

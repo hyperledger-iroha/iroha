@@ -218,8 +218,6 @@ pub struct PrivateSettlementTestNetworkStateCountsV1 {
     pub receipts: u64,
     /// Public abort markers.
     pub abort_markers: u64,
-    /// Staged pool-head reservations.
-    pub staged_pool_heads: u64,
     /// Staged nullifier reservations.
     pub staged_nullifiers: u64,
     /// Staged output-commitment reservations.

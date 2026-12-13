@@ -9799,7 +9799,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         effectiveHeight: String = "4200"
     ) -> String {
         """
-        {"change_set":\(runtimeChangeSetJSON(effectiveHeight: effectiveHeight)),"status":\(status),"proposed_ms":1000,"approved_height":40,"approved_ms":2000,"notice":{"blocks":3600,"ms":1209600000,"approval_cushion_ms":86400000},"attestations":[]}
+        {"change_set":\(runtimeChangeSetJSON(effectiveHeight: effectiveHeight)),"status":\(status),"proposed_ms":1000,"approved_height":40,"approved_ms":2000,"notice":{"blocks":3600,"ms":1209600000,"approval_cushion_ms":86400000},"support_window_blocks":10800,"attestations":[]}
         """
     }
 
@@ -9808,7 +9808,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             .map { "{\"id_hex\":\"\($0.id)\",\"record\":\($0.record)}" }
             .joined(separator: ",")
         return """
-        {"selection_id_hex":"\(String(repeating: "1", count: 64))","selection":{"kernel":"\(String(repeating: "5", count: 64))","commitment_profile":"\(String(repeating: "6", count: 64))","services_profile":"\(String(repeating: "7", count: 64))","installed_storage":[],"active":[],"bindings":[],"restrictions":[],"completion_closures":[]},"committee":["\(Self.runtimeCommitteeKey)"],"committee_digest_hex":"\(String(repeating: "d", count: 64))","items":[\(renderedItems)]}
+        {"selection_id_hex":"\(String(repeating: "1", count: 64))","selection":{"kernel":"\(String(repeating: "5", count: 64))","commitment_profile":"\(String(repeating: "6", count: 64))","services_profile":"\(String(repeating: "7", count: 64))","installed_storage":[],"active":[],"bindings":[],"restrictions":[],"completion_closures":[]},"committee":["\(Self.runtimeCommitteeKey)"],"items":[\(renderedItems)]}
         """
     }
 
@@ -9848,7 +9848,6 @@ final class ToriiClientHeaderTests: XCTestCase {
         XCTAssertEqual(snapshot.selectionIdHex, String(repeating: "1", count: 64))
         XCTAssertEqual(snapshot.selection["kernel"], .string(String(repeating: "5", count: 64)))
         XCTAssertEqual(snapshot.committee, [Self.runtimeCommitteeKey])
-        XCTAssertEqual(snapshot.committeeDigestHex, String(repeating: "d", count: 64))
         XCTAssertEqual(
             snapshot.items.map(\.idHex),
             [scheduledId, explicitScheduledId, cancelledId, activatedId, lapsedId]
@@ -9865,6 +9864,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         XCTAssertEqual(record.notice.blocks, 3_600)
         XCTAssertEqual(record.notice.ms, 1_209_600_000)
         XCTAssertEqual(record.notice.approvalCushionMs, 86_400_000)
+        XCTAssertEqual(record.supportWindowBlocks, 10_800)
         XCTAssertEqual(record.json["approved_height"], .number(40))
         XCTAssertEqual(record.json["attestations"], .array([]))
     }
@@ -9883,6 +9883,11 @@ final class ToriiClientHeaderTests: XCTestCase {
             runtimeUpgradesSnapshotJSON(items: [(id, runtimeChangeSetRecordJSON(status: #"{"kind":"Activated","content":4200.0}"#))]),
             runtimeUpgradesSnapshotJSON(items: [(id, runtimeChangeSetRecordJSON(status: scheduled, effectiveHeight: "9007199254740992"))]),
             runtimeUpgradesSnapshotJSON(items: [(id.uppercased(), runtimeChangeSetRecordJSON(status: scheduled))]),
+            // The retired committee digest is an unknown field: attestations name no committee.
+            runtimeUpgradesSnapshotJSON(items: []).replacingOccurrences(
+                of: "\"items\":[]",
+                with: "\"committee_digest_hex\":\"\(String(repeating: "d", count: 64))\",\"items\":[]"
+            ),
             runtimeUpgradesSnapshotJSON(items: [
                 (id, runtimeChangeSetRecordJSON(status: scheduled).replacingOccurrences(of: ",\"attestations\":[]", with: "")),
             ]),
@@ -9896,6 +9901,25 @@ final class ToriiClientHeaderTests: XCTestCase {
                     return XCTFail("unexpected error: \(error)")
                 }
             }
+        }
+    }
+
+    func testRuntimeChangeSetRecordRequiresAPositiveSupportWindow() throws {
+        let record = runtimeChangeSetRecordJSON(status: #"{"kind":"Scheduled"}"#)
+        let field = #""support_window_blocks":10800,"#
+        let large = record.replacingOccurrences(of: field, with: #""support_window_blocks":9223372036854775809,"#)
+        let decoded = try decodeExactRuntimeJSON(ToriiRuntimeChangeSetRecord.self, large)
+        XCTAssertEqual(decoded.supportWindowBlocks, 9_223_372_036_854_775_809)
+        XCTAssertEqual(decoded.json["support_window_blocks"], .integer("9223372036854775809"))
+        for invalid in [
+            "",
+            #""support_window_blocks":0,"#,
+            #""support_window_blocks":18446744073709551616,"#,
+            #""support_window_blocks":"1","#,
+            #""support_window_blocks":1.0,"#,
+        ] {
+            let json = record.replacingOccurrences(of: field, with: invalid)
+            XCTAssertThrowsError(try decodeExactRuntimeJSON(ToriiRuntimeChangeSetRecord.self, json), json)
         }
     }
 

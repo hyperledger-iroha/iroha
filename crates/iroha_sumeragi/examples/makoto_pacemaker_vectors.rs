@@ -287,8 +287,8 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
         )
         .unwrap();
         writeln!(out, "level_cap {base} {max} = {}", level_cap(base, max)).unwrap();
-        let x = rng.word();
-        writeln!(out, "ceil_log2 {x} = {}", ceil_log2(x)).unwrap();
+        let word = rng.word();
+        writeln!(out, "ceil_log2 {word} = {}", ceil_log2(word)).unwrap();
         let n = seats(rng);
         let local = random_local(rng, n);
         let chain = random_chain(rng);
@@ -370,11 +370,11 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
             exec_retry_delay(attempt, a)
         )
         .unwrap();
-        let k = rng.word32();
+        let retry = rng.word32();
         writeln!(
             out,
-            "retransmit_spacing {k} {a} {b} = {}",
-            retransmit_spacing(k, a, b)
+            "retransmit_spacing {retry} {a} {b} = {}",
+            retransmit_spacing(retry, a, b)
         )
         .unwrap();
         let bytes = rng.word32();

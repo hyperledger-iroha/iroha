@@ -2539,6 +2539,8 @@ pub mod torii {
     pub const QUERY_FANOUT_MAX_WORKING_SET_BYTES: Bytes = Bytes(48_000_000);
     /// Initial native-finality and completed-anchor working-set ceiling, sharing the fanout pool.
     pub const FINALITY_MAX_WORKING_SET_BYTES: Bytes = Bytes(384_000_000);
+    /// Shared Torii endpoint execution pool, independent of State execution credit.
+    pub const ENDPOINT_EXECUTION_MAX_BYTES: Bytes = Bytes(512 * 1024 * 1024);
     /// Persistent SCCP history-node backing, independent of transient query leases.
     pub const SCCP_HISTORY_CACHE_MAX_BYTES: Bytes = Bytes(8_000_000);
     /// Minimum aggregate V1 query-memory pool for ingress, retained bodies and one fanout.
@@ -4043,8 +4045,12 @@ pub mod pipeline {
     pub const IVM_CACHE_MAX_DECODED_OPS: usize = 8_000_000;
     /// Aggregate IVM preparation/runtime allocation retention budget (0 disables).
     pub const IVM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-    /// Finite requested allocation credits for active IVM execution (zero denies allocation).
-    pub const IVM_EXECUTION_MAX_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
+    /// Startup floor for one deepest public VM chain, in requested bytes.
+    /// Core checks this mirror of `ivm::execution_memory::worst_case_transaction_bytes()`
+    /// at compile time so the configuration crate stays independent of IVM.
+    pub const IVM_EXECUTION_MIN_BYTES: usize = 1_889 * 1024 * 1024;
+    /// Local execution pool default rounded up to the next whole GiB.
+    pub const IVM_EXECUTION_MAX_BYTES: usize = (((IVM_EXECUTION_MIN_BYTES - 1) >> 30) + 1) << 30;
     /// Independent local State capture admission, never consensus or allocation limits.
     ///
     /// Defaults select finite service envelopes: sixteen million nested source

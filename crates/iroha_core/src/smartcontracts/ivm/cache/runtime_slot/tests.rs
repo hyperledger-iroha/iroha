@@ -478,6 +478,39 @@ fn runtime_slot_borrow_survives_eviction_and_shrink_until_its_actual_final_drop(
 }
 
 #[test]
+fn execution_pool_funds_the_root_and_every_nested_checkout_with_merkle_storage() {
+    use iroha_config::parameters::defaults::pipeline;
+    use ivm::{
+        execution_memory::worst_case_transaction_bytes, limits::MAX_NESTED_CONTRACT_CALL_DEPTH,
+    };
+
+    let floor = worst_case_transaction_bytes();
+    assert_eq!(pipeline::IVM_EXECUTION_MIN_BYTES, floor);
+    assert!(pipeline::IVM_EXECUTION_MAX_BYTES >= floor);
+    let budget = AllocationBudget::new(floor);
+    let cache = PreparedContractCache::with_execution_budget(1, budget.clone());
+    // Each live parent retains a different artifact and its rooted runtime.
+    let mut chain = Vec::new();
+    for depth in 0..=MAX_NESTED_CONTRACT_CALL_DEPTH {
+        let program = super::super::tests::minimal_program_variant(depth as u64);
+        let prepared = cache
+            .get_or_prepare(ivm::contract_code_hash(&program), &program)
+            .unwrap();
+        let mut runtime = cache.checkout_runtime(&prepared, u64::MAX, HEAP).unwrap();
+        assert_eq!(runtime.memory.stack_limit(), ivm::Memory::STACK_SIZE);
+        assert!(!runtime.memory.merkle_storage_allocated());
+        runtime.memory.root().unwrap();
+        assert!(runtime.memory.merkle_storage_allocated());
+        chain.push((prepared, runtime));
+    }
+    assert_eq!(chain.len(), MAX_NESTED_CONTRACT_CALL_DEPTH + 1);
+    assert!(budget.peak_reserved_bytes() > 1024 * 1024 * 1024);
+    assert!(budget.peak_reserved_bytes() <= floor);
+    drop((chain, cache));
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn overlapping_nested_slot_returns_keep_one_real_runtime_baseline_pair() {
     let _retention = retention();
     let budget = AllocationBudget::new(LIMIT);

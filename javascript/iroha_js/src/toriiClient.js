@@ -6079,8 +6079,8 @@ export class ToriiClient {
    * signed with the client's `OperatorSigningContext`.
    *
    * Items keep Torii's order (effective height, then identity). Each item types its identity,
-   * effective height, predecessor and successor selections, status and frozen notice; the
-   * complete `ChangeSetRecordV1` stays available as `record`, with integers above
+   * effective height, predecessor and successor selections, status, notice and support window.
+   * The complete `ChangeSetRecordV1` stays available as `record`, with integers above
    * `Number.MAX_SAFE_INTEGER` returned as bigint.
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<ToriiRuntimeUpgradesSnapshot>}
@@ -14854,7 +14854,7 @@ function normalizeRuntimeUpgradesSnapshot(payload) {
   const context = "runtime upgrades list response";
   const record = requireExactGovernanceProposalRecord(
     payload,
-    ["selection_id_hex", "selection", "committee", "committee_digest_hex", "items"],
+    ["selection_id_hex", "selection", "committee", "items"],
     context,
   );
   const selection = ensureRecord(record.selection, `${context}.selection`);
@@ -14881,10 +14881,6 @@ function normalizeRuntimeUpgradesSnapshot(payload) {
     ),
     selection: cloneJsonValue(selection, `${context}.selection`, { preserveBigInt: true }),
     committee,
-    committeeDigestHex: requireExactLowerHex32String(
-      record.committee_digest_hex,
-      `${context}.committee_digest_hex`,
-    ),
     items,
   };
 }
@@ -14918,6 +14914,11 @@ function normalizeRuntimeChangeSetListItem(value, context) {
     ),
     status: normalizeRuntimeChangeSetStatus(record.status, `${recordContext}.status`),
     notice: normalizeRuntimeNotice(record.notice, `${recordContext}.notice`),
+    supportWindowBlocks: normalizeGovernanceUint64Integer(
+      record.support_window_blocks,
+      `${recordContext}.support_window_blocks`,
+      { allowZero: false },
+    ),
     record: cloneJsonValue(record, recordContext, { preserveBigInt: true }),
   };
 }
@@ -14938,7 +14939,7 @@ function normalizeRuntimeChangeSetStatus(value, context) {
   if (RUNTIME_CHANGE_SET_HEIGHT_STATUSES.has(kind)) {
     return {
       kind,
-      height: requireExactJsonUnsignedInteger(record.content, `${context}.content`, {
+      height: normalizeGovernanceUint64Integer(record.content, `${context}.content`, {
         allowZero: false,
       }),
     };

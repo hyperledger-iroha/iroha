@@ -146,11 +146,7 @@ mod tests {
             value["debit_source"]["value"].as_str(),
             Some(account.as_str())
         );
-        let expected_id = receipt
-            .source_id
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<String>();
+        let expected_id = hex::encode_upper(receipt.source_id);
         assert_eq!(value["source_id"].as_str(), Some(expected_id.as_str()));
         assert!(project(Some(&receipt), 43).is_err());
         receipt.source_id[0] ^= 1;

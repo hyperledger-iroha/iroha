@@ -157,7 +157,11 @@ a control leaf of the enacting block's commitment tree, and any `CommitQC`
 covering that block proves it (§4.14.6).
 
 Safety of Taira→external rests on Taira consensus plus historical-key
-accountability (§9.1). Safety of external→Taira equals each source chain's own
+accountability (§9.1). Destinations verify the BLS12-381 half of `CommitQC(h)`
+only, so they stay classical even if Taira adopts hybrid post-quantum
+certificates, and a party able to forge BLS12-381 could forge certificates a
+destination accepts ([`sumeragi_pq_finality.md`](sumeragi_pq_finality.md),
+proposal D4). Safety of external→Taira equals each source chain's own
 finality assumption plus Taira consensus. Both trust the Parliament for what it
 enacts, and the fast pause panel for pauses only.
 
@@ -6738,8 +6742,8 @@ because only `iroha_crypto` produces that transcript.
 - **Signed-only outbound record (§4.4):** both IVM hosts (`CoreHost` and the
   mock `WsvHost`) reject an encoded `RecordSccpMessage` under tags 0, 1, 2 and
   others with an empty queue; `CREATE_TRIGGER` in a generic and a contract
-  frame, a signed user trigger registration, a raw IVM program, a supplied
-  `IvmProved` replay and a trigger's instruction group cannot derive it; a
+  frame, a signed user trigger registration, a raw IVM program and a trigger's
+  instruction group cannot derive it; a
   top-level signed record succeeds as an `Instructions` executable and as a
   `Batch` item; a multisig proposal records from the multisig account once
   signed approval transactions reach quorum (also through the complete

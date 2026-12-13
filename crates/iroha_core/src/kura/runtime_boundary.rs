@@ -3,7 +3,8 @@
 //! This record prevents an older snapshot or removal of adoption configuration from
 //! reopening history that this store has already retired. It grants no checkpoint
 //! import authority: its genesis and boundary hashes must match the canonical store.
-//! Only committed State or the explicitly configured adoption checkpoint advances it.
+//! Only the committed State of a keyed root, whose snapshot at or above the boundary a certified
+//! successor authenticates, or the explicitly configured adoption checkpoint advances it.
 
 use std::num::NonZeroUsize;
 

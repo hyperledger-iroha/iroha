@@ -2287,12 +2287,6 @@ fields {
                         448.0, 512.0,
                     ],
     );
-    /// Number of DAG vertices (transactions) in the latest validated block
-    pub pipeline_dag_vertices: gauge();
-    /// Number of DAG edges (conflicts) in the latest validated block
-    pub pipeline_dag_edges: gauge();
-    /// Conflict rate of DAG edges in basis points for the latest validated block
-    pub pipeline_conflict_rate_bps: gauge();
     /// Cumulative access-set source counts used by the scheduler (labels: source)
     pub pipeline_access_set_source_total: int_counter_vec(&["source"]);
     /// Number of independent components (DSF partitions) in the latest validated block
@@ -3225,6 +3219,16 @@ fields {
     pub sccp_keeper_needs_recovery: int_gauge_vec(&["network"]);
     /// Result of the latest remote keeper attempt, independently per duty.
     pub sccp_keeper_poll_success: int_gauge_vec(&["network", "duty"]);
+    /// Inputs executed by committed global blocks, by the lane that carried them (`0`: the
+    /// blocks' own).
+    pub sumeragi_global_work_inputs_total: int_counter_vec(&["lane"]);
+    /// Lane blocks merged by committed global blocks, by lane, stale and no-effect ones included.
+    pub sumeragi_global_work_merged_frames_total: int_counter_vec(&["lane"]);
+    /// Inputs executed by the latest committed global block.
+    pub sumeragi_global_work_block_inputs: gauge();
+    /// Input slots of one global block at the committed height: the global execution ceiling
+    /// per block, whatever the lane count.
+    pub sumeragi_global_work_input_slots: gauge();
     /// Low-cardinality Musubi V1 registry, publication, cache, and storage metrics.
     pub musubi: raw(musubi::MusubiMetrics);
     /// Internal use only. Needed for generating the response.
@@ -3653,8 +3657,7 @@ construct {
         ivm_cache_memory_peak_bytes ivm_cache_memory_unmeasured_owners
         ivm_execution_memory_reserved_bytes ivm_execution_memory_peak_bytes
         ivm_execution_memory_limit_bytes ivm_register_max_index ivm_register_unique_count
-        pipeline_dag_vertices pipeline_dag_edges
-        pipeline_conflict_rate_bps pipeline_access_set_source_total pipeline_comp_count
+        pipeline_access_set_source_total pipeline_comp_count
         pipeline_comp_max pipeline_comp_hist_bucket pipeline_peak_layer_width
         pipeline_layer_avg_width pipeline_layer_median_width nexus_config_diff_total
         nexus_lane_configured_total nexus_lane_governance_sealed nexus_lane_governance_sealed_total
@@ -3888,6 +3891,8 @@ construct {
     [pipeline_sig_bls_agg_same pipeline_sig_bls_agg_multi pipeline_sig_bls_deterministic
         pipeline_sig_bls_agg_same_total pipeline_sig_bls_agg_multi_total]
     [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success]
+    [sumeragi_global_work_inputs_total sumeragi_global_work_merged_frames_total
+        sumeragi_global_work_block_inputs sumeragi_global_work_input_slots]
 }
 suffix {
     metrics.finish();
@@ -4002,8 +4007,7 @@ initialize (metrics) {
         ivm_cache_memory_unclassified_retained_bytes ivm_cache_memory_peak_bytes
         ivm_cache_memory_unmeasured_owners ivm_execution_memory_reserved_bytes
         ivm_execution_memory_peak_bytes ivm_execution_memory_limit_bytes ivm_register_max_index
-        ivm_register_unique_count pipeline_dag_vertices pipeline_dag_edges
-        pipeline_conflict_rate_bps pipeline_access_set_source_total pipeline_comp_count
+        ivm_register_unique_count pipeline_access_set_source_total pipeline_comp_count
         pipeline_comp_max pipeline_comp_hist_bucket pipeline_peak_layer_width
         pipeline_layer_avg_width pipeline_layer_median_width nexus_config_diff_total
         nexus_lane_configured_total nexus_lane_governance_sealed nexus_lane_governance_sealed_total
@@ -4175,7 +4179,9 @@ initialize (metrics) {
         nts_offset_ok nts_confidence_ok nts_rtt_ms_bucket nts_rtt_ms_sum nts_rtt_ms_count]
     sorafs_orderbook_projection_exposition_lock = Mutex::new(());
     sorafs_gateway_compliance_exposition_lock = Mutex::new(());
-    [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success musubi registry]
+    [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success
+        sumeragi_global_work_inputs_total sumeragi_global_work_merged_frames_total
+        sumeragi_global_work_block_inputs sumeragi_global_work_input_slots musubi registry]
 }
 epilogue {
     metrics.apply_stack_snapshot(&stack_settings_snapshot());
@@ -4184,12 +4190,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 652;
-const METRIC_CATALOG_V2_REGISTERED: usize = 619;
-const METRIC_CATALOG_V2_BYTES: usize = 88_768;
+const METRIC_CATALOG_V2_ROWS: usize = 653;
+const METRIC_CATALOG_V2_REGISTERED: usize = 620;
+const METRIC_CATALOG_V2_BYTES: usize = 89_133;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "53fc42ab9842fbe75d509c0c40e026272b67f6f079be536e783f82ca9b22a5c6";
+    "46c238a95695b4abc55d0e6f9ee06bf66041932985e1e16454d7bcc559b96f08";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {

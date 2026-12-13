@@ -16035,6 +16035,7 @@ pub struct PreparedContractCallRequest {
 }
 /// Resolve, quote and verify one contract call without admitting it locally.
 pub fn prepare_contract_call_request(
+    endpoint: &crate::EndpointExecution,
     queue: &Arc<Queue>,
     state: &Arc<CoreState>,
     req: ContractCallDto,
@@ -16077,7 +16078,7 @@ pub fn prepare_contract_call_request(
         .map(NonZeroU64::get)
         .ok_or_else(|| conversion_error("fee_payment.gas_limit is required".to_owned()))?;
     let prepared =
-        resolve_contract_call_target(state, contract_address.as_ref(), contract_alias.as_ref())?;
+        resolve_contract_call_target(endpoint, state, contract_address.as_ref(), contract_alias.as_ref())?;
     let PreparedContractCall {
         program,
         code_hash,
@@ -16340,6 +16341,7 @@ mod app_api_transaction_payload_bound_tests {
     }
 }
 fn evaluate_contract_view_request(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     req: ContractViewDto,
 ) -> Result<core::result::Result<ContractViewResponseDto, ContractViewErrorResponseDto>> {
@@ -16361,10 +16363,10 @@ fn evaluate_contract_view_request(
             ));
         }
         (Some(contract_address), None) => {
-            prepare_contract_call_by_address(state, contract_address)?
+            prepare_contract_call_by_address(endpoint, state, contract_address)?
         }
         (None, Some(contract_alias)) => {
-            prepare_contract_call_by_alias(state, contract_alias, current_time_millis())?
+            prepare_contract_call_by_alias(endpoint, state, contract_alias, current_time_millis())?
         }
         _ => {
             return Err(conversion_error(
@@ -16439,14 +16441,16 @@ pub async fn handle_post_asset_transfer(
 }
 /// POST /v1/contracts/call/batch/prepare — resolve and ABI-bind one exact ordered batch.
 pub fn handle_post_contract_call_batch_prepare(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     NoritoJson(request): NoritoJson<ContractCallBatchPrepareDto>,
 ) -> Result<impl IntoResponse> {
-    let response = prepare_contract_call_batch(state.as_ref(), request)?;
+    let response = prepare_contract_call_batch(endpoint, state.as_ref(), request)?;
     pretty_json_response(&response)
 }
 /// POST /v1/contracts/call/simulate — execute a public contract entrypoint locally without submission.
 pub fn handle_post_contract_call_simulate(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     NoritoJson(req): NoritoJson<ContractCallSimulateDto>,
 ) -> Result<Vec<u8>> {
@@ -16462,7 +16466,7 @@ pub fn handle_post_contract_call_simulate(
         return Err(conversion_error("gas_limit must be positive".to_owned()));
     }
     let prepared =
-        resolve_contract_call_target(state, contract_address.as_ref(), contract_alias.as_ref())?;
+        resolve_contract_call_target(endpoint, state, contract_address.as_ref(), contract_alias.as_ref())?;
     let PreparedContractCall {
         program,
         code_hash,
@@ -16525,10 +16529,11 @@ gas_limit,
 }
 /// POST /v1/contracts/view — execute a read-only contract view entrypoint locally.
 pub fn handle_post_contract_view(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     NoritoJson(req): NoritoJson<ContractViewDto>,
 ) -> Result<(StatusCode, Vec<u8>)> {
-    let view = evaluate_contract_view_request(state, req)?;
+    let view = evaluate_contract_view_request(endpoint, state, req)?;
     let (status, body) = match view {
         Ok(response) => (
             StatusCode::OK,
@@ -16546,6 +16551,7 @@ pub fn handle_post_contract_view(
 }
 /// POST /v1/contracts/view/batch — execute multiple read-only contract view entrypoints locally.
 pub fn handle_post_contract_view_batch(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     NoritoJson(req): NoritoJson<ContractViewBatchDto>,
 ) -> Result<Vec<u8>> {
@@ -16566,6 +16572,7 @@ pub fn handle_post_contract_view_batch(
     for (index, item) in items.into_iter().enumerate() {
         let request_id = item.request_id;
         let item_response = evaluate_contract_view_request(
+            endpoint,
             state,
             ContractViewDto {
                 authority: authority.clone(),
@@ -16950,6 +16957,7 @@ fn canonical_instruction_from_base64(
     Ok((instruction, canonical, wire_id))
 }
 fn prepare_contract_call_batch(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     request: ContractCallBatchPrepareDto,
 ) -> Result<ContractCallBatchPlanDto> {
@@ -16972,9 +16980,9 @@ fn prepare_contract_call_batch(
             (Some(call), None) => {
                 let prepared = match (call.contract_address.as_ref(), call.contract_alias.as_ref())
                 {
-                    (Some(address), None) => prepare_contract_call_by_address(state, address)?,
+                    (Some(address), None) => prepare_contract_call_by_address(endpoint, state, address)?,
                     (None, Some(alias)) => {
-                        prepare_contract_call_by_alias(state, alias, alias_resolution_time_ms)?
+                        prepare_contract_call_by_alias(endpoint, state, alias, alias_resolution_time_ms)?
                     }
                     (Some(_), Some(_)) => {
                         return Err(conversion_error(format!(
@@ -18077,7 +18085,7 @@ gas_limit: u64,
     if !returned_error {
         iroha_core::smartcontracts::code::validate_simulated_contract_lifecycle_completion(
             &query_view.world,
-            &query_view.execution_budget(),
+            program.prepared_contract_cache().execution_budget(),
             contract_address,
             program.code_hash,
             descriptor.kind,
@@ -23012,6 +23020,7 @@ None,
             &contract_address,
         );
         let response = prepare_contract_call_request(
+            &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(state),
             ContractCallDto {
@@ -23081,13 +23090,70 @@ None,
         };
         (state, build_queue(), key, request)
     }
+
+    #[test]
+    fn public_contract_preparation_and_runtime_do_not_use_state_credit() {
+        let (state, _queue, _key, request) = public_contract_call_fixture();
+        let address = request.contract_address.as_ref().unwrap();
+        let endpoint = crate::EndpointExecution::for_test();
+        let state_pool = state.ivm_execution_budget();
+        let limit = state_pool.limit_bytes();
+        state_pool.set_limit_bytes(0);
+        let prepared = prepare_contract_call_by_address(&endpoint, &state, address)
+            .expect("a cold public preparation must not need State credit");
+        let cache = prepared.program.prepared_contract_cache();
+        assert!(!cache.execution_budget().same_pool(&state_pool));
+        assert!(cache.execution_budget().same_pool(endpoint.budget()));
+        let runtime = prepared
+            .program
+            .checkout_runtime(1_000_000, ivm::Memory::HEAP_MAX_SIZE)
+            .expect("a cold public runtime must not need State credit");
+        assert!(
+            runtime
+                .allocation_budget()
+                .unwrap()
+                .same_pool(cache.execution_budget())
+        );
+        drop(runtime);
+        state_pool.set_limit_bytes(limit);
+    }
+
+    #[test]
+    fn public_contract_preparation_refuses_locally_then_retries_without_state_fallback() {
+        let (state, _queue, _key, request) = public_contract_call_fixture();
+        let address = request.contract_address.as_ref().unwrap();
+        let endpoint = crate::EndpointExecution::for_test();
+        let worker = endpoint.clone();
+        let held = endpoint
+            .budget()
+            .try_reserve_bytes(endpoint.budget().limit_bytes())
+            .unwrap();
+        assert!(matches!(
+            prepare_contract_call_by_address(&worker, &state, address),
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded
+            )))
+        ));
+        assert!(state.ivm_execution_budget().try_reserve_bytes(1).is_ok());
+        drop(held);
+        let prepared = prepare_contract_call_by_address(&worker, &state, address)
+            .expect("same endpoint can retry once credit returns");
+        assert!(
+            prepared
+                .program
+                .prepared_contract_cache()
+                .execution_budget()
+                .same_pool(endpoint.budget())
+        );
+    }
+
     fn detached_public_contract_call(
         state: &Arc<State>,
         queue: &Arc<Queue>,
         key: &KeyPair,
         request: &ContractCallDto,
     ) -> (ContractCallDto, dm::TransactionBuilder) {
-        let prepared = prepare_contract_call_request(queue, state, request.clone())
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), queue, state, request.clone())
             .expect("prepare exact public contract call");
         let encoded = prepared
             .response
@@ -23284,7 +23350,7 @@ None,
     routing_test! { sync contract_call_detached_submission_retains_exact_current_payload
         let (state, queue, key, request) = public_contract_call_fixture();
         let (request, builder) = detached_public_contract_call(&state, &queue, &key, &request);
-        let prepared = prepare_contract_call_request(&(queue), &(state), request)
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), request)
             .expect("verify exact retained submission");
         let transaction = prepared.transaction.expect("detached transaction");
         transaction.verify_signature().expect("retained signature verifies");
@@ -23313,7 +23379,7 @@ None,
         request.fee_payment = retained_fee.clone();
         request.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()));
         request.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let prepared = prepare_contract_call_request(&(queue), &(state), request).expect("signed fees are validated unchanged");
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), request).expect("signed fees are validated unchanged");
         assert_eq!(prepared.transaction.expect("exact transaction"), builder.try_sign(key.private_key()).expect("expected signed payload"));
         assert_eq!(prepared.response.operation_receipt.fee_payment, Some(retained_fee));
         assert_eq!(queue.active_len(), 0, "live fee admissibility remains the public ingress owner's work");
@@ -23326,17 +23392,17 @@ None,
         let mut changed = exact.clone();
         changed.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(changed_builder.encode_payload()));
         changed.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let error = prepare_contract_call_request(&(queue), &(state), changed)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), changed)
             .expect_err("a valid signature over another invocation must fail exact payload binding");
         assert!(expect_conversion(error).contains("exact requested invocation"));
         let mut bytes = builder.encode_payload();
         bytes.push(0);
         let mut noncanonical = exact.clone();
         noncanonical.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
-        assert!(prepare_contract_call_request(&(queue), &(state), noncanonical).is_err(), "trailing payload bytes must fail");
+        assert!(prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), noncanonical).is_err(), "trailing payload bytes must fail");
         let mut replaced_signature = exact;
         replaced_signature.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let error = prepare_contract_call_request(&(queue), &(state), replaced_signature)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), replaced_signature)
             .expect_err("a signature over another intent cannot authenticate retained current bytes");
         assert!(expect_conversion(error).contains("detached signature verification failed"));
         assert_eq!(queue.active_len(), 0);
@@ -23394,13 +23460,13 @@ None,
             if present & 1 == 0 { incomplete.public_key_hex = None; }
             if present & 2 == 0 { incomplete.signature_b64 = None; }
             if present & 4 == 0 { incomplete.transaction_payload_b64 = None; }
-            let error = prepare_contract_call_request(&(queue), &(state), incomplete)
+            let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), incomplete)
                 .expect_err("every partial detached envelope fails before preparation");
             assert!(expect_conversion(error).contains("together"));
         }
         let mut missing_time = exact;
         missing_time.creation_time_ms = None;
-        let error = prepare_contract_call_request(&(queue), &(state), missing_time)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), missing_time)
             .expect_err("detached submit cannot invent a signing timestamp");
         assert!(expect_conversion(error).contains("prepared creation_time_ms"));
         assert_eq!(queue.active_len(), 0);
@@ -23408,7 +23474,7 @@ None,
     routing_test! { async contract_call_prepare_serializes_complete_canonical_response
         let (state, queue, _, mut request) = public_contract_call_fixture();
         request.transaction_ttl_ms = None;
-        let prepared = prepare_contract_call_request(&queue, &state, request.clone()).expect("prepare");
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, request.clone()).expect("prepare");
         let encoded = prepared.response.transaction_payload_b64.as_ref().expect("exact payload");
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).expect("base64");
         let builder = dm::TransactionBuilder::decode_payload(&bytes).expect("canonical payload");
@@ -23476,6 +23542,7 @@ None,
         };
         let before_ms = network_time_ms().expect("network time before preparation");
         let prepared = prepare_contract_call_request(
+            &crate::EndpointExecution::for_test(),
             &(queue), &(state), request,
         ).expect("prepare with the admission clock");
         assert!(prepared.transaction.is_none(), "unsigned request returns a draft");
@@ -23535,6 +23602,7 @@ None,
         let authority =
             checked_multisig_selector_account_id(0x6a, "derive missing-target authority key");
         let result = prepare_contract_call_request(
+            &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(build_state(World::default())),
             ContractCallDto {
@@ -23568,6 +23636,7 @@ None,
             "derive missing-contract-alias authority key",
         );
         let result = prepare_contract_call_request(
+            &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(build_state(World::default())),
             ContractCallDto {
@@ -23613,6 +23682,7 @@ None,
         let outsider =
             checked_multisig_selector_account_id(0x6b, "derive multisig outsider signer key");
         let err = handle_post_contract_call_multisig_propose(
+            &crate::EndpointExecution::for_test(),
             build_queue(),
             state,
             MaybeTelemetry::disabled(),
@@ -24858,6 +24928,7 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
             "alias_literal": "0x62616e6b696e674063656e7472616c62616e6b"
         }));
         let response = handle_post_contract_call_multisig_propose(
+            &crate::EndpointExecution::for_test(),
             build_queue(),
             Arc::clone(&state),
             MaybeTelemetry::disabled(),
@@ -24886,7 +24957,7 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
             code_hash,
             manifest,
             ..
-        } = prepare_contract_call(state.as_ref(), &contract_address, None)
+        } = prepare_contract_call(&crate::EndpointExecution::for_test(), state.as_ref(), &contract_address, None)
             .expect("prepared contract call");
         let entrypoint = ensure_public_contract_entrypoint(&manifest, "create")
             .expect("blob entrypoint descriptor");
@@ -25000,7 +25071,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             code_hash,
             manifest,
             ..
-        } = prepare_contract_call(state.as_ref(), &contract_address, None)
+        } = prepare_contract_call(&crate::EndpointExecution::for_test(), state.as_ref(), &contract_address, None)
             .expect("prepared contract call");
         let envelope = |entrypoint: &str, payload: &IrohaJson| {
             build_multisig_contract_call_instructions(
@@ -25017,6 +25088,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
         // A zero-parameter entrypoint takes exactly the empty object payload.
         let empty = IrohaJson::new(norito::json!({}));
         let response = handle_post_contract_call_multisig_propose(
+            &crate::EndpointExecution::for_test(),
             build_queue(),
             Arc::clone(&state),
             MaybeTelemetry::disabled(),
@@ -25030,6 +25102,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             Some(envelope("ping", &empty).1.to_string().as_str())
         );
         let error = handle_post_contract_call_multisig_propose(
+            &crate::EndpointExecution::for_test(),
             build_queue(),
             Arc::clone(&state),
             MaybeTelemetry::disabled(),
@@ -26035,6 +26108,7 @@ ENDPOINT_CONTRACTS_CALL_MULTISIG_PROPOSE,
 /// for a contract call.
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_contract_call_multisig_propose(
+    endpoint: &crate::EndpointExecution,
     queue: Arc<Queue>,
     state: Arc<CoreState>,
     telemetry: MaybeTelemetry,
@@ -26073,7 +26147,7 @@ pub async fn handle_post_contract_call_multisig_propose(
             ),
         ));
     }
-    let prepared = resolve_contract_call_target(&state, None, Some(&contract_alias))?;
+    let prepared = resolve_contract_call_target(endpoint, &state, None, Some(&contract_alias))?;
     let PreparedContractCall {
         program,
         code_hash,
@@ -29376,6 +29450,7 @@ pub struct SetContractAliasResponseDto {
 }
 }
 fn prepare_contract_call(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
     contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
@@ -29401,13 +29476,14 @@ fn prepare_contract_call(
             ),
         )
     })?;
-    let program = state
-        .prepare_contract_query_program_in_world(&world, binding, code_bytes.as_ref())
-        .map_err(|err| {
-            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::Conversion(err.to_string()),
-            ))
-        })?;
+    let program = contract_transport_attempt(
+        endpoint.prepare(&world, binding, code_bytes.as_ref())
+            .map_err(|err| contract_vm_attempt_error(err, |err| {
+                Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                    iroha_data_model::query::error::QueryExecutionFail::Conversion(err.to_string()),
+                ))
+            })),
+    )??;
     let dataspace_id = contract_address
         .dataspace_id()
         .map_err(|err| conversion_error(err.to_string()))?;
@@ -29455,12 +29531,14 @@ fn prepare_contract_call(
     })
 }
 fn prepare_contract_call_by_address(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
 ) -> core::result::Result<PreparedContractCall, Error> {
-    prepare_contract_call(state, contract_address, None)
+    prepare_contract_call(endpoint, state, contract_address, None)
 }
 fn prepare_contract_call_by_alias(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     contract_alias: &iroha_data_model::smart_contract::ContractAlias,
     now_ms: u64,
@@ -29474,9 +29552,10 @@ fn prepare_contract_call_by_alias(
                 format!("contract alias `{contract_alias}` is not active"),
             )
         })?;
-    prepare_contract_call(state, &contract_address, Some(contract_alias.clone()))
+    prepare_contract_call(endpoint, state, &contract_address, Some(contract_alias.clone()))
 }
 fn resolve_contract_call_target(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     contract_address: Option<&iroha_data_model::smart_contract::ContractAddress>,
     contract_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
@@ -29485,9 +29564,9 @@ fn resolve_contract_call_target(
         (Some(_), Some(_)) => Err(conversion_error(
             "exactly one of contract_address or contract_alias must be provided".to_owned(),
         )),
-        (Some(contract_address), None) => prepare_contract_call_by_address(state, contract_address),
+        (Some(contract_address), None) => prepare_contract_call_by_address(endpoint, state, contract_address),
         (None, Some(contract_alias)) => {
-            prepare_contract_call_by_alias(state, contract_alias, current_time_millis())
+            prepare_contract_call_by_alias(endpoint, state, contract_alias, current_time_millis())
         }
         _ => Err(conversion_error(
             "provide exactly one contract target via contract_address or contract_alias".to_owned(),
@@ -43121,6 +43200,7 @@ fn kaigi_call_participation_from_view(
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_kaigi_call_signals(
     state: Arc<CoreState>,
+    read_budget: &iroha_core::state::CanonicalHistoryReadBudget,
     call_id: KaigiId,
     crate::NoritoQuery(params): crate::NoritoQuery<KaigiCallSignalsParams>,
 ) -> Result<AxResponse, Error> {
@@ -43170,6 +43250,7 @@ pub async fn handle_v1_kaigi_call_signals(
     let candidate_page =
         iroha_core::smartcontracts::isi::tx::indexed_kaigi_signal_candidates_page(
             &view,
+            read_budget,
             &call_id,
             anchor,
             after,
@@ -47523,6 +47604,7 @@ fn parse_contract_address_literal(
         .transpose()
 }
 fn resolve_rollup_contract_target(
+    endpoint: &crate::EndpointExecution,
     state: &CoreState,
     contract_address_literal: Option<&str>,
     contract_alias_literal: Option<&str>,
@@ -47534,9 +47616,9 @@ fn resolve_rollup_contract_target(
         (Some(_), Some(_)) => Err(conversion_error(
             "exactly one of contract_address or contract_alias must be provided".to_owned(),
         )),
-        (Some(contract_address), None) => prepare_contract_call_by_address(state, contract_address),
+        (Some(contract_address), None) => prepare_contract_call_by_address(endpoint, state, contract_address),
         (None, Some(contract_alias)) => {
-            prepare_contract_call_by_alias(state, contract_alias, current_time_millis())
+            prepare_contract_call_by_alias(endpoint, state, contract_alias, current_time_millis())
         }
         (None, None) => {
             let alias =
@@ -47546,20 +47628,21 @@ fn resolve_rollup_contract_target(
                             "invalid default contract alias `{default_alias_literal}`: {err}"
                         ))
                     })?;
-            prepare_contract_call_by_alias(state, &alias, current_time_millis())
+            prepare_contract_call_by_alias(endpoint, state, &alias, current_time_millis())
         }
     }
 }
 fn call_contract_view_value(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     authority: &iroha_data_model::account::AccountId,
     contract_address: iroha_data_model::smart_contract::ContractAddress,
-    _contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
     entrypoint: &str,
     payload: Option<Value>,
     gas_limit: u64,
 ) -> Result<Value> {
     let response = evaluate_contract_view_request(
+        endpoint,
         state,
         ContractViewDto {
             authority: authority.clone(),
@@ -47596,6 +47679,7 @@ fn validate_swap_rollup_count_mode(raw: Option<&str>, endpoint: &'static str) ->
     }
 }
 fn load_swap_fill_rollup(
+    endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     visibility: &DataspaceReadVisibility,
     params: &ContractRollupSwapsFillsParams,
@@ -47618,6 +47702,7 @@ fn load_swap_fill_rollup(
         ))
     })?;
     let prepared = resolve_rollup_contract_target(
+        endpoint,
         state.as_ref(),
         params.contract_address.as_deref(),
         params.contract_alias.as_deref(),
@@ -47661,20 +47746,20 @@ fn load_swap_fill_rollup(
     }
     let gas_limit = DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT;
     let assets_value = call_contract_view_value(
+        endpoint,
         state,
         &authority_id,
         contract_address.clone(),
-        contract_alias.clone(),
         "router_assets",
         None,
         gas_limit,
     )?;
     let (base_asset_id, quote_asset_id) = parse_router_assets_from_value(&assets_value)?;
     let history_head_value = call_contract_view_value(
+        endpoint,
         state,
         &authority_id,
         contract_address.clone(),
-        contract_alias.clone(),
         "swap_history_head",
         None,
         gas_limit,
@@ -47693,10 +47778,10 @@ fn load_swap_fill_rollup(
     let mut cursor = source_history_head;
     while cursor > 0 && scanned < scan_limit {
         let record_value = call_contract_view_value(
+            endpoint,
             state,
             &authority_id,
             contract_address.clone(),
-            contract_alias.clone(),
             "mirror_swap_history",
             Some(crate::json_object(vec![crate::json_entry(
                 "record_id",
@@ -48010,13 +48095,14 @@ fn collect_trader_activity_page(
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_contracts_rollups_swaps_fills_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<ContractRollupSwapsFillsParams>,
     _telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_FILLS)?;
-    let rollup = load_swap_fill_rollup(&(state), &visibility, &params)?;
+    let rollup = load_swap_fill_rollup(endpoint, &(state), &visibility, &params)?;
     Ok(infallible_pretty_json_response(
         &swap_fill_rollup_to_json_value(&rollup, params.limit, params.offset),
         "{}",
@@ -48024,6 +48110,7 @@ pub async fn handle_v1_contracts_rollups_swaps_fills_get(
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_contracts_rollups_swaps_candles_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<ContractRollupSwapsCandlesParams>,
@@ -48031,6 +48118,7 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
 ) -> Result<impl IntoResponse> {
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_CANDLES)?;
     let fills = load_swap_fill_rollup(
+        endpoint,
         &(state),
         &visibility,
         &ContractRollupSwapsFillsParams {
@@ -48140,6 +48228,7 @@ fn swap_candle_rollup_to_json_value(
     Value::Object(top)
 }
 pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(mut params): crate::NoritoQuery<UranaiMarketHistoryParams>,
@@ -48155,7 +48244,7 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
                 .to_owned(),
         });
     }
-    let target = resolve_rollup_contract_target(state.as_ref(), params.contract_address.as_deref(), params.contract_alias.as_deref(), "uranai::markets.universal")?;
+    let target = resolve_rollup_contract_target(endpoint, state.as_ref(), params.contract_address.as_deref(), params.contract_alias.as_deref(), "uranai::markets.universal")?;
     params.contract_address = Some(target.contract_address.to_string());
     let cap = app_query_page_cap(&state);
     let pagination = enforce_app_pagination(
@@ -48236,6 +48325,7 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
     response
 }
 pub async fn handle_v1_contracts_rollups_trader_account_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<TraderRollupAccountParams>,
@@ -48245,6 +48335,7 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
     let visibility_reads = &visibility_owner;
     let response = async {
     let fills = load_swap_fill_rollup(
+        endpoint,
         &state,
         &visibility,
         &ContractRollupSwapsFillsParams {
@@ -49228,6 +49319,7 @@ mod tx_projection_display_tests {
         ] {
             // The deliberately invalid authority must not reach contract resolution.
             let fills = handle_v1_contracts_rollups_swaps_fills_get(
+                &crate::EndpointExecution::for_test(),
                 Arc::clone(&state), DataspaceReadVisibility::default(),
                 crate::NoritoQuery(ContractRollupSwapsFillsParams {
                     authority: "invalid".into(), count_mode: Some(mode.into()),
@@ -49235,6 +49327,7 @@ mod tx_projection_display_tests {
                 }), MaybeTelemetry::disabled(),
             ).await.map(IntoResponse::into_response);
             let candles = handle_v1_contracts_rollups_swaps_candles_get(
+                &crate::EndpointExecution::for_test(),
                 Arc::clone(&state), DataspaceReadVisibility::default(),
                 crate::NoritoQuery(ContractRollupSwapsCandlesParams {
                     authority: "invalid".into(), count_mode: Some(mode.into()),
@@ -51997,7 +52090,7 @@ fn faucet_pow_recent_claims(
         let Some(nonzero_height) = usize::try_from(height).ok().and_then(NonZeroUsize::new) else {
             continue;
         };
-        let Some(block) = app.state.block_by_height(nonzero_height).map_err(crate::canonical_history::canonical_attempt_error)? else {
+        let Some(block) = app.state.block_by_height_in(nonzero_height, app.endpoint_execution.budget()).map_err(crate::canonical_history::canonical_attempt_error)? else {
             continue;
         };
         let claims_in_block = block
@@ -52100,7 +52193,7 @@ fn faucet_pow_anchor_hash(
         .ok_or_else(|| faucet_invalid_request("invalid faucet pow anchor height"))?;
     let block = app
         .state
-        .block_by_height(height)
+        .block_by_height_in(height, app.endpoint_execution.budget())
         .map_err(crate::canonical_history::canonical_attempt_error)?
         .ok_or_else(|| faucet_invalid_request("unknown faucet pow anchor height"))?;
     Ok(block.hash())
@@ -58060,6 +58153,7 @@ fn mark_explorer_econometrics_participant(
     participants.insert(participant.clone(), membership_bit);
     Ok(true)
 }
+#[expect(clippy::cast_precision_loss, reason = "holder counts and Lorenz curve indices enter only approximate display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_explorer_asset_definition_snapshot(

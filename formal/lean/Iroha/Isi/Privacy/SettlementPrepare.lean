@@ -1,10 +1,11 @@
 import Iroha.Isi.Privacy.SettlementCarriers
 
-/-! All-Prepare registration writes only durable locks. Its checks derive the successor
-frontier against the existing pool and recheck the committed committee and conflict maps. A
-multisig sponsor's quorum is read from the policy the manifest carries, which must bind to the
-sponsor (`validate_sponsor`).
-A bridge bundle registers the exact ordinary-account plan that its deltas bind; no other
+/-! All-Prepare registration writes only durable locks. It checks each leg's retained anchor
+against the current window, reserves room for every registered leg and rechecks the committed
+committee and conflict maps. Finalize appends outputs to the current head.
+The manifest carries a multisig sponsor’s quorum policy, which must bind to the sponsor
+(`validate_sponsor`).
+A bridge bundle registers the exact ordinary-account plan that its deltas bind. No other
 bundle registers one. Register pins each debit's funding lock until the bundle finalizes,
 aborts or expires. -/
 namespace Iroha.Isi.Privacy.Settlement
@@ -13,11 +14,14 @@ def liveKey (s : CarrierState) (height peer : Nat) : Bool :=
   (s.keyIndex peer).any fun id => id.1 && (s.keyRows id).any fun k =>
     !k.disabled && decide (k.activation ≤ height) && k.expiry.all (fun e => decide (height < e))
 
-def authorities (c : Material) (s : CarrierState) (b : Barrier) : Bool :=
+/-- The committed committee authority of every leg at the manifest's context height, with
+`route` deciding whether the leg's incarnation is usable at this block. -/
+def authoritiesWith (route : State → Route → Bool) (c : Material) (s : CarrierState)
+    (b : Barrier) : Bool :=
   b.manifest.legs.zipIdx.all fun (l,i) =>
     let r := l.key.route
     let h := b.manifest.context
-    routeActive s.toState r && l.ordinal == i &&
+    route s.toState r && l.ordinal == i &&
       (b.catalog.atLeg i).any (fun roster =>
         roster.signedKeys c.toWire && r.incarnation != 1 &&
         (s.lanes r.lane).any (fun lane => h != 0 && r.lane != 0 && lane.space == r.space &&
@@ -25,6 +29,14 @@ def authorities (c : Material) (s : CarrierState) (b : Barrier) : Bool :=
           lane.incarnation % 2 == 1 && lane.incarnation == r.incarnation) &&
         s.committees r.lane == roster.validators.zip roster.pops &&
         roster.validators.all (liveKey s h))
+
+/-- New work (Register) needs every incarnation to admit the preceding global anchor. -/
+def authorities (c : Material) (s : CarrierState) (b : Barrier) : Bool :=
+  authoritiesWith routeActive c s b
+
+/-- Finalize continues a registered bundle: each incarnation must still exist. -/
+def continuedAuthorities (c : Material) (s : CarrierState) (b : Barrier) : Bool :=
+  authoritiesWith routePresent c s b
 
 def admitsManifest (s : CarrierState) (m : Manifest) (ext : Closure.Extension) : Bool :=
   let row := (s.policy .ivm).getD (.initial .ivm)
@@ -38,24 +50,69 @@ def admitsManifest (s : CarrierState) (m : Manifest) (ext : Closure.Extension) :
   m.sponsorPolicy.all fun p => let (threshold,weights) := s.policyShape p
     decide (threshold ≤ ((weights.mergeSort (· ≥ ·)).take 16).sum)
 
-def nextPool (c : Material) (s : CarrierState) (m : Manifest) (d : Delta) : Option Pool := do
+/-- Epochs a registered anchor may trail the current head (`PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1`). -/
+def anchorWindow : Nat := 1024
+
+/-- Registered legs one pool may hold (`PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1`). -/
+def maxRegisteredLegs : Nat := 4096
+
+/-- Leaves of the depth-32 note tree. -/
+def treeLeaves : Nat := 2^32
+
+/-- The current pool of a leg, after the checks registration and finalization share: the
+governance binding, and an anchor that is a retained root no later than the head. -/
+def anchoredPool (c : Crypto) (s : State) (context expiry height : Nat) (d : Delta) : Option Pool := do
   let g ← s.governance d.key
   let p ← s.pools d.key
-  guard (p.valid c.hashes && g.valid && g.current.active m.context && g.current.active s.ctx.height &&
-    g.current.retirement.all (fun r => decide (m.expiry < r)) && g.current.digest == p.governance &&
+  guard (p.valid c && g.valid && g.current.active context && g.current.active height &&
+    g.current.retirement.all (fun r => decide (expiry < r)) && g.current.digest == p.governance &&
     g.key == p.key && d.key == p.key && d.version == 1 && d.asset == g.asset && d.audit == g.current.audit &&
-    d.auditEpoch == g.current.epoch && d.oldRoot == p.root && d.oldEpoch == p.epoch &&
-    decide (p.epoch < u64Max) && d.newEpoch == p.epoch+1 && d.valid)
-  let program ← c.hashes.programId
-  let f ← d.outputs.foldlM (appendLeaf c.hashes program p.key.id) p.frontier
-  let next := {p with epoch := p.epoch+1, root := c.hashes.root f, frontier := f}
-  guard (next.root != p.root && next.root == d.newRoot && next.valid c.hashes)
+    d.auditEpoch == g.current.epoch && decide (d.anchorEpoch ≤ p.epoch) &&
+    (d.anchorEpoch != p.epoch || d.anchorRoot == p.root) &&
+    (s.origins (d.key,d.anchorEpoch,d.anchorRoot)).isSome && d.valid)
+  return p
+
+/-- The pool after the leg's outputs are appended to its current frontier. -/
+def nextPool (c : Crypto) (s : State) (context expiry height : Nat) (d : Delta) : Option Pool := do
+  let p ← anchoredPool c s context expiry height d
+  guard (decide (p.epoch < u64Max))
+  let program ← c.programId
+  let f ← d.outputs.foldlM (appendLeaf c program p.key.id) p.frontier
+  let next := {p with epoch := p.epoch+1, root := c.root f, frontier := f}
+  guard (next.root != p.root && next.valid c)
   return next
 
-def fresh (s : CarrierState) (d : Delta) (p : Pool) : Bool :=
-  (s.origins (d.key,p.epoch,p.root)).isNone && d.nullifiers.all (fun n => (s.nullifiers (d.key,n)).isNone) &&
+/-- Output rows of registered legs on one pool: three per leg, of either settlement family. -/
+def registeredOutputs (staged : List (Resource × Lock)) (k : PoolKey) : Nat :=
+  (staged.filter fun row => match row.1 with
+    | .output key _ => key == k
+    | _ => false).length
+
+/-- Whether one more registered leg fits the per-pool cap and the tree, counting every
+registered leg, so every registered leg can always finalize. -/
+def hasCapacity (staged : List (Resource × Lock)) (p : Pool) : Bool :=
+  let rows := registeredOutputs staged p.key
+  let legs := rows / 3 + 1
+  decide (rows < maxRegisteredLegs * 3 ∧ legs ≤ maxRegisteredLegs ∧ p.frontier.size + 3 * legs ≤ treeLeaves)
+
+/-- Registration checks age and room once, across ordinary and priced legs sharing the pool.
+Both planners separately verify the retained root, including on later execution. -/
+def admitsAnchor (staged : List (Resource × Lock)) (p : Pool) (epoch : Nat) : Bool :=
+  epoch != 0 && decide (epoch ≤ p.epoch ∧ p.epoch - epoch ≤ anchorWindow) && hasCapacity staged p
+
+def freshSpends (s : CarrierState) (d : Delta) : Bool :=
+  d.nullifiers.all (fun n => (s.nullifiers (d.key,n)).isNone) &&
   d.outputs.all (fun v => (s.outputs (d.key,v)).isNone) &&
   d.encrypted.all (fun o => (s.recipients o.recipient).isNone)
+
+def fresh (s : CarrierState) (d : Delta) (p : Pool) : Bool :=
+  (s.origins (d.key,p.epoch,p.root)).isNone && freshSpends s d
+
+/-- Registration's gate for one leg: the shared checks, the anchor window of the current head,
+the pool's capacity, and unspent nullifiers and unused outputs and recipients. -/
+def registrable (c : Material) (s : CarrierState) (m : Manifest) (d : Delta) : Bool :=
+  (anchoredPool c.hashes s.toState m.context m.expiry s.ctx.height d).any fun p =>
+    admitsAnchor s.staged p d.anchorEpoch && freshSpends s d
 
 /-- `plan_private_settlement_prepare_locks_v1`. A lock pinned by another bundle is an existing
 key, so it refuses Register. -/
@@ -70,7 +127,7 @@ def newRows (c : Material) (s : CarrierState) (b : Barrier) (pins : List Nat) :
     guard (pinsOf s.staged id == pins)
     return s.staged
   guard (!s.staged.any (owned id) && b.lockable c.toWire h pins)
-  guard (b.deltas.all fun d => (nextPool c s b.manifest d).any (fresh s d))
+  guard (decide ((b.deltas.map Delta.key).Nodup) && b.deltas.all (registrable c s b.manifest))
   let rows := b.resourceRows h pins
   guard (rows.all fun r => (lookupLock s.staged r.1).isNone)
   return rows ++ s.staged
@@ -195,6 +252,9 @@ isi "iroha.private_settlement.register_atomic_prepare.v1" where
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_admission(",
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_sponsor_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_prepare_locks_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_registration_has_capacity_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::fn ensure_pool_registration_capacity_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement.rs::pub const fn private_settlement_anchor_in_window_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",

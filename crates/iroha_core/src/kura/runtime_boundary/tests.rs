@@ -71,12 +71,15 @@ fn certified_publication_persists_a_ratified_anchor_without_node_configuration()
         };
 
         let keys = crate::sumeragi::test_chain::fixture_keys();
-        let world = World::new();
+        let mut world = World::new();
         crate::runtime::activate_additions_for_testing(
             &world,
             crate::runtime::catalog::additions::RUNTIME_LIFECYCLE.module,
         )
         .unwrap();
+        // Kura learns a committed boundary only from a keyed root, whose snapshot at or above
+        // it restarts the store; a World-only root's restart is replay from genesis.
+        crate::runtime::keyed_state::install_for_test(&mut world);
         let mut config = TestChainConfig::new(world, 1_000);
         config.validator_keys = Some(keys.clone());
         // Only the governance account can approve a checkpoint. A separate,

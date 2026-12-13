@@ -79,6 +79,14 @@ fn rebuild(proof: &mut ProviderDiscoveryProofV1, provider: ProviderId) {
             ));
         }
     }
+    for frame in &proof.council_history {
+        let record = AdmissionHistoryRecordV1::decode_frame(frame).unwrap();
+        entries.push(row(
+            "world.smart_contract_state",
+            &admission_history_path(None, AdmissionHistoryPathV1::Revision(record.revision)),
+            frame,
+        ));
+    }
     if let Some(token) = &proof.stream_token {
         use crate::sorafs::stream_token_custody::history::{
             StreamTokenCustodyControlIndexV1, head_key, height_key, record_key,
@@ -207,6 +215,7 @@ fn fixture(
             entries: vec![],
         },
         council,
+        council_history: Vec::new(),
         provider: provider_head,
         owner,
         advert: norito::encode_canonical(&advert).unwrap(),
@@ -230,27 +239,240 @@ fn verify(
     )
 }
 
+fn assert_roundtrip(proof: &ProviderDiscoveryProofV1) {
+    let history: Vec<_> = proof.council_history.iter().collect();
+    let borrowed = ProviderDiscoveryProofRefV1::new(
+        &proof.world,
+        (&proof.council.head, proof.council.predecessor.as_ref()),
+        &history,
+        (&proof.provider.head, proof.provider.predecessor.as_ref()),
+        &proof.owner,
+        &proof.advert,
+        proof.stream_token.as_ref().map(|p| (&p.head, &p.record)),
+    );
+    let frame = norito::encode_canonical(proof).unwrap();
+    assert_eq!(norito::encode_canonical(&borrowed).unwrap(), frame);
+    assert_eq!(
+        &ProviderDiscoveryProofV1::decode_frame(&frame).unwrap(),
+        proof
+    );
+    let json = norito::json::to_json(proof).unwrap();
+    assert_eq!(norito::json::to_json(&borrowed).unwrap(), json);
+    assert_eq!(
+        &norito::json::from_json::<ProviderDiscoveryProofV1>(&json).unwrap(),
+        proof
+    );
+}
+
+fn advance_council(
+    proof: &mut ProviderDiscoveryProofV1,
+    height: u64,
+    change: impl FnOnce(&mut ProviderAdmissionCouncilPolicyV1),
+) {
+    let earlier = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
+    let old_policy: ProviderAdmissionCouncilPolicyV1 = decode_frame(&earlier.material).unwrap();
+    let mut policy = ProviderAdmissionCouncilPolicyV1 {
+        revision: old_policy.revision + 1,
+        predecessor_policy_digest: Some(old_policy.canonical_digest().unwrap()),
+        ..old_policy.clone()
+    };
+    change(&mut policy);
+    policy.validate_successor(&old_policy).unwrap();
+    let later = AdmissionHistoryRecordV1 {
+        revision: policy.revision,
+        predecessor: Some(earlier.canonical_digest().unwrap()),
+        material: norito::encode_canonical(&policy).unwrap(),
+        genesis_origin: None,
+        height,
+        recorded_at_unix_ms: 2_000,
+        ..earlier
+    };
+    let previous = std::mem::replace(
+        &mut proof.council.head,
+        encode_history_value(&later).unwrap(),
+    );
+    if let Some(older) = proof.council.predecessor.replace(previous) {
+        proof.council_history.insert(0, older);
+    }
+}
+
+#[test]
+fn council_pause_and_resume_preserve_the_original_admission_at_each_certified_cut() {
+    for genesis in [false, true] {
+        let (mut native, mut proof, provider, first) = fixture(genesis);
+        let original = verify(&proof, provider, &first).unwrap();
+        for paused in [true, false] {
+            advance_council(&mut proof, native.next_header().height().get(), |policy| {
+                policy.paused = paused;
+            });
+            rebuild(&mut proof, provider);
+            let block = certify(&mut native, &proof);
+            if !genesis {
+                // The former head-only check rejects the original envelope
+                // both during the pause and after the council resumes.
+                let head = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
+                let current: ProviderAdmissionCouncilPolicyV1 =
+                    decode_frame(&head.material).unwrap();
+                assert!(
+                    current
+                        .verify_envelope_policy_claim(original.admission().envelope(), 2)
+                        .is_err()
+                );
+            }
+            let verified = verify(&proof, provider, &block)
+                .expect("council pause and resume preserve this admission");
+            assert_eq!(
+                verified.admission().envelope(),
+                original.admission().envelope()
+            );
+            assert_eq!(verified.admission().is_genesis_material(), genesis);
+            assert_roundtrip(&proof);
+        }
+    }
+}
+
+#[test]
+fn genesis_provider_and_claimed_council_must_share_the_same_initializer() {
+    let (mut native, mut proof, provider, _) = fixture(true);
+    let height = native.next_header().height().get();
+    for paused in [true, false] {
+        advance_council(&mut proof, height, |policy| policy.paused = paused);
+    }
+    let mut head = AdmissionHistoryRecordV1::decode_frame(&proof.provider.head).unwrap();
+    head.genesis_origin.as_mut().unwrap().instruction_digest[0] ^= 1;
+    proof.provider.head = encode_history_value(&head).unwrap();
+    rebuild(&mut proof, provider);
+    let block = certify(&mut native, &proof);
+    assert!(verify(&proof, provider, &block).is_err());
+}
+
+#[test]
+fn signed_admission_after_a_signer_change_needs_only_its_own_policy_and_successors() {
+    let (mut native, mut proof, provider, _) = fixture(false);
+    let height = native.next_header().height().get();
+    advance_council(&mut proof, height, |policy| {
+        policy.trusted_signers.push(raw(&key(0x46)));
+        policy.trusted_signers.sort_unstable();
+    });
+    let council = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
+    let policy: ProviderAdmissionCouncilPolicyV1 = decode_frame(&council.material).unwrap();
+    let mut head = AdmissionHistoryRecordV1::decode_frame(&proof.provider.head).unwrap();
+    let mut envelope: ProviderAdmissionEnvelopeV1 = decode_frame(&head.material).unwrap();
+    sign(&mut envelope, &policy);
+    head.height = height;
+    head.material = norito::encode_canonical(&envelope).unwrap();
+    proof.provider.head = encode_history_value(&head).unwrap();
+    for paused in [true, false] {
+        advance_council(&mut proof, height, |policy| policy.paused = paused);
+    }
+    // Revision one predates the signed claim. Even an authentic extra row is refused.
+    rebuild(&mut proof, provider);
+    let block = certify(&mut native, &proof);
+    assert!(verify(&proof, provider, &block).is_err());
+    proof.council_history.pop().unwrap();
+    let verified = verify(&proof, provider, &block).unwrap();
+    assert_eq!(verified.admission().envelope(), &envelope);
+}
+
+#[test]
+fn discovery_requires_the_exact_authenticated_council_history_back_to_the_claim() {
+    let (mut native, mut proof, provider, _) = fixture(false);
+    let height = native.next_header().height().get();
+    for paused in [true, false, true] {
+        advance_council(&mut proof, height, |policy| policy.paused = paused);
+    }
+    rebuild(&mut proof, provider);
+    let block = certify(&mut native, &proof);
+    verify(&proof, provider, &block).unwrap();
+    assert_eq!(proof.council_history.len(), 2);
+    assert_roundtrip(&proof);
+    for mutation in 0..4 {
+        let mut changed = proof.clone();
+        match mutation {
+            0 => {
+                changed.council_history.pop();
+            }
+            1 => changed.council_history.push(proof.council.head.clone()),
+            2 => changed.council_history.swap(0, 1),
+            _ => changed.council_history[0] = proof.council_history[1].clone(),
+        }
+        assert!(
+            verify(&changed, provider, &block).is_err(),
+            "mutation {mutation}"
+        );
+    }
+    // A digest-linked chain is insufficient without the row in the certified World.
+    let first_revision = admission_history_path(None, AdmissionHistoryPathV1::Revision(1));
+    let missing = world_state_value_hash_v1(&first_revision).unwrap();
+    let count = proof.world.entries.len();
+    proof
+        .world
+        .entries
+        .retain(|row| row.key_hash != Some(missing));
+    assert_eq!(proof.world.entries.len(), count - 1);
+    let block = certify(&mut native, &proof);
+    assert!(verify(&proof, provider, &block).is_err());
+}
+
+#[test]
+fn discovery_decodes_and_verifies_a_long_pause_history_within_the_native_read_budget() {
+    let (mut native, mut proof, provider, _) = fixture(false);
+    let height = native.next_header().height().get();
+    let mut history_bytes = 0;
+    // Raw bytes count as elements. The single-sequence allowance used to cap
+    // the sum of all frames, even when every individual frame was small.
+    let per_sequence = PROVIDER_DISCOVERY_DECODE_LIMITS_V1.max_sequence_elements();
+    for revision in 2..=PROVIDER_ADMISSION_MAX_REVISIONS_V1 {
+        advance_council(&mut proof, height, |policy| {
+            policy.paused = revision.is_multiple_of(2)
+        });
+        if let Some(frame) = proof.council_history.first() {
+            history_bytes += frame.len();
+        }
+        if history_bytes > per_sequence {
+            break;
+        }
+    }
+    assert!(history_bytes > per_sequence);
+    rebuild(&mut proof, provider);
+    let block = certify(&mut native, &proof);
+    let wire = norito::encode_canonical(&proof).unwrap();
+    let short_budget = norito::DecodeLimits::new(
+        per_sequence,
+        MAX_PROVIDER_DISCOVERY_BYTES_V1,
+        per_sequence,
+        PROVIDER_DISCOVERY_DECODE_LIMITS_V1.max_total_allocated_bytes(),
+        PROVIDER_DISCOVERY_DECODE_LIMITS_V1.max_nesting_depth(),
+    );
+    assert!(
+        norito::decode_canonical_with_limits::<ProviderDiscoveryProofV1>(&wire, short_budget)
+            .is_err()
+    );
+    norito::with_decode_limits_scope(PROVIDER_DISCOVERY_DECODE_LIMITS_V1, || {
+        let decoded = ProviderDiscoveryProofV1::decode_frame(&wire).unwrap();
+        verify(&decoded, provider, &block).unwrap();
+    });
+}
+
+#[test]
+fn a_later_pause_cannot_hide_a_council_signer_rotation_since_admission() {
+    let (mut native, mut proof, provider, _) = fixture(false);
+    let height = native.next_header().height().get();
+    advance_council(&mut proof, height, |policy| {
+        policy.trusted_signers = vec![raw(&key(0x46))];
+    });
+    advance_council(&mut proof, height, |policy| policy.paused = true);
+    rebuild(&mut proof, provider);
+    let block = certify(&mut native, &proof);
+    assert!(verify(&proof, provider, &block).is_err());
+}
+
 #[test]
 fn current_council_and_genesis_heads_verify_and_roundtrip_without_response_selected_trust() {
     for genesis in [false, true] {
         let (native, proof, provider, block) = fixture(genesis);
         let verified = verify(&proof, provider, &block).unwrap();
-        let borrowed = ProviderDiscoveryProofRefV1::new(
-            &proof.world,
-            (&proof.council.head, proof.council.predecessor.as_ref()),
-            (&proof.provider.head, proof.provider.predecessor.as_ref()),
-            &proof.owner,
-            &proof.advert,
-            proof.stream_token.as_ref().map(|p| (&p.head, &p.record)),
-        );
-        assert_eq!(
-            norito::encode_canonical(&borrowed).unwrap(),
-            norito::encode_canonical(&proof).unwrap()
-        );
-        assert_eq!(
-            norito::json::to_json(&borrowed).unwrap(),
-            norito::json::to_json(&proof).unwrap()
-        );
+        assert_roundtrip(&proof);
         assert_eq!(verified.network_id(), native.network_id());
         assert_eq!(verified.height(), block.height());
         assert_eq!(verified.context_id(), block.context_id());
@@ -258,18 +480,6 @@ fn current_council_and_genesis_heads_verify_and_roundtrip_without_response_selec
         assert_eq!(verified.admission().provider_id(), provider.as_bytes());
         verified.advert().verify_signature().unwrap();
         assert_eq!(verified.admission().is_genesis_material(), genesis);
-        assert_eq!(
-            ProviderDiscoveryProofV1::decode_frame(&norito::encode_canonical(&proof).unwrap())
-                .unwrap(),
-            proof
-        );
-        assert_eq!(
-            norito::json::from_json::<ProviderDiscoveryProofV1>(
-                &norito::json::to_json(&proof).unwrap()
-            )
-            .unwrap(),
-            proof
-        );
         let record = AdmissionHistoryRecordV1::decode_frame(&proof.provider.head).unwrap();
         assert_eq!(
             norito::json::from_json::<AdmissionHistoryRecordV1>(
@@ -321,7 +531,7 @@ fn authenticated_cut_rejects_wrong_network_schema_provider_and_changed_preimages
 }
 
 #[test]
-fn genuinely_certified_revocation_pause_owner_change_and_expiry_still_refuse_discovery() {
+fn certified_revocation_substituted_policy_owner_change_and_expiry_refuse_discovery() {
     for mutation in 0..4 {
         let (mut native, mut proof, provider, _) = fixture(false);
         match mutation {
@@ -335,7 +545,8 @@ fn genuinely_certified_revocation_pause_owner_change_and_expiry_still_refuse_dis
                 let mut head = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
                 let mut policy: ProviderAdmissionCouncilPolicyV1 =
                     decode_frame(&head.material).unwrap();
-                policy.paused = true;
+                // An in-place substitution at the claimed revision changes the signed digest.
+                policy.trusted_signers = vec![raw(&key(0x46))];
                 head.material = norito::encode_canonical(&policy).unwrap();
                 proof.council.head = encode_history_value(&head).unwrap();
             }
@@ -414,18 +625,7 @@ fn exact_native_renewal_predecessor_and_borrowed_optional_frame_are_authenticate
             .admission_revision,
         2
     );
-    let borrowed = ProviderDiscoveryProofRefV1::new(
-        &proof.world,
-        (&proof.council.head, proof.council.predecessor.as_ref()),
-        (&proof.provider.head, proof.provider.predecessor.as_ref()),
-        &proof.owner,
-        &proof.advert,
-        proof.stream_token.as_ref().map(|p| (&p.head, &p.record)),
-    );
-    assert_eq!(
-        norito::encode_canonical(&borrowed).unwrap(),
-        norito::encode_canonical(&proof).unwrap()
-    );
+    assert_roundtrip(&proof);
     let mut changed = proof.clone();
     changed.provider.predecessor.as_mut().unwrap()[70] ^= 1;
     assert!(verify(&changed, provider, &block).is_err());
@@ -467,6 +667,10 @@ fn history_paths_and_finite_encoder_preserve_native_ownership_and_full_width_rev
 #[test]
 fn canonical_readers_reject_trailing_frames_and_oversized_inputs() {
     let (_, proof, _, _) = fixture(false);
+    let mut oversized_history = proof.clone();
+    oversized_history.council_history = vec![Vec::new(); MAX_COUNCIL_HISTORY_FRAMES + 1];
+    let oversized_history = norito::encode_canonical(&oversized_history).unwrap();
+    assert!(ProviderDiscoveryProofV1::decode_frame(&oversized_history).is_err());
     let mut wire = norito::encode_canonical(&proof).unwrap();
     wire.push(0);
     assert!(ProviderDiscoveryProofV1::decode_frame(&wire).is_err());

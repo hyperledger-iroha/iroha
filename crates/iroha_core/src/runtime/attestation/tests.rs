@@ -32,6 +32,15 @@ fn state_with(
     committee: &[PublicKey],
     status: ChangeSetStatusV1,
 ) -> crate::state::State {
+    state_with_window(change, committee, status, std::num::NonZeroU64::MIN)
+}
+
+fn state_with_window(
+    change: &ChangeSetV1,
+    committee: &[PublicKey],
+    status: ChangeSetStatusV1,
+    support_window_blocks: std::num::NonZeroU64,
+) -> crate::state::State {
     let state = crate::state::State::new_for_testing(
         crate::state::World::default(),
         crate::kura::Kura::blank_kura_for_testing(),
@@ -52,6 +61,7 @@ fn state_with(
     change_sets.insert(
         change.id().expect("change-set identity"),
         ChangeSetRecordV1 {
+            support_window_blocks,
             change_set: change.clone(),
             status,
             proposed_ms: 0,
@@ -85,10 +95,6 @@ fn a_supported_change_set_is_attested_with_the_node_key_for_its_committee() {
     assert_eq!(attestation.validator, *pairs[2].public_key());
     assert_eq!(attestation.successor, change.successor);
     assert_eq!(attestation.predecessor, change.predecessor);
-    assert_eq!(
-        attestation.committee,
-        committee_digest(&committee).expect("committee digest")
-    );
     assert_eq!(attestation.release, [0x55; 32]);
     assert_eq!(attestation.tested_checkpoint, 42);
     assert_eq!(
@@ -101,6 +107,66 @@ fn a_supported_change_set_is_attested_with_the_node_key_for_its_committee() {
         .expect("recorded change set");
     check_attestation(record, id, &signed, &committee)
         .expect("Core accepts the node's attestation");
+}
+
+#[test]
+fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_end() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let key = &pairs[0];
+    for start in [150, u64::MAX - 3] {
+        let change = test_support::deprecate_baseline_bundle(network(), start);
+        let id = change.id().unwrap();
+        let state = state_with_window(
+            &change,
+            &committee,
+            ChangeSetStatusV1::Scheduled,
+            std::num::NonZeroU64::new(3).unwrap(),
+        );
+        let world = state.world_view();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        let signed = sign_support(&world, &committee, start + 1, id, key, [0x55; 32]).unwrap();
+        let statement = &signed.attestation;
+        assert_eq!(statement.tested_checkpoint, start + 1);
+        assert_eq!(
+            (statement.valid_from, statement.valid_until),
+            (start, start + 3)
+        );
+        check_attestation(record, id, &signed, &committee).unwrap();
+
+        // Both narrower signatures cover the current height, but neither binds every retry.
+        for (from, until) in [(start + 1, start + 3), (start, start + 2)] {
+            let partial = SupportAttestationV1 {
+                valid_from: from,
+                valid_until: until,
+                ..statement.clone()
+            }
+            .sign(key.private_key())
+            .unwrap();
+            assert!(partial.attestation.counts_for(id, start + 1));
+            assert!(check_attestation(record, id, &partial, &committee).is_err());
+        }
+    }
+}
+
+#[test]
+fn signer_refuses_an_overflowing_window_instead_of_signing_a_shorter_interval() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let change = test_support::deprecate_baseline_bundle(network(), u64::MAX - 2);
+    let id = change.id().unwrap();
+    let state = state_with_window(
+        &change,
+        &committee,
+        ChangeSetStatusV1::Scheduled,
+        std::num::NonZeroU64::new(3).unwrap(),
+    );
+    let world = state.world_view();
+    assert!(matches!(
+        sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]),
+        Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+            if reason == "support window end overflows"
+    ));
 }
 
 #[test]
@@ -139,6 +205,7 @@ fn unfinished_game_export_is_not_drafted_or_signed_without_rewriting_frozen_cons
         block.runtime_change_sets.insert(
             id,
             ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: change.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -414,6 +481,7 @@ fn successor_support_uses_exact_scheduled_and_target_publications() {
         records.insert(
             first_id,
             ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: first.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -461,4 +529,34 @@ fn successor_support_uses_exact_scheduled_and_target_publications() {
         release_support(catalog, &after),
         "native support remains the unchanged catalog verdict"
     );
+}
+
+#[test]
+fn support_schedule_preserves_local_causes_and_rejects_malformed_authority() {
+    use crate::sumeragi::schedule::ScheduleError;
+    let budget = iroha_allocation::AllocationBudget::new(8);
+    let occupied = budget.try_reserve_bytes(8).expect("fill pool");
+    let refusal = budget.try_reserve_bytes(1).expect_err("pool is full");
+    let ExecutionAttemptError::Deferred(owner) =
+        schedule_attempt_error(ScheduleError::Admission(refusal.clone()))
+    else {
+        panic!("local capacity refusal became a protocol error");
+    };
+    assert_eq!(owner.allocation_refusal(), Some(&refusal));
+    drop(occupied);
+    let ExecutionAttemptError::Deferred(owner) = schedule_attempt_error(ScheduleError::Allocator {
+        requested_bytes: 42,
+    }) else {
+        panic!("local allocator refusal became a protocol error");
+    };
+    assert!(matches!(
+        owner.allocator_refusal().unwrap().buffer_error(),
+        Some(iroha_allocation::ChargedBufferError::Allocator {
+            requested_bytes: 42
+        })
+    ));
+    assert!(matches!(
+        schedule_attempt_error(ScheduleError::Malformed),
+        ExecutionAttemptError::Rejected(ScheduleError::Malformed)
+    ));
 }

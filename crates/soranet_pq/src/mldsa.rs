@@ -511,6 +511,32 @@ pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
         Ok(())
     })
 }
+/// Sign with the FIPS 204 deterministic variant of `ML-DSA.Sign` (`rnd = 0^32`).
+///
+/// The same secret key, context and message always give the same signature. Use this only
+/// where a protocol requires byte-identical re-signing: Sumeragi consensus signatures, which a
+/// node re-creates from recorded preimages after a restart (`specs/sumeragi_pq_finality.md`
+/// §4.2). Every other caller uses the hedged entry points ([`sign_mldsa`],
+/// [`sign_mldsa_from_os`], [`sign_mldsa_from_rng`]), which put fresh randomness into every
+/// signature and refuse all-zero coins. Without that randomness the signing host carries more
+/// of the protection against fault and side-channel attacks.
+///
+/// # Errors
+/// Returns [`MlDsaError::ContextTooLong`] for a context longer than 255 bytes, or an error when
+/// the secret-key encoding is invalid.
+pub fn sign_mldsa_deterministic(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> Result<MlDsaSignature, MlDsaError> {
+    if context.len() > ML_DSA_CONTEXT_MAX_LEN {
+        return Err(MlDsaError::ContextTooLong { len: context.len() });
+    }
+    suite.validate_secret_key(secret_key)?;
+    let signature = backend::sign(suite, secret_key, context, message, &[0; 32])?;
+    MlDsaSignature::try_new(suite, signature)
+}
 /// Verify a detached signature.
 ///
 /// # Errors
@@ -1660,3 +1686,6 @@ mod fips204_acvp_tests;
 
 #[cfg(test)]
 mod verification_parity;
+
+#[cfg(test)]
+mod deterministic_parity;

@@ -2,14 +2,14 @@
 //! (`specs/live_runtime_upgrades.md` §6).
 //!
 //! SORA Parliament approves a change set for the universal root. Approval schedules it at its
-//! effective height with the notice policy frozen at proposal time. Validators then attest, each
-//! with its own key, that their release executes the exact successor selection. At the start of
-//! the effective height the change set activates only if every member of the committee attested
-//! for that committee, its notice elapsed in committed time and it still applies to the current
-//! selection; otherwise it lapses and never applies. Both outcomes are deterministic functions of
-//! committed State and the block header, so every node reaches the same selection.
+//! effective height with the notice frozen at proposal time and the support window frozen
+//! at approval. Each signing validator attests that its release executes the exact successor.
+//! At block start within the window, activation requires elapsed notice in committed time,
+//! an applicable successor and support from every validator scheduled to vote at that height.
+//! A waiting change holds up later changes. Each change lapses if its last height passes
+//! without activation.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 pub(crate) mod anonymous;
 
@@ -29,7 +29,7 @@ use iroha_data_model::{
             AppliedChangeSet, ChangeSetEndorsementV1, ChangeSetId, ChangeSetRecordV1,
             ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeNoticeV1, RuntimeUpgradeActionV1,
             SelectionTransitionV1, SignedSupportAttestationV1, check_change_set_provenance,
-            committee_digest, committee_supports,
+            committee_supports, missing_supporters,
         },
     },
 };
@@ -155,15 +155,60 @@ where
     }
 }
 
-/// Check a proposed or approved change set (§6): it targets this network's universal root,
-/// gives at least `notice.blocks` of notice from `height`, and applies to the selection it will
-/// meet, producing its declared closed successor.
-///
-/// A release does not need to execute the successor to admit it: nodes store and authenticate
-/// definitions they cannot execute, and only activation needs every validator's support.
-///
-/// # Errors
-/// The first rule the change set violates.
+/// The exclusive end must exist even for an exact-height certified plan.
+pub(super) fn checked_support_window(
+    change: &ChangeSetV1,
+    width: NonZeroU64,
+) -> Result<NonZeroU64, Error> {
+    change
+        .effective_height
+        .checked_add(width.get())
+        .ok_or_else(|| {
+            Error::InvariantViolation("the runtime support window exceeds the height range".into())
+        })?;
+    Ok(width)
+}
+
+// The successor passed closure validation. Read the incoming ledger owner from its signed
+// publications and the projected timeline, independently of the executing release's catalog.
+fn spartan_cutover(
+    previous: &RootSelectionV1,
+    applied: &AppliedChangeSet,
+    published: &impl DefinitionLookup,
+) -> bool {
+    use iroha_data_model::{
+        isi::kagemusha_wallet::KagemushaWalletLedgerV1, runtime::definition::ImplementationCodeV1,
+    };
+
+    let owner = |selection: &RootSelectionV1| {
+        selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+            .map(|binding| binding.implementation)
+    };
+    let Some(next) = owner(&applied.selection) else {
+        return false;
+    };
+    if owner(previous) == Some(next) {
+        return false;
+    }
+    let Some(DefinitionDescriptorV1::Implementation(implementation)) = applied
+        .published
+        .get(&next)
+        .or_else(|| published.definition(&next))
+    else {
+        return false;
+    };
+    matches!(
+        &implementation.code,
+        ImplementationCodeV1::Native { module, .. }
+            if module == super::catalog::additions::KAGEMUSHA_SPARTAN.module
+    )
+}
+
+/// Structural admission for fixtures that schedule a single eligible height.
+#[cfg(test)]
 pub fn admit<S>(
     change_set: &ChangeSetV1,
     network: &iroha_data_model::NetworkId,
@@ -173,6 +218,35 @@ pub fn admit<S>(
     scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
     published: &PublishedDefinitions<'_, S>,
 ) -> Result<ChangeSetId, Error>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
+    let (id, _) = admit_projection(
+        change_set, network, height, notice, current, scheduled, published,
+    )?;
+    checked_support_window(change_set, NonZeroU64::MIN)?;
+    Ok(id)
+}
+
+/// Check a proposed or approved change set (§6): it targets this network's universal root,
+/// gives at least `notice.blocks` of notice from `height`, and applies to the selection it will
+/// meet, producing its declared closed successor. Return the projected Spartan
+/// cutover flag so callers can check the exact window before accepting the proposal.
+///
+/// A release does not need to execute the successor to admit it: nodes store and authenticate
+/// definitions they cannot execute, and only activation needs every validator's support.
+///
+/// # Errors
+/// The first rule the change set violates.
+fn admit_projection<S>(
+    change_set: &ChangeSetV1,
+    network: &iroha_data_model::NetworkId,
+    height: u64,
+    notice: RuntimeNoticeV1,
+    current: &RootSelectionV1,
+    scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
+    published: &PublishedDefinitions<'_, S>,
+) -> Result<(ChangeSetId, bool), Error>
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
@@ -200,8 +274,8 @@ where
     let id = change_set
         .id()
         .map_err(|error| Error::Conversion(error.to_string()))?;
-    successor(change_set, id, current, scheduled, published)?;
-    Ok(id)
+    let projection = successor_with_definitions(change_set, id, current, scheduled, published)?;
+    Ok((id, projection.spartan_cutover))
 }
 
 /// The successor selection `change_set` produces: applied to the selection it will meet,
@@ -209,6 +283,7 @@ where
 ///
 /// # Errors
 /// A scheduled change set or `change_set` itself no longer applies.
+#[cfg(test)]
 pub fn successor<S>(
     change_set: &ChangeSetV1,
     id: ChangeSetId,
@@ -224,7 +299,9 @@ where
 }
 
 /// The original scheduled and target publications retained for selection-aware support.
+#[derive(Debug)]
 pub(super) struct SuccessorProjection {
+    pub(super) spartan_cutover: bool,
     pub(super) selection: RootSelectionV1,
     staged: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     added: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
@@ -279,7 +356,7 @@ pub(super) fn successor_from_ordered_records<S>(
     current: &RootSelectionV1,
     due: &[(&ChangeSetId, &ChangeSetRecordV1)],
     published: &PublishedDefinitions<'_, S>,
-) -> Result<RootSelectionV1, Error>
+) -> Result<SuccessorProjection, Error>
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
@@ -296,7 +373,6 @@ where
     }
     let (meets, staged) = project_ordered_records(current, due, published)?;
     successor_at_projection(change_set, id, current, meets, staged, published)
-        .map(|projection| projection.selection)
 }
 
 fn successor_at_projection<S>(
@@ -319,6 +395,7 @@ where
         .map_err(|error| Error::InvariantViolation(format!("change set {id}: {error}").into()))?;
     check_transition_support(change_set, current, &meets, &applied, &lookup)?;
     let projection = SuccessorProjection {
+        spartan_cutover: spartan_cutover(&meets, &applied, &lookup),
         selection: applied.selection,
         staged,
         added: applied.published,
@@ -487,10 +564,15 @@ pub(super) fn install_cells(
 
 /// Check one validator's attestation of a scheduled change set (§6, "Attest").
 ///
+/// Admission requires the validator key in the supplied committee. An admitted statement
+/// can still count at activation after a roster change, including when the key leaves and
+/// rejoins before activation.
+///
 /// # Errors
 /// The record is not scheduled, the attestation names another change set, selection, network
-/// or root, its validator is not a current committee member, it is bound to another committee,
-/// it no longer counts at the effective height, or its signature does not verify.
+/// or root, its validator is not a current committee member, it does not cover the frozen
+/// support window, it would regress the validator's signed expiry and checkpoint pair, or its
+/// signature does not verify.
 pub fn check_attestation(
     record: &ChangeSetRecordV1,
     id: ChangeSetId,
@@ -514,20 +596,27 @@ pub fn check_attestation(
     if !committee.contains(&attestation.validator) {
         return Err(invalid("its validator is not in the current committee"));
     }
-    let digest = committee_digest(committee).map_err(|error| invalid(&error.to_string()))?;
-    if attestation.committee != digest {
-        return Err(invalid("it is bound to another committee"));
+    let end = record
+        .support_window_end()
+        .ok_or_else(|| invalid("support window end overflows"))?;
+    if !attestation.covers(id, change_set.effective_height, end) {
+        return Err(invalid("it does not cover the support window"));
     }
-    if !attestation.counts_for(id, change_set.effective_height, digest) {
-        return Err(invalid("it does not count at the effective height"));
+    let incoming = (attestation.valid_until, attestation.tested_checkpoint);
+    if record.attestations.iter().any(|existing| {
+        let prior = &existing.attestation;
+        let retained = (prior.valid_until, prior.tested_checkpoint);
+        prior.validator == attestation.validator && incoming < retained
+    }) {
+        return Err(invalid("older support for this validator"));
     }
     signed
         .verify()
         .map_err(|_| invalid("the signature does not verify"))
 }
 
-/// Record `signed`, replacing an earlier attestation of the same validator; attestations stay
-/// sorted by validator key.
+/// Insert an attestation admitted by [`check_attestation`]. Keep one statement per key
+/// in validator order, including when the admitted statement ties the previous one.
 pub fn record_attestation(record: &mut ChangeSetRecordV1, signed: SignedSupportAttestationV1) {
     let validator = signed.attestation.validator.clone();
     match record
@@ -539,8 +628,9 @@ pub fn record_attestation(record: &mut ChangeSetRecordV1, signed: SignedSupportA
     }
 }
 
-/// Whether a scheduled change set activates at `height`: every committee member attested for
-/// this committee, and the frozen notice elapsed by the block's committed time `now_ms`.
+/// Check the frozen support window and notice at committed time `now_ms` and support
+/// from every member of the committee at this height. Applicability and outstanding
+/// obligations are separate activation checks.
 #[must_use]
 pub fn ready(
     record: &ChangeSetRecordV1,
@@ -550,17 +640,20 @@ pub fn ready(
     committee: &[PublicKey],
 ) -> bool {
     record.status == ChangeSetStatusV1::Scheduled
-        && record.change_set.effective_height == height
+        && record.in_support_window(height)
         && record.notice_elapsed(now_ms)
         && committee_supports(committee, &record.attestations, id, height)
 }
 
-/// Activate or lapse every change set due at the start of `height` (§6, "Scheduling").
+/// Evaluate due changes in (effective height, identity) order at block start.
 ///
-/// Change sets due at one height apply in identity order, each to the selection the previous
-/// one left. A change set that is not ready or no longer applies lapses and never applies; a
-/// scheduled change set whose height already passed lapses too. Every outcome is a function of
-/// committed State, the block's committed time `now_ms` and the committee.
+/// An applicable change missing support or notice waits through its penultimate
+/// height. Once a row waits, later rows cannot pass it during this block, even
+/// when a publication preserves the selection identity. A blocked row at its
+/// deadline still lapses. No waiting row publishes a write or an event.
+///
+/// Structural rejection of a ready change is terminal. An unfinished local
+/// check returns the original refusal without committing any outcomes.
 ///
 /// # Errors
 /// This release cannot execute the resulting selection. The node stops before executing the
@@ -591,20 +684,31 @@ pub fn activate_due(
         }
     })?;
     let holding = super::containment::holding(wtx);
-    // Live obligations decide only whether a due change set strands them; an idle height never
-    // scans escrow or AMX State.
-    let live = if due.is_empty() {
-        super::obligations::LiveObligations::default()
-    } else {
-        super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
-    };
+    // Inventory is needed only when an applicable change reaches the stranding
+    // check. It includes obligations acquired after the scheduled height.
+    let mut live = None;
+    let mut waiting = false;
     for (_, id) in due {
         let Some(mut record) = wtx.runtime_change_sets.get(&id).cloned() else {
             continue;
         };
         let current = wtx.runtime_selection.get().clone();
+        let can_activate = !waiting && ready(&record, id, height, now_ms, committee);
+        if !can_activate
+            && record.has_later_height(height)
+            && (waiting
+                || iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&current)
+                    .map_err(|original| {
+                        super::attestation::ReleaseSupportError::Codec(original)
+                            .into_block_start(height)
+                    })?
+                    == record.change_set.predecessor)
+        {
+            waiting = true;
+            continue;
+        }
         let mut support_refusal = None;
-        let applied = if ready(&record, id, height, now_ms, committee) {
+        let applied = if can_activate {
             record
                 .change_set
                 .apply(&current, &PublishedDefinitions(&wtx.runtime_definitions))
@@ -649,7 +753,9 @@ pub fn activate_due(
                         &current,
                         &applied.selection,
                         &PublishedDefinitions(&wtx.runtime_definitions),
-                        &live,
+                        live.get_or_insert_with(|| {
+                            super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
+                        }),
                     );
                     if let Some(reason) = &stranded {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
@@ -657,17 +763,26 @@ pub fn activate_due(
                     stranded.is_none()
                 })
                 .filter(|applied| {
-                    // A fully attested future release owns unknown codec semantics. Preserve
-                    // the foundation's UnsupportedRuntime stop below; never turn another
-                    // release's successful activation into a locally invented lapse.
+                    // A later row could remove the missing definition before the final
+                    // release check. Stop here, before staging a selection whose native
+                    // checks this release cannot perform. Never invent a local lapse.
                     match super::attestation::release_support_with_definitions(
                         catalog, &applied.selection,
                         &Staged { published: &PublishedDefinitions(&wtx.runtime_definitions), added: &applied.published },
                     ) {
-                        Ok(super::attestation::ReleaseSupport::Missing(_)) => return true,
+                        Ok(super::attestation::ReleaseSupport::Missing(definition)) => {
+                            let named = record.change_set.successor;
+                            support_refusal = Some(crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                                height,
+                                reason: format!(
+                                    "selection {named} relies on definition {definition}, which this release does not implement"
+                                ),
+                            });
+                            return false;
+                        }
                         Ok(super::attestation::ReleaseSupport::Supported) => {},
                         Err(original) => {
-                            support_refusal = Some(original);
+                            support_refusal = Some(original.into_block_start(height));
                             return false;
                         }
                     }
@@ -781,7 +896,7 @@ pub fn activate_due(
         };
         // An incomplete local support check does not lapse or publish the governed change.
         if let Some(original) = support_refusal {
-            return Err(original.into_block_start(height));
+            return Err(original);
         }
         let event = if let Some(applied) = applied {
             for (definition, descriptor) in applied.published {
@@ -865,17 +980,19 @@ pub fn lapse_reason(
     if record.status != ChangeSetStatusV1::Scheduled {
         return Some("the change set is not scheduled".into());
     }
-    if record.change_set.effective_height != height {
-        return Some(format!(
-            "its effective height {} is not {height}",
-            record.change_set.effective_height
-        ));
+    if !record.in_support_window(height) {
+        return Some(format!("height {height} is outside its support window"));
     }
     if !record.notice_elapsed(now_ms) {
         return Some("its notice has not elapsed in committed time".into());
     }
-    if !committee_supports(committee, &record.attestations, id, height) {
-        return Some("not every committee member attested for this committee".into());
+    let missing = missing_supporters(committee, &record.attestations, id, height);
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        return Some(format!(
+            "these committee members have not attested: {}",
+            names.join(", ")
+        ));
     }
     let current = wtx.runtime_selection.get().clone();
     let published = PublishedDefinitions(&wtx.runtime_definitions);
@@ -941,25 +1058,6 @@ pub fn lapse_reason(
 pub mod test_support;
 #[cfg(test)]
 mod tests;
-
-/// The committed notice policy of the universal root.
-///
-/// # Errors
-/// The policy is not committed or is malformed; there is no default (§6, "Notice").
-pub fn committed_policy(
-    parameters: &iroha_data_model::parameter::Parameters,
-) -> Result<RuntimeUpgradePolicyV1, Error> {
-    let custom = parameters
-        .custom()
-        .get(RuntimeUpgradePolicyV1::parameter_id())
-        .ok_or_else(|| {
-            Error::InvariantViolation(
-                "the runtime upgrade policy is not committed; no change set is admitted".into(),
-            )
-        })?;
-    RuntimeUpgradePolicyV1::from_custom_parameter(custom)
-        .map_err(|error| Error::InvariantViolation(error.to_string().into()))
-}
 
 /// The committed provenance policy of the universal root, if one is committed (§6, "Who
 /// governs").
@@ -1059,9 +1157,11 @@ pub fn admit_proposal(
     provenance: Option<&[ChangeSetEndorsementV1]>,
     state_transaction: &crate::state::StateTransaction<'_, '_>,
 ) -> Result<(RuntimeNoticeV1, u64), Error> {
-    let policy = committed_policy(crate::state::WorldReadOnly::parameters(
-        &state_transaction.world,
-    ))?;
+    let policy = anonymous::upgrade_policy(state_transaction).map_err(|error| {
+        state_transaction
+            .world
+            .attempt_error_to_instruction_error(error)
+    })?;
     if let Some(provenance) = provenance {
         check_provenance(
             action,
@@ -1073,7 +1173,7 @@ pub fn admit_proposal(
     match action {
         RuntimeUpgradeActionV1::Schedule(change_set) => {
             let notice = notice_for(&policy, change_set);
-            admit(
+            let (_, spartan) = admit_projection(
                 change_set,
                 &state_transaction.network_id,
                 state_transaction._curr_block.height().get(),
@@ -1081,6 +1181,14 @@ pub fn admit_proposal(
                 state_transaction.world.runtime_selection.get(),
                 &scheduled_records(state_transaction),
                 &PublishedDefinitions(&state_transaction.world.runtime_definitions),
+            )?;
+            checked_support_window(
+                change_set,
+                if spartan {
+                    NonZeroU64::MIN
+                } else {
+                    policy.support_window_blocks
+                },
             )?;
             Ok((notice, now_ms))
         }
@@ -1104,7 +1212,8 @@ fn scheduled(
 }
 
 /// Enact a runtime-upgrade proposal SORA Parliament approved (§6, "Activate"): schedule its
-/// change set with the notice frozen at proposal time, or cancel a scheduled one.
+/// change set with the notice frozen at proposal time and the support window committed now,
+/// or cancel a scheduled one. Certified plans and the Spartan cutover retain one height.
 ///
 /// # Errors
 /// The change set no longer applies to the selection it will meet, its effective height is not
@@ -1122,7 +1231,7 @@ pub fn enact(
     let event = match &proposal.action {
         RuntimeUpgradeActionV1::Schedule(change_set) => {
             // The block floor counted from the proposal; approval only needs a later height.
-            let id = admit(
+            let (id, spartan) = admit_projection(
                 change_set,
                 &state_transaction.network_id,
                 height,
@@ -1133,6 +1242,23 @@ pub fn enact(
                 state_transaction.world.runtime_selection.get(),
                 &scheduled_records(state_transaction),
                 &PublishedDefinitions(&state_transaction.world.runtime_definitions),
+            )?;
+            // These one-shot markers are set only by the original signed boundary. A later
+            // Parliament action on the same chain is an ordinary governed upgrade.
+            let exact = spartan
+                || state_transaction.taira_activation_entrypoint.is_some()
+                || state_transaction.taira_keyed_state_entrypoint.is_some();
+            let support_window_blocks = checked_support_window(
+                change_set,
+                if exact {
+                    NonZeroU64::MIN
+                } else {
+                    anonymous::upgrade_policy(state_transaction)
+                        .map_err(|error| {
+                            state_transaction.attempt_error_to_instruction_error(error)
+                        })?
+                        .support_window_blocks
+                },
             )?;
             if state_transaction
                 .world
@@ -1153,6 +1279,7 @@ pub fn enact(
                     approved_height: height,
                     approved_ms: now_ms,
                     notice: proposal.notice,
+                    support_window_blocks,
                     attestations: Vec::new(),
                 },
             );
@@ -1189,12 +1316,15 @@ pub fn attest(
     };
     let id = signed.attestation.change_set;
     let mut record = scheduled(state_transaction, &id)?;
-    let committee: Vec<PublicKey> = state_transaction
-        .commit_topology()
-        .get()
-        .iter()
-        .map(|peer| peer.public_key().clone())
-        .collect();
+    let committee = super::attestation::support_committee(
+        &state_transaction.world,
+        state_transaction.block_height(),
+    )
+    .map_err(|error| {
+        state_transaction.attempt_error_to_instruction_error(
+            error.map_rejection(|reason| Error::InvariantViolation(reason.to_string().into())),
+        )
+    })?;
     check_attestation(&record, id, &signed, &committee)?;
     let validator = signed.attestation.validator.clone();
     record_attestation(&mut record, signed);
@@ -1208,4 +1338,23 @@ pub fn attest(
             RuntimeUpgradeAttested { id, validator },
         )));
     Ok(())
+}
+
+/// Resolve support when a scheduled row is inside its window. Expired rows
+/// lapse before that check. Even on idle heights `activate_due` must still verify
+/// the final selection against the running release.
+pub(crate) fn activation_committee(
+    wtx: &crate::state::WorldTransaction<'_, '_>,
+    height: u64,
+) -> Result<
+    Vec<PublicKey>,
+    crate::execution_attempt::ExecutionAttemptError<crate::sumeragi::schedule::ScheduleError>,
+> {
+    if wtx.runtime_change_sets.iter().any(|(_, record)| {
+        record.status == ChangeSetStatusV1::Scheduled && record.in_support_window(height)
+    }) {
+        super::attestation::support_committee(wtx, height)
+    } else {
+        Ok(Vec::new())
+    }
 }

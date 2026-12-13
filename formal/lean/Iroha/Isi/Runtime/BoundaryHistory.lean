@@ -48,7 +48,7 @@ theorem step_hist {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundaries
     hist w.fam.nowMs w.fam.boundaries ≤ hist w'.fam.nowMs w'.fam.boundaries := by
   cases st with
   | ratify h =>
-    obtain ⟨e, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+    obtain ⟨_, e, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
     rw [e]; exact Nat.zero_le _
   | @raise w' a f ss h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h
@@ -84,7 +84,7 @@ theorem step_anchor {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundari
     Boundary.anchor r ss ∈ w'.fam.boundaries := by
   cases st with
   | ratify h =>
-    obtain ⟨e, _⟩ := (ratify_ok ..).1 h
+    obtain ⟨_, e, _⟩ := (ratify_ok ..).1 h
     rw [e] at m; cases m
   | raise h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h
@@ -143,11 +143,23 @@ theorem raise_strict {c a f ss} {w w' : World State} (sh : Shape w.fam.boundarie
     rw [t, ← he]
     exact List.mem_append.2 (Or.inr (List.mem_map.2 ⟨_, List.mem_append.2 (Or.inr (List.mem_singleton.2 rfl)), rfl⟩))
 
+/-- Unanimous signatures cannot authorize a replay boundary on a World-only root. -/
+theorem ratify_requires_keyed (c a r ss) {w : World State} (hk : w.fam.keyed = false) :
+    (ratify c a r ss).run w = .error .policy := by
+  simp [ratify, update, anchorGuards, enforce, hk]
+
+/-- Even an otherwise valid policy and floor cannot replace genesis replay. -/
+theorem raise_requires_keyed (c a f ss) {w : World State} (hk : w.fam.keyed = false) :
+    (raise c a f ss).run w = .error .policy := by
+  simp [raise, update, raiseGuards, enforce, hk]
+
 isi "iroha.runtime.boundary.anchor.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RatifyRuntimeAdoptionAnchorV1 {",
     "crates/iroha_core/src/runtime/checkpoint.rs::fn approved_record(",
     "crates/iroha_data_model/src/runtime/adoption.rs::pub fn from_approval_parameter(",
     "crates/iroha_data_model/src/runtime/adoption.rs::pub fn approval_parameter(",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn selected(",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn require_keyed(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn ratify_anchor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::fn committed_chain<'a>(",
     "crates/iroha_data_model/src/runtime/checkpoint.rs::pub fn check_ratification(",
@@ -158,9 +170,12 @@ isi "iroha.runtime.boundary.anchor.v1" where
   effects := [ratify_within]
   authority := [ratify_approved, ratify_authority, ratify_permissionless]
   invariant := [ratify_once, ratify_shape]
+  property := [ratify_requires_keyed]
 
 isi "iroha.runtime.boundary.floor.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RaiseRuntimeStartupFloorV1 {",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn selected(",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn require_keyed(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn raise_floor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub fn latest_floor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub fn committed_anchor(",
@@ -173,6 +188,6 @@ isi "iroha.runtime.boundary.floor.v1" where
   effects := [raise_within]
   authority := [raise_authority, raise_permissionless]
   invariant := [raise_shape, raise_hist, raise_keeps_anchor]
-  property := [raise_strict]
+  property := [raise_strict, raise_requires_keyed]
 
 end Iroha.Isi.Runtime.Boundary

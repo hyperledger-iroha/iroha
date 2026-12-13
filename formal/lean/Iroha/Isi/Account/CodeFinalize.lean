@@ -1,7 +1,8 @@
 import Iroha.Isi.Account.CodeUpload
 
 /-! Ordered chunk reassembly and exact byte registration. A retry without a descriptor revalidates
-already registered bytes and leaves any unrelated staging records alone. -/
+already registered bytes and leaves any unrelated staging records alone. The model describes
+completed attempts. A local allocation refusal during reassembly defers the attempt. -/
 namespace Iroha.Isi.Account.Code.Finalize
 
 def assembled (s : State) (a : AccountId) (k : Artifact) (d : Descriptor) : Bytes :=
@@ -18,10 +19,9 @@ def checks (a : AccountId) (k : Artifact) (d : Descriptor) (w : World State) : C
         verifyBytesChecks s k (old.getD [])
     else
       let code := assembled s a k d
-      [(decide (d.size ≤ s.reserveCapacity), Err.arithmetic)] ++
-        (List.range d.count).flatMap (fun i =>
-          let chunk := s.chunks a k i
-          (chunk.isSome, .notFound) :: chunkChecks s d i (chunk.getD [])) ++
+      (List.range d.count).flatMap (fun i =>
+        let chunk := s.chunks a k i
+        (chunk.isSome, .notFound) :: chunkChecks s d i (chunk.getD [])) ++
         [(code.length == d.size, Err.policy)] ++ verifyBytesChecks s k code
 
 def afterState (s : State) (a : AccountId) (k : Artifact) (d : Descriptor) : State :=

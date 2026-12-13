@@ -59,6 +59,11 @@ pub struct Profile {
     pub block_write_extra: Millis,
     /// Ingress without priority lanes (FIFO; only to show that `det_l12` detects ML12).
     pub fifo_ingress: bool,
+    /// Capacity of the body-store device in payload bytes (`None`: unbounded). An owned body
+    /// write that would hold more fails like a full store and is counted in
+    /// `Stats::capacity_refusals`; hosts that own their I/O receive the capacity at start
+    /// (`Start::body_capacity`) and must never ask for such a write.
+    pub body_capacity: Option<u64>,
 }
 
 impl Default for Profile {
@@ -83,6 +88,7 @@ impl Default for Profile {
             apply_ms: 5,
             block_write_extra: 0,
             fifo_ingress: false,
+            body_capacity: None,
         }
     }
 }

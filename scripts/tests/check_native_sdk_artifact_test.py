@@ -334,7 +334,8 @@ def test_retired_diagnostic_jni_exports_are_not_required_or_defined() -> None:
 def test_private_settlement_rejects_each_missing_kotlin_jni_endpoint() -> None:
     required = MODULE.REQUIRED_SYMBOLS["c-jni"]
     for method in ("nativeBridgeAbiVersion", "nativeVerifyCommitteeProofResponseV1",
-                   "nativeVerifyAuditorCapsuleResponseWithRequestV1", "nativeVerifyAuditApprovalResponseV1"):
+                   "nativeVerifyAuditorCapsuleResponseWithRequestV1", "nativeVerifyAuditApprovalResponseV1",
+                   "nativeVerifyRetainedProofResponseV1", "nativeVerifyRetainedCapsuleResponseV1"):
         missing = "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_" + method
         assert missing in required
         library = types.SimpleNamespace(**{
@@ -575,21 +576,45 @@ def test_retired_abi26_privacy_export_markers_are_rejected() -> None:
             raise AssertionError("retired ABI-26 privacy export marker was accepted")
 
 
-def test_retired_abi23_manifest_and_schema_are_rejected() -> None:
-    manifest = {
+def _host_manifest(sdk: str) -> dict[str, object]:
+    return {
         "artifact_sha256": "a" * 64,
         "artifact_size": 1,
         "bridge_abi_version": MODULE.REQUIRED_BRIDGE_ABI_VERSION,
         "privacy_c_exports": [],
         "privacy_c_exports_inspected": False,
-        "required_symbols": list(MODULE.REQUIRED_SYMBOLS["python"]),
+        "required_symbols": list(MODULE.REQUIRED_SYMBOLS[sdk]),
         "schema": MODULE.SCHEMA,
-        "sdk": "python",
+        "sdk": sdk,
         "source_commit": "b" * 40,
         "source_tree_clean": True,
         "target": "aarch64-apple-darwin",
         "workspace_source_manifest_sha256": "c" * 64,
     }
+
+
+@pytest.mark.parametrize(
+    ("sdk", "symbol"),
+    [
+        ("node", "privateSettlementVerifyRetainedProofResponseV1"),
+        ("node", "privateSettlementVerifyRetainedCapsuleResponseV1"),
+        ("python", "private_settlement_verify_retained_proof_response_v1"),
+        ("python", "private_settlement_verify_retained_capsule_response_v1"),
+    ],
+)
+def test_retained_leg_manifest_requires_both_native_verifiers(sdk: str, symbol: str) -> None:
+    """An ABI-33 manifest must cover every retained read offered by its client."""
+    manifest = _host_manifest(sdk)
+    MODULE.validate_manifest(manifest)
+    required = MODULE.REQUIRED_SYMBOLS[sdk]
+    assert required.count(symbol) == 1
+    manifest["required_symbols"] = [name for name in required if name != symbol]
+    with pytest.raises(MODULE.ArtifactContractError, match="required-symbol inventory"):
+        MODULE.validate_manifest(manifest)
+
+
+def test_retired_abi23_manifest_and_schema_are_rejected() -> None:
+    manifest = _host_manifest("python")
     MODULE.validate_manifest(manifest)
     for field, retired, expected in (
         ("bridge_abi_version", 23, "must be exactly 34"),
@@ -704,7 +729,8 @@ def test_first_release_requires_only_current_kotlin_jni_namespace() -> None:
     required = MODULE.REQUIRED_SYMBOLS["c-jni"]
     assert not any(symbol.startswith("Java_org_hyperledger_iroha_android_") for symbol in required)
     for method in ("nativeBridgeAbiVersion", "nativeVerifyCommitteeProofResponseV1",
-                   "nativeVerifyAuditorCapsuleResponseWithRequestV1", "nativeVerifyAuditApprovalResponseV1"):
+                   "nativeVerifyAuditorCapsuleResponseWithRequestV1", "nativeVerifyAuditApprovalResponseV1",
+                   "nativeVerifyRetainedProofResponseV1", "nativeVerifyRetainedCapsuleResponseV1"):
         assert "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_" + method in required
         legacy = "Java_org_hyperledger_iroha_android_client_AtomicPrivateSettlementNativeResponseVerifierV1_" + method
         try:
@@ -810,6 +836,7 @@ def test_private_settlement_rejects_each_missing_actual_endpoint() -> None:
     jni_methods = (
         "nativeBridgeAbiVersion", "nativeVerifyCommitteeProofResponseV1",
         "nativeVerifyAuditorCapsuleResponseWithRequestV1", "nativeVerifyAuditApprovalResponseV1",
+        "nativeVerifyRetainedProofResponseV1", "nativeVerifyRetainedCapsuleResponseV1",
     )
     for sdk in ("c-jni", "csharp"):
         required = MODULE.REQUIRED_SYMBOLS[sdk]
@@ -817,6 +844,11 @@ def test_private_settlement_rejects_each_missing_actual_endpoint() -> None:
             "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_" + method
             for method in jni_methods
         ) if sdk == "c-jni" else ())
+        if sdk == "c-jni":
+            endpoints += (
+                "connect_norito_private_settlement_retained_proof_response_verify_v1",
+                "connect_norito_private_settlement_retained_capsule_response_verify_v1",
+            )
         for missing in endpoints:
             assert required.count(missing) == 1
             library = types.SimpleNamespace(**{

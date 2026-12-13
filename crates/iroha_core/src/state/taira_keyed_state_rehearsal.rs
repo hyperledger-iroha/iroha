@@ -27,7 +27,7 @@ use iroha_data_model::{
         taira_keyed_state::ScheduleTairaKeyedStateV1,
     },
     runtime::{
-        lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1, committee_digest},
+        lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
         taira_keyed_state::{
             TAIRA_KEYED_STATE_VERSION_V1, TairaKeyedStateCertificateV1, TairaKeyedStatePlanV1,
         },
@@ -330,7 +330,6 @@ impl State {
 
         let keys = throwaway_committee();
         let committee: Vec<_> = keys.iter().map(|key| key.public_key().clone()).collect();
-        let digest = committee_digest(&committee).map_err(|error| error.to_string())?;
         let time_ms = tip.creation_time_ms().saturating_add(1_000);
         let header = BlockHeader::new(
             NonZeroU64::new(height).ok_or("invalid successor height")?,
@@ -408,7 +407,6 @@ impl State {
                         change_set: id,
                         predecessor: change_set.predecessor,
                         successor: change_set.successor,
-                        committee: digest,
                         tested_checkpoint: tip.height(),
                         valid_from: tip.height(),
                         valid_until: effective_height.saturating_add(1),

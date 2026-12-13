@@ -326,13 +326,26 @@ const TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES: &[&str] = &[
     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
     "ED07",
     "PRTRY:ROUTE_UNRESOLVED",
+    "PRTRY:SCCP_EVIDENCE_REJECTED",
+    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+    "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+    "PRTRY:RUNTIME_REJECTED",
+];
+#[cfg(feature = "app_api")]
+/// Queue 400 codes that SoraFS signed-ingress routes never return: each route accepts only its
+/// own `Executable::Instructions` commands, so SCCP evidence and `IvmProved` never reach the queue.
+const SORAFS_SIGNED_INGRESS_UNREACHABLE_REJECT_CODES: &[&str] = &[
+    "PRTRY:SCCP_EVIDENCE_REJECTED",
+    "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
 ];
 const TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES: &[&str] = &[
+    "PRTRY:UNREGISTERED_AUTHORITY",
     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
     "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
 ];
+const TRANSACTION_SUBMISSION_UNPROCESSABLE_REJECT_CODES: &[&str] =
+    &["PRTRY:NEXUS_FEE_ADMISSION_REJECTED"];
 const TRANSACTION_SUBMISSION_CONFLICT_REJECT_CODES: &[&str] =
     &["PRTRY:ALREADY_COMMITTED", "PRTRY:ALREADY_ENQUEUED"];
 const TRANSACTION_SUBMISSION_RATE_LIMIT_REJECT_CODES: &[&str] = &[
@@ -716,6 +729,8 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/multisig/spec"
                     | "/v1/nexus/private-settlements/context/{height}"
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule"
+                    | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule"
+                    | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof"
                     | "/v1/nexus/staking/prepare"
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"

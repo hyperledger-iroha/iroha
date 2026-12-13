@@ -573,6 +573,15 @@ fn reject_if<E>(failed: bool, error: E) -> Result<(), E> {
     (!failed).then_some(()).ok_or(error)
 }
 
+impl Verifier<'_> {
+    /// Verify the exact timeout signers and their signed `hq` values as own-history evidence.
+    /// The attached high QC must match the maximum signed view. Its aggregate is independent
+    /// of the timeout signatures and needs its own verification for certificate admission.
+    pub(crate) fn verify_tc_timeout_signatures(&self, tc: &TimeoutCert) -> Result<(), CertError> {
+        self.verify_tc_inner(tc, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

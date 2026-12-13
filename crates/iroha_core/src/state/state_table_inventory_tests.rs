@@ -13588,6 +13588,14 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
     );
 }
 
+/// A separate failed source scan must not mask a stale policy or recovery citation.
+#[test]
+fn open_defect_evidence_survives_source_changes() {
+    for defect in DEFECTS {
+        let _ = evidence_list(defect.evidence);
+    }
+}
+
 #[test]
 fn inventory_text_helpers_escape_and_cite_exactly() {
     assert_eq!(string("a\"b\\c\n"), "\"a\\\"b\\\\c\\u000a\"");

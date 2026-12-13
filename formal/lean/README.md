@@ -36,7 +36,7 @@ and compiler correctness remain assumptions.
 
 For an anonymous SORA Parliament proposal to change the universal root, the deciding juries and the
 validators authorize different steps. The jury certificate authorizes scheduling the exact change.
-At its effective height, every current validator must have signed support for the scheduled change.
+At activation within the frozen window, every current validator must have signed support for the scheduled change.
 The root must still execute its predecessor. A cancelled, lapsed or activated change cannot activate again.
 
 | Lean theorem | Property |
@@ -45,7 +45,7 @@ The root must still execute its predecessor. A cancelled, lapsed or activated ch
 | `Parliament.finding_quorum_unique`, `certificate_iff` | At most one finding root can attain quorum from distinct seated endorsements. The certificate contains the frozen public findings. An approved Policy margin strictly below five percent of decisive votes requires approval by a fresh Confirmation Jury. |
 | `certificate_checks`, `changed_action_refused` | The deciding ballots identify the same network, governance attempt and proposal. Replacing the stored action with another that computes different canonical fingerprints prevents enactment. |
 | `Enactment.committed_iff`, `no_replay`, `ReceiptCustody.execution_enters_custody` | A due production certificate can publish its terminal outcome only once, with its receipt. Supersession and semantic failure preserve the subject row. A full custody leaves the effect pending. A reachable block custody has at most 16 receipts, with distinct attempts and strictly ordered positions. |
-| `certified_activation`, `certified_publication` | The enacted row retains the certified change and original notice. Staging its successor requires the effective height, both frozen time intervals, the current predecessor and a valid, change-bound attestation from each committee member. A completed block whose last due change is this activation publishes its new descriptors and preserves the contents of previously published definitions. |
+| `certified_activation`, `certified_publication` | The enacted row retains the certified change and original notice. Staging its successor requires a height inside the frozen support window, both frozen time intervals, the current predecessor and a valid, change-bound attestation from each committee member. A completed block whose last due change is this activation publishes its new descriptors and preserves the contents of previously published definitions. |
 | `approved_schedule_completes` | When the due certificate is serviced, the vote, receipt, attestation, native transition and final storage checks suffice to produce both the enactment receipt and the published successor. |
 | `Upgrade.History.at_most_one_activation`, `terminal_permanent` | Over arbitrary finite histories of block starts, cancellations, attestations and unrelated changes, activation happens at most once. A terminal row retains its outcome and height. |
 | `ParliamentSupport.published_activation_preserves` | When a live production attempt is indexed on a root with its attempts table installed, a completed activation preserves the family tables, G3 result owner and usable transition and credential handlers. |
@@ -82,18 +82,18 @@ and production qualification remain governed by their on-chain and release rules
 | Snapshot rollback | `SnapshotCuts.successful_cuts` proves that a successful snapshot check validates the current World at the committed height, obtains the rollback predecessor within the supplied budget and validates it on the same chain and network at height `h - 1`. At height zero the predecessor check also runs at zero. |
 | Universal-root schedule admission | `ScheduleAdmission.native_schedule_refines` checks earlier scheduled changes in effective-height and change-ID order. Successful admission checks the candidate against the resulting selection and descriptors. Refusal to stage or verify a change preserves its error class. |
 | G3 result custody and enactment | `ReceiptRefinement.admit_refines` and `elements_after` establish admission on all raw statuses and vector lengths, preservation on error and append of the complete input on success. `G3Rust.apply_refines` covers production authority, due time, comparison of the expected head, schedule/cancel, rollback of the rejected child and publication to the World tables. `available_refines_back` proves every successful model step can run when the host calls succeed. `RustRefinement.published_custody` uses the source-matched receipt program as the handler's admission decision. |
-| Block-start activation | `ActivationRust.runRow_refines` covers committed change status, notice, effective height, current committee support, immutable descriptor publication and the resulting selection and event. `completed_block` extends the store projection to an ordered list of rows and a successful final support check. `RustRefinement.activated_certificate` links the row scheduled by the handler to the row consumed at activation and the signed support for the certified successor. `AttestationRust.trace_recorded` carries updates from the actual attestation handler into this theorem. |
+| Block-start activation | `ActivationRust.runRow_refines` covers committed change status, notice, the frozen support window, current committee support, immutable descriptor publication and the resulting selection and event. `completed_block` extends the store projection to an ordered list of rows and a successful final support check. `RustRefinement.activated_certificate` links the row scheduled by the handler to the row consumed at activation and the signed support for the certified successor. `AttestationRust.trace_recorded` carries updates from the actual attestation handler into this theorem. |
 | Retained bootstrap authority | `BootstrapRust.creator_refines` checks that a direct, global submission has either the required account or role grant, or the proposer named by the retained and activated plan. `RustRefinement.bootstrap_publication` connects a successful G3 publication to this exact retained plan and both successful identity computations. The proof uses the certificate decoder, canonical encoders and signature verifier as inputs. |
 | Permissioned data space administration | `ChildAdminRefinement.raw_authorize_refines` relates certificate verification, nonce consumption and schedule, cancel or administrator rotation to the ISI model in both directions. `cannot_reuse_nonce` excludes replay of a spent certificate even with a new outer signature. Successful verification requires the committed root, the threshold of distinct ordered signers and a spendable nonce. The projection assumes an ordered due index and the native identity, signature and successor checks. |
 | Registered obligations | `ObligationRust.activation_preserves_live` derives preservation for every live World record when activation uses the registered-obligation check. The proof covers capture grouping, lookup of captured implementations, reconstruction of the execution context and rejection of a broken binding. It assumes canonical sorted tables, faithful descriptor classification and enough fuel for the finite dependency walk. |
 
 `RestoredEnactment.restored_schedule_activates` derives the certified proposal for a runtime schedule from its row in the current World after both snapshot cuts pass. Its World key equals the retained certificate's attempt identifier. Every retained request, pulse and result, and every ballot opening, casting clock and closure, falls at or below the committed snapshot height. Scheduling requires an absent head for the canonical subject of that proposal. Given successful enactment and signed activation, the theorem derives admission on the replayed timeline, a fresh schedule row, the exact receipt and support from every current validator for that successor. The restore proof takes the World view and rollback primitive, structural equality on complete Rust values, remaining lifecycle checks, credential and authority services and canonical identity providers as inputs.
 
-`GovernedProgress.restored_schedule_progress` proves the forward direction. Given a certified schedule in the restored World, an authorized and due G3 pass, a vacant subject, sufficient receipt capacity and successful native services, G3 publishes the schedule and appends its exact receipt. When the effective block arrives after both notice periods, valid submissions from every current validator and an installable successor suffice for the Rust row handler to emit the activation event and select that successor. The proof constructs the vote vector from the submitted inputs and accounts for replacement by signer. It assumes the later attestation state still contains the published schedule, the supplied blocks arrive and the validators participate.
+`GovernedProgress.restored_schedule_progress` proves the forward direction. Given a certified schedule in the restored World, an authorized and due G3 pass, a vacant subject, sufficient receipt capacity and successful native services, G3 publishes the schedule and appends its exact receipt. When a block inside the support window arrives after both notice periods, valid submissions from every current validator and an installable successor suffice for the Rust row handler to emit the activation event and select that successor. The proof constructs the vote vector from an empty schedule row in any relay order. `AttestationCoverage.covered_relay` accounts for refusals of older support. For each signer, retained evidence has at least the submitted expiry and, on a tie, at least the submitted checkpoint. Starting with earlier votes requires that the signatures of any that could prevail still verify. A journal in which every relay succeeds additionally requires nondecreasing pairs per signer. It assumes the later attestation state still contains the published schedule, the supplied blocks arrive and the validators participate.
 
-The block-start caller uses the current header's height and creation time in milliseconds. It reads the commit topology at the activation call and iterates the peers' public keys in their stored order. The committee digest and signature checks in the progress theorem use those inputs. Earlier and later phases of block execution and cryptographic operations supply their observed results.
+Block start reads the current header's height and creation time in milliseconds. A scheduled row inside its window requires the validated Ready slot from the same World transaction. Expired rows still lapse and final release checks still run on idle heights. `BlockStart.ready_uses_committee` rules out using the idle branch for a ready row. `AttestationRust.submission_at` requires signer membership at the transaction's own height. Both callers use the slot's ordered public keys for membership and signature checks. A support statement names its validator and no committee, so a continuing member's statement survives a committee change (`AttestationCoverage.retained_across_rotation`, `rotated_support`) and a departed member's counts for nothing (`absent_validator`). The Rust translation checks exact-height lookup, pending-slot refusal and key projection. The model takes schedule validation, authenticated election results, surrounding block phases and cryptographic operations as observations.
 
-`Worklist.keys` selects the scheduled World rows due by the block height and orders them by effective height, then change-set ID. An overdue row lapses. A due row also lapses when a current validator's counted signature is missing or either notice period has yet to elapse. Each lapse preserves the incoming store. `GovernedProgress.commits_of_authorized` proves that a ready target appears in the block-start transaction's event journal even when other upgrades share its effective height. Its descriptors and all earlier descriptors survive later activations in that transaction. The final selection equals the target's successor if no later row activates. The proof assumes that installer callbacks on one row preserve other change-set rows, the catalog loads, and final support and storage checks succeed on the resulting store. Block finality is handled by Sumeragi.
+`Worklist.keys` selects the scheduled World rows due by the block height and orders them by effective height, then change-set ID. An applicable row waiting for a current validator’s signature or elapsed notice can wait through its penultimate height. Waiting preserves the store and blocks later rows in the same pass. A blocked row that has reached its deadline lapses without clearing that barrier. Each lapse preserves the incoming store. `GovernedProgress.commits_of_authorized` proves that a ready target appears in the block-start transaction's event journal even when other upgrades share its effective height, provided no earlier row is still waiting. Its descriptors and all earlier descriptors survive later activations in that transaction. The final selection equals the target's successor if no later row activates. The proof assumes that installer callbacks on one row preserve other change-set rows, the catalog loads, and final support and storage checks succeed on the resulting store. Block finality is handled by Sumeragi.
 
 The positive fixture exercises a successful schedule and activation. Its controls cover an allocation refusal and a lapse when a validator is missing. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
 
@@ -163,6 +163,8 @@ pytest -q pytests/scripts/sumeragi_contract_test.py pytests/scripts/sumeragi_rep
 | `preparedAfterCommit`, `agreement` | For a fixed instance, epoch and height, every PrepareQC at or above a CommitQC's view certifies the same block hash and result. Any two CommitQCs agree, in either arrival order. |
 | `HonestSafety.honestAgreement`, `HonestRules.honestMember` | Two CommitQCs known only from their honest members agree under the signing rules stated for honest members (`HonestMemberRules`). A learned PrepareQC and the TC that justifies a positive-view Prepare are required only of their honest members. The bound on the TC's highest reported view holds over every signer, as `verify_tc_inner` and `max_hq` check it. `HonestRules` implies these rules. The proof gives the faulty keys every event and reuses `agreement`. |
 | `VoteOrigin.Witness.separates`, `RouteOrigin.Witness.separates` | Take a verifier that accepts every valid signature and a faulty key that signs two values. The idealised premise that every accepted signature was logged fails for every recorded log. The honest-key origin premise holds, and the two certificates agree. |
+| `HybridOrigin.routeOrigin_of_pq`, `HybridOrigin.Witness.separates` | A certificate that carries a BLS aggregate and one ML-DSA signature per signer in signer order meets the aggregate origin premise when ML-DSA meets the individual one, whatever the BLS half accepts. In the witness, the BLS half is a complete forger and the receiver reaches a forged certificate of an honest key over a value that key never signed. The BLS premise fails, the ML-DSA premise holds, and two checked hybrid CommitQCs over keys 0, 1, 2 and 1, 2, 3 are authenticated and agree. |
+| `BodyRetention.committedRetained`, `committedHeldByQuorum`, `liveCommittedHolder`, `releaseNeedsHigherLock` | At an unapplied height, every honest commit-view Prepare signer with a verified durable lock and a signing-view bound covering its vote is ineligible for the lock-superseded release (§7.4 body durability). Under the availability model's `PrepareGate`, any live quorum contains such an honest signer that durably held the body at signature exposure. Applying the result after restart requires the same view bound at the new decision. Continued retrieval depends on intact storage and available service. |
 | `Durability.historyFollows`, `Durability.visibleHasSource` | Every reachable history of the persist-before-send model satisfies the honest voting guards. Each visible signature traces to its original durable reservation, including across retransmission and intact restart. |
 | `Chain.prefixAgreement`, `Chain.commitValidity` | Ledgers from one anchor agree through their common length, including when the agreed prefix selects new validators. Every commit has a nonempty hash-bound payload, extends its agreed parent, carries the deterministic execution result and traces back to a proposal signed by its origin leader. |
 | `ChainGrowth.reachesHeight`, `ChainGrowth.reachesBy`, `ChainGrowth.agreesWithLedger` | For any finite stretch of serviced heights, every current online member installs each certified block. The agreed prefix selects each next committee. With height bound `B` and handoff bound `H`, `k ≥ 1` blocks settle within `k × B + (k − 1) × H` from readiness. Other certified ledgers agree throughout their common prefix. |
@@ -289,9 +291,12 @@ run, so a notice can follow a recovery halt; the refinement does not exclude
 that.
 
 `python3 -B scripts/formal/sumeragi_input_ir.py --check` compiles
-`Kernel::next_input` and `Kernel::handle` against symbolic queue and clock
-interfaces. `CompiledCycle.progress` derives an acknowledgement within the
-stated worker and timer bounds, then follows the next committee's serviced quorum to its
+`Kernel::next_input` and `Kernel::handle` against symbolic queue, clock and custody
+interfaces. The compiler-derived wrapper reads the applied height and checks body
+admission before dispatch. A refusal ends the turn. On acceptance it forwards the
+returned event and routes the reducer's complete action vector. The worker-notice
+proof uses the admission rule that returns each scheduler event unchanged.
+`CompiledCycle.progress` derives an acknowledgement within the stated worker and timer bounds, then follows the next committee's serviced quorum to its
 installed successor tip. The same predecessor QC, body, queue occurrence and
 worker notice witness the configuration change. The emission index counts
 CommitBlock actions in FIFO order. Other Core actions may share the returned
@@ -366,6 +371,24 @@ certificates are counted from their honest members (`HonestCertified`). Lean doe
 not yet derive them from the compiled reducer and driver, so the theorems
 are about executions with that provenance and not yet about every reachable
 execution of the node.
+
+The premise names no signature scheme: backends and aggregates are opaque
+functions of keys, bytes and a signature value. `HybridOrigin` models the
+post-quantum design of [`specs/sumeragi_pq_finality.md`](../../specs/sumeragi_pq_finality.md),
+in which a signature or certificate is accepted only when its BLS12-381 half
+and its ML-DSA-65 half both verify over the same bytes. The premise for the
+hybrid follows from the premise for either half at the events that half saw
+(`voteOrigin_of_left`, `voteOrigin_of_right`, `routeOrigin_of_left`,
+`routeOrigin_of_right`), and the hybrid accepts no certificate the BLS half
+rejects (`hybridAgg_left`). An ML-DSA half made of one signature per signer,
+checked in signer order, meets the certificate premise from the individual
+one (`routeOrigin_of_list`). So `checked_of_pq` authenticates a checked hybrid
+certificate from the ML-DSA premise alone, whatever the BLS half accepts. The
+Rust obligations behind the list model are that roster ML-DSA keys are
+pairwise distinct and bound to their seats, and that each signature is
+verified against the key of its own position. These Rust rules are not
+implemented yet, so the module states the target for the compiled-verifier
+translators once they are.
 
 `CompiledAgreementWitness.applied`, `CompiledCycleWitness.progressServiced`
 and `progressCooldown` apply the two top-level theorems to closed data with
@@ -585,6 +608,27 @@ admission gates and lock. `VoteIngress.drainFIFO` proves that a quiet drain pres
 the exact sequence from each peer within each traffic class, including identical
 packets. A due tick and pending local events have priority. The bounds count turns
 that actually reach ingress. The bulk-service counter saturates at `u32::MAX`, so a non-empty ingress always serves a message (`VoteIngress.pop_some`) and a due bulk turn serves bulk (`VoteIngress.bulkServed`).
+
+Between the instance guard (`intakeGuard`) and round dispatch, `on_message` runs the own-history
+check SR46 (`machine::history`, spec §12.5), which no Lean model translates. The signing-trace
+frame check walks it and finds no write to the signing state. It looks only at signatures of the
+receiver's signing key that the receiver's safety record does not cover, and verifies the first
+one a message claims. If it verifies, the instance halts. Otherwise the message is a forgery and is
+dropped. An honest receiver records every signature before sending it and never rolls its record
+back, and honest peers send only verified signatures, so the check never halts an honest receiver
+and never drops a message an honest peer sent. A dropped message is a lost one, which the models
+already allow. The theorems here assume the check never halts. The reviewed hash of `on_message`
+in `sumeragi_anchors.json` pins its three calls to the check before status, sync and round-message
+dispatch. The native driver's `feedbackLoop` source check places the contradiction guard before
+the next poll. The reviewed anchors cover the key binding, marker creation and sync, and key
+check at startup. The driver theorem assumes live input turns. Refusal durability and the
+crash boundary in §7.4 rule 6 have filesystem tests and remain outside the Lean proof.
+
+The driver's reviewed Rust anchors also bind lane creation and eligibility, the startup
+height captured before live reconciliation, and the serialized decision to initialize a
+missing record (§7.4 rule 2, HC839). The log and file provenance are driver premises.
+The compiled restart proof starts with the supplied record state. A missing record takes
+R2. Native tests check which state the driver supplies after a log restore.
 
 | Theorem | Result |
 | --- | --- |
@@ -924,7 +968,7 @@ global committee sizes and additional development sizes.
 | --- | --- |
 | `Lanes.commitMergeValidity`, `Lanes.rangeAgreement` | With execute-before-vote at the global height, every global CommitQC has ordered, checked lane references. Independent authenticated reads of a range agree on every native block hash and result, including intermediate frames. |
 | `Lanes.globalPrefixAgreement`, `Lanes.noRepeatedHeight` | From common global and native anchors, honest global histories agree on each global value and its expanded sequence of inputs through their common height. Subsequent merges of one incarnation have disjoint native height ranges. |
-| `Lanes.staleHasNoInputs`, `Lanes.admitUnique` | Stale frames supply no execution inputs. The appended suffix preserves the first admissible carrier of each work identity and excludes work already present among the direct inputs. |
+| `Lanes.staleHasNoInputs`, `Lanes.oversizedHasNoInputs`, `Lanes.admitUnique` | Stale frames, and fresh frames whose input-slot cost fits no global block, supply no execution inputs. The appended suffix preserves the first admissible carrier of each work identity and excludes work already present among the direct inputs. |
 | `LaneLiveness.certifiedLaneMerged`, `LaneLiveness.frontierBy` | A live native committee installs the target height. After handoff of its readable prefix, the global frontier reaches the target within `gap × lanes` global commits under the finite service assumptions below. |
 
 Each lane incarnation has its own authenticated genesis and Sumeragi execution.
@@ -933,13 +977,29 @@ the parent state, and an authenticated live record per lane number. A four-valid
 witness certifies two distinct native batches and merges them under a third, global
 CommitQC. The batches share a transaction which occurs once in the expanded block.
 
+For `Lanes.admitUnique`, a successful expansion seeds the duplicate index with all
+direct work. Rust skips hashing a refused direct input. In that case
+`Expansion::apply` retains the original proposal and its refusal, and static
+validation stops before execution or a vote. The partial index therefore supplies
+no replay witness. The Rust tests `merge_never_hashes_a_refused_global_input`
+and `merge_retries_the_original_alignment_fault_after_a_local_refusal` check
+this boundary. A lane candidate that fails its own checks before hashing
+contributes no identity and cannot suppress a later admissible carrier.
+A local refusal defers the merge. The Rust tests
+`merge_never_hashes_a_lane_candidate_before_its_own_checks` and
+`merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers`
+check these cases.
+
 For the progress bound, `gap` is the number of native heights still to merge and
 `lanes` counts the active entries in the builder's rotation. The target incarnation,
 its slot and the active order must remain stable for the window. Global heights must
 have work and satisfy the per-height consensus assumptions. At each still-needed
 first slot, the winning proposal must originate from the rotating builder, its next
-contiguous frame must be readable and fit the full input capacity, and the per-lane
-merge limit must allow a frame. Rotation alone cannot force a winning proposal to
+contiguous frame must be readable and fit the full input-slot capacity, and the per-lane
+merge limit must allow a frame. A frame's cost is its input slots: its inputs or its executed
+bytes in slots, whichever is larger. Rust merges a fresh frame whose cost exceeds the capacity
+without effect, so every readable frame meets the fit obligation; that correspondence is
+checked by tests, not proved. Rotation alone cannot force a winning proposal to
 include a lane. A stale frame moves the frontier even when it contributes no inputs.
 The bound starts after handoff and is measured in committed heights. Storage and
 network timing, Rust refinement, transaction acceptance and consensus of independently

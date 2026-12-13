@@ -136,6 +136,19 @@ macro_rules! impl_private_swap_ledger_read_v1 {
                 $world.private_settlement_roots.get(key).is_some()
             }
 
+            fn note_pool_output_rows(
+                &self,
+                key: &PrivateSettlementPoolKeyV1,
+                limit: usize,
+            ) -> usize {
+                let $this = self;
+                $world
+                    .private_settlement_staged_locks
+                    .range(crate::private_settlement::global_state::pool_output_lock_range_v1(*key))
+                    .take(limit)
+                    .count()
+            }
+
             fn nullifier_exists(&self, key: &PrivateSettlementNullifierKeyV1) -> bool {
                 let $this = self;
                 $world.private_settlement_nullifiers.get(key).is_some()

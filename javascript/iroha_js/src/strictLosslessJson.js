@@ -131,6 +131,19 @@ export function parseStrictLosslessIntegerJson(text, context) {
 }
 
 /**
+ * Validate one opaque top-level byte array under a separate byte bound.
+ * Replace it with its length in the parsed result. The native verifier
+ * consumes the original JSON, so the transport need not allocate a value
+ * per byte. All other fields use the ordinary integer-only parser.
+ */
+export function parseStrictIntegerJsonWithOpaqueBytes(text, context, field, maximumBytes) {
+  if (typeof field !== "string" || !field || !Number.isSafeInteger(maximumBytes) || maximumBytes < 1) {
+    throw new TypeError("opaque bytes require a field name and a positive byte limit");
+  }
+  return parseStrictLosslessJsonValue(text, context, [], { field, maximumBytes });
+}
+
+/**
  * Preserve integer tokens while admitting finite JSON floats only inside named
  * metadata subtrees. Numeric spellings elsewhere remain canonical integers.
  */
@@ -144,7 +157,7 @@ export function parseStrictLosslessJson(text, context, { floatingPointPaths = []
   return parseStrictLosslessJsonValue(text, context, floatingPointPaths);
 }
 
-function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
+function parseStrictLosslessJsonValue(text, context, floatingPointPaths, opaqueBytes = null) {
   if (typeof text !== "string") {
     throw new TypeError(`${context} JSON source must be a string`);
   }
@@ -325,6 +338,35 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     }
     return integer;
   };
+  const parseByteCount = () => {
+    consumeNode(1);
+    skipWhitespace();
+    if (text[index] !== "[") fail("expected a byte array");
+    index += 1;
+    let count = 0;
+    while (true) {
+      skipWhitespace();
+      if (count >= opaqueBytes.maximumBytes) fail("byte array exceeds its limit", RangeError);
+      // A byte has one to three decimal digits. Reject signs, leading
+      // zeroes and values over 255 before building any numeric token.
+      let byte = text.charCodeAt(index) - 48;
+      if (!(byte >= 0 && byte <= 9)) fail("expected an unsigned byte");
+      index += 1;
+      while (byte !== 0) {
+        const digit = text.charCodeAt(index) - 48;
+        if (!(digit >= 0 && digit <= 9)) break;
+        byte = byte * 10 + digit;
+        if (byte > 255) fail("byte exceeds 255");
+        index += 1;
+      }
+      count += 1;
+      skipWhitespace();
+      const delimiter = text[index];
+      index += 1;
+      if (delimiter === "]") return count;
+      if (delimiter !== ",") fail("expected ',' or ']' in byte array");
+    }
+  };
   const parseValue = (depth) => {
     consumeNode(depth);
     skipWhitespace();
@@ -348,7 +390,9 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
           if (text[index] !== ":") fail("expected ':' after object key");
           index += 1;
           if (path !== null) path.push(key);
-          const value = parseValue(depth + 1);
+          const value = depth === 0 && opaqueBytes?.field === key
+            ? parseByteCount()
+            : parseValue(depth + 1);
           if (path !== null) path.pop();
           Object.defineProperty(record, key, {
             value,

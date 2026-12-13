@@ -54,6 +54,7 @@ ROOT_INPUTS = (
     SOURCE_PATH,
     GENERATOR_PATH,
     # Exact local JS parser dependencies; external package pins are owned by the SDK.
+    Path("javascript/iroha_js/src/accountId.js"),
     Path("javascript/iroha_js/src/address.js"),
     Path("javascript/iroha_js/src/addressErrors.js"),
     Path("javascript/iroha_js/src/addressPrimitives.js"),

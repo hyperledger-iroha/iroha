@@ -311,7 +311,6 @@ fn callback_transaction_cannot_derive_original_carrier_execution() {
                 InstructionFeeContext {
                     tx_bytes_len: 0,
                     gas_limit_md: Some(8_000_000),
-                    require_gas_limit: true,
                     gas_asset_opt: None,
                     fee_sponsor: None,
                     skip_nexus_fee: true,

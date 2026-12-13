@@ -35,7 +35,7 @@ use iroha_data_model::{
 use rand::TryRng;
 
 /// Exact settlement proof relation and transcript descriptor.
-pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-successor-root+epoch,canonical-internal-statement,canonical-genesis):successor-correctness=validator-derived-frontier:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
+pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-anchor-root+epoch,canonical-internal-statement,canonical-genesis):successor=validator-appended-at-finalization:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
 
 pub(in crate::privacy_engines) const SETTLEMENT_PARAMETERS_V1:
     aggregate::AggregateStarkParametersV1 = aggregate::AggregateStarkParametersV1 {
@@ -86,7 +86,7 @@ const SETTLEMENT_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         query_seed: b"atomic-private-settlement-stark-query-seed-v1",
     };
 
-fn settlement_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
+pub(in crate::privacy_engines) fn settlement_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
     ProofManagedNoteStarkProtocolV1 {
         parameters: SETTLEMENT_PARAMETERS_V1,
         domains: SETTLEMENT_DOMAINS_V1,
@@ -398,7 +398,7 @@ pub(super) mod tests {
         let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         assert_eq!(
             hex::encode(profile.digest().as_ref()),
-            "8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831"
+            "0d2a0fafe8ca7c5368fc146b56160386a7b618f24812c1f33514ce462fda8695"
         );
         let digest = proof_managed_note_stark_profile_digest_v1(
             &SETTLEMENT_DOMAINS_V1,
@@ -407,7 +407,7 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(
             hex::encode(digest.to_bytes()),
-            "9631abfa58b7a7620b87f786e7b799e56a17433aa872aacc9c7df8e07091e4b1743ca8ff6757f0c50f2e30d36db929d4"
+            "9ec62bfd3397c4f189b089f0b94ff9c7529378110ef6e8599f4b88a49a446025bb2a87b9631b42819173f9ff8636a680"
         );
         let layout = quotient_test_layout();
         let cap = layout.fri_degree_cap(SETTLEMENT_PARAMETERS_V1).unwrap();
@@ -423,24 +423,21 @@ pub(super) mod tests {
         );
 
         let mut old_statement = sidecar_fixture().sidecar.payload.statement;
-        let mut digest = [0u8; 32];
-        hex::decode_to_slice(
+        for retired in [
             "f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d",
-            &mut digest,
-        )
-        .unwrap();
-        old_statement.proof_profile_digest = iroha_crypto::Hash::prehashed(digest);
-        assert!(old_statement.validate().is_err());
-        hex::decode_to_slice(
             "13f4f5594cce54ad9cc4eee995a02efc6729255358db631b57745ed1b7e60e91",
-            &mut digest,
-        )
-        .unwrap();
-        old_statement.proof_profile_digest = iroha_crypto::Hash::prehashed(digest);
-        assert_eq!(
-            old_statement.validate(),
-            Err(iroha_data_model::nexus::PrivateSettlementValidationError::ZeroCommitment)
-        );
+            // Masked profile whose statement still named a successor frontier.
+            "8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831",
+        ] {
+            let mut digest = [0u8; 32];
+            hex::decode_to_slice(retired, &mut digest).unwrap();
+            old_statement.proof_profile_digest = iroha_crypto::Hash::prehashed(digest);
+            assert_eq!(
+                old_statement.validate(),
+                Err(iroha_data_model::nexus::PrivateSettlementValidationError::ZeroCommitment),
+                "retired profile {retired}"
+            );
+        }
     }
 
     pub(in super::super) fn replay_simulator(
@@ -756,50 +753,53 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn public_input_and_action_digest_bind_successor_root_and_epoch() {
+    fn public_input_and_action_digest_bind_anchor_root_and_epoch() {
         let fixture = sidecar_fixture();
         let intent = fixture.sidecar.manifest.proof_intent();
         let manifest = &intent;
         let statement = &fixture.sidecar.payload.statement;
         let canonical_genesis_hash = *manifest.network_id.as_genesis_hash().as_ref();
-        let internal = internal_statement_v1(manifest, statement).expect("internal statement");
-        let profile = relation_profile_v1(manifest, statement).expect("relation profile");
-        let original = AtomicPrivateSettlementStarkAdapterV1::new(
-            manifest,
-            statement,
-            &internal,
-            canonical_genesis_hash,
-            manifest.authority_context_height,
-            profile,
-        )
-        .public_input_digest_v1()
-        .expect("original public input");
+        let digests = |statement: &PrivateSettlementProofStatementV1| {
+            let internal = internal_statement_v1(manifest, statement).expect("internal statement");
+            let profile = relation_profile_v1(manifest, statement).expect("relation profile");
+            let public_input = AtomicPrivateSettlementStarkAdapterV1::new(
+                manifest,
+                statement,
+                &internal,
+                canonical_genesis_hash,
+                manifest.authority_context_height,
+                profile,
+            )
+            .public_input_digest_v1()
+            .expect("public input");
+            (public_input, internal)
+        };
+        let (original, internal) = digests(statement);
+        // Membership is proved under the anchor, at the anchor's epoch.
+        assert_eq!(internal.state_root, statement.anchor_root);
+        assert_eq!(internal.root_epoch, statement.anchor_epoch);
+        assert_eq!(internal.execution_epoch, statement.anchor_epoch);
 
-        let mut substituted = statement.clone();
-        substituted.new_root = iroha_data_model::privacy::PrivacyRootV1::new([0xE7; 32]);
-        substituted
+        let mut substituted_root = statement.clone();
+        substituted_root.anchor_root = iroha_data_model::privacy::PrivacyRootV1::new([0xE7; 32]);
+        substituted_root
             .validate()
-            .expect("substituted successor remains structurally valid");
-        let substituted_internal =
-            internal_statement_v1(manifest, &substituted).expect("substituted internal statement");
-        let substituted_profile =
-            relation_profile_v1(manifest, &substituted).expect("substituted relation profile");
-        let substituted_digest = AtomicPrivateSettlementStarkAdapterV1::new(
-            manifest,
-            &substituted,
-            &substituted_internal,
-            canonical_genesis_hash,
-            manifest.authority_context_height,
-            substituted_profile,
-        )
-        .public_input_digest_v1()
-        .expect("substituted public input");
+            .expect("substituted anchor remains structurally valid");
+        let (root_digest, root_internal) = digests(&substituted_root);
+        assert_ne!(original, root_digest);
+        assert_ne!(internal.action_digest, root_internal.action_digest);
 
-        assert_ne!(original, substituted_digest);
-        assert_ne!(internal.action_digest, substituted_internal.action_digest);
+        let mut substituted_epoch = statement.clone();
+        substituted_epoch.anchor_epoch += 1;
+        substituted_epoch
+            .validate()
+            .expect("substituted anchor epoch remains structurally valid");
+        let (epoch_digest, epoch_internal) = digests(&substituted_epoch);
+        assert_ne!(original, epoch_digest);
+        assert_ne!(internal.action_digest, epoch_internal.action_digest);
 
-        let mut invalid_epoch = statement.clone();
-        invalid_epoch.new_epoch = invalid_epoch.new_epoch.saturating_add(1);
-        assert!(invalid_epoch.validate().is_err());
+        let mut zero_epoch = statement.clone();
+        zero_epoch.anchor_epoch = 0;
+        assert!(zero_epoch.validate().is_err());
     }
 }

@@ -7,6 +7,7 @@ use crate::state::{
     TelemetryStatusSourceError, TelemetryStatusTarget, write_telemetry_journal_prefix,
     write_telemetry_journal_row,
 };
+use crate::sumeragi::lanes::work::GlobalBlockWork;
 use iroha_crypto::Hash;
 use std::num::NonZeroUsize;
 
@@ -100,6 +101,9 @@ struct ClassifiedDelta {
     accepted: u64,
     rejected: u64,
     non_empty: u64,
+    /// Global work of the chunk's blocks (`specs/sumeragi_lanes.md` §8).
+    work: GlobalBlockWork,
+    latest_inputs: u64,
     latest: Option<BlockCommitReport>,
     last_non_empty_observed_at_ms: Option<u64>,
 }
@@ -218,6 +222,7 @@ impl Actor {
                         // complete decode/work, beyond the original shared-control charge.
                         // The journal authenticates proposal hashes, not output bytes.
                         let (approved, rejected) = network_result_counts(&block)?;
+                        let work = GlobalBlockWork::of(block.as_ref());
                         let mut report = reported
                             .filter(|r| r.height == height)
                             .unwrap_or_else(|| BlockCommitReport::new(&header, &self.time_source));
@@ -232,19 +237,23 @@ impl Actor {
                             rejected,
                             block_counts_as_non_empty(block.as_ref()),
                             report,
+                            work,
                         ))
                     };
-                    let outcome =
-                        classify().and_then(|(hash, accepted, rejected, non_empty, report)| {
+                    let outcome = classify().and_then(
+                        |(hash, accepted, rejected, non_empty, report, work)| {
                             add(&mut delta.accepted, accepted)?;
                             add(&mut delta.rejected, rejected)?;
                             add(&mut delta.non_empty, u64::from(non_empty))?;
+                            delta.latest_inputs = work.total_inputs();
+                            delta.work.add(&work);
                             if non_empty {
                                 delta.last_non_empty_observed_at_ms = Some(report.observed_at_ms);
                             }
                             delta.latest = Some(report);
                             Ok(hash)
-                        });
+                        },
+                    );
                     match outcome {
                         Ok(hash) => write_telemetry_journal_row(writer, height, hash)?,
                         Err(error) => {
@@ -322,6 +331,7 @@ impl Actor {
             }
             self.metrics.block_height.inc_by(blocks);
             self.metrics.block_height_non_empty.inc_by(delta.non_empty);
+            super::record_global_work(&self.metrics, &delta.work, delta.latest_inputs);
             self.metrics
                 .last_block_committed_at_ms
                 .set(latest.observed_at_ms);

@@ -294,6 +294,9 @@ pub fn resolve_handle_amount_components(
     if proof_payload.len() > MAX_AXT_PROOF_BLOB_PAYLOAD_BYTES {
         return Err(HandleAmountResolutionError::InvalidProofEnvelope);
     }
+    // TODO: Carry a node-local decode refusal before a consensus path calls this
+    // resolver. The `Copy` error cannot retain the refusal owner; Core hosts decode
+    // AXT envelopes themselves and keep the deferral.
     let envelope = decode_canonical_norito::<AxtProofEnvelope>(proof_payload)
         .map_err(|_| HandleAmountResolutionError::InvalidProofEnvelope)?;
     let facts = AxtProofUseFacts::from_canonical_envelope(envelope);
@@ -724,6 +727,7 @@ pub fn validate_remote_spend_asset_scope(
 ///
 /// Returns [`crate::error::VmTrap::PermissionDenied`] for a mismatched asset or absent
 /// proof-bound commitment, and [`crate::error::VmTrap::NoritoInvalid`] for malformed proof bytes.
+/// A node-local decode refusal stays [`crate::error::VmDeferral::DecodeDeferred`].
 pub fn validate_model_remote_spend_intent_commitment(
     handle: &ModelAssetHandle,
     intent: &ModelRemoteSpendIntent,
@@ -792,7 +796,7 @@ fn validate_remote_spend_intent_commitment_components(
         return Err(VMError::Trap(VmTrap::NoritoInvalid));
     }
     let envelope = decode_canonical_norito::<ModelAxtProofEnvelope>(proof_payload)
-        .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+        .map_err(crate::error::trap_unless_deferred(VmTrap::NoritoInvalid))?;
     let binding = envelope
         .fastpq_binding
         .as_ref()
@@ -1761,6 +1765,28 @@ mod tests {
             expected_raw,
             "oversized envelopes must be treated as opaque commitment bytes without decoding"
         );
+    }
+    #[test]
+    fn remote_spend_intent_commitment_defers_local_decode_refusal() {
+        let dsid = DataSpaceId::new(95);
+        let intent = sample_intent(dsid, Some(5));
+        let amount = quantity(5);
+        let handle = sample_handle(dsid, [0x95; 32], 10, Some(10));
+        let proof = proof_for_remote_spends(&[(&handle, &intent, amount.clone())]);
+        let scope =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(scope, || {
+            validate_model_claim_for_test(&handle, &intent, &amount, &proof)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(refused, VMError::Deferred(VmDeferral::DecodeDeferred(_))),
+            "local decode capacity cannot become malformed proof bytes: {refused:?}"
+        );
+        assert!(matches!(
+            validate_model_claim_for_test(&handle, &intent, &amount, &proof),
+            Ok(())
+        ));
     }
     #[test]
     fn remote_spend_intent_commitment_rejects_substitution_and_supports_proof_reuse() {

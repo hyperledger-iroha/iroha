@@ -41,7 +41,7 @@ inductive Family where
   deriving DecidableEq, Repr
 
 /-- Every function reached from `Core::handle` (cut at `enter_height`) that writes or
-mutably borrows the signer state, with its family. 339 functions are reached. -/
+mutably borrows the signer state, with its family. 373 functions are reached. -/
 def frameWriters : List (String × Family) := [
     ("advance_to", .advance),
     ("on_qc", .learn),

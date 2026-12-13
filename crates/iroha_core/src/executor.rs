@@ -3273,9 +3273,10 @@ pub(crate) fn validate_prepared_ivm_execution_policy_for_profile<R: StateReadOnl
         PreparedIvmZkAvailability::RequireLocalBackend,
     )
 }
-// Proof-carrying execution uses the same deterministic header/resource limits, while native
-// verification is selected by the governed on-chain verifier record rather than local proving
-// availability toggles. `verify_ivm_proved_execution` performs that governed verification.
+// `IvmProved` applies the same deterministic header and resource limits as raw IVM but never
+// requires a locally enabled proving backend. No IVM execution relation or verifier exists:
+// queue admission refuses the carrier with `queue::Error::ProvedExecutionUnavailable`.
+// A block that carries one commits the fixed refusal after the binding checks.
 fn validate_governed_ivm_proved_execution_policy<R: StateReadOnly>(
     state: &R,
     profile: crate::smartcontracts::ivm::profile::ResolvedIvmProfile,
@@ -3292,7 +3293,6 @@ fn validate_governed_ivm_proved_execution_policy<R: StateReadOnly>(
 struct InstructionFeeContext {
     tx_bytes_len: usize,
     gas_limit_md: Option<u64>,
-    require_gas_limit: bool,
     gas_asset_opt: Option<String>,
     fee_sponsor: Option<FeeSponsorProgramId>,
     skip_nexus_fee: bool,
@@ -5556,16 +5556,12 @@ fn applied_overlay_base_gas(
             overlay.instruction_count(),
             false,
         ),
-        Executable::IvmProved(_) => (
-            overlay.ivm_gas_used().ok_or_else(|| {
-                ValidationFail::InternalError(
-                    "missing replayed IVM gas usage metadata for proved overlay transaction"
-                        .to_owned(),
-                )
-            })?,
-            overlay.instruction_count(),
-            true,
-        ),
+        Executable::IvmProved(_) => {
+            return Err(ValidationFail::InternalError(
+                "IvmProved reached overlay fee settlement".to_owned(),
+            )
+            .into());
+        }
         Executable::Batch(_) => {
             return Err(ValidationFail::InternalError(
                 "mixed batch reached overlay fee settlement".to_owned(),
@@ -6681,15 +6677,9 @@ impl Executor {
         authority: &AccountId,
         transaction: &SignedTransaction,
         instructions: &[InstructionBox],
-        (ivm_proved_replay, contract_runtime_context, entrypoint_authorization): (
-            Option<crate::pipeline::overlay::IvmProvedReplay>,
-            Option<&ContractRuntimeExecutionContext>,
-            Option<&ContractEntrypointAuthorizationSnapshot>,
-        ),
         InstructionFeeContext {
             tx_bytes_len,
             gas_limit_md,
-            require_gas_limit,
             gas_asset_opt,
             fee_sponsor,
             skip_nexus_fee,
@@ -6703,34 +6693,13 @@ impl Executor {
         state_transaction.clear_direct_sccp_pause();
         state_transaction.current_direct_kagemusha_load_instruction_index = None;
         state_transaction.current_direct_amx_instruction_index = None;
-        if require_gas_limit && gas_limit_md.is_none() {
-            return Err(ValidationFail::NotPermitted(
-                "missing gas limit in fee payment intent".to_owned(),
-            ));
-        }
-        if let Some(replay) = ivm_proved_replay.as_ref() {
-            if state_transaction.last_tx_gas_used != replay.gas_used {
-                return Err(ValidationFail::InternalError(
-                    "proved replay lost its retained execution work".into(),
-                ));
-            }
-            crate::validation_fee::enforce_ivm_proved_completed_axt_admission(
-                replay.completed_axt.len(),
-                state_transaction,
-            )?;
-        }
-        // 1) Deterministically meter the instruction batch. Proved IVM transactions retain the
-        // verified replay gas because the plain overlay does not account for VM execution cost.
-        let used = match ivm_proved_replay.as_ref() {
-            Some(replay) => replay.gas_used,
-            None => isi_gas::meter_instructions(instructions, &state_transaction.zk.gas).map_err(
-                |original| {
-                    state_transaction.defer_execution(
-                        crate::execution_attempt::ExecutionDeferred::from(original),
-                    )
-                },
-            )?,
-        };
+        // 1) Deterministically meter the instruction batch.
+        let used = isi_gas::meter_instructions(instructions, &state_transaction.zk.gas).map_err(
+            |original| {
+                state_transaction
+                    .defer_execution(crate::execution_attempt::ExecutionDeferred::from(original))
+            },
+        )?;
         // Finish both fallible measurements before publishing an authored effect or fee basis.
         let confidential_delta =
             crate::gas::sum_confidential_gas_costs(instructions.iter(), &state_transaction.zk.gas)
@@ -6748,461 +6717,151 @@ impl Executor {
             )));
         }
         Self::enforce_transaction_gas_fits_block(state_transaction, used)?;
-        if ivm_proved_replay.as_ref().is_some_and(|replay| {
-            replay.queued.iter().any(|effect| {
-                matches!(
-                    &effect.payload,
-                    crate::smartcontracts::ivm::host::QueuedEffectPayload::AttachedX509(_)
-                )
-            })
-        }) {
-            // TODO(I.3): proved overlays need their own original signed invocation
-            // binding; they cannot import an ordinary contract's custody owner.
-            return Err(ValidationFail::NotPermitted(
-                "X.509 attached effects are unsupported in proved-overlay roots".into(),
-            ));
-        }
         // Preserve deterministic work accounting even if an instruction later
         // rejects. The block corridor decides whether the rejected live
         // transaction is fee-eligible and carries these counters forward.
-        if ivm_proved_replay.is_some() {
-            // The verifier's actual run already transferred its work, before
-            // any AXT, gas or effect admission below could reject the replay.
-            state_transaction.admit_replayed_execution_effects(instructions.iter())?;
-        } else {
-            // A refused authored set never starts, so it creates no work/fee basis.
-            state_transaction.admit_authored_execution_effects(instructions.iter())?;
-            state_transaction.last_tx_gas_used = used;
-            state_transaction.record_execution_fee_instructions(instructions.len(), used)?;
-        }
-        if let Some(replay) = ivm_proved_replay.as_ref() {
-            if entrypoint_authorization.is_none()
-                && replay.queued.iter().any(|effect| {
-                    effect.contract_runtime_context.is_some()
-                        || effect.entrypoint_authorization.is_some()
-                })
-            {
-                return Err(ValidationFail::NotPermitted(
-                    "proved contract effects are missing their root authorization snapshot".into(),
-                ));
-            }
-            crate::deferred_authority::reject_opaque_instruction_authority(
-                replay
-                    .queued
-                    .iter()
-                    .filter_map(|queued| queued.instruction()),
-                state_transaction,
-            )
-            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-        }
+        // A refused authored set never starts, so it creates no work/fee basis.
+        state_transaction.admit_authored_execution_effects(instructions.iter())?;
+        state_transaction.last_tx_gas_used = used;
+        state_transaction.record_execution_fee_instructions(instructions.len(), used)?;
         if confidential_delta > 0 {
             state_transaction.record_confidential_gas_delta(confidential_delta);
         }
-        match (contract_runtime_context, entrypoint_authorization) {
-            (Some(context), Some(authorization)) => {
-                if !authorization.is_root() {
-                    return Err(ValidationFail::NotPermitted(
-                        "proved overlay root authorization contains a parent invocation".to_owned(),
-                    ));
-                }
-                let live_subject = code::fetch_bound_contract_subject(
-                    state_transaction,
-                    &context.contract_address,
-                )
-                .ok_or_else(|| {
-                    ValidationFail::NotPermitted(format!(
-                        "contract instance `{}` has no valid subject binding",
-                        context.contract_address
-                    ))
-                })?;
-                if context.contract_subject != live_subject
-                    || context.contract_address != authorization.contract_address
-                    || context.contract_alias != authorization.contract_alias
-                    || context.entrypoint != authorization.entrypoint
-                {
-                    return Err(ValidationFail::NotPermitted(
-                        "proved overlay runtime context does not match its immutable authorization snapshot"
-                            .to_owned(),
-                    ));
-                }
-                authorization
-                    .validate_for_authority(&state_transaction.world, authority)
-                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-            }
-            (Some(_), None) => {
-                return Err(ValidationFail::NotPermitted(
-                    "proved contract overlay is missing its immutable authorization snapshot"
-                        .to_owned(),
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(ValidationFail::InternalError(
-                    "proved entrypoint authorization has no contract runtime context".to_owned(),
-                ));
-            }
-            (None, None) => {}
-        }
-        if let Some(replay) = ivm_proved_replay.as_ref()
-            && !replay.durable_state_overlay.is_empty()
-        {
-            let root = entrypoint_authorization.ok_or_else(|| {
-                ValidationFail::NotPermitted(
-                    "proved durable-state replay is missing its root authorization snapshot"
-                        .to_owned(),
-                )
-            })?;
-            crate::pipeline::overlay::validate_ivm_proved_durable_authorizations(
-                &state_transaction.world,
-                &replay.durable_state_overlay,
-                &replay.durable_state_authorizations,
-                root,
-            )
-            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-        }
         let instruction_count = instructions.len();
-        // 3) Execute ISIs in order.
-        let execution_result = (|| -> Result<(), ValidationFail> {
-            if let Some(replay) = ivm_proved_replay {
-                for queued in replay.queued {
-                    match (
-                        queued.contract_runtime_context.as_ref(),
-                        queued.entrypoint_authorization.as_ref(),
-                    ) {
-                        (Some(context), Some(authorization)) => {
-                            if let Some(root) = entrypoint_authorization
-                                && !authorization.descends_from(root)
-                            {
-                                return Err(ValidationFail::NotPermitted(
-                                    "proved overlay effect authorization does not descend from its root invocation"
-                                        .to_owned(),
-                                ));
-                            }
-                            let live_subject = code::fetch_bound_contract_subject(
-                                state_transaction,
-                                &context.contract_address,
-                            )
-                            .ok_or_else(|| {
-                                ValidationFail::NotPermitted(format!(
-                                    "contract instance `{}` has no valid subject binding",
-                                    context.contract_address
-                                ))
-                            })?;
-                            if context.contract_subject != live_subject
-                                || context.contract_address != authorization.contract_address
-                                || context.contract_alias != authorization.contract_alias
-                                || context.entrypoint != authorization.entrypoint
-                                || queued.authority != context.contract_subject
-                            {
-                                return Err(ValidationFail::NotPermitted(
-                                    "proved overlay effect runtime context does not match its immutable authorization snapshot"
-                                        .to_owned(),
-                                ));
-                            }
-                            authorization
-                                .validate(&state_transaction.world)
-                                .map_err(|error| {
-                                    state_transaction.attempt_error_to_validation_fail(error)
-                                })?;
-                        }
-                        (Some(_), None) => {
-                            return Err(ValidationFail::NotPermitted(
-                                "proved contract effect is missing its immutable authorization snapshot"
-                                    .to_owned(),
-                            ));
-                        }
-                        (None, Some(_)) => {
-                            return Err(ValidationFail::InternalError(
-                                "proved effect authorization has no contract runtime context"
-                                    .to_owned(),
-                            ));
-                        }
-                        (None, None) => {}
-                    }
-                    match queued.payload {
-                        crate::smartcontracts::ivm::host::QueuedEffectPayload::AttachedX509(_) => {
-                            return Err(ValidationFail::NotPermitted(
-                                "X.509 attached effects are unsupported in proved-overlay roots"
-                                    .into(),
-                            ));
-                        }
-                        crate::smartcontracts::ivm::host::QueuedEffectPayload::CarrierWrite(_) => {
-                            return Err(ValidationFail::NotPermitted("generic carrier effects require their original native instruction invocation".into()));
-                        }
-                        crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
-                            instruction,
-                        ) => {
-                            self.execute_instruction_with_contract_runtime_context(
-                                state_transaction,
-                                &queued.authority,
-                                &instruction,
-                                queued.contract_runtime_context.as_ref(),
-                            )?;
-                        }
-                        crate::smartcontracts::ivm::host::QueuedEffectPayload::Emission(
-                            emission,
-                        ) => {
-                            crate::smartcontracts::ivm::host::HostExecutionArtifacts::validate_emission_provenance(
-                                &state_transaction.world, &emission.value, queued.contract_runtime_context.as_ref(), queued.entrypoint_authorization.as_ref(),
-                            )?;
-                            state_transaction.record_contract_emission(emission)?;
-                        }
-                    }
-                    if let Some(root) = entrypoint_authorization {
-                        root.validate_for_authority(&state_transaction.world, authority)
-                            .map_err(|error| {
-                                state_transaction.attempt_error_to_validation_fail(error)
-                            })?;
-                    }
-                    if let Some(authorization) = queued.entrypoint_authorization.as_ref() {
-                        authorization
-                            .validate(&state_transaction.world)
-                            .map_err(|error| {
-                                state_transaction.attempt_error_to_validation_fail(error)
-                            })?;
-                    }
-                }
-                if !replay.durable_state_overlay.is_empty() {
-                    let root = entrypoint_authorization.ok_or_else(|| {
-                        ValidationFail::NotPermitted(
-                            "proved durable-state replay is missing its root authorization snapshot"
-                                .to_owned(),
-                        )
-                    })?;
-                    root.validate_for_authority(&state_transaction.world, authority)
-                        .map_err(|error| {
-                            state_transaction.attempt_error_to_validation_fail(error)
-                        })?;
-                    // A queued instruction can revoke the selected permission or replace a live
-                    // contract binding. Validate the complete set before recording any replay
-                    // artifact or writing the first durable key, so rejection remains atomic.
-                    crate::pipeline::overlay::validate_ivm_proved_durable_authorizations(
-                        &state_transaction.world,
-                        &replay.durable_state_overlay,
-                        &replay.durable_state_authorizations,
-                        root,
-                    )
-                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-                }
-                crate::smartcontracts::ivm::host::HostExecutionArtifacts::record_completed_axt_states(
+        // 3) Only original signed instructions reach this loop. Contract effects
+        // use the host artifact path and have no direct signed ordinal.
+        for (index, isi) in instructions.iter().enumerate() {
+            let direct_index = Self::direct_stream_token_instruction_index(
+                state_transaction,
+                transaction,
+                isi,
+                index,
+                true,
+            )?;
+            state_transaction.current_direct_stream_token_instruction_index = direct_index;
+            state_transaction.current_direct_reputation_policy_origin =
+                Self::direct_reputation_policy_origin(
                     state_transaction,
-                    replay.completed_axt,
+                    transaction,
+                    isi,
+                    index,
+                    true,
+                );
+            state_transaction.current_direct_stream_token_reputation_payload =
+                Self::direct_stream_token_reputation_payload(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    true,
+                );
+            state_transaction.current_direct_stream_token_gateway_instruction_index =
+                Self::direct_stream_token_gateway_instruction_index(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    index,
+                    true,
                 )?;
-                for (path, value) in replay.durable_state_overlay {
-                    let authorization = replay
-                        .durable_state_authorizations
-                        .get(&path)
-                        .and_then(Option::as_ref)
-                        .ok_or_else(|| {
-                            ValidationFail::InternalError(format!(
-                                "proved durable state path `{path}` lost its authorization snapshot before apply"
-                            ))
-                        })?;
-                    authorization
-                        .validate(&state_transaction.world)
-                        .map_err(|error| {
-                            state_transaction.attempt_error_to_validation_fail(error)
-                        })?;
-                    if !authorization.owns_durable_state_path(&path) {
-                        return Err(ValidationFail::NotPermitted(format!(
-                            "proved durable state path `{path}` does not belong to its contract authorization snapshot"
-                        )));
-                    }
-                    if let Some(stored) = value {
-                        state_transaction
-                            .world
-                            .smart_contract_state
-                            .insert(path, stored);
-                    } else {
-                        state_transaction.world.smart_contract_state.remove(path);
-                    }
-                }
-            } else {
-                for (index, isi) in instructions.iter().enumerate() {
-                    if let Some(authorization) = entrypoint_authorization {
-                        authorization
-                            .validate_for_authority(&state_transaction.world, authority)
-                            .map_err(|error| {
-                                state_transaction.attempt_error_to_validation_fail(error)
-                            })?;
-                    }
-                    let direct_index = Self::direct_stream_token_instruction_index(
-                        state_transaction,
-                        transaction,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    )?;
-                    state_transaction.current_direct_stream_token_instruction_index = direct_index;
-                    state_transaction.current_direct_reputation_policy_origin =
-                        Self::direct_reputation_policy_origin(
+            state_transaction.current_direct_sorafs_admission_initialization =
+                Self::direct_sorafs_admission_initialization(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    index,
+                    true,
+                );
+            state_transaction.current_direct_final_promotion_operation_origin =
+                Self::direct_final_promotion_operation_origin(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    true,
+                )?;
+            state_transaction.current_direct_musubi_pin_outbox_origin =
+                crate::smartcontracts::isi::musubi::capture_pin_outbox_operation_origin(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    true,
+                )?;
+            state_transaction.arm_direct_sccp_forgery(transaction, authority, isi, index, true);
+            state_transaction.child_runtime_admin_entrypoint =
+                crate::runtime::child_admin::capture_direct(
+                    state_transaction,
+                    transaction,
+                    authority,
+                    isi,
+                    index,
+                    true,
+                )?;
+            state_transaction.arm_direct_parliament_candidate_testing(
+                transaction,
+                authority,
+                isi,
+                index,
+                true,
+            );
+            state_transaction.arm_direct_parliament_runtime(
+                transaction,
+                authority,
+                isi,
+                index,
+                true,
+            );
+            state_transaction.arm_direct_parliament_registration(
+                transaction,
+                authority,
+                isi,
+                index,
+                true,
+            );
+            state_transaction.current_direct_kagemusha_load_instruction_index = Some(index);
+            state_transaction.current_direct_amx_instruction_index = isi
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::sumeragi_amx::PrepareAmxV1>()
+                .is_some()
+                .then_some(index);
+            state_transaction.arm_direct_privacy_instruction_v1(
+                transaction,
+                authority,
+                isi,
+                index,
+                true,
+            );
+            let lifecycle_origin =
+                state_transaction.direct_trigger_lifecycle_origin(transaction, isi, index, true);
+            let result = state_transaction.with_trigger_lifecycle_origin(
+                lifecycle_origin,
+                |state_transaction| {
+                    if attachment_custody.is_some() {
+                        self.execute_original_direct_instruction(
                             state_transaction,
-                            transaction,
-                            isi,
-                            index,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        );
-                    state_transaction.current_direct_stream_token_reputation_payload =
-                        Self::direct_stream_token_reputation_payload(
-                            state_transaction,
-                            transaction,
-                            isi,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        );
-                    state_transaction.current_direct_stream_token_gateway_instruction_index =
-                        Self::direct_stream_token_gateway_instruction_index(
-                            state_transaction,
-                            transaction,
-                            isi,
-                            index,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        )?;
-                    state_transaction.current_direct_sorafs_admission_initialization =
-                        Self::direct_sorafs_admission_initialization(
-                            state_transaction,
-                            transaction,
-                            isi,
-                            index,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        );
-                    state_transaction.current_direct_final_promotion_operation_origin =
-                        Self::direct_final_promotion_operation_origin(
-                            state_transaction,
-                            transaction,
-                            isi,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        )?;
-                    state_transaction.current_direct_musubi_pin_outbox_origin =
-                        crate::smartcontracts::isi::musubi::capture_pin_outbox_operation_origin(
-                            state_transaction,
-                            transaction,
-                            isi,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        )?;
-                    state_transaction.arm_direct_sccp_forgery(
-                        transaction,
-                        authority,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    state_transaction.child_runtime_admin_entrypoint =
-                        crate::runtime::child_admin::capture_direct(
-                            state_transaction,
-                            transaction,
                             authority,
                             isi,
                             index,
-                            contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none(),
-                        )?;
-                    state_transaction.arm_direct_parliament_candidate_testing(
-                        transaction,
-                        authority,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    state_transaction.arm_direct_parliament_runtime(
-                        transaction,
-                        authority,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    state_transaction.arm_direct_parliament_registration(
-                        transaction,
-                        authority,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    state_transaction.current_direct_kagemusha_load_instruction_index =
-                        (contract_runtime_context.is_none() && entrypoint_authorization.is_none())
-                            .then_some(index);
-                    state_transaction.current_direct_amx_instruction_index =
-                        (contract_runtime_context.is_none()
-                            && entrypoint_authorization.is_none()
-                            && isi
-                                .as_any()
-                                .downcast_ref::<iroha_data_model::isi::sumeragi_amx::PrepareAmxV1>()
-                                .is_some())
-                        .then_some(index);
-                    state_transaction.arm_direct_privacy_instruction_v1(
-                        transaction,
-                        authority,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    let lifecycle_origin = state_transaction.direct_trigger_lifecycle_origin(
-                        transaction,
-                        isi,
-                        index,
-                        contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
-                    );
-                    let result = state_transaction.with_trigger_lifecycle_origin(
-                        lifecycle_origin,
-                        |state_transaction| {
-                            if contract_runtime_context.is_none()
-                                && entrypoint_authorization.is_none()
-                                && attachment_custody.is_some()
-                            {
-                                self.execute_original_direct_instruction(
-                                    state_transaction,
-                                    authority,
-                                    isi,
-                                    index,
-                                    attachment_custody.as_deref_mut(),
-                                )
-                            } else {
-                                self.execute_instruction_with_profile_and_contract_runtime_context(
-                                    state_transaction,
-                                    authority,
-                                    isi,
-                                    InstructionExecutionProfile::Runtime,
-                                    contract_runtime_context,
-                                )
-                            }
-                        },
-                    );
-                    state_transaction.current_direct_privacy_instruction_index = None;
-                    state_transaction.clear_direct_parliament_candidate_testing();
-                    state_transaction.child_runtime_admin_entrypoint = None;
-                    state_transaction.current_direct_sccp_forgery = false;
-                    state_transaction.clear_direct_sccp_pause();
-                    state_transaction.current_direct_kagemusha_load_instruction_index = None;
-                    state_transaction.current_direct_amx_instruction_index = None;
-                    state_transaction.current_direct_stream_token_instruction_index = None;
-                    state_transaction.current_direct_stream_token_gateway_instruction_index = None;
-                    state_transaction.current_direct_stream_token_reputation_payload = None;
-                    state_transaction.current_direct_reputation_policy_origin = None;
-                    state_transaction.current_direct_sorafs_admission_initialization = false;
-                    state_transaction.current_direct_final_promotion_operation_origin = None;
-                    state_transaction.current_direct_musubi_pin_outbox_origin = None;
-                    result?;
-                    if let Some(authorization) = entrypoint_authorization {
-                        authorization
-                            .validate_for_authority(&state_transaction.world, authority)
-                            .map_err(|error| {
-                                state_transaction.attempt_error_to_validation_fail(error)
-                            })?;
+                            attachment_custody.as_deref_mut(),
+                        )
+                    } else {
+                        self.execute_instruction(state_transaction, authority, isi)
                     }
-                }
-            }
-            if let Some(authorization) = entrypoint_authorization {
-                authorization
-                    .validate_for_authority(&state_transaction.world, authority)
-                    .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-            }
-            Ok(())
-        })();
-        execution_result?;
+                },
+            );
+            state_transaction.current_direct_privacy_instruction_index = None;
+            state_transaction.clear_direct_parliament_candidate_testing();
+            state_transaction.child_runtime_admin_entrypoint = None;
+            state_transaction.current_direct_sccp_forgery = false;
+            state_transaction.clear_direct_sccp_pause();
+            state_transaction.current_direct_kagemusha_load_instruction_index = None;
+            state_transaction.current_direct_amx_instruction_index = None;
+            state_transaction.current_direct_stream_token_instruction_index = None;
+            state_transaction.current_direct_stream_token_gateway_instruction_index = None;
+            state_transaction.current_direct_stream_token_reputation_payload = None;
+            state_transaction.current_direct_reputation_policy_origin = None;
+            state_transaction.current_direct_sorafs_admission_initialization = false;
+            state_transaction.current_direct_final_promotion_operation_origin = None;
+            state_transaction.current_direct_musubi_pin_outbox_origin = None;
+            result?;
+        }
         // 4) Charge gas fees when configured and the transaction specified a gas asset.
         if !skip_nexus_fee
             && should_charge_pipeline_gas_asset(
@@ -8183,11 +7842,10 @@ impl Executor {
         }
         #[cfg(feature = "zk-preverify")]
         Self::preverify_attachments(state_transaction, transaction)?;
-        let mut proved_contract_runtime_context = None;
-        let mut proved_entrypoint_authorization = None;
-        // Verify proof-carrying executables while borrowing the actual signed payload.
-        // Fee, authority, attachment and execution bindings share this same source.
-        let ivm_proved_replay = if let Executable::IvmProved(proved) = transaction.instructions() {
+        // Run the binding checks of a proof-carrying executable on the actual signed payload, then
+        // commit its fixed refusal: no IVM execution relation exists, so no VM work runs.
+        // TODO(M.2): replaced by the canonical proved-invocation instruction.
+        if let Executable::IvmProved(proved) = transaction.instructions() {
             if gas_limit_md.is_none() {
                 return Err(ValidationFail::NotPermitted(
                     "missing gas limit in fee payment intent".to_owned(),
@@ -8222,7 +7880,7 @@ impl Executor {
                 transaction.metadata(),
             )
             .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-            let authorization = authorize_prepared_raw_contract_selector(
+            authorize_prepared_raw_contract_selector(
                 &state_transaction.world,
                 authority,
                 summary.prepared_contract(),
@@ -8230,21 +7888,13 @@ impl Executor {
                 &identity,
             )
             .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
-            let contract_subject =
-                code::fetch_bound_contract_subject(state_transaction, &identity.contract_address)
-                    .ok_or_else(|| {
+            code::fetch_bound_contract_subject(state_transaction, &identity.contract_address)
+                .ok_or_else(|| {
                     ValidationFail::NotPermitted(format!(
                         "contract instance `{}` has no valid subject binding",
                         identity.contract_address
                     ))
                 })?;
-            proved_contract_runtime_context = Some(ContractRuntimeExecutionContext {
-                contract_subject,
-                contract_address: identity.contract_address,
-                contract_alias: identity.contract_alias,
-                entrypoint: selector,
-            });
-            proved_entrypoint_authorization = Some(authorization);
             crate::pipeline::overlay::enforce_manifest_is_pre_registered(
                 state_transaction,
                 transaction.payload(),
@@ -8253,52 +7903,11 @@ impl Executor {
             .map_err(|error| {
                 overlay_build_error_to_attempt_validation_fail(state_transaction, error)
             })?;
-            let mut replay_work = crate::pipeline::overlay::IvmProvedReplayWork::default();
-            let replay_result = crate::pipeline::overlay::verify_ivm_proved_execution(
+            return Err(overlay_build_error_to_attempt_validation_fail(
                 state_transaction,
-                transaction,
-                proved,
-                &summary,
-                &mut replay_work,
-            );
-            let observed_gas = replay_work
-                .gas_used()
-                .map_err(|message| ValidationFail::InternalError(message.into()))?;
-            if let Some(gas) = observed_gas {
-                // Transfer actual work before any fallible binding or replay
-                // admission. Even an otherwise valid replay can exceed AXT or
-                // remaining block capacity; its completed VM work still exists.
-                state_transaction.last_tx_gas_used =
-                    state_transaction.last_tx_gas_used.saturating_add(gas);
-                match &replay_result {
-                    Ok(replay) => state_transaction.record_execution_fee_instructions(
-                        replay
-                            .queued
-                            .iter()
-                            .filter(|effect| effect.instruction().is_some())
-                            .count(),
-                        gas,
-                    )?,
-                    Err(_) => state_transaction.record_execution_fee_vm_work(gas)?,
-                }
-            }
-            let replay = replay_result.map_err(|error| {
-                overlay_build_error_to_attempt_validation_fail(state_transaction, error)
-            })?;
-            if observed_gas != Some(replay.gas_used) {
-                return Err(ValidationFail::InternalError(
-                    "verified replay lost its actual gas owner".into(),
-                ));
-            }
-            crate::pipeline::overlay::require_ivm_proved_gas_within_limit(
-                transaction,
-                replay.gas_used,
-            )
-            .map_err(overlay_build_error_to_validation_fail)?;
-            Some(replay)
-        } else {
-            None
-        };
+                crate::pipeline::overlay::ivm_proved_execution_unavailable(),
+            ));
+        }
         let tx_creation_time_ms =
             u64::try_from(transaction.creation_time().as_millis()).unwrap_or(u64::MAX);
         debug_assert_eq!(transaction.authority(), authority, "authority mismatch");
@@ -8332,7 +7941,6 @@ impl Executor {
                 let fee_context = InstructionFeeContext {
                     tx_bytes_len,
                     gas_limit_md,
-                    require_gas_limit: false,
                     gas_asset_opt,
                     fee_sponsor,
                     skip_nexus_fee,
@@ -8350,41 +7958,15 @@ impl Executor {
                         authority,
                         transaction,
                         instructions,
-                        (None, None, None),
                         fee_context,
                         attachment_custody.as_mut(),
                     )
                 }
             }
-            (Self::Initial | Self::UserProvided(_), executable_source::Body::IvmProved) => {
-                let replay = ivm_proved_replay
-                    .expect("proved execution must retain the deterministic replay verified above");
-                let instructions: Vec<_> = replay
-                    .queued
-                    .iter()
-                    .filter_map(|queued| queued.instruction().cloned())
-                    .collect();
-                self.execute_metered_instructions(
-                    state_transaction,
-                    authority,
-                    transaction,
-                    &instructions,
-                    (
-                        Some(replay),
-                        proved_contract_runtime_context.as_ref(),
-                        proved_entrypoint_authorization.as_ref(),
-                    ),
-                    InstructionFeeContext {
-                        tx_bytes_len,
-                        gas_limit_md,
-                        require_gas_limit: true,
-                        gas_asset_opt,
-                        fee_sponsor,
-                        skip_nexus_fee: false,
-                    },
-                    None,
-                )
-            }
+            // The binding checks above end every `IvmProved` with its fixed refusal.
+            (Self::Initial | Self::UserProvided(_), executable_source::Body::IvmProved) => Err(
+                ValidationFail::InternalError("IvmProved was refused before dispatch".into()),
+            ),
             (
                 Self::Initial | Self::UserProvided(_),
                 executable_source::Body::ContractCall(call),
@@ -9086,6 +8668,7 @@ impl Executor {
     }
     /// Execute [`InstructionBox`] using the runtime profile and an optional
     /// contract execution context for nested contract-originated instructions.
+    #[cfg(test)]
     pub(crate) fn execute_instruction_with_contract_runtime_context(
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,

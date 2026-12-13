@@ -46,6 +46,7 @@ impl LaneBlockSource for Source {
         Ok(self.block.then_some(CommittedLaneBlock {
             block_hash: Hash32([1; 32]),
             result: Hash32([2; 32]),
+            payload_len: 0,
             batch: None,
         }))
     }
@@ -264,6 +265,39 @@ fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
     );
 }
 
+/// The committed consensus schedule after global height 2 (slots 2 to 4): merge selection
+/// reads the proposed height's block cap from it (`MergeBudget::at`), as every live chain has one.
+fn schedule_through_height_four() -> crate::sumeragi::schedule::RetainedConsensusSchedule {
+    use crate::sumeragi::schedule::{
+        ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
+        ScheduledSlot,
+    };
+    use iroha_data_model::parameter::system::{SumeragiConsensusMode, SumeragiParameters};
+    let signed = crate::sumeragi::epoch::tests::genesis_fixture(
+        SumeragiConsensusMode::Permissioned,
+        64,
+        false,
+    );
+    let epoch = crate::sumeragi::epoch::authenticated_genesis(&signed)
+        .map(|genesis| genesis.into_parts().0)
+        .expect("authenticated fixture genesis epoch");
+    let params = ChainParamsRecord::from_parameters(&SumeragiParameters::default());
+    let graph = ConsensusSchedule::from_owned_entries(
+        (2..=4)
+            .map(|height| {
+                ScheduledSlot::Ready(ScheduledConfig {
+                    height,
+                    epoch: epoch.clone(),
+                    params,
+                })
+            })
+            .collect(),
+    )
+    .expect("fixture schedule window lies inside the genesis epoch");
+    RetainedConsensusSchedule::admit(&graph, &iroha_allocation::AllocationBudget::new(1 << 20))
+        .expect("admit fixture schedule")
+}
+
 #[test]
 fn final_representable_lane_height_can_be_merged_only_once() {
     let (mut merge, mut lanes, policy) = inputs();
@@ -292,6 +326,7 @@ fn final_representable_lane_height_can_be_merged_only_once() {
         let mut next = state.world.block();
         lanes.lanes[0].merged.height = frontier;
         *next.sumeragi_lanes.get_mut() = lanes.clone();
+        *next.consensus_schedule.get_mut() = schedule_through_height_four();
         next.commit();
         let view = state.view();
         let mut request = ProposalReadScope::new();
