@@ -1385,6 +1385,7 @@ fn execute_query_on_state_with_count_mode<R: StateReadOnly>(
         .map_err(map_query_validation_error)?;
     let (response, execution_stats) = validated
         .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution)
         .map_err(map_query_execution_error)?;
     Ok(QueryExecutionResult {
         response,
@@ -1433,12 +1434,10 @@ fn execute_account_balance_query_on_state<R: StateReadOnly>(
         QueryLimits::from_pipeline(state.pipeline()),
     )
     .map_err(map_query_validation_error)?;
-    let (response, execution_stats) = match validated.execute_ephemeral_with_stats(
-        state.query_handle(),
-        state,
-        authority,
-        budget,
-    ) {
+    let (response, execution_stats) = match validated
+        .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution)
+    {
         Ok(result) => result,
         Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
             QueryExecutionFail::Find(iroha_data_model::query::error::FindError::Asset(missing)),
@@ -1495,7 +1494,10 @@ fn execute_optional_singular_query_on_state<R: StateReadOnly>(
         }
         Err(error) => return Err(map_query_validation_error(error)),
     };
-    match validated.execute_ephemeral_with_stats(state.query_handle(), state, authority, budget) {
+    match validated
+        .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution)
+    {
         Ok((QueryResponse::Singular(output), execution_stats)) => {
             Ok((Some(output), execution_stats))
         }

@@ -305,7 +305,10 @@ where
         .into());
     }
     Ok((
-        OrdinaryIterable::Legacy(ValidQuery::execute(query, predicate, state).map_err(Into::into)?),
+        OrdinaryIterable::Legacy(
+            ValidQuery::execute(query, predicate, state)
+                .map_err(Into::<QueryAttemptError>::into)?,
+        ),
         QueryExecutionStats::default(),
     ))
 }
@@ -416,6 +419,33 @@ impl RetainedDecodeBudget {
     fn next_limit(&self) -> Result<usize, Error> {
         usize::try_from(self.per_item_graph_bytes.min(self.remaining_graph_bytes))
             .map_err(|_| Error::CapacityLimit)
+    }
+
+    /// Decode one preflighted native row and charge its owned graph exactly once.
+    ///
+    /// The measured query allowance encloses the admission observer. Passing that
+    /// allowance as the schema limit as well would turn a genuine shortfall into
+    /// a protocol refusal because Norito checks protocol layers first.
+    fn decode_native_row<T>(
+        &mut self,
+        bytes: &[u8],
+        table: &'static str,
+    ) -> Result<T, QueryAttemptError>
+    where
+        T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+    {
+        let elements = bytes.len().checked_mul(8).ok_or(Error::CapacityLimit)?;
+        let query =
+            norito::DecodeLimits::new(elements, bytes.len(), elements, self.next_limit()?, 64);
+        let (result, usage) = norito::core::with_decode_limits_measured(query, || {
+            norito::decode_canonical_for_admission(
+                bytes,
+                norito::canonical_decode_limits(bytes.len()),
+            )
+        });
+        let value = result.map_err(|error| super::stored_decode_error(error, table))?;
+        self.record_decoded(usage.total_allocated_bytes())?;
+        Ok(value)
     }
 
     fn record_decoded(&mut self, allocated_bytes: usize) -> Result<(), Error> {
@@ -1178,6 +1208,96 @@ mod tests {
             crate::query::store::LiveQueryStore::start_test(),
         )
     }
+    /// Exercise the row reader directly as well as through the adapter. A constrained
+    /// query can run out of memory while deriving a key before reaching the row.
+    fn noncanonical_row<T>(value: &T, table: &'static str) -> Vec<u8>
+    where
+        T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+    {
+        let bytes =
+            norito::encode_canonical_with_layout(value, norito::core::WireLayout::Fixed).unwrap();
+        super::super::assert_stored_row_projection(table, || {
+            let mut graph = RetainedDecodeBudget {
+                per_item_graph_bytes: 16_777_216,
+                remaining_graph_bytes: 16_777_216,
+            };
+            graph
+                .decode_native_row::<T>(&bytes, table)
+                .err()
+                .expect("a Fixed row fails the Compact canonical comparison")
+        });
+        bytes
+    }
+
+    /// The native decoder keeps protocol ties and live server limits distinct.
+    #[test]
+    fn native_row_decode_rejects_input_limits_and_retains_the_query_budget_owner() {
+        use base64::Engine as _;
+        use iroha_data_model::prelude::InstructionBox;
+        use norito::core::DecodeResourceError;
+
+        let graph = |bytes| RetainedDecodeBudget {
+            per_item_graph_bytes: bytes,
+            remaining_graph_bytes: bytes,
+        };
+        let (literal, resource) =
+            crate::execution_attempt::forged_instruction::self_limited_instruction_json();
+        let frame = base64::engine::general_purpose::STANDARD
+            .decode(literal.trim_matches('"'))
+            .unwrap();
+        let own = norito::canonical_decode_limits(frame.len());
+        let mut ample = graph(u64::try_from(own.max_total_allocated_bytes()).unwrap());
+        assert_eq!(
+            norito::decode_canonical::<InstructionBox>(&frame)
+                .unwrap_err()
+                .decode_resource_error(),
+            Some(resource)
+        );
+        let withheld = ample.remaining_graph_bytes;
+        let refused = ample
+            .decode_native_row::<InstructionBox>(&frame, "invalid row")
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            QueryAttemptError::StoredRowDecode {
+                table: "invalid row"
+            }
+        ));
+        assert_eq!(ample.remaining_graph_bytes, withheld);
+
+        let value = vec![7_u8; 128];
+        let valid = norito::encode_canonical(&value).unwrap();
+        assert_eq!(
+            ample
+                .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+                .unwrap(),
+            value
+        );
+        let used = withheld - ample.remaining_graph_bytes;
+        assert!(used > 0);
+        let mut short = graph(used - 1);
+        let refused = short
+            .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+            .unwrap_err();
+        assert!(matches!(&refused, QueryAttemptError::Deferred(reason)
+            if matches!(reason.decode_refusal().map(|owner| owner.resource_error()),
+                Some(DecodeResourceError::TotalAllocationExceeded { limit, .. })
+                    if limit == used - 1)));
+        assert!(matches!(
+            super::super::query_transport_error(refused),
+            crate::query::snapshot::SnapshotQueryError::Execution(Error::CapacityLimit)
+        ));
+        assert_eq!(short.remaining_graph_bytes, used - 1);
+        let mut exact = graph(used);
+        assert_eq!(
+            exact
+                .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+                .unwrap(),
+            value
+        );
+        assert_eq!(exact.remaining_graph_bytes, 0);
+    }
+
     #[test]
     fn bounded_escrow_scope_distinguishes_uninitialized_zero_and_refused_sources() {
         use crate::{
@@ -1314,6 +1434,21 @@ mod tests {
             .is_err(),
             "incomplete count cannot return an empty complete original"
         );
+        write(noncanonical_row(&scope, "asset_escrow_scope"));
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_escrow_scope", || {
+                asset_escrow_scope::collect(
+                    &query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    limits,
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
+        }
         write(vec![0; 4_097]);
         assert!(
             asset_escrow_scope::collect(
@@ -1798,9 +1933,7 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::CapacityLimit
-                ))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
             "each selected native row stays within one source item"
         );
@@ -1814,7 +1947,7 @@ mod tests {
                     page_geometry_test_limits(1, source_bytes),
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                Err(QueryAttemptError::Deferred(_))
             ),
             "the FI row never exceeds the page that the policy reserves"
         );
@@ -1881,15 +2014,18 @@ mod tests {
             },
         );
         assert!(
-            matches!(
-                refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
-            ),
+            matches!(refused, Err(QueryAttemptError::Deferred(_))),
             "local codec refusal remains retryable"
         );
-        tx.world
-            .smart_contract_state
-            .insert(asset_fi::fi_key(&f.definition, &f.bank), vec![0; 32]);
+        tx.world.smart_contract_state.insert(
+            asset_fi::fi_key(&f.definition, &f.bank),
+            noncanonical_row(&f.fi(), "asset_fi_context"),
+        );
+        super::super::assert_stored_row_projection("asset_fi_context", || {
+            asset_fi_context::collect(&query, &params, OrdinaryCursorMode::Ephemeral, limits, &tx)
+                .err()
+                .expect("noncanonical stored row")
+        });
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1899,9 +2035,9 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::StoredRowDecode {
+                    table: "asset_fi_context"
+                })
             ),
             "malformed retained FI is not an absent observation"
         );
@@ -1932,9 +2068,7 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::Rejected(Error::Conversion(_)))
             ),
             "non-Global definition is refused before malformed private rows are read"
         );
@@ -2099,7 +2233,7 @@ mod tests {
                     one_item_page,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                Err(QueryAttemptError::Deferred(_))
             ),
             "the FI row never exceeds the page that the policy reserves"
         );
@@ -2295,12 +2429,25 @@ mod tests {
                     limits,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::CapacityLimit
-                ))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
             "oversized source never decodes or becomes absent"
         );
+        write(noncanonical_row(&original, "asset_fi_receipt"));
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_fi_receipt", || {
+                asset_fi_receipt::collect(
+                    &query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    limits,
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
+        }
         write(vec![0; row]);
         assert!(
             matches!(
@@ -2311,9 +2458,9 @@ mod tests {
                     limits,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::StoredRowDecode {
+                    table: "asset_fi_receipt"
+                })
             ),
             "a frame within the FI row envelope decodes and is refused as malformed"
         );
@@ -2331,10 +2478,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(
-                refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
-            ),
+            matches!(refused, Err(QueryAttemptError::Deferred(_))),
             "local capacity refusal must remain retryable"
         );
     }
@@ -2406,7 +2550,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                Err(QueryAttemptError::Rejected(
                     Error::Conversion(message)
                 )) if message == "FI receipt lookup requires a Global asset definition"
             ),
@@ -2561,6 +2705,28 @@ mod tests {
             assert_eq!(row.fi.as_ref(), Some(&eligibility));
             assert!(row.attestation.is_none() && row.link.is_none());
             assert!(rows.next().is_none());
+        }
+        {
+            let mut world = state.world.block();
+            let key = crate::state::asset_fi::fi_key(&definition, &bank_query.fi_account_id);
+            world
+                .smart_contract_state
+                .insert(key, noncanonical_row(&eligibility, "asset_relationship"));
+            world.commit();
+        }
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_relationship", || {
+                asset_relationship::collect_asset_fi(
+                    &bank_query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    torii_geometry_test_limits(),
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
         }
         let key = crate::state::asset_fi::fi_key(&definition, &owner);
         {

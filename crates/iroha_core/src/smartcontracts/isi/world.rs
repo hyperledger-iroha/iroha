@@ -19028,7 +19028,10 @@ pub mod isi {
         }
         fn load_fx_corridor_policy_registry(
             state_ro: &impl StateReadOnly,
-        ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry, Error> {
+        ) -> Result<
+            iroha_data_model::isi::settlement::FxCorridorPolicyRegistry,
+            crate::smartcontracts::isi::query::QueryAttemptError,
+        > {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
             let parameter = state_ro
                 .world()
@@ -19039,56 +19042,59 @@ pub mod isi {
                     Error::Conversion("FX corridor policy registry is not initialized".to_string())
                 })?;
             if crate::smartcontracts::isi::query::singular_query_limits_active() {
-                let payload = parameter.payload().as_ref();
-                let limits = crate::smartcontracts::isi::query::singular_query_decode_limits(
-                    payload.len(),
-                    norito::canonical_decode_limits(payload.len()),
-                )?;
-                return norito::with_decode_limits_scope(limits, || {
-                    norito::json::from_str::<FxCorridorPolicyRegistry>(payload)
-                })
-                .map_err(|error| {
-                    if error.is_decode_resource_limit() {
-                        Error::CapacityLimit
-                    } else {
-                        Error::Conversion(format!(
-                            "FX corridor policy registry is malformed: {error}"
-                        ))
-                    }
-                });
+                return crate::smartcontracts::isi::query::decode_singular_query_json(
+                    parameter.payload().as_ref(),
+                    "fx_corridor_policy_registry",
+                );
             }
-            FxCorridorPolicyRegistry::from_custom_parameter(parameter)
-                .map_err(|error| {
-                    Error::Conversion(format!("FX corridor policy registry is malformed: {error}"))
-                })?
-                .ok_or_else(|| {
-                    Error::Conversion("FX corridor policy registry is malformed".to_string())
-                })
+            // Unbounded readers keep their existing parser and gain the same typed outcome.
+            norito::core::classify_decode_attempt(|| {
+                FxCorridorPolicyRegistry::from_custom_parameter(parameter)
+            })
+            .map_err(|error| {
+                crate::smartcontracts::isi::query::stored_decode_error(
+                    error,
+                    "fx_corridor_policy_registry",
+                )
+            })?
+            .ok_or(
+                crate::smartcontracts::isi::query::QueryAttemptError::StoredRowDecode {
+                    table: "fx_corridor_policy_registry",
+                },
+            )
         }
-        impl ValidSingularQuery
+        impl ValidSingularQuery<crate::smartcontracts::isi::query::QueryAttemptError>
             for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyRegistry
         {
             #[metrics(+"find_fx_corridor_policy_registry")]
             fn execute(
                 &self,
                 state_ro: &impl StateReadOnly,
-            ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry, Error>
-            {
+            ) -> Result<
+                iroha_data_model::isi::settlement::FxCorridorPolicyRegistry,
+                crate::smartcontracts::isi::query::QueryAttemptError,
+            > {
                 load_fx_corridor_policy_registry(state_ro)
             }
         }
-        impl ValidSingularQuery for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyById {
+        impl ValidSingularQuery<crate::smartcontracts::isi::query::QueryAttemptError>
+            for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyById
+        {
             #[metrics(+"find_fx_corridor_policy_by_id")]
             fn execute(
                 &self,
                 state_ro: &impl StateReadOnly,
-            ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicy, Error> {
+            ) -> Result<
+                iroha_data_model::isi::settlement::FxCorridorPolicy,
+                crate::smartcontracts::isi::query::QueryAttemptError,
+            > {
                 let mut registry = load_fx_corridor_policy_registry(state_ro)?;
                 registry.policies.remove(&self.policy_id).ok_or_else(|| {
                     Error::Conversion(format!(
                         "FX corridor policy `{}` was not found",
                         self.policy_id
                     ))
+                    .into()
                 })
             }
         }

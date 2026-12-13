@@ -12,8 +12,7 @@ use iroha_data_model::{
 
 fn decode_error(error: norito::core::DecodeAttemptError) -> QueryAttemptError {
     match error.into_local_refusal() {
-        Ok(original) => crate::execution_attempt::ExecutionAttemptError::Deferred(original.into()),
-        Err(error) if error.error().is_decode_resource_limit() => Error::CapacityLimit.into(),
+        Ok(original) => QueryAttemptError::Deferred(original.into()),
         Err(_) => Error::Conversion("invalid canonical FI receipt candidate".into()).into(),
     }
 }
@@ -47,7 +46,7 @@ fn instruction_hash(
         .map_err(|error| -> QueryAttemptError {
             match error {
                 iroha_primitives::bigint::BigIntAdmissionCloneError::Allocator { .. } => {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(
+                    QueryAttemptError::Deferred(
                         ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
                     )
                 }
@@ -164,13 +163,7 @@ pub(super) fn collect(
     if bytes.len() > row_maximum {
         return Err(Error::CapacityLimit.into());
     }
-    let elements = bytes.len().checked_mul(8).ok_or(Error::CapacityLimit)?;
-    let scope = norito::DecodeLimits::new(elements, bytes.len(), elements, graph.next_limit()?, 64);
-    let (value, usage) = norito::core::with_decode_limits_measured(scope, || {
-        norito::decode_canonical_for_admission::<AssetFiTransferReceiptV1>(bytes, scope)
-    });
-    let value = value.map_err(decode_error)?;
-    graph.record_decoded(usage.total_allocated_bytes())?;
+    let value: AssetFiTransferReceiptV1 = graph.decode_native_row(bytes, "asset_fi_receipt")?;
     if value.instruction.asset_definition_id != query.asset_definition_id
         || value.instruction.account_id != query.account_id
         || value.asset_incarnation != query.expected_incarnation

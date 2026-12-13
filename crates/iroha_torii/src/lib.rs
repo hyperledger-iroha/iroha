@@ -16150,42 +16150,41 @@ fn torii_permission_target<T: iroha_executor_data_model::permission::Permission>
     // The checked writer also visits nested account identities fallibly. The
     // ordinary value conversion uses their infallible display serializer.
     let encoded = norito::json::to_json_bounded(token, iroha_primitives::json::MAX_JSON_BYTES)
-        .map_err(|error| match error {
-            norito::json::BoundedJsonError::DecodeResource(_)
-            | norito::json::BoundedJsonError::ScopedDecodeResource(_)
-            | norito::json::BoundedJsonError::AllocationFailed => {
-                Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                    iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-                ))
-            }
-            error => Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-                "permission encoding failed: {error}"
-            ))),
+        .map_err(|error| {
+            torii_permission_json_error(
+                "encoding",
+                norito::json::Error::from_decode_resource(error.into_core_error()),
+            )
         })?;
-    let value = norito::json::parse_value(&encoded).map_err(|error| match error {
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(_)
-        | norito::json::Error::AllocationFailed => {
-            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-            ))
-        }
-        error => Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-            "permission encoding failed: {error}"
-        ))),
-    })?;
+    let value = norito::json::parse_value(&encoded)
+        .map_err(|error| torii_permission_json_error("encoding", error))?;
     let payload = iroha_primitives::json::Json::from_norito_value_ref(&value).map_err(|error| {
-        if norito::core::decode_error_matches_active_limits(&error) {
-            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-            ))
-        } else {
-            Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-                "permission retention failed: {error}"
-            )))
-        }
+        let original = match error {
+            norito::Error::Json(error) => error,
+            error => norito::json::Error::from_decode_resource(error),
+        };
+        torii_permission_json_error("retention", original)
     })?;
     Ok(Permission::new(T::name(), payload))
+}
+/// Ask Core while the caller's budget is live. Only a local refusal warrants a retry.
+/// Keep stored permission data and decoder diagnostics out of the client error.
+fn torii_permission_json_error(phase: &str, error: norito::json::Error) -> Error {
+    use iroha_core::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
+    use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
+
+    let failure = match json_decode_attempt_error(error, std::convert::identity) {
+        ExecutionAttemptError::Deferred(_) => QueryExecutionFail::GasBudgetExceeded,
+        ExecutionAttemptError::Rejected(error) if error.is_decode_resource_limit() => {
+            QueryExecutionFail::Conversion("permission exceeds a JSON decode limit".to_owned())
+        }
+        ExecutionAttemptError::Rejected(error) => {
+            return Error::Query(ValidationFail::InternalError(format!(
+                "permission {phase} failed: {error}"
+            )));
+        }
+    };
+    Error::Query(ValidationFail::QueryFailed(failure))
 }
 fn torii_account_has_permission(
     world: &impl WorldReadOnly,
@@ -16328,14 +16327,8 @@ fn torii_exact_alias_permission_matches_route(
     let permission =
         match norito::json::from_str::<CanResolveAccountAlias>(permission.payload().as_ref()) {
             Ok(value) => value,
-            Err(
-                norito::json::Error::DecodeResourceLimit
-                | norito::json::Error::DecodeResource(_)
-                | norito::json::Error::AllocationFailed,
-            ) => {
-                return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                    iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-                )));
+            Err(error) if error.is_decode_resource_limit() => {
+                return Err(torii_permission_json_error("decoding", error));
             }
             Err(_) => return Ok(false),
         };

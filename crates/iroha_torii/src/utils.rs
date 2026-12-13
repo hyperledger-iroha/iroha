@@ -1914,6 +1914,8 @@ pub mod extractors {
             _ => false,
         }
     }
+    /// Request limits belong to the admitted body, even while the ingress scope is live.
+    /// Keep the body limit response (413) separate from query capacity (429 or 503).
     fn json_decode_resource_rejection(error: &json::Error) -> Option<Response> {
         if is_json_decode_allocation_failure(error) {
             Some(decode_allocation_unavailable())
@@ -2063,8 +2065,20 @@ pub mod extractors {
             json::from_slice::<SignedQueryJson>(body.as_ref())
         })
         .map_err(|error| {
-            json_decode_resource_rejection(&error)
-                .unwrap_or_else(|| signed_query_json_rejection(false))
+            use iroha_core::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
+
+            // The admitted body scope has closed. A live caller budget or a failed
+            // allocation can still recover. A limit owned by this body cannot.
+            match json_decode_attempt_error(error, std::convert::identity) {
+                ExecutionAttemptError::Deferred(_) => typed_request_rejection(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "request_decode_unavailable",
+                    "The signed query could not be decoded with the available resources.",
+                ),
+                ExecutionAttemptError::Rejected(error) => {
+                    signed_query_json_rejection(error.is_decode_resource_limit())
+                }
+            }
         })?;
         decoded.try_into().map_err(
             |error: iroha_data_model::query::SignedQueryValidationError| {
@@ -2762,6 +2776,51 @@ pub mod extractors {
             let envelope: iroha_torii_shared::ErrorEnvelope =
                 norito::decode_from_bytes(&body).expect("decode fixed Norito rejection envelope");
             assert_eq!(envelope.code(), "invalid_query_payload");
+        }
+        #[test]
+        fn signed_query_json_distinguishes_request_and_local_budgets() {
+            use iroha_data_model::{
+                account::AccountId,
+                query::{QueryRequest, SingularQueryBox, runtime::prelude::FindAbiVersion},
+            };
+            let key =
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .unwrap();
+            let query = QueryRequest::Singular(SingularQueryBox::FindAbiVersion(FindAbiVersion))
+                .with_authority(
+                    crate::signed_query_test_network_id(),
+                    AccountId::new(key.public_key().clone()),
+                    123,
+                    std::num::NonZeroU64::new(60_000).unwrap(),
+                    [0x18; 32],
+                )
+                .sign(&key);
+            let wire = SignedQueryJson::from(&query);
+            let body = Bytes::from(json::to_json(&wire).unwrap());
+            let limits = |allocation| {
+                norito::DecodeLimits::new(
+                    4096,
+                    body.len(),
+                    4096,
+                    allocation,
+                    norito::core::MAX_VALUE_NESTING_DEPTH,
+                )
+            };
+            let read = |allocation| {
+                decode_signed_query_json_with_limits(&body, Some((body.len(), limits(allocation))))
+                    .map(|decoded| SignedQueryJson::from(&decoded))
+            };
+            let generous = 1 << 20;
+            let local = norito::with_decode_limits_scope(limits(0), || {
+                norito::core::classify_decode_attempt(|| Ok(read(generous))).unwrap()
+            });
+            assert_eq!(local.unwrap_err().status(), StatusCode::SERVICE_UNAVAILABLE);
+            let tied = norito::with_decode_limits_scope(limits(0), || {
+                norito::core::classify_decode_attempt(|| Ok(read(0))).unwrap()
+            });
+            assert_eq!(tied.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read(0).unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read(generous).unwrap(), wire);
         }
         #[test]
         fn signed_query_json_raw_limit_accepts_exact_and_rejects_one_extra_byte() {

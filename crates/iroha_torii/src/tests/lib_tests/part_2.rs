@@ -688,6 +688,65 @@ fn alias_result_filter_never_publishes_partial_output_after_original_scope_refus
     );
 }
 #[test]
+fn permission_json_refusals_only_retry_local_failures() {
+    use norito::json::{Error as JsonError, JsonObjectKeyOwned};
+
+    // The inner decoder owns the ceiling it derives from its input. A caller
+    // with the same ceiling must not turn that completed failure into a retry.
+    let key = iroha_test_samples::ALICE_ID.to_string();
+    let limits =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, key.len(), usize::MAX);
+    let nested = || {
+        norito::with_decode_limits_scope(limits, || {
+            AccountId::from_json_key_text(&key).unwrap_err()
+        })
+    };
+    let error = nested();
+    assert!(matches!(
+        error,
+        JsonError::DecodeResource(
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit, .. }
+        ) if limit == key.len() as u64
+    ));
+    let observed = norito::with_decode_limits_scope(limits, || {
+        norito::core::classify_decode_attempt(|| {
+            let inner = nested();
+            assert!(matches!(inner, JsonError::ScopedDecodeResource(_)));
+            Ok(torii_permission_json_error("decoding", inner))
+        })
+        .unwrap()
+    });
+    assert_eq!(observed.into_response().status(), StatusCode::BAD_REQUEST);
+    for input in [error, JsonError::DecodeResourceLimit] {
+        assert_eq!(
+            torii_permission_json_error("decoding", input)
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for local in [
+        JsonError::AllocationFailed,
+        JsonError::DecodeResource(norito::core::DecodeResourceError::AllocationFailed {
+            bytes: 64,
+        }),
+    ] {
+        assert_eq!(
+            torii_permission_json_error("decoding", local)
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let invalid = norito::json::parse_value("{").unwrap_err();
+    assert_eq!(
+        torii_permission_json_error("encoding", invalid)
+            .into_response()
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+#[test]
 fn exact_alias_route_grant_decoder_defers_original_payload_and_retries() {
     let dataspace = DataSpaceId::new(42);
     let alias = iroha_data_model::alias_setup::ResolvedAccountAliasV1::new(
@@ -714,6 +773,26 @@ fn exact_alias_route_grant_decoder_defers_original_payload_and_retries() {
             iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded
         )))
     ));
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            norito::core::classify_decode_attempt(|| {
+                Ok(torii_exact_alias_permission_matches_route(
+                    &permission,
+                    dataspace,
+                    &request,
+                ))
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        observed
+            .expect_err("a local refusal must not deny the grant")
+            .into_response()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     assert_eq!(permission.payload().as_ref(), bytes);
     assert!(torii_exact_alias_permission_matches_route(&permission, dataspace, &request).unwrap());
     assert!(

@@ -1258,45 +1258,15 @@ fn require_canonical_cursor_text<K: ExplorerCursorKeyText>(
 }
 impl CanonicalExplorerCursorKey for AccountId {
     fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
-        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key).map_err(|error| {
-            if matches!(
-                error,
-                json::Error::DecodeResourceLimit
-                    | json::Error::DecodeResource(
-                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
-                    )
-            ) {
-                ExplorerCursorError::ByteLimitExceeded
-            } else {
-                ExplorerCursorError::InvalidKey
-            }
-        })?;
+        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key)
+            .map_err(explorer_identifier_decode_error)?;
         require_canonical_cursor_text(key, parsed)
     }
 }
 impl CanonicalExplorerCursorKey for DomainId {
     fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
-        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key).map_err(|error| {
-            if matches!(
-                error,
-                json::Error::DecodeResourceLimit
-                    | json::Error::DecodeResource(
-                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
-                    )
-            ) {
-                ExplorerCursorError::ByteLimitExceeded
-            } else {
-                ExplorerCursorError::InvalidKey
-            }
-        })?;
+        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key)
+            .map_err(explorer_identifier_decode_error)?;
         require_canonical_cursor_text(key, parsed)
     }
 }
@@ -1304,23 +1274,8 @@ impl CanonicalExplorerCursorKey for AssetId {
     fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
         let encoded = json::to_json_bounded_boxed(key, EXPLORER_CURSOR_MAX_KEY_BYTES * 6 + 2)
             .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
-        let parsed = json::from_slice::<Self>(&encoded).map_err(|error| {
-            if matches!(
-                error,
-                json::Error::DecodeResourceLimit
-                    | json::Error::DecodeResource(
-                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
-                    )
-            ) {
-                ExplorerCursorError::ByteLimitExceeded
-            } else {
-                ExplorerCursorError::InvalidKey
-            }
-        })?;
+        let parsed =
+            json::from_slice::<Self>(&encoded).map_err(explorer_identifier_decode_error)?;
         require_canonical_cursor_text(key, parsed)
     }
 }
@@ -1339,9 +1294,9 @@ impl CanonicalExplorerCursorKey for NftId {
     fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
         let (name, domain) = key.split_once('$').ok_or(ExplorerCursorError::InvalidKey)?;
         let name = json::JsonObjectKeyOwned::from_json_key_text(name)
-            .map_err(|value| explorer_identifier_decode_error(&value))?;
+            .map_err(explorer_identifier_decode_error)?;
         let domain = json::JsonObjectKeyOwned::from_json_key_text(domain)
-            .map_err(|value| explorer_identifier_decode_error(&value))?;
+            .map_err(explorer_identifier_decode_error)?;
         require_canonical_cursor_text(key, NftId::new(domain, name))
     }
 }
@@ -1355,25 +1310,16 @@ impl CanonicalExplorerCursorKey for RwaId {
             .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
         let hash = hash.parse().map_err(|_| ExplorerCursorError::InvalidKey)?;
         let domain = json::JsonObjectKeyOwned::from_json_key_text(domain)
-            .map_err(|value| explorer_identifier_decode_error(&value))?;
+            .map_err(explorer_identifier_decode_error)?;
         require_canonical_cursor_text(key, RwaId::new(domain, hash))
     }
 }
-fn explorer_identifier_decode_error(error: &json::Error) -> ExplorerCursorError {
-    if matches!(
-        error,
-        json::Error::DecodeResourceLimit
-            | json::Error::DecodeResource(
-                norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
-            )
-    ) {
-        ExplorerCursorError::ByteLimitExceeded
-    } else {
-        ExplorerCursorError::InvalidKey
+/// A key exceeding its own decode limit is invalid. Only local capacity can recover.
+fn explorer_identifier_decode_error(error: json::Error) -> ExplorerCursorError {
+    use iroha_core::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
+    match json_decode_attempt_error(error, |_| ()) {
+        ExecutionAttemptError::Deferred(_) => ExplorerCursorError::ByteLimitExceeded,
+        ExecutionAttemptError::Rejected(()) => ExplorerCursorError::InvalidKey,
     }
 }
 fn canonical_cursor_key<K>(
@@ -2642,6 +2588,41 @@ mod tests {
             )
             .unwrap_err(),
             ExplorerCursorError::InvalidKey,
+        );
+    }
+    #[test]
+    fn explorer_cursor_key_refusals_follow_decode_scope() {
+        let key = ALICE_ID.to_string();
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let live = norito::with_decode_limits_scope(limits, || {
+            norito::core::classify_decode_attempt(|| {
+                Ok(AccountId::parse_canonical_cursor_key(&key))
+            })
+            .unwrap()
+        });
+        assert_eq!(live, Err(ExplorerCursorError::ByteLimitExceeded));
+        assert_eq!(
+            AccountId::parse_canonical_cursor_key(&key).expect("retry after relief"),
+            *ALICE_ID
+        );
+        let retired = norito::with_decode_limits_scope(limits, || {
+            <AccountId as json::JsonObjectKeyOwned>::from_json_key_text(&key).unwrap_err()
+        });
+        assert!(matches!(
+            retired,
+            json::Error::DecodeResource(
+                norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+            )
+        ));
+        for error in [retired, json::Error::DecodeResourceLimit] {
+            assert_eq!(
+                explorer_identifier_decode_error(error),
+                ExplorerCursorError::InvalidKey
+            );
+        }
+        assert_eq!(
+            explorer_identifier_decode_error(json::Error::AllocationFailed),
+            ExplorerCursorError::ByteLimitExceeded
         );
     }
     #[test]

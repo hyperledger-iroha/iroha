@@ -38312,6 +38312,12 @@ mod tx_query_filter_tests {
             EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS,
             crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize
         );
+        for (error, expected) in [
+            (crate::explorer::ExplorerCursorError::InvalidKey, StatusCode::BAD_REQUEST),
+            (crate::explorer::ExplorerCursorError::ByteLimitExceeded, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            assert_eq!(explorer_world_cursor_error(error).into_response().status(), expected);
+        }
         for error in [
             explorer_world_cursor_error(crate::explorer::ExplorerCursorError::ScanLimitExceeded),
             explorer_history_cursor_error(

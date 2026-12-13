@@ -165,6 +165,27 @@ fn verified_tip(chain: &CertifiedTestChain) -> VerifiedSumeragiBlock {
 }
 
 #[test]
+fn multisig_cancellation_never_omits_a_target_on_a_local_refusal() {
+    use iroha_executor_data_model::isi::multisig::MultisigCancel;
+    let cancel = MultisigCancel::new(
+        iroha_test_samples::ALICE_ID.clone(),
+        "11".repeat(32).parse().unwrap(),
+        HashOf::new(&Vec::<InstructionBox>::new()),
+    );
+    let instruction = InstructionBox::from(cancel.clone());
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::with_decode_limits_scope(limits, || multisig_cancellation(&instruction));
+    assert!(matches!(
+        refused,
+        Err(WorldStateSnapshotError::MultisigTerminalRead(_))
+    ));
+    assert_eq!(multisig_cancellation(&instruction).unwrap(), Some(cancel));
+    let ordinary =
+        iroha_data_model::isi::Log::new(iroha_logger::Level::INFO, "ordinary".to_owned());
+    assert!(multisig_cancellation(&ordinary.into()).unwrap().is_none());
+}
+
+#[test]
 fn native_multisig_records_are_authenticated_by_real_certified_execution() {
     let mut fixture = executed_multisig();
     let budget = AllocationBudget::new(32 * 1024 * 1024);
@@ -189,6 +210,40 @@ fn native_multisig_records_are_authenticated_by_real_certified_execution() {
                 authenticated
                     .verify_table_value("world.smart_contract_state", &fixture.keys[1], second)
                     .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    fixture
+        .chain
+        .state()
+        .with_native_multisig_execution_snapshot_v1(
+            &immediate,
+            &fixture.keys,
+            &budget,
+            |_, _, terminal, target| {
+                assert!(target.is_none());
+                let limits =
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+                let refused =
+                    norito::with_decode_limits_scope(limits, || multisig_terminal_record(terminal));
+                assert!(matches!(
+                    refused,
+                    Err(WorldStateSnapshotError::MultisigTerminalRead(_))
+                ));
+                assert!(matches!(
+                    multisig_terminal_record(&terminal[1..]),
+                    Err(WorldStateSnapshotError::MultisigTerminalDecode)
+                ));
+                assert_eq!(
+                    multisig_terminal_record(terminal)
+                        .unwrap()
+                        .terminal
+                        .proposal_id,
+                    fixture.proposal_id
+                );
                 Ok(())
             },
         )

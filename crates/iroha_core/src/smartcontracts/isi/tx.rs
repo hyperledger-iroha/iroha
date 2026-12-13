@@ -1441,7 +1441,7 @@ pub fn indexed_kaigi_signal_candidates_page(
                             ))
                         }
                     })
-                    .map_err(crate::smartcontracts::isi::query::query_transport_error)?;
+                    .map_err(crate::smartcontracts::isi::query::history_transport_error)?;
                 if block.hash() != position.block_hash() {
                     return Err(QueryExecutionFail::Expired);
                 }
@@ -1582,7 +1582,7 @@ pub(crate) fn visit_committed_transactions(
         before_project,
         |transaction, matches, visit, _block| visitor(transaction, matches, visit.next),
     )
-    .map_err(crate::smartcontracts::isi::query::query_transport_error)
+    .map_err(crate::smartcontracts::isi::query::history_transport_error)
 }
 /// Where a history walk authenticates its first block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3311,7 +3311,7 @@ pub(crate) mod tests {
         )
         .expect_err("borrowed display history must reject a self-consistent changed output");
         assert_eq!(
-            crate::smartcontracts::isi::query::query_transport_error(borrowed_error),
+            crate::smartcontracts::isi::query::history_transport_error(borrowed_error),
             expected_error,
             "the borrowed path must retain the exact native execution commitment check"
         );

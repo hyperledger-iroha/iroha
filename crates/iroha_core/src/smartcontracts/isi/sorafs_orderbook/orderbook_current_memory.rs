@@ -194,7 +194,12 @@ pub(super) mod tests {
         let error = request
             .execute_ephemeral(view.query_handle(), &view, &authority)
             .expect_err("aggregate channel/trade current exceeds D");
-        assert_eq!(error, QueryExecutionFail::CapacityLimit);
+        assert!(matches!(
+            crate::smartcontracts::isi::query::query_transport_error(error),
+            crate::query::snapshot::SnapshotQueryError::Execution(
+                QueryExecutionFail::CapacityLimit
+            )
+        ));
     }
     #[test]
     fn typed_queries_reject_not_found_and_invalid_limits() {
