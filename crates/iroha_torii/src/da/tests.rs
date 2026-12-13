@@ -3885,44 +3885,41 @@ fn taikai_artifact_persistence_converges_under_same_process_writers() {
 }
 #[test]
 fn concurrent_taikai_writers_accept_only_the_winning_bytes() {
+    const WRITERS: usize = 8;
     // Each group has the same length. Every writer of the winner must
     // converge, while the other group must be refused without overwriting.
     let dir = tempdir().expect("spool");
     let ticket = StorageTicketId::new([0x11; 32]);
     let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
     for sequence in 0..16 {
-        let barrier = Barrier::new(8);
+        let barrier = Barrier::new(WRITERS);
         std::thread::scope(|scope| {
             let start = &barrier;
             let spool = dir.path();
             let ticket = &ticket;
             let fingerprint = &fingerprint;
-            let writers: Vec<_> = (0..8)
-                .map(|worker| {
-                    scope.spawn(move || {
-                        let bytes = if worker % 2 == 0 {
-                            b"original"
-                        } else {
-                            b"modified"
-                        };
-                        start.wait();
-                        let result = taikai_ingest::persist_envelope(
-                            spool,
-                            LaneId::new(3),
-                            7,
-                            sequence,
-                            ticket,
-                            fingerprint,
-                            bytes,
-                        );
-                        (bytes, result)
-                    })
+            // All barrier participants must be running before the first join.
+            let writers: [_; WRITERS] = std::array::from_fn(|worker| {
+                scope.spawn(move || {
+                    let bytes = if worker.is_multiple_of(2) {
+                        b"original"
+                    } else {
+                        b"modified"
+                    };
+                    start.wait();
+                    let result = taikai_ingest::persist_envelope(
+                        spool,
+                        LaneId::new(3),
+                        7,
+                        sequence,
+                        ticket,
+                        fingerprint,
+                        bytes,
+                    );
+                    (bytes, result)
                 })
-                .collect();
-            let outcomes: Vec<_> = writers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .collect();
+            });
+            let outcomes = writers.map(|worker| worker.join().unwrap());
             let target = outcomes
                 .iter()
                 .find_map(|(_, result)| result.as_ref().ok()?.as_ref())

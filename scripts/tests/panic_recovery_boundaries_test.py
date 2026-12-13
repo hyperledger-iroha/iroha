@@ -2266,6 +2266,7 @@ def test_raw_parameter_catches_have_no_test_or_production_exception(wrapper: str
     "executor_runtime_memory_tests.rs",
     "executor_public_pin_admission_tests.rs",
     "executor_opaque_monetary_tests.rs",
+    "executor_proved_refusal_tests.rs",
 ))
 def test_current_executor_path_children_seal_full_original_callers(
     tmp_path: Path, name: str,
@@ -2302,6 +2303,7 @@ def test_current_executor_path_children_seal_full_original_callers(
     "executor_runtime_memory_tests.rs",
     "executor_public_pin_admission_tests.rs",
     "executor_opaque_monetary_tests.rs",
+    "executor_proved_refusal_tests.rs",
 ))
 def test_current_executor_path_children_refuse_absence_and_guessed_neighbor(
     tmp_path: Path, name: str,

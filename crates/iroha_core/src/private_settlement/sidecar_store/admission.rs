@@ -2166,15 +2166,15 @@ mod tests {
         );
         let committed_policy = &committed.material.audit_policy;
         let committed_statement = &committed.material.statement;
-        for (label, fixture) in [
+        // Build one upload at a time. Each fixture includes its own account commitments.
+        for (label, padding) in [
             (
                 "another class",
-                sidecar_fixture_with_padding(other_capsule_padding(
-                    committed_policy.body.capsule_padding,
-                )),
+                Some(other_capsule_padding(committed_policy.body.capsule_padding)),
             ),
-            ("the same class", sidecar_fixture()),
+            ("the same class", None),
         ] {
+            let fixture = padding.map_or_else(sidecar_fixture, sidecar_fixture_with_padding);
             let substitute = aligned_upload_extending(fixture, &committed);
             let material = &substitute.material;
             let policy = &material.audit_policy;

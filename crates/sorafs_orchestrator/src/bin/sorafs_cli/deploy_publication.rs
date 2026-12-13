@@ -1637,10 +1637,12 @@ mod tests {
         }
         let requests = server.join().unwrap();
         let expected = canonical_request_public_key_header(&config.public_key).unwrap();
-        assert_eq!(sent_public_keys(&requests[0]), [expected.clone()]);
-        // A multisig authority's request is signed by the same key, which it
-        // names the same way.
-        assert_eq!(sent_public_keys(&requests[1]), [expected]);
+        // The same signer must name its public key exactly once for
+        // both the single-key and multisig authorities.
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(sent_public_keys(request), std::slice::from_ref(&expected));
+        }
     }
 
     fn publication_test_config() -> DeployClientConfig {

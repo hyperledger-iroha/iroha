@@ -188,6 +188,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_tests.rs",
         "executor_formatting_tests.rs",
         "executor_custody_tests.rs",
+        "executor_proved_refusal_tests.rs",
         "executor_restricted_dataspace_read_tests.rs",
         "executor_content_publish_permission_tests.rs",
         "executor_privacy_occurrence_tests.rs",
