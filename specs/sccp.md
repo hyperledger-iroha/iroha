@@ -180,7 +180,7 @@ enacts, and the fast pause panel for pauses only.
 | Storage and pruning | Messages, control messages, inbound records, consumed sets, history leaves, per-block commitments and SCCP governance revisions are permanent. Generation records and anchor chunk roots are pruned once no longer liable (§4.11). Light-client checkpoints keep one permanent entry per stride (§4.13.1) | Old messages stay provable through the history root under any newer certificate; old burns stay provable through retained checkpoints |
 | Long-range attacks, weak subjectivity | Trust deadlines anchored at certified generation starts (14 d default, 30 d immutable maximum), heartbeat renewal, and exit delay plus slashing. A destination that is not rotated in time freezes, and its in-flight value is refunded through voids (§5.1.2, §9.9) | Validators exit freely, so departed keys are bounded by time and made accountable by stake; voids make a freeze lossless |
 | Old messages | Append-only **history accumulator** over SCCP-bearing blocks; every `X` carries its root, so any later certificate proves any older message (§3.5) | Destinations need only a current certificate |
-| Failed transfers | Outbound: each message carries a destination-time `deadline_ms`. After it, or once the destination is frozen, anyone voids the nonce on the destination, and Taira refunds on proof of the void (§4.16, §5.1.8). Inbound: prove, then settle; a proof is recorded whenever the revision is not `Staged`, and settlement retries without a proof (§4.12). Undecodable or uncreditable recipients bounce | No value is stranded by a paused, held, retired or frozen destination, or by a temporarily unsettleable claim |
+| Failed transfers | Outbound: each message carries a destination-time `deadline_ms`. After it, or once the destination is frozen, anyone voids the nonce on the destination, and Taira refunds on proof of the void (§4.16, §5.1.8). Inbound proofs require a canonical recipient and a revision past `Staged`. Settlement retries without a new proof (§4.12). Permanently uncreditable recipients bounce | No value is stranded by a paused, held, retired or frozen destination, or by a temporarily unsettleable claim |
 | New-user claims | Settlement registers a missing recipient account. A recipient with no XOR self-claims fee-exempt, and the fee is deducted from the proceeds (§4.12.4) | No faucet, sponsor program or hosted onboarding |
 | Light-client liveness | Permissionless proof-carrying advances; the in-node keeper, enabled by default, with compiled default public RPC lists; Parliament re-initialization and trusted checkpoints as a last resort (§4.13.4) | Light clients have weak-subjectivity bounds that idle lanes would otherwise exceed. The keeper adds liveness, never trust |
 | Escrow | One core-created escrow account per route, derived without the revision, created at genesis. Core rejects every non-SCCP debit, credit, registration or unregistration of it. `balance(escrow(route)) = Σ_r liability(r) + stranded(route)` (§4.15) | Registration cannot be front-run, and upgradable executor code cannot drain escrow |
@@ -1962,15 +1962,13 @@ follow it:
    are forgery evidence (§4.9) and quarantine (§4.10) where a forged
    certificate exists, `ReportSccpLightClientEquivocationV1` where equivocation
    evidence exists, and otherwise a Parliament-enacted `FreezeLightClient`.
-2. Decode `recipient` (codec 3) as `AccountAddress` and derive the `AccountId`.
-   If a completed decode finds the canonical bytes malformed, bounce (§4.12.5)
-   with `UndecodableRecipient`. A local decoder resource refusal of the current
-   attempt, or an unavailable cryptographic implementation, is not a property
-   of the bytes: the executing attempt answers `Failed` (retry, never
-   `Invalid`; `specs/sumeragi.md` §4.2), and it authorizes neither a bounce nor
-   a pending-credit reason. A resource error without current-attempt
-   provenance (a stale or sibling report, or a protocol bound) and a missing
-   crypto admission policy are invariant violations and grant no local retry.
+2. Read the exact 50-byte `AccountIdBytes` commitment from codec 3. The
+   payload decoder rejects malformed recipients before a proof can establish
+   an inbound record. The classifier also reports malformed bytes as
+   `UndecodableRecipient` if called independently. It borrows the bytes
+   without allocating a key or opening a policy. The local availability of
+   a signature implementation cannot change this classification. A missing
+   crypto admission policy remains an invariant violation.
 3. Bounce if the recipient can never be credited. These are permanent identity
    refusals:
    - it is an SCCP escrow account (`EscrowRecipient`);
@@ -6076,9 +6074,10 @@ effect.
 - **Coverage is not promised.** The Parliament SHOULD keep the sum of
   `max_wrapped_supply` at or below `coalition_slashable_floor`. This is not
   enforced on chain, because stake moves continuously (§13).
-- Recipient problems cannot lose value: an absent account is registered at
-  settlement; an undecodable or uncreditable recipient bounces (§4.12.5); a
-  voided bounce lands in `stranded`, which only the Parliament can release.
+- A burn requires a canonical recipient commitment. Settlement registers an
+  eligible absent account. A permanently uncreditable recipient triggers a
+  bounce (§4.12.5). A voided bounce lands in `stranded`, which only the
+  Parliament can release.
 - Dust: `min_outbound_amount` bounds the permanent records a sender can create
   per fee. Self-claims pay `inbound_self_claim_fee` from their proceeds, and
   the per-class quotas and pending limits bound fee-exempt load.

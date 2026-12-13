@@ -510,6 +510,14 @@ fn inbound_local_capacity_refusal_never_records_a_pending_credit_reason() {
             escrow::PreparedReleases::new(&tx, ETH, &[Some((&recipient, ONE_XOR)), None]).unwrap();
         let input_bytes = budget.reserved_bytes() - baseline;
         drop(prepared);
+        // With inline commitments, the only input backings are the amount
+        // and its cumulative value. Reserve exactly those for the guard case.
+        let digits = escrow::xor_quantity(ONE_XOR)
+            .unwrap()
+            .admission_clone_layout()
+            .unwrap();
+        assert_eq!(input_bytes, 2 * digits.size());
+        assert_eq!(budget.reserved_bytes(), baseline);
         let spare = if fail_during_guards { input_bytes } else { 0 };
         let held = budget
             .try_reserve_bytes(budget.limit_bytes() - baseline - spare)
@@ -566,6 +574,12 @@ fn refund_local_capacity_refusal_preserves_pending_reason_and_registration() {
             escrow::PreparedReleases::new(&tx, ETH, &[Some((&recipient, ONE_XOR)), None]).unwrap();
         let input_bytes = budget.reserved_bytes() - baseline;
         drop(prepared);
+        let digits = escrow::xor_quantity(ONE_XOR)
+            .unwrap()
+            .admission_clone_layout()
+            .unwrap();
+        assert_eq!(input_bytes, 2 * digits.size());
+        assert_eq!(budget.reserved_bytes(), baseline);
         let spare = if fail_during_guards { input_bytes } else { 0 };
         let held = budget
             .try_reserve_bytes(budget.limit_bytes() - baseline - spare)
@@ -592,7 +606,6 @@ fn refund_local_capacity_refusal_preserves_pending_reason_and_registration() {
 
 #[test]
 fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration() {
-    use iroha_allocation::AllocationCharge;
     let state = state();
     let before_state = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let recipient = authority(23);
@@ -616,14 +629,14 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
                 .unwrap()
                 .unwrap();
         recipients::register_recipient(&mut tx, &recipient, ETH, Some(id)).unwrap();
-        let mut account_backings = 0;
-        recipient
-            .for_each_admission_clone_layout(|_| account_backings += 1)
+        // The IDs copy inline. Refuse the exact debit balance allocation in
+        // precheck_sccp_balances after tentative account registration.
+        let before = xor_balance(&*tx.world, &escrow_of(&tx, ETH));
+        let layout = escrow::xor_quantity(before - ONE_XOR)
+            .unwrap()
+            .admission_clone_layout()
             .unwrap();
-        let layout = std::alloc::Layout::array::<AllocationCharge>(account_backings).unwrap();
-        // Exercise only the preflight's fallible allocation boundary. Registration
-        // has completed; the separate capacity controls above cover both actual
-        // settlement callers' propagation of a refusal returned by this check.
+        assert_ne!(layout.size(), 0);
         let (result, refused) =
             crate::test_allocations::refuse_one_layout_during(layout, || prepared.check(&tx));
         assert!(refused);
@@ -633,12 +646,17 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
             "exercise a genuinely tentative registration"
         );
         assert_eq!(inbound_status(&tx, &id), original_status);
-        assert!(
-            tx.borrow_execution_deferral()
-                .unwrap()
-                .allocator_refusal()
-                .is_some()
-        );
+        let reason = tx.borrow_execution_deferral().unwrap();
+        let physical = reason
+            .allocator_refusal()
+            .expect("original physical refusal");
+        assert!(matches!(
+            physical.buffer_error(),
+            Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+                if *requested_bytes == layout.size()
+        ));
+        assert!(reason.allocation_refusal().is_none());
+        drop(reason);
         tx.apply();
         assert!(
             block.world.account(&recipient).is_err(),
@@ -1106,6 +1124,20 @@ fn every_hold_reason_keeps_the_proof_and_is_retried_by_settle() {
     ));
 }
 
+/// An absent multisig is valid codec 3 but cannot receive an implicit credit.
+fn multisig_policy() -> iroha_data_model::account::MultisigPolicy {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+    let members = [0x51_u8, 0x52]
+        .into_iter()
+        .map(|seed| {
+            let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("seed");
+            MultisigMember::new(key.public_key().clone(), 1).expect("member")
+        })
+        .collect();
+    MultisigPolicy::new(1, members).expect("policy")
+}
+
 #[test]
 fn recipients_that_can_never_be_credited_bounce() {
     let state = state();
@@ -1135,11 +1167,38 @@ fn recipients_that_can_never_be_credited_bounce() {
             .clone(),
     );
 
+    let multisig = AccountId::new_multisig(multisig_policy());
+    // Malformed codec 3 input is rejected before a proof can be recorded.
+    // Exercise that boundary separately from settlement of a valid burn.
+    let mut malformed = SccpTransferPayloadV1::inbound(
+        ETH,
+        1,
+        1,
+        ONE_XOR,
+        external_account(ETH, 0x44),
+        address_bytes(&multisig),
+    )
+    .expect("valid codec 3 recipient");
+    malformed.recipient.bytes = vec![0xff, 1, 2, 3];
+    assert_eq!(
+        recipients::classify_recipient(&stx, &malformed.recipient.bytes).unwrap(),
+        SccpRecipientClassV1::Undecodable,
+    );
+    let bytes = malformed
+        .encode_unvalidated()
+        .expect("negative test vector");
+    assert_eq!(
+        SccpTransferPayloadV1::decode(&bytes),
+        Err(iroha_sccp::v1::payload::PayloadError::BadRecipient)
+    );
+    assert!(
+        crate::smartcontracts::isi::sccp::inbound::decode_inbound_payload(ETH, 1, &bytes).is_err()
+    );
     let cases = [
         (address_bytes(&escrow), SccpBounceReasonV1::EscrowRecipient),
         (
-            vec![0xff, 1, 2, 3],
-            SccpBounceReasonV1::UndecodableRecipient,
+            address_bytes(&multisig),
+            SccpBounceReasonV1::UnregistrableRecipient,
         ),
         (
             address_bytes(&retired),
@@ -1171,6 +1230,10 @@ fn recipients_that_can_never_be_credited_bounce() {
         )));
     }
     assert!(stx.world.account(&retired).is_err(), "never registered");
+    assert!(
+        stx.world.account(&multisig).is_err(),
+        "no implicit multisig registration"
+    );
     assert_eq!(
         liability(&stx, ETH, 1),
         10 * ONE_XOR,
@@ -1587,24 +1650,14 @@ fn void_ranges_and_message_ids_are_checked_before_any_effect() {
 #[test]
 fn a_void_never_releases_a_multisig_sender_inline() {
     use iroha_data_model::{
-        account::{
-            NewAccount,
-            controller::{AccountController, MultisigMember, MultisigPolicy},
-        },
+        account::{AccountController, NewAccount},
         isi::Register,
     };
     let state = state();
     let mut block = state.block(header(5));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"multisig-void"));
     install(&mut stx);
-    let members = [0x51_u8, 0x52]
-        .into_iter()
-        .map(|seed| {
-            let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("seed");
-            MultisigMember::new(key.public_key().clone(), 1).expect("member")
-        })
-        .collect();
-    let policy = MultisigPolicy::new(1, members).expect("policy");
+    let policy = multisig_policy();
     let multisig = AccountId::new_multisig(policy.clone());
     // A multisig sender exists with its controller record: a multisig account is registered
     // with its policy and never created implicitly (`specs/account_id_commitment.md`
@@ -1680,7 +1733,7 @@ fn random_operation(
                 address_bytes(&accounts.refusing),
                 address_bytes(&accounts.retired),
                 address_bytes(&escrow_of(stx, network)),
-                vec![0xff, 1, 2, 3],
+                address_bytes(&accounts.multisig),
             ];
             let recipient = rng.pick(&recipients).expect("recipient");
             let amount = u128::from(rng.below(4) + 1) * ONE_XOR / 2;
@@ -1802,6 +1855,7 @@ struct RandomAccounts {
     sink: AccountId,
     refusing: AccountId,
     retired: AccountId,
+    multisig: AccountId,
 }
 
 /// Final statuses a pseudo-random sequence reached, so the sequences are known to exercise
@@ -1869,6 +1923,7 @@ fn run_operation_sequence(seed: u64, steps: u64) -> Outcomes {
             sink,
             refusing: refusing_account(&mut stx, 61),
             retired: retired_account(&mut stx, 62),
+            multisig: AccountId::new_multisig(multisig_policy()),
         };
         stx.apply();
         accounts
@@ -2177,8 +2232,10 @@ fn reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing(
     ));
     assert_eq!(xor_balance(&*stx.world, &recipient), 100);
     assert_eq!(liability(&stx, ETH, 1), 20);
-    // Zero payout needs neither a valid recipient nor a fee sink and creates no bounce.
-    let third = prove(&mut stx, 2, 200, vec![0xFF], 100);
+    // Zero payout needs neither a creditable recipient nor a fee sink and creates no bounce.
+    let multisig = AccountId::new_multisig(multisig_policy());
+    let third = prove(&mut stx, 2, 200, address_bytes(&multisig), 100);
+    assert!(stx.world.account(&multisig).is_err());
     assert!(
         matches!(
             inbound_status(&stx, &third),
@@ -2263,7 +2320,9 @@ fn reconciliation_quarantined_bounce_strands_payout_and_never_records_outbound()
     fund(&mut stx, ETH, 1, 50);
     quarantine_for_reconciliation(&mut stx);
     close_reconciliation(&mut stx, 50);
-    let id = prove(&mut stx, 0, 100, vec![0xFF], 0);
+    let multisig = AccountId::new_multisig(multisig_policy());
+    let id = prove(&mut stx, 0, 100, address_bytes(&multisig), 0);
+    assert!(stx.world.account(&multisig).is_err());
     assert!(matches!(
         inbound_status(&stx, &id),
         SccpInboundStatusV1::Stranded(SccpInboundSettledV1 { payout: 50, .. })

@@ -24,7 +24,7 @@ use crate::state::{State, StateReadOnly, StateTransaction};
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     NetworkId,
-    account::{Account, AccountAddress, AccountId},
+    account::{Account, AccountAddress, AccountId, AuthorityWitness},
     bridge::SccpNetworkV1,
     isi::{
         InstructionBox, Register,
@@ -45,7 +45,7 @@ use iroha_sccp::{
         ethereum::{EthereumHeaderSegmentV1, EthereumLcAdvanceV1},
         proof::{SccpLcAdvanceV1, SccpLcSegmentV1},
     },
-    v1::payload::SccpTransferPayloadV1,
+    v1::payload::{PayloadError, SccpTransferPayloadV1},
 };
 
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
@@ -85,7 +85,12 @@ fn source_account(network: SccpNetworkV1) -> Vec<u8> {
     }
 }
 
-fn payload(network: SccpNetworkV1, nonce: u64, amount: u128, recipient: Vec<u8>) -> Vec<u8> {
+fn payload(
+    network: SccpNetworkV1,
+    nonce: u64,
+    amount: u128,
+    recipient: Vec<u8>,
+) -> SccpTransferPayloadV1 {
     SccpTransferPayloadV1::inbound(
         network,
         nonce,
@@ -94,8 +99,7 @@ fn payload(network: SccpNetworkV1, nonce: u64, amount: u128, recipient: Vec<u8>)
         source_account(network),
         recipient,
     )
-    .and_then(|payload| payload.encode())
-    .expect("payload")
+    .expect("valid transfer payload")
 }
 
 /// Record a proven burn of `amount` to `recipient` on revision 1 of `network` and return its
@@ -107,7 +111,9 @@ fn prove(
     amount: u128,
     recipient: &AccountId,
 ) -> [u8; 32] {
-    let bytes = payload(network, nonce, amount, address_bytes(recipient));
+    let bytes = payload(network, nonce, amount, address_bytes(recipient))
+        .encode()
+        .expect("payload");
     let message_id = SccpTransferPayloadV1::decode(&bytes)
         .and_then(|payload| payload.message_id(stx.network_id().as_bytes()))
         .expect("message id");
@@ -283,11 +289,22 @@ fn signed(signer: &KeyPair, instructions: Vec<InstructionBox>) -> SignedTransact
     .sign(signer.private_key())
 }
 
+fn witness(signer: &KeyPair) -> AuthorityWitness {
+    AuthorityWitness::try_from_key(signer.public_key()).expect("fixture signer's witness")
+}
+
 fn submit(network: SccpNetworkV1, amount: u128, recipient: Vec<u8>) -> InstructionBox {
+    let bytes = payload(network, 7, amount, recipient)
+        .encode()
+        .expect("payload");
+    submit_encoded(network, bytes)
+}
+
+fn submit_encoded(network: SccpNetworkV1, payload: Vec<u8>) -> InstructionBox {
     SubmitSccpInboundMessageV1 {
         network,
         revision: 1,
-        payload: payload(network, 7, amount, recipient),
+        payload,
         proof: SccpSourceProofBytesV1::new(vec![0x4e, 0x52, 0x54, 0x30, 0x01])
             .expect("bounded proof"),
     }
@@ -363,6 +380,17 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
     let self_claim = SccpExemptClassV1::SelfClaim;
     let keeper_advance = SccpExemptClassV1::KeeperAdvance { network: ETH };
     let ten = 10 * ONE_XOR;
+    // The ordinary constructor validates codec 3. Corrupt only the recipient
+    // on a valid transfer to exercise the classifier's malformed-input path.
+    let mut malformed = payload(ETH, 7, ten, to_recipient.clone());
+    malformed.recipient.bytes = vec![0xff, 1, 2, 3];
+    let malformed = malformed
+        .encode_unvalidated()
+        .expect("negative test vector");
+    assert_eq!(
+        SccpTransferPayloadV1::decode(&malformed),
+        Err(PayloadError::BadRecipient)
+    );
     let cases: Vec<(&str, KeyPair, Vec<InstructionBox>, Expected)> = vec![
         (
             "recipient proof (the proof itself does not verify)",
@@ -388,7 +416,7 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
         (
             "relayer proof for an undecodable recipient",
             ed25519(RELAYER),
-            vec![submit(ETH, ten, vec![0xff, 1, 2, 3])],
+            vec![submit_encoded(ETH, malformed)],
             Expected::Ordinary,
         ),
         (
@@ -522,7 +550,7 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
             &pipeline,
             &view.zk().gas,
             payload,
-            &iroha_test_samples::sample_account_witness(&payload.authority),
+            &witness(signer),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -661,8 +689,9 @@ fn only_an_exempt_settle_makes_the_self_claim_fee_due() {
 #[test]
 fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
     let parent = parent();
+    let relayer = ed25519(RELAYER);
     let transaction = signed(
-        &ed25519(RELAYER),
+        &relayer,
         vec![submit(
             ETH,
             10 * ONE_XOR,
@@ -684,7 +713,7 @@ fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
         &iroha_config::parameters::actual::Pipeline::default(),
         &view.zk().gas,
         transaction.payload(),
-        &iroha_test_samples::sample_account_witness(&transaction.payload().authority),
+        &witness(&relayer),
         0,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture time"),
@@ -755,8 +784,10 @@ fn self_claim_pause_eligibility_uses_parent_time_not_fee_observation_horizon() {
     let mut stx = block.transaction();
     let now = stx.block_unix_timestamp_ms();
     install_consumer_fast_pause(&mut stx, ETH, true, vec![2], now + 1);
+    let signer = ed25519(RECIPIENT);
+    let witness = witness(&signer);
     let transaction = signed(
-        &ed25519(RECIPIENT),
+        &signer,
         vec![SettleSccpV1::inbound(parent.settleable).into()],
     );
     let payload = transaction.payload();
@@ -781,7 +812,7 @@ fn self_claim_pause_eligibility_uses_parent_time_not_fee_observation_horizon() {
                 &iroha_config::parameters::actual::Pipeline::default(),
                 &stx.zk.gas,
                 payload,
-                &iroha_test_samples::sample_account_witness(&payload.authority),
+                &witness,
                 fee_observation_ms,
                 parent_time,
                 3,

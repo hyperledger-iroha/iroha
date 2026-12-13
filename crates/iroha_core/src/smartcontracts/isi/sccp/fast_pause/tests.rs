@@ -293,23 +293,30 @@ fn sccp_pause_lift_uses_s0_height_before_position_and_preserves_expired_hold() {
 }
 
 #[test]
-fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_mapping() {
+fn sccp_pause_inline_members_retain_physical_panel_refusal_and_refund_partial_graph() {
     use crate::state::{
         EvidencePreparationError as Preparation, StateStorageAdmissionError as Storage,
     };
-    use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
+    use norito::core::{DecodeLimits, with_decode_limits_scope};
     let original = panel(&[10]);
     let budget = iroha_allocation::AllocationBudget::new(1 << 20);
-    let error = with_decode_limits_scope(
-        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
-        || accepted_panel(&original, &original.drawn[2], &budget),
-    )
-    .expect_err("actual nested account copy requires decoder allocation");
-    let PauseRecordError::Account(attempt) = &error else {
-        panic!("expected the original account-copy attempt: {error:?}");
-    };
-    let captured = attempt.local_refusal().expect("original enclosing refusal");
-    assert_eq!(captured.kind(), DecodeLocalRefusalKind::EnclosingLimit);
+    let accept = || accepted_panel(&original, &original.drawn[2], &budget);
+    // IDs copy inline. The drawn and accepted vectors still have real
+    // backings, charged to the panel pool independently of decode limits.
+    let limits = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let restored = with_decode_limits_scope(limits, accept).expect("inline account commitments");
+    assert!(restored.accepted.contains(&original.drawn[2]));
+    assert_eq!(restored.drawn, original.drawn);
+    drop(restored);
+    assert_eq!(budget.reserved_bytes(), 0);
+    let layout = std::alloc::Layout::array::<AccountId>(original.accepted.len() + 1).unwrap();
+    let (result, refused) = crate::test_allocations::refuse_one_layout_during(layout, accept);
+    assert!(
+        refused,
+        "the accepted vector must reach its physical allocator"
+    );
+    let error = result.expect_err("refuse after the draw has been copied");
+    assert!(matches!(error, PauseRecordError::Allocator { bytes } if bytes == layout.size()));
     assert_eq!(
         budget.reserved_bytes(),
         0,
@@ -319,6 +326,44 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
     let _ = construction_error(&mut tx, error);
+    assert!(matches!(
+        tx.require_storage_admission(),
+        Err(Storage::SccpEvidence(Preparation::Allocator { requested_bytes }))
+            if requested_bytes == layout.size()
+    ));
+    drop(tx);
+    assert!(block.require_storage_admission().is_err());
+    let restored = accept().unwrap();
+    assert!(restored.accepted.contains(&original.drawn[2]));
+    drop(restored);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_mapping() {
+    use crate::smartcontracts::isi::sccp::test_support::authority_key;
+    use crate::state::{
+        EvidencePreparationError as Preparation, StateStorageAdmissionError as Storage,
+    };
+    use iroha_data_model::account::AccountController;
+    use norito::core::{
+        DecodeLimits, DecodeLocalRefusalKind, classify_decode_attempt, with_decode_limits_scope,
+    };
+    // Exercise the decoder error mapping with a genuine compact key copy.
+    // The panel itself retains only the inline commitment to this controller.
+    let controller = AccountController::Single(authority_key(3));
+    assert!(authority(3).is_bound_to(&controller));
+    let attempt = with_decode_limits_scope(
+        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || classify_decode_attempt(|| controller.try_clone_for_admission()),
+    )
+    .expect_err("copying the actual controller requires decoder allocation");
+    let captured = attempt.local_refusal().expect("original enclosing refusal");
+    assert_eq!(captured.kind(), DecodeLocalRefusalKind::EnclosingLimit);
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let _ = construction_error(&mut tx, PauseRecordError::Account(attempt));
     let Err(Storage::SccpEvidence(Preparation::DecodeResource(retained))) =
         tx.require_storage_admission()
     else {
@@ -330,10 +375,7 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
         block.require_storage_admission().is_err(),
         "discard must not erase original refusal"
     );
-    let restored = accepted_panel(&original, &original.drawn[2], &budget).unwrap();
-    assert!(restored.accepted.contains(&original.drawn[2]));
-    drop(restored);
-    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(controller.try_clone_for_admission().unwrap(), controller);
 }
 
 #[test]

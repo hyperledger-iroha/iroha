@@ -6610,12 +6610,12 @@
    "kind": "activation_lifecycle",
    "status": "open",
    "owner": "M.2",
-   "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
-   "symbol": "AccountAddressError::UnsupportedImplementation(original)",
-   "gates": "A known canonical algorithm lacks its required implementation in this build on PGC signature or SCCP recipient admission. This is compiled-feature dependence, not allocator, device or entropy refusal.",
-   "decided_by": "Complete mandatory compiled-family implementation and parity under feature.sm_gost_bls_pqc (M.2). Meanwhile preserve the exact UnsupportedImplementation as CryptoImplementationUnavailable deferral, never as an invalid-signature, invalid-controller or permanent-bounce verdict.",
+   "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+   "symbol": "fn pgc_attachment_error(",
+   "gates": "PGC custody can encounter a canonical signature algorithm whose verifier is absent from this build.",
+   "decided_by": "Complete mandatory compiled-family implementation and parity under feature.sm_gost_bls_pqc (M.2). Preserve the exact UnsupportedImplementation as a CryptoImplementationUnavailable deferral so a missing verifier cannot invalidate a signature.",
    "attribution": "read",
-   "note": "Algorithm::require_implementation and signature admission report UnsupportedImplementation when a compiled algorithm family is missing. PGC attachment custody forwards signature errors to crate::tx::signature_deferral, which carries the original cause in CryptoImplementationUnavailable. SCCP recipient admission maps the address decoder error to the same deferral directly. The family-filtered scan records the two identifiers in the SCCP adapter. The anchors below cover the shared transaction mapping and its PGC caller.",
+   "note": "Algorithm::require_implementation and signature admission report UnsupportedImplementation when a compiled algorithm family is missing. PGC attachment custody forwards signature errors to crate::tx::signature_deferral. The family-filtered scan misses that shared mapping, so the anchors check the mapping and its caller directly. The separate UnsupportedOperation in privacy.unavailable describes an unfinished operation.",
    "anchors": [
     {
      "path": "crates/iroha_crypto/src/implementation.rs",
@@ -6631,6 +6631,16 @@
      "contains": "let Some(deferral) = crate::tx::signature_deferral(signature)"
     },
     {
+     "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
+     "function": "pgc_attachment_error",
+     "contains": "attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(deferral.into()))"
+    },
+    {
+     "path": "crates/iroha_core/src/tx.rs",
+     "function": "signature_deferral",
+     "contains": "TransactionSignatureError::UnsupportedImplementation(original) =>"
+    },
+    {
      "path": "crates/iroha_core/src/tx.rs",
      "function": "signature_deferral",
      "contains": "Some(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original))"
@@ -6638,14 +6648,82 @@
    ],
    "tests": [
     {
+     "path": "crates/iroha_crypto/src/signature/admission/tests.rs",
+     "name": "mldsa_without_compiled_verifier_preserves_fixed_unsupported_implementation"
+    },
+    {
+     "path": "crates/iroha_core/src/tx.rs",
+     "name": "prechecked_signature_cannot_override_original_policy_and_preserves_backend_cause"
+    }
+   ],
+   "sites": []
+  },
+  {
+   "id": "sccp.recipient_commitment",
+   "kind": "activation_lifecycle",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+   "symbol": "pub fn classify_recipient(",
+   "gates": "SCCP codec-3 recipient classification checks the fixed-width account commitment and the original State.",
+   "decided_by": "Require the original crypto admission policy, return Undecodable for malformed bytes and classify a valid AccountId against State.",
+   "attribution": "read",
+   "note": "The commitment carries no signing key to open. Parsing it requires neither a local decoder allocation nor the algorithm implementation. The absent-GOST control checks that a valid commitment remains creditable without a deferral.",
+   "anchors": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "function": "classify_recipient",
+     "contains": ".crypto_admission_policy()"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "function": "classify_recipient",
+     "contains": "let Ok(id) = AccountIdBytes::parse(bytes) else {"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "function": "classify_recipient",
+     "contains": "return Ok(SccpRecipientClassV1::Undecodable)"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "function": "classify_recipient",
+     "contains": "classify_account(state_transaction, AccountId::from_id_bytes(id))"
+    }
+   ],
+   "removed": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "contains": "classify_recipient_attempt"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "contains": "AccountAddressError::UnsupportedImplementation"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "contains": "CryptoImplementationUnavailable"
+    }
+   ],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "name": "missing_original_policy_is_not_a_permanent_recipient_bounce"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "name": "recipient_commitment_needs_no_decoder_allocation_or_key_opening"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
+     "name": "malformed_recipient_remains_completed_without_local_retry_owner"
+    },
+    {
      "path": "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs",
      "name": "unavailable_recipient_key_implementation_is_not_a_permanent_bounce"
     }
    ],
-   "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs", "unavailable", "unsupported", 1]
-   ]
+   "sites": []
   },
   {
    "id": "zk_x509.der_profile",
@@ -7606,9 +7684,9 @@
   }
  },
  "summary": {
-  "entries": 249,
-  "sites": 1590,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 128, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 149, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 250,
+  "sites": 1588,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 129, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 150, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

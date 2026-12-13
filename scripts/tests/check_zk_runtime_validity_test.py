@@ -1334,6 +1334,7 @@ def test_missing_crypto_implementation_remains_open_compiled_family_work() -> No
     assert privacy["status"] == "unsupported"
     assert "UnsupportedOperation" in privacy["note"]
     pgc_path = "crates/iroha_core/src/smartcontracts/isi/privacy.rs"
+    assert (crypto["path"], crypto["symbol"]) == (pgc_path, "fn pgc_attachment_error(")
     assert [pgc_path, "unavailable", "unsupported", 1] in privacy["sites"]
     assert all(site[0] != pgc_path for site in crypto["sites"])
     pgc = (ROOT / pgc_path).read_text()
@@ -1342,10 +1343,26 @@ def test_missing_crypto_implementation_remains_open_compiled_family_work() -> No
     tx = (ROOT / "crates/iroha_core/src/tx.rs").read_text()
     assert ("TransactionSignatureError::UnsupportedImplementation(original) => {\n"
             "            Some(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original))") in tx
-    sccp = (ROOT / "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs").read_text()
-    assert "AccountAddressError::UnsupportedImplementation(original)" in sccp
-    assert "ExecutionAttemptError::Deferred(" in sccp
-    assert "CryptoImplementationUnavailable(original)" in sccp
+
+
+def test_sccp_recipient_commitment_has_no_key_implementation_gate(tree_scan) -> None:
+    """The codec-3 recipient carries fixed-width identity bytes and requires the original policy."""
+    recipient = entry(CENSUS, "sccp.recipient_commitment")
+    assert (recipient["status"], recipient["owner"]) == ("not_a_gate", None)
+    path = "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs"
+    assert recipient["path"] == path
+    assert not any(site[:2] == [path, "unavailable"] for site in CENSUS_SITES)
+    guards = {item["contains"] for item in recipient["removed"] if item["path"] == path}
+    assert {"classify_recipient_attempt", "AccountAddressError::UnsupportedImplementation",
+            "CryptoImplementationUnavailable"} <= guards
+    controls = {test["name"] for test in recipient["tests"] if test["path"] == path}
+    assert {"missing_original_policy_is_not_a_permanent_recipient_bounce",
+            "recipient_commitment_needs_no_decoder_allocation_or_key_opening",
+            "malformed_recipient_remains_completed_without_local_retry_owner",
+            "unavailable_recipient_key_implementation_is_not_a_permanent_bounce"} <= controls
+    checker = CensusChecker(tree_scan, CENSUS, CONTRACT, GRAPH)
+    for token in ("ExecutionAttemptError::Deferred", "require_implementation"):
+        assert checker._occurrences(path, token, "classify_recipient") == 0
 
 
 def test_crypto_policy_migration_does_not_close_qualification_or_retain_old_catalog() -> None:
