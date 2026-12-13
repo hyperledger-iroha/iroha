@@ -3,10 +3,7 @@ use super::protocol::{SignerPurposeBindingV1, SignerRoleV1, SoftwareSignerPublic
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     account::{AccountController, AccountId},
-    musubi::{
-        MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1, MusubiProviderBundleVerificationPayloadV1,
-        validate_musubi_account_id_v1,
-    },
+    musubi::{MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1, MusubiProviderBundleVerificationPayloadV1},
     sorafs::pin_registry::ProviderIngestCompletionSignerPolicyV1,
 };
 
@@ -69,7 +66,6 @@ pub(super) fn subject(binding: &SignerPurposeBindingV1) -> Result<MusubiSubjectV
 }
 fn decode_account(encoded: &[u8]) -> Result<AccountId, ()> {
     let account: AccountId = norito::decode_canonical(encoded).map_err(|_| ())?;
-    validate_musubi_account_id_v1(&account).map_err(|_| ())?;
     if norito::encode_canonical(&account).map_err(|_| ())? != encoded {
         return Err(());
     }

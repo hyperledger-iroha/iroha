@@ -767,40 +767,18 @@ fn account(seed: u8) -> (AccountId, KeyPair) {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixture keypair");
     (AccountId::new(keypair.public_key().clone()), keypair)
 }
-fn maximum_legal_musubi_account() -> AccountId {
+fn many_member_musubi_account() -> AccountId {
     let members = (0_u16..256)
         .map(|index| {
             let mut seed = [0xC4; 32];
             seed[..2].copy_from_slice(&index.to_le_bytes());
             let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
-                .expect("near-limit account keypair");
-            MultisigMember::new(keypair.public_key().clone(), 1).expect("near-limit account member")
+                .expect("many-member account keypair");
+            MultisigMember::new(keypair.public_key().clone(), 1)
+                .expect("many-member account member")
         })
         .collect::<Vec<_>>();
-    for count in (1..=members.len()).rev() {
-        let policy =
-            MultisigPolicy::new(1, members[..count].to_vec()).expect("near-limit account policy");
-        let account = AccountId::new_multisig(policy);
-        let size = norito::to_bytes(&account)
-            .expect("near-limit account canonical bytes")
-            .len();
-        if size <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
-            assert!(count < members.len(), "fixture must cross the Musubi bound");
-            let larger = AccountId::new_multisig(
-                MultisigPolicy::new(1, members[..=count].to_vec())
-                    .expect("one-member-larger account policy"),
-            );
-            assert!(
-                norito::to_bytes(&larger)
-                    .expect("one-member-larger account canonical bytes")
-                    .len()
-                    > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1,
-                "selected account must be the largest legal member prefix"
-            );
-            return account;
-        }
-    }
-    panic!("at least one multisig member must fit the Musubi account bound");
+    AccountId::new_multisig(MultisigPolicy::new(1, members).expect("many-member policy"))
 }
 fn snapshot() -> MusubiRegistrySnapshotV1 {
     MusubiRegistrySnapshotV1 {

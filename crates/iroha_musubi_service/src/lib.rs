@@ -21,7 +21,7 @@ use iroha_data_model::{
         MusubiContentDigestV1, MusubiRegistrySnapshotV1, MusubiSeedIngressReceiptApprovalV1,
         MusubiSeedIngressReceiptBindingV1, MusubiSeedIngressReceiptPayloadV1,
         MusubiSeedIngressReceiptV1, MusubiSemanticReleaseDigestV1, MusubiVerificationLockDigestV1,
-        validate_musubi_account_id_v1, validate_musubi_portable_path_set_v1,
+        validate_musubi_portable_path_set_v1,
     },
     sorafs::{
         capacity::ProviderId,
@@ -205,7 +205,6 @@ impl MusubiPublicationRuntimeAuthorizationPayloadV1 {
             || self.version != 1
             || self.operation_id.iter().all(|byte| *byte == 0)
             || self.network_id.as_bytes()[31] & 1 != 1
-            || validate_musubi_account_id_v1(&self.publisher).is_err()
             || self.request_digest.iter().all(|byte| *byte == 0)
             || self.issued_at_ms == 0
             || !matches!(lifetime, Some(1..=MAX_AUTHORIZATION_LIFETIME_MS))
@@ -373,7 +372,7 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                 "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH",
             )
         })?;
-        if !policy_fits_publication_approval_bound(&self.payload.publisher, signer_policy) {
+        if !policy_fits_publication_approval_bound(signer_policy) {
             return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED",
             ));
@@ -1174,11 +1173,6 @@ impl MusubiProviderReadbackRequestV1 {
     /// Returns a stable permanent error when the publisher, location, provider, commitment, or
     /// expected bundle digests are invalid.
     pub fn validate(&self) -> Result<(), MusubiPublicationRuntimeTransportErrorV1> {
-        validate_musubi_account_id_v1(&self.publisher).map_err(|_| {
-            MusubiPublicationRuntimeTransportErrorV1::permanent(
-                "MUSUBI_PROVIDER_READBACK_REQUEST_INVALID",
-            )
-        })?;
         self.location.validate().map_err(|_| {
             MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_PROVIDER_READBACK_REQUEST_INVALID",
@@ -1603,7 +1597,6 @@ impl MusubiPublicationServiceConfigurationV1 {
             || self.max_future_clock_skew_ms > MUSUBI_PUBLICATION_SERVICE_MAX_CLOCK_SKEW_MS_V1
             || self.receipt_lifetime_ms == 0
             || self.receipt_lifetime_ms > MUSUBI_MAX_SEED_INGRESS_RECEIPT_LIFETIME_MS_V1
-            || validate_musubi_account_id_v1(&self.ingress_broker).is_err()
         {
             return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
         }
@@ -1645,7 +1638,6 @@ impl MusubiPublicationServiceJournalBindingV1 {
     fn validate(&self) -> Result<(), MusubiPublicationServiceJournalErrorV1> {
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.seed_provider.as_bytes().iter().all(|byte| *byte == 0)
-            || validate_musubi_account_id_v1(&self.ingress_broker).is_err()
             || norito::encode_canonical(self)
                 .ok()
                 .is_none_or(|encoded| encoded.len() > MAX_SEED_INGRESS_METADATA_BYTES)
@@ -1655,17 +1647,9 @@ impl MusubiPublicationServiceJournalBindingV1 {
         Ok(())
     }
 }
-/// Whether `account` has a bounded canonical encoding and `policy`, the
-/// account's bound multisig policy (`None` for a single-key account), is
-/// structurally valid and can reach its threshold within one bounded
-/// publication approval set.
-fn policy_fits_publication_approval_bound(
-    account: &AccountId,
-    policy: Option<&MultisigPolicy>,
-) -> bool {
-    if validate_musubi_account_id_v1(account).is_err() {
-        return false;
-    }
+/// Whether the bound signing policy can meet its threshold within one
+/// publication approval set. A single-key publisher needs one approval.
+fn policy_fits_publication_approval_bound(policy: Option<&MultisigPolicy>) -> bool {
     let Some(policy) = policy else {
         return true;
     };
@@ -1869,7 +1853,6 @@ impl MusubiPublicationOperationBindingV1 {
     fn validate(&self) -> Result<(), MusubiPublicationServiceJournalErrorV1> {
         if self.operation_id.iter().all(|byte| *byte == 0)
             || self.network_id.as_bytes()[31] & 1 != 1
-            || validate_musubi_account_id_v1(&self.publisher).is_err()
             || self.archive_id.is_zero()
             || self.car_body_digest.is_zero()
             || self.car_body_length == 0
@@ -2538,7 +2521,7 @@ impl MusubiPublicationPrivateServiceV1 {
             .bind_signer_policy(receipt_signer.signer_policy())
             .map_err(|_| MusubiPublicationServiceErrorCodeV1::IdentityMismatch)?
             .cloned();
-        if !policy_fits_publication_approval_bound(&config.ingress_broker, broker_policy.as_ref()) {
+        if !policy_fits_publication_approval_bound(broker_policy.as_ref()) {
             return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
         }
         Ok(Self {
@@ -4092,7 +4075,7 @@ impl AuthenticatedMusubiPublicationRuntimeClientV1 {
                     "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH",
                 )
             })?;
-        if !policy_fits_publication_approval_bound(publisher, signer_policy) {
+        if !policy_fits_publication_approval_bound(signer_policy) {
             return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED",
             ));

@@ -7,9 +7,9 @@ use iroha::{
         account::{MultisigMember, MultisigPolicy},
         block::BlockHeader,
         musubi::{
-            MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1, MUSUBI_MAX_ARCHIVE_LOCATIONS_V1,
-            MUSUBI_MAX_LOCATION_PROVIDERS_V1, MUSUBI_REGISTRY_VERSION_V1, MusubiAbiBindingV1,
-            MusubiArchiveAvailabilityV1, MusubiArtifactGovernanceStateV1, MusubiArtifactTakedownV1,
+            MUSUBI_MAX_ARCHIVE_LOCATIONS_V1, MUSUBI_MAX_LOCATION_PROVIDERS_V1,
+            MUSUBI_REGISTRY_VERSION_V1, MusubiAbiBindingV1, MusubiArchiveAvailabilityV1,
+            MusubiArtifactGovernanceStateV1, MusubiArtifactTakedownV1,
             MusubiGovernanceActionDigestV1, MusubiKotodamaEditionV1, MusubiPackageIdV1,
             MusubiPackageScopeV1, MusubiPageRequestV1, MusubiProviderBundleVerificationApprovalV1,
             MusubiProviderBundleVerificationAttestationV1,
@@ -19,7 +19,7 @@ use iroha::{
             MusubiResolutionProofV1, MusubiResolverIndexQueryV1,
             MusubiSeedIngressReceiptApprovalV1, MusubiSeedIngressReceiptPayloadV1,
             MusubiStorageAvailabilityV1, MusubiVerificationLockV1, MusubiVersionV1,
-            musubi_provider_bundle_attestation_set_digest_v1, validate_musubi_account_id_v1,
+            musubi_provider_bundle_attestation_set_digest_v1,
         },
         proof::{ProofAttachment, ProofBox, VerifyingKeyId},
         sorafs::pin_registry::{
@@ -1211,7 +1211,7 @@ fn compact_final_checkpoint_accepts_later_paired_yank_and_storage_projection() {
         .expect("compact checkpoint remains request-bound");
 }
 #[test]
-fn compact_final_checkpoint_decouples_near_limit_governance_account() {
+fn compact_final_checkpoint_decouples_many_member_governance_account() {
     let (request, _) = request();
     let submission = PublicationAmxSubmissionV1::new(
         request.operation_id(),
@@ -1223,13 +1223,14 @@ fn compact_final_checkpoint_decouples_near_limit_governance_account() {
     let ordinary_checkpoint =
         PublicationFinalCheckpointV1::from_verified(&request, &submission, &ordinary_evidence)
             .expect("ordinary compact checkpoint");
-    let changed_by = maximum_legal_musubi_account();
+    let changed_by = many_member_musubi_account();
     let changed_by_size = norito::to_bytes(&changed_by)
-        .expect("near-limit account has canonical Norito bytes")
+        .expect("many-member account has canonical Norito bytes")
         .len();
-    assert!(changed_by_size <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1);
-    assert!(changed_by_size > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 - 256);
-    validate_musubi_account_id_v1(&changed_by).expect("near-limit account is legal in Musubi");
+    assert_eq!(
+        changed_by_size,
+        norito::to_bytes(&account(1).0).unwrap().len()
+    );
     let mut large_evidence = ordinary_evidence.clone();
     let yank = MusubiReleaseYankV1 {
         release: request.publication.manifest.release.clone(),
@@ -1244,16 +1245,15 @@ fn compact_final_checkpoint_decouples_near_limit_governance_account() {
     large_evidence.universal_release.selection.yank = yank;
     let large_checkpoint =
         PublicationFinalCheckpointV1::from_verified(&request, &submission, &large_evidence)
-            .expect("near-limit governance projection compacts");
-    let ordinary_evidence_size =
-        canonical_encoded_len(&ordinary_evidence).expect("ordinary final evidence size");
-    let large_evidence_size =
-        canonical_encoded_len(&large_evidence).expect("large final evidence size");
+            .expect("many-member governance projection compacts");
     let ordinary_checkpoint_size =
         canonical_encoded_len(&ordinary_checkpoint).expect("ordinary final checkpoint size");
     let large_checkpoint_size =
         canonical_encoded_len(&large_checkpoint).expect("large final checkpoint size");
-    assert!(large_evidence_size > ordinary_evidence_size + changed_by_size);
+    assert_ne!(
+        ordinary_evidence.home_release.yank,
+        large_evidence.home_release.yank
+    );
     assert_eq!(large_checkpoint_size, ordinary_checkpoint_size);
     assert!(large_checkpoint_size <= MAX_RELEASE_FINAL_CHECKPOINT_CANONICAL_BYTES);
     assert_ne!(

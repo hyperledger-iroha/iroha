@@ -12,7 +12,6 @@ use crate::musubi::{
     MusubiProviderBundleAttestationSetDigestV1, MusubiProviderBundleVerificationAttestationV1,
     MusubiPublicationV1, MusubiReasonV1, MusubiRegistryPolicyV1, MusubiReleaseDigestV1,
     MusubiReleaseIdV1, MusubiReleaseMetadataV1, MusubiSeedIngressReceiptV1,
-    validate_musubi_account_id_v1,
 };
 use crate::sorafs::pin_registry::{ManifestDigest, ReplicationOrderId};
 use iroha_model_base::error::ParseError;
@@ -110,15 +109,6 @@ impl AdvanceMusubiPinOutboxV1 {
     /// # Errors
     /// Rejects malformed identity, lineage, predecessor, or next digest.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.pin_authority)?;
-        self.validate_fields()
-    }
-
-    /// Validate lineage fields after the native owner has bounded the signed authority.
-    ///
-    /// # Errors
-    /// Rejects malformed network, session, predecessor, or next inventory bindings.
-    pub fn validate_fields(&self) -> Result<(), ParseError> {
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.session_id == [0; 32]
             || self.inventory_digest == [0; 32]
@@ -197,7 +187,6 @@ impl CheckMusubiPinOutboxV1 {
     /// # Errors
     /// Rejects inert bindings, inconsistent expected rows, or oversized canonical frames.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.pin_authority)?;
         self.validate_fields()?;
         if norito::canonical_frame_len(self)
             .map_err(|_| ParseError::new("Musubi pin-outbox Check frame is invalid"))?
@@ -227,7 +216,7 @@ impl CheckMusubiPinOutboxV1 {
             ));
         }
         if let MusubiPinOutboxCheckExpectationV1::Present(row) = &self.expected {
-            row.validate_fields()?;
+            row.validate()?;
             if row.network_id != self.network_id
                 || row.pin_authority != self.pin_authority
                 || row.session_id != self.session_id
@@ -486,7 +475,6 @@ impl InviteMusubiPackageMaintainerV1 {
     /// expiry, role, or expected governance revision is invalid.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.invited_account)?;
         if self.invite_id.is_zero()
             || self.expires_at_height == 0
             || self.expected_governance_revision == 0
@@ -563,7 +551,6 @@ impl SetMusubiPackageMaintainerRoleV1 {
     /// label is empty, or the expected governance revision is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)?;
         if self.expected_governance_revision == 0
             || matches!(self.role, MusubiPackageRoleV1::Maintainer(role) if role.is_empty())
         {
@@ -600,7 +587,6 @@ impl RemoveMusubiPackageMaintainerV1 {
     /// expected governance revision is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)?;
         if self.expected_governance_revision == 0 {
             return Err(ParseError::new(
                 "Musubi package maintainer removal request is invalid",
@@ -679,9 +665,7 @@ impl RecoverMusubiPackageV1 {
                 "Musubi Parliament package recovery request is invalid",
             ));
         }
-        self.owners
-            .iter()
-            .try_for_each(validate_musubi_account_id_v1)
+        Ok(())
     }
 }
 impl crate::seal::Instruction for RecoverMusubiPackageV1 {}
@@ -909,10 +893,9 @@ mod tests {
         account::{MultisigMember, MultisigPolicy},
         block::BlockHeader,
         musubi::{
-            ArchiveId, MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1, MUSUBI_REGISTRY_VERSION_V1,
-            MusubiAbiBindingV1, MusubiContentDigestV1, MusubiKotodamaEditionV1,
-            MusubiPackageScopeV1, MusubiProviderBundleAttestationSetDigestV1,
-            MusubiProviderBundleVerificationApprovalV1,
+            ArchiveId, MUSUBI_REGISTRY_VERSION_V1, MusubiAbiBindingV1, MusubiContentDigestV1,
+            MusubiKotodamaEditionV1, MusubiPackageScopeV1,
+            MusubiProviderBundleAttestationSetDigestV1, MusubiProviderBundleVerificationApprovalV1,
             MusubiProviderBundleVerificationAttestationV1,
             MusubiProviderBundleVerificationBindingV1, MusubiProviderBundleVerificationPayloadV1,
             MusubiRegistrySnapshotV1, MusubiReleaseManifestV1, MusubiReleaseMetadataV1,
@@ -1054,12 +1037,6 @@ mod tests {
             MultisigPolicy::new(1, members).expect("many-member account controller"),
         );
         assert_eq!(norito::codec::Encode::encode(&account).len(), 58);
-        assert!(
-            norito::to_bytes(&account)
-                .expect("account canonical encoding")
-                .len()
-                <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
-        );
         account
     }
     #[test]
@@ -1127,10 +1104,7 @@ mod tests {
     }
     #[test]
     fn account_bearing_governance_instructions_admit_every_fixed_size_account() {
-        // TODO(account-id cutover): the bound is vacuous for 50-byte IDs
-        // (`flip-open-points.md` item 12); drop it in step 3b's Musubi rework.
         let account = many_member_account();
-        assert!(crate::musubi::validate_musubi_account_id_v1(&account).is_ok());
         let package = package();
         let invitation = InviteMusubiPackageMaintainerV1 {
             package: package.clone(),

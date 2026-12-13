@@ -129,7 +129,7 @@ pub const MUSUBI_MAX_LOCATION_PROVIDERS_V1: usize = 64;
 pub const MUSUBI_MAX_REPLICATION_ORDER_ARCHIVE_BINDING_CANONICAL_BYTES_V1: usize = 4 * 1024;
 /// Maximum package owners.
 pub const MUSUBI_MAX_PACKAGE_OWNERS_V1: usize = 64;
-/// Maximum canonical Norito bytes for any account identity carried by Musubi V1.
+/// Maximum canonical frame bytes for a Musubi custody controller or account field.
 pub const MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1: usize = 8 * 1024;
 /// Maximum signatures carried by a namespace delegation approval set.
 pub const MUSUBI_MAX_NAMESPACE_DELEGATION_APPROVALS_V1: usize = 64;
@@ -368,30 +368,6 @@ pub const MUSUBI_PROVIDER_BUNDLE_ATTESTATION_DIGEST_DOMAIN_V1: &[u8] =
 /// Domain used to commit one sorted provider/digest attestation set.
 pub const MUSUBI_PROVIDER_BUNDLE_ATTESTATION_SET_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha.musubi.provider-bundle-attestation-set.digest.v1";
-#[cfg(test)]
-fn validate_musubi_account_id_canonical_bytes_v1(encoded: &[u8]) -> Result<(), ParseError> {
-    if encoded.is_empty() || encoded.len() > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
-        return Err(ParseError::new(
-            "Musubi account identity exceeds its canonical byte bound",
-        ));
-    }
-    Ok(())
-}
-/// Validate the canonical Norito byte bound shared by all Musubi V1 account identities.
-///
-/// # Errors
-///
-/// Returns an error when canonical Norito encoding fails or exceeds the fixed V1 bound.
-pub fn validate_musubi_account_id_v1(account_id: &AccountId) -> Result<(), ParseError> {
-    let encoded_len = canonical_frame_len(account_id)
-        .map_err(|_| ParseError::new("Musubi account identity has no canonical Norito encoding"))?;
-    if encoded_len == 0 || encoded_len > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
-        return Err(ParseError::new(
-            "Musubi account identity exceeds its canonical byte bound",
-        ));
-    }
-    Ok(())
-}
 fn validate_musubi_approval_signature_v1<T>(
     public_key: &PublicKey,
     signature: &SignatureOf<T>,
@@ -1726,16 +1702,8 @@ impl MusubiPinOutboxHighWaterV1 {
     /// Validate the canonical high-water fields independently of State ownership.
     ///
     /// # Errors
-    /// Rejects zero identities, counters, digests, or malformed authority identity.
+    /// Rejects inert identities, counters, digests or a different version.
     pub fn validate(&self) -> Result<(), ParseError> {
-        self.validate_fields()?;
-        validate_musubi_account_id_v1(&self.pin_authority)
-    }
-    /// Validate immutable field bindings after the caller bounds the exact authority encoding.
-    ///
-    /// # Errors
-    /// Rejects inert identities, counters, digests, or a different closed version.
-    pub fn validate_fields(&self) -> Result<(), ParseError> {
         if self.version != MUSUBI_PIN_OUTBOX_HIGH_WATER_VERSION_V1
             || self.network_id.as_bytes()[31] & 1 != 1
             || self.session_id == [0; 32]
@@ -3010,8 +2978,6 @@ impl MusubiNamespaceDelegationPayloadV1 {
     /// Returns an error if an account identity is invalid, the version is unsupported, or the
     /// namespace binding, owner generation, or expiry height is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.owner)?;
-        validate_musubi_account_id_v1(&self.delegate)?;
         if self.version != MUSUBI_REGISTRY_VERSION_V1
             || self.namespace_binding.is_zero()
             || self.owner_generation == 0
@@ -3357,10 +3323,7 @@ impl MusubiPackageRecordV1 {
                 "Musubi package record violates ownership invariants",
             ));
         }
-        self.owners
-            .iter()
-            .chain(&self.member_accounts)
-            .try_for_each(validate_musubi_account_id_v1)
+        Ok(())
     }
 }
 /// Independent permissions granted to an accepted package maintainer.
@@ -3464,8 +3427,7 @@ impl MusubiPackageMemberKeyV1 {
     ///
     /// Returns an error if the package or account identity is invalid.
     pub fn validate(&self) -> Result<(), ParseError> {
-        self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)
+        self.package.validate()
     }
 }
 /// Accepted package member record.
@@ -3511,7 +3473,6 @@ impl MusubiPackageMemberV1 {
     /// zero, or a maintainer role grants no permissions.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)?;
         if self.accepted_at_height == 0
             || self.governance_revision == 0
             || matches!(self.role, MusubiPackageRoleV1::Maintainer(role) if role.is_empty())
@@ -3597,8 +3558,6 @@ impl MusubiMaintainerInvitationV1 {
     /// anchor is zero, or a maintainer role grants no permissions.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.invited_by)?;
-        validate_musubi_account_id_v1(&self.invited_account)?;
         if self.invite_id.is_zero()
             || self.expected_governance_revision == 0
             || self.expires_at_height == 0
@@ -3675,20 +3634,15 @@ impl MusubiMaintainerDirectoryKeyV1 {
     ///
     /// # Errors
     ///
-    /// Returns an error if the package is invalid, the account is absent or invalid, or a present
+    /// Returns an error if the package is invalid, the account is absent, or a present
     /// invitation identity is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        let Some(account) = &self.account else {
-            return Err(ParseError::new(
-                "Musubi maintainer directory invitation identity is invalid",
-            ));
-        };
-        validate_musubi_account_id_v1(account)?;
-        if self
-            .invitation
-            .as_ref()
-            .is_some_and(MusubiInviteIdV1::is_zero)
+        if self.account.is_none()
+            || self
+                .invitation
+                .as_ref()
+                .is_some_and(MusubiInviteIdV1::is_zero)
         {
             return Err(ParseError::new(
                 "Musubi maintainer directory invitation identity is invalid",
@@ -3824,8 +3778,7 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     };
     // An ID carries no policy to normalize: the exact decode of the fixed
     // 50 bytes is the whole check.
-    if validate_musubi_account_id_v1(&account_id).is_err() || account_id.encode() != encoded_account
-    {
+    if account_id.encode() != encoded_account {
         return false;
     }
     if suffix == "accepted" {
@@ -3877,7 +3830,6 @@ impl MusubiPackageMetadataRecordV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
         self.metadata.validate()?;
-        validate_musubi_account_id_v1(&self.changed_by)?;
         if self.revision == 0 || self.changed_at_height == 0 {
             return Err(ParseError::new("Musubi package metadata record is invalid"));
         }
@@ -3926,7 +3878,6 @@ impl MusubiReleaseYankV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.release.validate()?;
         self.reason.validate()?;
-        validate_musubi_account_id_v1(&self.changed_by)?;
         if self.changed_at_height == 0 || self.revision == 0 {
             return Err(ParseError::new("Musubi release yank record is invalid"));
         }
@@ -4119,7 +4070,6 @@ impl MusubiReleaseRecordV1 {
         self.yank.validate()?;
         self.artifact_governance.validate()?;
         self.revisions.validate()?;
-        validate_musubi_account_id_v1(&self.published_by)?;
         if self.release_digest != self.manifest.release_digest()
             || self.yank.release != self.manifest.release
             || self.yank.revision != self.revisions.yank
@@ -4293,7 +4243,6 @@ impl MusubiAliasRecordV1 {
         self.alias.validate()?;
         self.target.validate()?;
         policy.validate()?;
-        validate_musubi_account_id_v1(&self.registered_by)?;
         if self.pricing_revision != policy.revision
             || self.paid_xor != policy.price_for(&self.alias)
             || self.registered_at_height == 0
@@ -4574,9 +4523,7 @@ impl MusubiRecoverPackageOwnersV1 {
                 "Musubi Parliament owner recovery is invalid",
             ));
         }
-        self.owners
-            .iter()
-            .try_for_each(validate_musubi_account_id_v1)
+        Ok(())
     }
 }
 /// Payload for Parliament alias recovery.

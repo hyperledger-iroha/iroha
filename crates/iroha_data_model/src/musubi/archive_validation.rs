@@ -359,8 +359,6 @@ impl MusubiSeedIngressReceiptBindingV1 {
     /// malformed, a required identity, digest, or nonce is zero, or the CAR body length is outside
     /// its V1 bound.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.publisher)?;
-        validate_musubi_account_id_v1(&self.ingress_broker)?;
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.seed_provider.as_bytes().iter().all(|byte| *byte == 0)
             || self.semantic_release_manifest_digest.is_zero()
@@ -581,9 +579,6 @@ impl MusubiProviderBundleVerificationBindingV1 {
     /// replication order, exact network identity, or required bundle commitment is invalid or
     /// inert.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.completed_by)?;
-        validate_musubi_account_id_v1(&self.completion_authority.provider_owner)?;
-        validate_musubi_account_id_v1(&self.completion_authority.completion_signer)?;
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.provider_id.as_bytes().iter().all(|byte| *byte == 0)
             || self.completed_by != self.completion_authority.completion_signer
@@ -877,7 +872,6 @@ impl MusubiProviderBundleAttestationRecordV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.key.validate()?;
         self.attestation.validate()?;
-        validate_musubi_account_id_v1(&self.registered_by)?;
         if self.key != self.attestation.key()
             || self.attestation_digest.is_zero()
             || self.attestation_digest != self.attestation.digest()
@@ -900,7 +894,6 @@ fn validate_archive_registration_fields(
 ) -> Result<(), ParseError> {
     commitment.validate()?;
     staging_receipt.validate()?;
-    validate_musubi_account_id_v1(registered_by)?;
     if archive_id != commitment.archive_id()
         || staging_receipt.payload.binding.archive_id != archive_id
         || staging_receipt.payload.binding.car_body_digest != commitment.car_digest

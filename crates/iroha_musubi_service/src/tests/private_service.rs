@@ -419,7 +419,7 @@ fn publisher_authorization_reads_the_bound_policy_and_binds_a_single_key() {
     let single = AccountId::new(keys[0].public_key().clone());
     let accepted = publisher_test_authorization(&single, &[&keys[0]], None);
     assert_eq!(accepted.signer_policy(), Ok(None));
-    assert!(policy_fits_publication_approval_bound(&single, None));
+    assert!(policy_fits_publication_approval_bound(None));
     assert_eq!(
         publisher_test_verdict(&accepted),
         None,
@@ -444,10 +444,7 @@ fn publisher_authorization_reads_the_bound_policy_and_binds_a_single_key() {
     let accepted =
         publisher_test_authorization(&multisig, &[&keys[0], &keys[1]], Some(policy.clone()));
     assert_eq!(accepted.signer_policy(), Ok(Some(&policy)));
-    assert!(policy_fits_publication_approval_bound(
-        &multisig,
-        Some(&policy)
-    ));
+    assert!(policy_fits_publication_approval_bound(Some(&policy)));
     assert_eq!(
         publisher_test_verdict(&accepted),
         None,
@@ -628,10 +625,7 @@ fn publisher_authorization_policy_must_fit_one_bounded_approval_set() {
     let threshold = u16::try_from(members.len()).expect("threshold fits u16");
     let policy = publisher_test_policy(threshold, &members);
     let publisher = AccountId::new_multisig(policy.clone());
-    assert!(!policy_fits_publication_approval_bound(
-        &publisher,
-        Some(&policy)
-    ));
+    assert!(!policy_fits_publication_approval_bound(Some(&policy)));
     // A full approval set of valid member signatures is refused by the geometry before any
     // signature; without that check it would reach the threshold and fail there instead.
     let authorization = publisher_test_authorization(

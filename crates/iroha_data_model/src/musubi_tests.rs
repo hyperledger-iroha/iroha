@@ -572,27 +572,11 @@ fn namespace_binding_uses_stable_dataspace_scope_and_generation() {
     assert_eq!(selector.to_string(), "dex.universal/swap-core");
 }
 #[test]
-fn account_identity_bound_is_exact_and_recursive() {
-    assert!(
-        validate_musubi_account_id_canonical_bytes_v1(&vec![
-            0xA5;
-            MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
-        ])
-        .is_ok()
-    );
-    assert!(
-        validate_musubi_account_id_canonical_bytes_v1(&vec![
-            0xA5;
-            MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
-                + 1
-        ])
-        .is_err()
-    );
-    validate_musubi_account_id_v1(&account(39)).expect("ordinary account fits the bound");
-    // Every account ID is 50 bytes (`specs/account_id_commitment.md` section
-    // 2), so no account reaches the bound, whatever its policy.
-    validate_musubi_account_id_v1(&many_member_account())
-        .expect("a many-member multisig ID fits the bound");
+fn policy_size_does_not_change_the_musubi_identity_frame_length() {
+    let single = norito::encode_canonical(&account(39)).unwrap();
+    let multisig = norito::encode_canonical(&many_member_account()).unwrap();
+    assert_eq!(single.len(), multisig.len());
+    assert_ne!(single, multisig);
 }
 #[test]
 fn account_and_provider_attestation_admission_ignore_and_restore_ambient_flags() {
@@ -632,7 +616,6 @@ fn account_and_provider_attestation_admission_ignore_and_restore_ambient_flags()
     // records still differ.
     assert_eq!(alternate_account, canonical_account);
     assert_ne!(alternate_attestation, canonical_attestation);
-    validate_musubi_account_id_v1(&account).expect("baseline account admission");
     attestation
         .validate()
         .expect("baseline provider attestation admission");
@@ -642,7 +625,6 @@ fn account_and_provider_attestation_admission_ignore_and_restore_ambient_flags()
             norito::to_bytes(&account).expect("encode account under caller ambient flags");
         let before_attestation = norito::to_bytes(&attestation)
             .expect("encode provider attestation under caller ambient flags");
-        validate_musubi_account_id_v1(&account).expect("ambient account admission");
         attestation
             .validate()
             .expect("ambient provider attestation admission");
