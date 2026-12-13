@@ -37,7 +37,7 @@ def issuer0 : IssuerUsage.State :=
   ⟨1, fun _ => none, fun _ => false, fun _ => none, fun _ _ => none⟩
 
 def payment0 : Payment.State :=
-  ⟨[], false, .ok none, ⟨fun _ => alice, fun _ => none, fun _ => none⟩, 1, 5, []⟩
+  ⟨[], false, .ok none, ⟨fun _ => alice, fun _ => none⟩, 1, 5, []⟩
 
 def fi0 : Fi.Observation :=
   { owner := fun _ => alice, global := fun _ => true, fi := fun _ => none, att := fun _ => none,

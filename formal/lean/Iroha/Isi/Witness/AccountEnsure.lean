@@ -39,7 +39,7 @@ def setupRegistration : Registration :=
    fun _ _ => false, fun _ => none⟩
 
 def setupReopen : Iroha.Isi.Account.Reopen.PolicySource :=
-  ⟨none, ⟨fun _ => alice, fun _ => none, fun _ => none⟩, fun _ => true, 2, 5⟩
+  ⟨none, ⟨fun _ => alice, fun _ => none⟩, fun _ => true, 2, 5⟩
 
 def setupBindings : Bindings := {noBindings with owner := fun _ => none, validDomain := fun _ => true}
 

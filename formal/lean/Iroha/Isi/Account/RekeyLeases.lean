@@ -6,7 +6,7 @@ import Iroha.Isi.Account.AliasBindings
 `prepare_all_account_alias_lease_rekeys` scans the account-alias namespace even for unbound
 leases. Each canonical stored row is checked before inspecting its owner. Binding labels must
 each have an active prepared lease. The subsequent continuity-record pass appends an explicit
-controller-replacement edge, including the previous signatory when one was present.
+controller-replacement edge between the previous and current account commitments.
 -/
 
 namespace Iroha.Isi.Account.Rekey.Leases
@@ -110,9 +110,7 @@ def extend (s : Bindings) (old new : AccountId) (k : Label) : Check History := d
   if h.active == new then return h
   return { h with
     active := new
-    signatory := s.accountKey new
     previous := h.previous ++ [h.active]
-    keys := h.keys ++ h.signatory.toList
     provenance := h.provenance ++ [true] }
 
 def plan (c : Codec) (s : Namespace) (bindings : Bindings) (old new : AccountId) :
@@ -148,13 +146,13 @@ theorem extend_history (s : Bindings) (old new : AccountId) (hne : old ≠ new)
     (k : Label) (h : History) (next : History) (current : s.history k = some h)
     (ok : extend s old new k = .ok next) :
     next.previous = h.previous ++ [old] ∧ next.provenance = h.provenance ++ [true] ∧
-    next.active = new ∧ next.keys = h.keys ++ h.signatory.toList := by
+    next.active = new ∧ next.label = h.label := by
   unfold extend at ok
   by_cases hlabel : h.label = k <;> by_cases hactive : h.active = old <;>
     by_cases halign : h.previous.length = h.provenance.length <;>
     simp [current, need, check, hlabel, hactive, halign, hne, Bind.bind, Except.bind,
       Pure.pure, Except.pure] at ok
   cases ok
-  simp
+  simp [hlabel]
 
 end Iroha.Isi.Account.Rekey.Leases

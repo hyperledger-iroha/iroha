@@ -190,7 +190,7 @@ def inserted (s : State) (l : Ledger) (i : Payload) (purged : Bindings) : State 
   let linked :=  if let some u := i.uaid then
     fun k => if i.opaqueIds.contains k then some u else s.opaqueUaid k else s.opaqueUaid
   if let some k := i.label then
-    let h : History := ⟨k,a,d.bindings.accountKey a,[],[],[]⟩
+    let h : History := ⟨k,a,[],[]⟩
     d := {d with bindings := replaceHistory d.bindings h}
   return {s with dir := d, details := put s.details a (some i.toIdentity), opaqueUaid := linked}
 
