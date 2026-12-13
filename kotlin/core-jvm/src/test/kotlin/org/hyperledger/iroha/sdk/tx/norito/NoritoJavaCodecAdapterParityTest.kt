@@ -6,7 +6,6 @@ import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
 import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.address.PublicKeyPayload
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
-import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.client.TairaTestnetProfile
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation
@@ -210,11 +209,10 @@ class NoritoJavaCodecAdapterParityTest {
     }
 
     @Test
-    fun `codec encodes account id authority as struct`() {
+    fun `codec encodes single key authority as a commitment`() {
         val publicKey = TestEd25519Keys.publicKey(0x3A)
-        val authority = AccountAddress
-            .fromAccount(publicKey, "ed25519")
-            .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
+        val account = AccountAddress.fromAccount(publicKey, "ed25519")
+        val authority = account.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
         val payload = TransactionPayload(
             feePayment = testIvmFeePayment,
             networkId = TEST_NETWORK_ID,
@@ -233,17 +231,9 @@ class NoritoJavaCodecAdapterParityTest {
         val expectedStringPayloadLen = 8 + authority.toByteArray(StandardCharsets.UTF_8).size
         assertFalse(authorityField.size == expectedStringPayloadLen, "authority must not use string layout")
 
-        val authorityDecoder = canonicalDecoder(authorityField)
-        val controllerTag = NoritoAdapters.uint(32).decode(authorityDecoder)
-        assertEquals(0L, controllerTag)
-        val publicKeyField = readField(authorityDecoder, "authority.controller.public_key")
-        val publicKeyPayload = decodeFieldPayload(
-            publicKeyField,
-            BYTE_VECTOR_ADAPTER,
-            "authority.controller.public_key",
-        )
-        assertContentEquals(compactPublicKeyPayload(0x01, publicKey), publicKeyPayload)
-        assertEquals(0, authorityDecoder.remaining())
+        val id = decodeFieldPayload(authorityField, RAW_BYTE_VECTOR_ADAPTER, "payload.authority")
+        assertEquals(50, id.size)
+        assertContentEquals(account.canonicalBytes, id)
     }
 
     @Test
@@ -253,9 +243,8 @@ class NoritoJavaCodecAdapterParityTest {
         val memberA = MultisigMemberPayload(0x01, 1, memberKeyA)
         val memberB = MultisigMemberPayload(0x01, 2, memberKeyB)
         val policy = MultisigPolicyPayload.of(1, 2, listOf(memberA, memberB))
-        val authority = AccountAddress
-            .fromMultisigPolicy(policy)
-            .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
+        val account = AccountAddress.fromMultisigPolicy(policy)
+        val authority = account.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
 
         val payload = TransactionPayload(
             feePayment = testIvmFeePayment,
@@ -295,16 +284,30 @@ class NoritoJavaCodecAdapterParityTest {
         val authorityDecoder = canonicalDecoder(encodedAuthorityPayload)
         readField(authorityDecoder, "payload.domain")
         val authorityField = readField(authorityDecoder, "payload.authority")
-        val controllerDecoder = canonicalDecoder(authorityField)
-        val controllerTag = NoritoAdapters.uint(32).decode(controllerDecoder)
-        assertEquals(1L, controllerTag)
-        val policyField = readField(controllerDecoder, "authority.controller.policy")
-        assertEquals(0, controllerDecoder.remaining())
+        val id = decodeFieldPayload(authorityField, RAW_BYTE_VECTOR_ADAPTER, "payload.authority")
+        assertEquals(50, id.size)
+        assertContentEquals(account.canonicalBytes, id)
+        assertTrue(witness.binds(account))
 
         // The Rust-pinned AccountId owner (fixtures/account/multisig_wire_v1.json) gives the exact bytes.
         assertContentEquals(TransferWirePayloadEncoder.encodeAccountIdPayload(authority), authorityField)
 
-        // Rust `MultisigPolicy { version, threshold, members }` frames each named field.
+        val encodedSigned = SignedTransactionEncoder.encode(signed)
+        val signedDecoder = canonicalDecoder(encodedSigned)
+        readField(signedDecoder, "signed.signature")
+        readField(signedDecoder, "signed.payload")
+        val multisigField = readField(signedDecoder, "signed.multisig_signatures")
+        val multisigPayload = assertNotNull(decodeOptionPayload(multisigField, "signed.multisig_signatures"))
+        val witnessField = readField(signedDecoder, "signed.authority_witness")
+        assertEquals(0, signedDecoder.remaining())
+        assertContentEquals(AuthorityWitnessCodec.encode(witness), witnessField)
+        assertEquals(witness, AuthorityWitnessCodec.decode(witnessField))
+
+        val witnessDecoder = canonicalDecoder(witnessField)
+        assertEquals(1L, NoritoAdapters.enumTag().decode(witnessDecoder))
+        val policyField = readField(witnessDecoder, "authority_witness.policy")
+        assertEquals(0, witnessDecoder.remaining())
+        // Rust `AuthorityWitnessPolicy { version, threshold, members }` frames each named field.
         val policyDecoder = canonicalDecoder(policyField)
         val version = decodeFieldPayload(readField(policyDecoder, "policy.version"), NoritoAdapters.uint(8), "policy.version").toInt()
         val threshold = decodeFieldPayload(readField(policyDecoder, "policy.threshold"), NoritoAdapters.uint(16), "policy.threshold").toInt()
@@ -318,28 +321,17 @@ class NoritoJavaCodecAdapterParityTest {
         // Unsigned public-key order places seed 0x22 (a09a...) before seed 0x11 (d04a...).
         assertMultisigMember(
             membersDecoder,
-            compactPublicKeyPayload(0x01, memberKeyB),
+            memberKeyB,
             2,
             "member[0]",
         )
         assertMultisigMember(
             membersDecoder,
-            compactPublicKeyPayload(0x01, memberKeyA),
+            memberKeyA,
             1,
             "member[1]",
         )
         assertEquals(0, membersDecoder.remaining())
-
-        val encodedSigned = SignedTransactionEncoder.encode(signed)
-        val signedDecoder = canonicalDecoder(encodedSigned)
-        readField(signedDecoder, "signed.signature")
-        readField(signedDecoder, "signed.payload")
-        val multisigField = readField(signedDecoder, "signed.multisig_signatures")
-        val multisigPayload = assertNotNull(decodeOptionPayload(multisigField, "signed.multisig_signatures"))
-        val witnessField = readField(signedDecoder, "signed.authority_witness")
-        assertEquals(0, signedDecoder.remaining())
-        assertContentEquals(AuthorityWitnessCodec.encode(witness), witnessField)
-        assertEquals(witness, AuthorityWitnessCodec.decode(witnessField))
 
         // Rust `MultisigSignatures { signatures }` frames its one named field.
         val bundleDecoder = canonicalDecoder(multisigPayload)
@@ -650,8 +642,13 @@ class NoritoJavaCodecAdapterParityTest {
     ) {
         val memberPayload = readSequenceElement(decoder, decoder.compactLenActive(), label)
         val memberDecoder = canonicalDecoder(memberPayload)
-        // Rust `MultisigMember { public_key, weight }` frames each named field.
-        val publicKey = decodeFieldPayload(readField(memberDecoder, "$label.public_key"), BYTE_VECTOR_ADAPTER, "$label.public_key")
+        val algorithm = decodeFieldPayload(
+            readField(memberDecoder, "$label.algorithm"), NoritoAdapters.enumTag(), "$label.algorithm",
+        )
+        assertEquals(SigningAlgorithm.ED25519.bridgeCode.toLong(), algorithm)
+        val publicKey = decodeFieldPayload(
+            readField(memberDecoder, "$label.key"), RAW_BYTE_VECTOR_ADAPTER, "$label.key",
+        )
         val weight = decodeFieldPayload(readField(memberDecoder, "$label.weight"), NoritoAdapters.uint(16), "$label.weight").toInt()
         assertEquals(0, memberDecoder.remaining(), "$label payload should not have trailing bytes")
         assertContentEquals(expectedPublicKey, publicKey)
