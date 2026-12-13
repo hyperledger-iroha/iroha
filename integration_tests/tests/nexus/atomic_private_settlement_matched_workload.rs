@@ -542,6 +542,26 @@ fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<
     Ok(())
 }
 
+#[test]
+fn matched_builder_retains_signed_carrier_fee_policy() -> Result<()> {
+    // A replacement genesis factory silently discards prior parameter instructions.
+    let workloads = [MatchedBenchmarkWorkloadV1::new(3, 7, 0, false)?];
+    let shape = TopologyShape {
+        participants: 3,
+        public_only: true,
+    };
+    let network = matched_benchmark_builder(shape, &workloads, "paid-control")?.build();
+    let fees = iroha_genesis::signed_genesis_root_fee_policy(&network.genesis().0)?;
+    assert_eq!(fees.fee_asset_id, nexus_fee_asset_definition_id());
+    assert_eq!(
+        fees.per_instruction_fee,
+        NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap()
+    );
+    assert_eq!(fees.base_fee, Quantity::zero());
+    assert_eq!(fees.per_byte_fee, Quantity::zero());
+    Ok(())
+}
+
 pub(super) fn matched_benchmark_builder(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
@@ -551,25 +571,11 @@ pub(super) fn matched_benchmark_builder(
     let accounts = post.remove(0);
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
-    Ok(localnet_builder_with_cadence(shape, cadence)
-        .with_base_seed(network_seed.to_owned())
-        .with_genesis_block_and_committee_validator_entries(move |topology, entries, committee| {
-            let mut processes = topology.iter().cloned().collect::<Vec<_>>();
-            processes.extend(committee.iter().map(|entry| entry.peer.clone()));
-            let mut transactions = genesis_post_topology(shape, &processes, &committee, cadence);
-            transactions.push(accounts.clone());
-            let mut batches = pack_single_route_genesis(transactions);
-            batches.extend(post.clone());
-            unexecuted_genesis_factory_with_post_topology(
-                Vec::new(),
-                batches,
-                topology,
-                entries,
-                genesis_staking_policy(),
-            )
-        })
-        .with_genesis_instruction(npos_override_instruction(VALIDATORS_PER_LANE))
-        .with_private_settlement_route_control())
+    Ok(
+        localnet_builder_with_funding(shape, cadence, accounts, post)
+            .with_base_seed(network_seed.to_owned())
+            .with_private_settlement_route_control(),
+    )
 }
 
 pub(super) fn matched_workload_record(
@@ -637,7 +643,14 @@ pub(super) fn transparent_control_balance_expectations(
     initial: &[TransparentControlBalanceExpectation],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
     workload.validate()?;
-    let movements = workload.movements()?;
+    control_balance_expectations(&workload.movements()?, initial)
+}
+
+pub(super) fn control_balance_expectations(
+    movements: &AtomicSettlementMovements,
+    initial: &[TransparentControlBalanceExpectation],
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    movements.validate().map_err(|e| eyre!(e))?;
     let expected_ids = movements
         .as_slice()
         .iter()
@@ -781,8 +794,16 @@ pub(super) fn read_matched_control_prestate(
     shape: TopologyShape,
     workload: &MatchedBenchmarkWorkloadV1,
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    let ids = workload
-        .movements()?
+    workload.validate()?;
+    read_control_prestate(network, shape, &workload.movements()?)
+}
+
+pub(super) fn read_control_prestate(
+    network: &Network,
+    shape: TopologyShape,
+    movements: &AtomicSettlementMovements,
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    let ids = movements
         .as_slice()
         .iter()
         .flat_map(|m| [m.source.clone(), m.destination()])
@@ -801,7 +822,7 @@ pub(super) fn read_matched_control_prestate(
             "validators disagree on authenticated exact prestate"
         );
     }
-    transparent_control_balance_expectations(workload, &first)?;
+    control_balance_expectations(movements, &first)?;
     Ok(first)
 }
 

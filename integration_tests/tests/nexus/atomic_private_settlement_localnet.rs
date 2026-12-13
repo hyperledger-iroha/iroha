@@ -695,6 +695,17 @@ fn localnet_builder_with_genesis(
     block_cadence: Duration,
     extra_genesis: Vec<Vec<InstructionBox>>,
 ) -> NetworkBuilder {
+    localnet_builder_with_funding(shape, block_cadence, Vec::new(), extra_genesis)
+}
+
+// Install a single custom factory. Installing another one after the genesis
+// instructions resets the signed overrides, including the carrier fee policy.
+fn localnet_builder_with_funding(
+    shape: TopologyShape,
+    block_cadence: Duration,
+    accounts: Vec<InstructionBox>,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
     let validator_worker_threads = i64::try_from(REAL_PROCESS_VALIDATOR_WORKER_THREADS)
         .expect("validator worker width fits i64");
     NetworkBuilder::new()
@@ -726,6 +737,10 @@ fn localnet_builder_with_genesis(
                     &committee_validator_entries,
                     block_cadence,
                 );
+                if !accounts.is_empty() {
+                    genesis.push(accounts.clone());
+                    genesis = pack_single_route_genesis(genesis);
+                }
                 genesis.extend(extra_genesis.iter().cloned());
                 unexecuted_genesis_factory_with_post_topology(
                     Vec::new(),

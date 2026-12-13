@@ -10055,6 +10055,36 @@ fn collect_signed_rs16_finality(
     observation: FinalityObservationV1,
     evidence: Option<(&Path, &str)>,
 ) -> Result<(SignedRs16FinalityObservationsV1, Vec<SmokeEvidenceFileV1>)> {
+    collect_signed_rs16_finality_using(
+        network,
+        runtime,
+        finalized_height,
+        observation,
+        evidence,
+        |_, _, _, client| {
+            authenticated_native_history(network, client)?
+                .into_iter()
+                .find(|block| block.committed().height() == finalized_height)
+                .ok_or_else(|| eyre!("peer omitted the requested certified native height"))
+        },
+    )
+}
+
+#[cfg(unix)]
+fn collect_signed_rs16_finality_using(
+    network: &Network,
+    runtime: &tokio::runtime::Runtime,
+    finalized_height: u64,
+    observation: FinalityObservationV1,
+    evidence: Option<(&Path, &str)>,
+    certified_at: impl Fn(
+        usize,
+        PeerId,
+        u32,
+        &Client,
+    ) -> Result<iroha_core::sumeragi::certified_chain::CertifiedBlock>
+    + Sync,
+) -> Result<(SignedRs16FinalityObservationsV1, Vec<SmokeEvidenceFileV1>)> {
     let height = NonZeroU64::new(finalized_height)
         .ok_or_else(|| eyre!("finalized receipt height is zero"))?;
     let expected_roster = network.validators().iter().map(|peer| peer.id()).collect();
@@ -10072,7 +10102,8 @@ fn collect_signed_rs16_finality(
                 .ok_or_else(|| eyre!("finality peer lacks a live PID"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let responses = collect_bounded_observations(peers.clone(), TEST_STACK_BYTES, |peer| {
+    let jobs = peers.iter().cloned().enumerate().collect();
+    let responses = collect_bounded_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
         let client = peer.client();
         let response = (|| -> Result<_> {
             let root_scope =
@@ -10082,10 +10113,7 @@ fn collect_signed_rs16_finality(
             let proof = client
                 .client()
                 .get_sumeragi_finality_proof(height, root_scope)?;
-            let certified = authenticated_native_history(network, &client)?
-                .into_iter()
-                .find(|block| block.committed().height() == finalized_height)
-                .ok_or_else(|| eyre!("peer omitted the requested certified native height"))?;
+            let certified = certified_at(index, peer.id(), pids[index], &client)?;
             Ok((proof, certified))
         })();
         (peer.id(), response)
@@ -13705,6 +13733,22 @@ fn grant_transparent_control_consents(
     workload: &MatchedBenchmarkWorkloadV1,
     settlement: &SettleAtomic,
 ) -> Result<()> {
+    let sources = workload
+        .payments
+        .iter()
+        .map(|payment| payment.source.clone())
+        .collect::<Vec<_>>();
+    grant_control_debits(network, workload, settlement, &sources)
+}
+
+fn grant_control_debits(
+    network: &Network,
+    workload: &MatchedBenchmarkWorkloadV1,
+    settlement: &SettleAtomic,
+    sources: &[AssetId],
+) -> Result<()> {
+    workload.validate()?;
+    ensure!(sources.len() == workload.payments.len());
     let permissions = transparent_control_permissions(settlement)?;
     ensure!(
         permissions.len() == workload.payments.len(),
@@ -13713,10 +13757,14 @@ fn grant_transparent_control_consents(
     for (ordinal, payment) in workload.payments.iter().enumerate() {
         let payer_key = workload.payer_key(ordinal)?;
         let payer = payment.source.account();
+        ensure!(
+            sources[ordinal].account() == payer,
+            "control source owner differs"
+        );
         let client = network.validators()[0].client_for(payer, payer_key.private_key().clone());
         let permission = permissions
             .iter()
-            .find(|permission| permission.debited_asset == payment.source)
+            .find(|permission| permission.debited_asset == sources[ordinal])
             .ok_or_else(|| eyre!("missing exact owner-issued consent"))?
             .clone();
         let account = client.account_client();

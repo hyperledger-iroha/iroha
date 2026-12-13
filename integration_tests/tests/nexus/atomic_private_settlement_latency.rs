@@ -6,6 +6,7 @@
 //! Scale cases use paid CBDC registrations and separate private pools.
 
 use super::*;
+use iroha::data_model::isi::settlement::{AtomicSettlementMovement, AtomicSettlementMovements};
 
 const SEED: u64 = 0x4243_4b32_3601;
 
@@ -304,7 +305,7 @@ fn check_registration_balance(before: &Quantity, after: &Quantity, bundles: usiz
             ensure_exact_private_settlement_carrier_fees(before, after, count, "registration")
                 .is_ok()
         }),
-        "registration balance outside the batch's possible carrier charges"
+        "registration balance outside the batch's possible carrier charges: {before} to {after} for {bundles} wallets"
     );
     Ok(())
 }
@@ -327,6 +328,88 @@ fn registration_balance_accepts_only_whole_fees_in_the_pending_window() -> Resul
             valid
         );
     }
+    Ok(())
+}
+
+/// Selected blocks from one validator's already authenticated history. This
+/// value lives only between receipt convergence and the end of one batch.
+struct BatchHistory<T> {
+    peer: PeerId,
+    pid: u32,
+    blocks: std::collections::BTreeMap<u64, T>,
+}
+
+fn take_batch_block<T>(
+    slot: &mut Option<BatchHistory<T>>,
+    peer: PeerId,
+    pid: u32,
+    heights: &BTreeSet<u64>,
+    at: u64,
+    load: impl FnOnce() -> Result<Vec<(u64, T)>>,
+) -> Result<T> {
+    ensure!(heights.contains(&at), "unrequested batch height");
+    let history = match slot {
+        Some(history) => history,
+        None => {
+            let mut blocks = std::collections::BTreeMap::new();
+            for (height, block) in load()? {
+                if heights.contains(&height) {
+                    ensure!(
+                        blocks.insert(height, block).is_none(),
+                        "duplicate certified height"
+                    );
+                }
+            }
+            ensure!(
+                blocks.len() == heights.len(),
+                "incomplete certified batch history"
+            );
+            slot.insert(BatchHistory {
+                peer: peer.clone(),
+                pid,
+                blocks,
+            })
+        }
+    };
+    ensure!(
+        history.peer == peer && history.pid == pid,
+        "batch finality process changed"
+    );
+    history
+        .blocks
+        .remove(&at)
+        .ok_or_else(|| eyre!("batch height already consumed"))
+}
+
+#[test]
+fn batch_history_is_complete_bound_to_one_process_and_consumed_once() -> Result<()> {
+    let peer = |seed| -> Result<_> {
+        let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)?;
+        Ok(PeerId::new(key.public_key().clone()))
+    };
+    let heights = BTreeSet::from([4, 6]);
+    let mut slot = None;
+    for invalid in [vec![(4, 40)], vec![(4, 40), (4, 41), (6, 60)]] {
+        assert!(take_batch_block(&mut slot, peer(1)?, 31, &heights, 4, || Ok(invalid)).is_err());
+        assert!(slot.is_none());
+    }
+    assert_eq!(
+        take_batch_block(&mut slot, peer(1)?, 31, &heights, 4, || Ok(vec![
+            (4, 40),
+            (5, 50),
+            (6, 60)
+        ]))?,
+        40
+    );
+    let no_reload = || panic!("reloaded a peer history");
+    for (seed, pid, at) in [(1, 31, 4), (1, 31, 5), (2, 31, 6), (1, 32, 6)] {
+        assert!(take_batch_block(&mut slot, peer(seed)?, pid, &heights, at, no_reload).is_err());
+    }
+    assert_eq!(
+        take_batch_block(&mut slot, peer(1)?, 31, &heights, 6, no_reload)?,
+        60
+    );
+    assert!(slot.unwrap().blocks.is_empty());
     Ok(())
 }
 
@@ -376,10 +459,32 @@ fn private_batch(
             expiry,
         )?;
     }
+    // Do not start a wallet while other replicas are still applying funding.
+    // This observes setup only. The timed call still obtains and authenticates
+    // its own current context and is never retried.
+    let ready = wait_for_converged_fault_state_snapshot(network, "latency-funded")?;
+    ensure!(
+        ready.validators.len() == shape.process_count()
+            && ready.validators.iter().all(|peer| peer.height == height),
+        "the funded ledger did not converge at the exact activation height"
+    );
     // One common committed anchor after all disjoint funding transactions.
     let mut cases = Vec::new();
     let mut identities = std::collections::BTreeSet::new();
-    for (governed, data) in inputs {
+    // Use the existing validator order for ingress, independently of the
+    // bundle or its signer. A single wallet still contacts the first peer.
+    let mut endpoints = BTreeSet::new();
+    for (index, (governed, data)) in inputs.into_iter().enumerate() {
+        let peer = process_peer(network, index);
+        ensure!(
+            endpoints.insert(peer.torii_url()),
+            "wallets share an endpoint"
+        );
+        let payer = peer.client();
+        ensure!(
+            payer.account_client().authority() == sponsor.account_client().authority(),
+            "wallet ingress changed the fee sponsor"
+        );
         validate_pool_activation_context(&governed, height, expiry)?;
         let manifest = proof_manifest(network.network_id(), height, expiry, &governed)?;
         ensure!(
@@ -388,28 +493,27 @@ fn private_batch(
         );
         let case = benchmark_one_call::Case::new(
             network,
-            &sponsor,
+            &payer,
             &governed,
             &data,
             &committees,
             &manifest,
         )?;
-        cases.push((case, governed));
+        cases.push((case, governed, payer));
     }
     let fees = sponsor_nexus_fee_balance(&sponsor)?;
-    // Include dispatch and queueing. One process-wide prover allowance bounds all
-    // simultaneous wallet calls, each of which owns its own durable directory.
+    // Include dispatch and queueing. Each wallet owns its durable directory and
+    // proving worker. The additional helpers and Rayon pool are process-wide.
     let started = Instant::now();
     let results = thread::scope(|scope| -> Result<Vec<_>> {
         let mut handles = Vec::new();
         let committees = &committees;
-        let sponsor = &sponsor;
-        for (case, legs) in cases {
+        for (case, legs, payer) in cases {
             handles.push(
                 thread::Builder::new()
                     .stack_size(TEST_STACK_BYTES)
                     .spawn_scoped(scope, move || {
-                        case.measure_member(network, sponsor, &legs, committees, started)
+                        case.measure_member(network, &payer, &legs, committees, started)
                     })?,
             );
         }
@@ -436,13 +540,35 @@ fn private_batch(
         elapsed.push(result.end_to_end);
     }
     ensure!(identities.is_empty());
-    // A block may contain several finalizations. Authenticate each distinct block
-    // on all original validators exactly once, after comparing each receipt.
-    for at in heights {
-        ensure!(
-            verify_signed_rs16_finality(network, runtime, at)?.observations
-                == u64::try_from(shape.process_count())?
-        );
+    // Each validator authenticates one contiguous history from signed genesis.
+    // The independent native proof, quorum, identity and signed transport checks
+    // still run for every distinct finalization height on every process.
+    let histories = (0..shape.process_count())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect::<Vec<_>>();
+    for &at in &heights {
+        let (checked, _) = collect_signed_rs16_finality_using(
+            network,
+            runtime,
+            at,
+            FinalityObservationV1::LiveTransport,
+            None,
+            |index, peer, pid, client| {
+                let mut history = histories[index]
+                    .lock()
+                    .map_err(|_| eyre!("batch history poisoned"))?;
+                take_batch_block(&mut history, peer, pid, &heights, at, || {
+                    Ok(authenticated_native_history(network, client)?
+                        .into_iter()
+                        .filter_map(|block| {
+                            let height = block.committed().height();
+                            heights.contains(&height).then_some((height, block))
+                        })
+                        .collect())
+                })
+            },
+        )?;
+        ensure!(checked.observations == u64::try_from(shape.process_count())?);
     }
     let all = started.elapsed();
     ensure_exact_private_settlement_carrier_fees(
@@ -454,24 +580,154 @@ fn private_batch(
     Ok((elapsed, all))
 }
 
+/// A different signed intent for the one-route control. The registered
+/// economic vector is never rewritten or submitted as a fallback.
+struct GlobalControl {
+    sources: Vec<AssetId>,
+    movements: AtomicSettlementMovements,
+    digest: String,
+}
+
+impl GlobalControl {
+    fn new(workload: &MatchedBenchmarkWorkloadV1) -> Result<Self> {
+        workload.validate()?;
+        ensure!(workload.payments.len() == 3);
+        let sources = workload
+            .payments
+            .iter()
+            .enumerate()
+            .map(|(i, p)| AssetId::new(cbdc_asset_definition_id(i), p.source.account().clone()))
+            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for movement in workload.movements()?.as_slice() {
+            let ordinal = workload
+                .payments
+                .iter()
+                .position(|p| p.source == movement.source)
+                .ok_or_else(|| eyre!("unknown control source"))?;
+            rows.push(AtomicSettlementMovement {
+                source: sources[ordinal].clone(),
+                recipient: movement.recipient.clone(),
+                quantity: movement.quantity.clone(),
+            });
+        }
+        rows.sort_by(|a, b| (&a.source, &a.recipient).cmp(&(&b.source, &b.recipient)));
+        let movements = AtomicSettlementMovements::try_from(rows).map_err(|e| eyre!(e))?;
+        let mut digest = Sha256::new();
+        digest.update(b"iroha:aps-latency:single-route:v1\0");
+        digest.update(norito::encode_canonical(&movements)?);
+        Ok(Self {
+            sources,
+            movements,
+            digest: hex::encode(digest.finalize()),
+        })
+    }
+
+    fn fund(&self, network: &Network) -> Result<()> {
+        let sponsor = network.client();
+        let account = sponsor.account_client();
+        for source in &self.sources {
+            let mut amount = Quantity::from(8_u64);
+            for movement in self
+                .movements
+                .as_slice()
+                .iter()
+                .filter(|m| &m.source == source)
+            {
+                amount = amount.checked_add(&movement.quantity)?;
+            }
+            let instruction = Mint::asset_quantity(amount, source.clone());
+            let transaction = account
+                .prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                    [InstructionBox::from(instruction)],
+                    bounded_nexus_fee(),
+                    Metadata::default(),
+                ))
+                .and_then(|payload| account.sign_transaction(payload))?;
+            sponsor.submit_transaction_and_wait(&transaction)?;
+        }
+        Ok(())
+    }
+
+    fn settlement(
+        &self,
+        network_id: iroha::data_model::NetworkId,
+        expiry: u64,
+    ) -> Result<SettleAtomic> {
+        let id = iroha::data_model::isi::SettlementId::new(
+            self.sources[0].account().clone(),
+            format!("global_{}", self.digest).parse()?,
+        );
+        let settlement = SettleAtomic::new(
+            network_id,
+            id,
+            self.movements.clone(),
+            iroha_data_model::isi::AtomicSettlementEscrows::empty(),
+            NonZeroU64::new(expiry).ok_or_else(|| eyre!("zero control expiry"))?,
+            Metadata::default(),
+        );
+        settlement.validate().map_err(|e| eyre!(e))?;
+        Ok(settlement)
+    }
+}
+
+#[test]
+fn single_route_control_separates_assets_and_preserves_owners_and_reimbursement() -> Result<()> {
+    let workload = &matrix(3, 1)?[0];
+    let control = GlobalControl::new(workload)?;
+    assert_ne!(control.digest, workload.digest()?);
+    assert_eq!(control.movements.as_slice().len(), 4);
+    for row in workload.movements()?.as_slice() {
+        let ordinal = workload
+            .payments
+            .iter()
+            .position(|p| p.source == row.source)
+            .unwrap();
+        assert!(control.movements.as_slice().iter().any(|item| item.source
+            == AssetId::new(
+                cbdc_asset_definition_id(ordinal),
+                row.source.account().clone()
+            )
+            && item.recipient == row.recipient
+            && item.quantity == row.quantity));
+    }
+    let id =
+        iroha::data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(hash(1)));
+    let instruction = control.settlement(id, 42)?;
+    assert_ne!(
+        instruction.intent_hash()?,
+        workload.settlement(id, 42)?.intent_hash()?
+    );
+    assert_eq!(transparent_control_permissions(&instruction)?.len(), 3);
+    assert!(control.settlement(id, 0).is_err());
+    assert!(GlobalControl::new(&matrix(2, 1)?[0]).is_err());
+    Ok(())
+}
+
 fn transparent(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     shape: TopologyShape,
     workload: &MatchedBenchmarkWorkloadV1,
     activation: u64,
+    global: Option<&GlobalControl>,
 ) -> Result<Duration> {
     let authority = network.client();
-    let settlement = workload.settlement(
-        network.network_id(),
-        activation
-            .checked_add(1000)
-            .ok_or_else(|| eyre!("expiry overflow"))?,
-    )?;
-    grant_transparent_control_consents(network, workload, &settlement)?;
+    let expiry = activation
+        .checked_add(1000)
+        .ok_or_else(|| eyre!("expiry overflow"))?;
+    let settlement = if let Some(control) = global {
+        let intent = control.settlement(network.network_id(), expiry)?;
+        grant_control_debits(network, workload, &intent, &control.sources)?;
+        intent
+    } else {
+        let intent = workload.settlement(network.network_id(), expiry)?;
+        grant_transparent_control_consents(network, workload, &intent)?;
+        intent
+    };
     wait_for_transparent_control_consents(network, &settlement)?;
-    let initial = read_matched_control_prestate(network, shape, workload)?;
-    let expected = transparent_control_balance_expectations(workload, &initial)?;
+    let initial = read_control_prestate(network, shape, &settlement.movements)?;
+    let expected = control_balance_expectations(&settlement.movements, &initial)?;
     let started = Instant::now();
     let transaction = build_transparent_control_carrier(&authority, &settlement)?;
     let entrypoint = transaction.hash_as_entrypoint();
@@ -528,9 +784,19 @@ fn matched_visibility_differs_from_mixed_scale_topology() -> Result<()> {
     Ok(())
 }
 
-fn run(participants: usize, bundles: usize, private: bool) -> Result<()> {
+enum Profile {
+    Private,
+    Transparent,
+    SingleRoute,
+}
+
+fn run(participants: usize, bundles: usize, profile: Profile) -> Result<()> {
+    let private = matches!(profile, Profile::Private);
     let workloads = matrix(participants, bundles)?;
     let basis = WorkloadBasis::select(&workloads, private)?;
+    let global = matches!(profile, Profile::SingleRoute)
+        .then(|| GlobalControl::new(&workloads[0]))
+        .transpose()?;
     let shape = topology(participants, &basis);
     shape.validate()?;
     let seed = format!("aps-latency-{participants}-{bundles}-{SEED}");
@@ -554,7 +820,9 @@ fn run(participants: usize, bundles: usize, private: bool) -> Result<()> {
         verify_controller_readiness(&network, &runtime, Some(deadline))?;
         ensure!(network.all_peers().count() == shape.process_count());
         prepare_participant_assets(&network, shape)?;
-        if matches!(&basis, WorkloadBasis::Matched(_)) {
+        if let Some(control) = &global {
+            control.fund(&network)?;
+        } else if matches!(&basis, WorkloadBasis::Matched(_)) {
             matched_benchmark_workload::prepare_matched_assets(&network, &workloads)?;
         }
         let activation = require_genesis_private_note_profile(&network.client())?;
@@ -563,7 +831,14 @@ fn run(participants: usize, bundles: usize, private: bool) -> Result<()> {
         } else {
             Ok((
                 Vec::new(),
-                transparent(&network, &runtime, shape, &workloads[0], activation)?,
+                transparent(
+                    &network,
+                    &runtime,
+                    shape,
+                    &workloads[0],
+                    activation,
+                    global.as_ref(),
+                )?,
             ))
         }
     })();
@@ -575,7 +850,14 @@ fn run(participants: usize, bundles: usize, private: bool) -> Result<()> {
         );
     }
     let (wallet_ms, elapsed) = outcome?;
-    let (workload_basis, vectors, scale_cases) = basis.report();
+    let (workload_basis, vectors, scale_cases) = match global {
+        Some(control) => (
+            "single_route_public_assets",
+            Vec::new(),
+            vec![control.digest],
+        ),
+        None => basis.report(),
+    };
     let result = norito::json!({
         "participants": (u64::try_from(participants)?),
         "validators": (u64::try_from(shape.process_count())?),
@@ -597,20 +879,21 @@ fn run(participants: usize, bundles: usize, private: bool) -> Result<()> {
 }
 
 macro_rules! trial {
-    ($name:ident, $n:literal, $count:literal, $private:literal) => {
+    ($name:ident, $n:literal, $count:literal, $profile:ident) => {
         #[test]
         #[ignore = "standalone measurement on fresh validators with real production proofs and receipts"]
         fn $name() -> Result<()> {
-            run($n, $count, $private)
+            run($n, $count, Profile::$profile)
         }
     };
 }
 
-trial!(transparent_three, 3, 1, false);
-trial!(private_two, 2, 1, true);
-trial!(private_three, 3, 1, true);
-trial!(private_four, 4, 1, true);
-trial!(private_eight, 8, 1, true);
-trial!(concurrent_two, 3, 2, true);
-trial!(concurrent_four, 3, 4, true);
-trial!(concurrent_eight, 3, 8, true);
+trial!(transparent_three, 3, 1, Transparent);
+trial!(private_two, 2, 1, Private);
+trial!(private_three, 3, 1, Private);
+trial!(private_four, 4, 1, Private);
+trial!(private_eight, 8, 1, Private);
+trial!(concurrent_two, 3, 2, Private);
+trial!(concurrent_four, 3, 4, Private);
+trial!(concurrent_eight, 3, 8, Private);
+trial!(transparent_global_three, 3, 1, SingleRoute);

@@ -3463,6 +3463,13 @@ reject a baseline captured with a different stable hardware profile,
 configuration matrix, or benchmark requirements before applying the p95/p99
 thresholds.
 
+A wallet fetches at most one native finality proof at a time from its
+validator. A read can reserve the entire default finality working set.
+The next read overlaps local verification and durable publication of the
+preceding height. Each read still consumes one unit of the original budget.
+Errors are observed in height order and a failed publication cannot advance
+the authenticated cursor.
+
 The three-leg happy-day diagnostic joins all three authenticated auditor
 reads, checks each view against the original durable wallet material, then
 runs the three approval requests concurrently. Both phases join every worker
@@ -3482,16 +3489,36 @@ fresh networks at the one-second benchmark cadence. The two- and three-party
 matched fixtures need public home data spaces for direct asset registration.
 They record their economic vectors. The larger and concurrent cases keep
 mixed visibility, pay for CBDC registration and record separate case digests.
-The transparent control checks owner grants through the sponsor's signed
-effective permissions, reads exact scoped balances at a stable committed
-height and checks transaction inclusion in each peer's authenticated history.
+One genesis factory authors both the normal and funded topologies. Installing
+a second factory clears previously set parameters, so a test authenticates
+the original fee policy from the funded genesis block.
+Before dispatch all replicas must agree on the final funding height.
+Each wallet obtains fresh authenticated context inside its timed call.
+Concurrent wallets use distinct validator endpoints in topology order,
+starting with the same peer as the single-wallet case. They share one fee
+sponsor and one Rayon pool. Each has a proving worker, with up to three
+additional helpers shared by the process. No failed wallet call is resubmitted.
+
+The current consensus driver rejects a transparent transaction spanning
+multiple physical routes. Keep that observation as a failed matched control.
+The separate `transparent_global_three` diagnostic uses new global asset
+buckets, a distinct settlement ID and fresh owner signatures. It retains
+the three primary amounts and the sponsor reimbursement. Its one-route
+time cannot estimate the cost of privacy across data spaces.
+The transparent controls check owner grants through the sponsor's signed
+effective permissions, read exact scoped balances at a stable committed
+height and check transaction inclusion in each peer's authenticated history.
 A missing balance counts as zero only for typed absence of the requested
 holding and a matching registered account. Concurrent bundles have
 disjoint pools and wallets, a shared payer for carrier fees, and one proving
 pool. Each registration balance must reflect whole carrier charges within
 the pending batch. The final debit must cover exactly two carriers per bundle.
 The batch clock includes dispatch and ends after matching receipts and
-authenticated finality from every peer. The private wallet return times use
+authenticated finality from every peer. Once receipts agree, each peer's
+history is authenticated from signed genesis once for this batch. Only the
+requested blocks are retained, bound to the peer identity and process ID.
+Each distinct target still requires its own native finality response,
+original quorum and signed transport observations. The private wallet return times use
 the same origin. These exploratory observations are excluded from registered
 latency percentiles, throughput and release qualification.
 
