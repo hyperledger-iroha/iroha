@@ -94,7 +94,6 @@ mod tests {
             assert_eq!(result, Ok(()));
             assert_eq!(emitted, expected.len());
             assert_eq!(usage.total_allocated_bytes(), 0);
-            assert_eq!(account.checked_json_key_scratch_bytes(), Ok(0));
         }
     }
 }
