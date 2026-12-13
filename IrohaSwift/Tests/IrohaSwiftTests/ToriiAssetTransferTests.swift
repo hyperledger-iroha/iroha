@@ -872,6 +872,16 @@ final class ToriiAssetTransferTests: XCTestCase {
         signed.writeField(signatureSet.data)
         signed.writeField(transactionPayload)
         signed.writeField(Data([0]))
+        XCTAssertThrowsError(
+            try ToriiCanonicalTransactionDraft.transactionPayload(
+                fromVersionedSignedTransaction: Data([1]) + signed.data,
+                context: "missing asset transfer authority witness"
+            )
+        )
+        signed.writeField(
+            AuthorityWitness.single(algorithm: .ed25519, publicKey: Self.authorityKey.publicKey)
+                .encode(layout: .compact)
+        )
         var expected = Data([1])
         expected.append(signed.data)
 
