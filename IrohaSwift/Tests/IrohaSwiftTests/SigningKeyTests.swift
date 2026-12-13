@@ -9,12 +9,16 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
         let valid: Bool
         let keyHex: String
         let singleCanonicalHex: String
+        let singleI105: String
+        let malformedI105: String?
 
         private enum CodingKeys: String, CodingKey {
             case name
             case valid
             case keyHex = "key_hex"
             case singleCanonicalHex = "single_canonical_hex"
+            case singleI105 = "single_i105"
+            case malformedI105 = "malformed_i105"
         }
     }
 
@@ -318,9 +322,7 @@ final class SigningKeyTests: XCTestCase {
             from: Data(contentsOf: fixtureURL)
         )
 
-        // TODO(account-id cutover): `single_canonical_hex` is the retired embedded-controller ID;
-        // the spec 9.1 fixture regeneration replaces it with the 50-byte commitment. Until then
-        // the ID is checked against the commitment owner, not the fixture's hex.
+        // Every key byte string has a commitment. Parsing it does not admit the key.
         for vector in fixture.vectors {
             let publicKey = try XCTUnwrap(Data(hexString: vector.keyHex), vector.name)
             XCTAssertEqual(
@@ -328,18 +330,20 @@ final class SigningKeyTests: XCTestCase {
                 vector.valid,
                 vector.name
             )
+            let canonical = try XCTUnwrap(Data(hexString: vector.singleCanonicalHex), vector.name)
+            let account = try AccountAddress.fromCanonicalBytes(canonical)
+            XCTAssertEqual(account.idBytes, try AccountIdBytes.singleKey(algorithm: "ed25519", publicKey: publicKey), vector.name)
+            XCTAssertEqual(try AccountAddress.fromI105(vector.singleI105), account, vector.name)
+            XCTAssertEqual(try account.toI105(chainDiscriminant: 753), vector.singleI105, vector.name)
+            if let malformed = vector.malformedI105 {
+                XCTAssertThrowsError(try AccountAddress.fromI105(malformed), vector.name) { error in
+                    XCTAssertEqual(error as? AccountAddressError, .checksumMismatch, vector.name)
+                }
+            }
             if vector.valid {
                 let constructed = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-                XCTAssertEqual(
-                    constructed.idBytes,
-                    try AccountIdBytes.singleKey(algorithm: "ed25519", publicKey: publicKey),
-                    vector.name
-                )
-                XCTAssertEqual(
-                    try AccountAddress.fromCanonicalBytes(try constructed.canonicalBytes()),
-                    constructed,
-                    vector.name
-                )
+                XCTAssertEqual(constructed, account, vector.name)
+                XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
             } else {
                 // An ID holds only a commitment, so construction is the one place a key is refused.
                 XCTAssertThrowsError(

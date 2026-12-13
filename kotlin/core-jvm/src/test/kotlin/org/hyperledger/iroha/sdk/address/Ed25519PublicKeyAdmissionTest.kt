@@ -1,6 +1,5 @@
 package org.hyperledger.iroha.sdk.address
 
-import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -53,6 +52,31 @@ class Ed25519PublicKeyAdmissionTest {
         for (vector in loadVectors()) {
             assertEquals(vector.valid, Ed25519PublicKeyAdmission.isValid(vector.key), vector.name)
 
+            // IDs commit to the supplied bytes. Key admission runs when a controller is
+            // built or bound, independently of ID parsing.
+            val account = AccountAddress.fromCanonicalBytes(vector.canonical)
+            val chain = AccountAddress.DEFAULT_I105_DISCRIMINANT
+            assertContentEquals(AccountIdBytes.singleKey("ed25519", vector.key).bytes, vector.canonical, vector.name)
+            assertContentEquals(vector.canonical, account.canonicalBytes, vector.name)
+            assertEquals(account, AccountAddress.fromI105(vector.i105, chain), vector.name)
+            assertEquals(account, AccountAddress.parseEncoded(vector.i105, chain), vector.name)
+            assertEquals(vector.i105, account.toI105(chain), vector.name)
+            val witness = AuthorityWitness.single(SigningAlgorithm.ED25519, vector.key)
+            assertEquals(vector.valid, witness.binds(account), vector.name)
+            val multisigId = AccountIdBytes.multisig(
+                1, 1, listOf(AccountIdCommitmentMember("ed25519", vector.key, 1)),
+            )
+            val multisig = AccountAddress.fromCanonicalBytes(multisigId.bytes)
+            assertContentEquals(multisigId.bytes, multisig.canonicalBytes, vector.name)
+            vector.malformedI105?.let { malformed ->
+                assertAddressError(vector.name, AccountAddressErrorCode.CHECKSUM_MISMATCH) {
+                    AccountAddress.fromI105(malformed, chain)
+                }
+                assertAddressError(vector.name, AccountAddressErrorCode.CHECKSUM_MISMATCH) {
+                    AccountAddress.parseEncoded(malformed, chain)
+                }
+            }
+
             val rawLiteral = rawEd25519Literal(vector.key)
             val rawCompact = byteArrayOf(0) + vector.key
             val decodedLiteral = decodePublicKeyLiteral(rawLiteral)
@@ -81,22 +105,7 @@ class Ed25519PublicKeyAdmissionTest {
                     AccountAddress.fromAccount(vector.key, "ed25519").canonicalBytes,
                     vector.name,
                 )
-                assertContentEquals(
-                    vector.canonical,
-                    AccountAddress.fromCanonicalBytes(vector.canonical).canonicalBytes,
-                    vector.name,
-                )
-                assertContentEquals(
-                    vector.canonical,
-                    AccountAddress.fromI105(vector.i105, AccountAddress.DEFAULT_I105_DISCRIMINANT).canonicalBytes,
-                    vector.name,
-                )
-                AccountAddress.parseEncoded(
-                    vector.i105,
-                    AccountAddress.DEFAULT_I105_DISCRIMINANT,
-                )
-                AccountAddress.fromMultisigPolicy(multisigPolicy(vector.key))
-                AccountAddress.fromCanonicalBytes(multisigCanonical(vector.key))
+                assertEquals(multisig, AccountAddress.fromMultisigPolicy(multisigPolicy(vector.key)), vector.name)
                 identifierPolicy(rawLiteral)
                 ramLfePolicy(rawLiteral)
                 IdentifierJsonParser.parsePolicyList(identifierPolicyJson(rawLiteral))
@@ -117,36 +126,7 @@ class Ed25519PublicKeyAdmissionTest {
                     AccountAddress.fromAccount(vector.key, "ed25519")
                 }
                 assertInvalidPublicKey(vector.name) {
-                    AccountAddress.fromCanonicalBytes(vector.canonical)
-                }
-                assertAddressError(
-                    vector.name,
-                    if (vector.i105Malformed) {
-                        AccountAddressErrorCode.CHECKSUM_MISMATCH
-                    } else {
-                        AccountAddressErrorCode.INVALID_PUBLIC_KEY
-                    },
-                ) {
-                    AccountAddress.fromI105(vector.i105, AccountAddress.DEFAULT_I105_DISCRIMINANT)
-                }
-                assertAddressError(
-                    vector.name,
-                    if (vector.i105Malformed) {
-                        AccountAddressErrorCode.CHECKSUM_MISMATCH
-                    } else {
-                        AccountAddressErrorCode.INVALID_PUBLIC_KEY
-                    },
-                ) {
-                    AccountAddress.parseEncoded(
-                        vector.i105,
-                        AccountAddress.DEFAULT_I105_DISCRIMINANT,
-                    )
-                }
-                assertInvalidPublicKey(vector.name) {
                     AccountAddress.fromMultisigPolicy(multisigPolicy(vector.key))
-                }
-                assertInvalidPublicKey(vector.name) {
-                    AccountAddress.fromCanonicalBytes(multisigCanonical(vector.key))
                 }
                 assertFailsWith<IllegalArgumentException>(vector.name) {
                     identifierPolicy(rawLiteral)
@@ -253,23 +233,6 @@ class Ed25519PublicKeyAdmissionTest {
             members = listOf(MultisigMemberPayload(curveId = 0x01, weight = 1, publicKey = publicKey)),
         )
 
-    private fun multisigCanonical(publicKey: ByteArray): ByteArray = ByteArrayOutputStream().run {
-        write(0x0A)
-        write(0x01)
-        write(0x01)
-        write(0x00)
-        write(0x01)
-        write(0x00)
-        write(0x01)
-        write(0x01)
-        write(0x00)
-        write(0x01)
-        write((publicKey.size ushr 8) and 0xFF)
-        write(publicKey.size and 0xFF)
-        write(publicKey)
-        toByteArray()
-    }
-
     private fun identifierPolicy(
         publicKeyLiteral: String,
         outputOpeningPublicKeyLiteral: String = publicKeyLiteral,
@@ -341,12 +304,7 @@ class Ed25519PublicKeyAdmissionTest {
         return root.getValue("vectors").jsonArray.map { element ->
             val vector = element.jsonObject
             val valid = vector.getValue("valid").jsonPrimitive.boolean
-            val canonicalI105 = vector["single_i105"]
             val malformedI105 = vector["malformed_i105"]
-            assertTrue(
-                (canonicalI105 == null) xor (malformedI105 == null),
-                "${vector.getValue("name").jsonPrimitive.content}: exactly one I105 fixture field is required",
-            )
             assertTrue(
                 malformedI105 == null || !valid,
                 "${vector.getValue("name").jsonPrimitive.content}: malformed I105 is negative-test-only",
@@ -356,8 +314,8 @@ class Ed25519PublicKeyAdmissionTest {
                 valid = valid,
                 key = hexToBytes(vector.getValue("key_hex").jsonPrimitive.content),
                 canonical = hexToBytes(vector.getValue("single_canonical_hex").jsonPrimitive.content),
-                i105 = (canonicalI105 ?: malformedI105!!).jsonPrimitive.content,
-                i105Malformed = malformedI105 != null,
+                i105 = vector.getValue("single_i105").jsonPrimitive.content,
+                malformedI105 = malformedI105?.jsonPrimitive?.content,
             )
         }
     }
@@ -390,7 +348,7 @@ class Ed25519PublicKeyAdmissionTest {
         val key: ByteArray,
         val canonical: ByteArray,
         val i105: String,
-        val i105Malformed: Boolean,
+        val malformedI105: String?,
     )
 
     private companion object {
