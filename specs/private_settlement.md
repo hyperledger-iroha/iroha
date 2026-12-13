@@ -3518,7 +3518,10 @@ validator. A read can reserve the entire default finality working set.
 The next read overlaps local verification and durable publication of the
 preceding height. Each read still consumes one unit of the original budget.
 Errors are observed in height order and a failed publication cannot advance
-the authenticated cursor.
+the authenticated cursor. For a fresh successor the wallet can export the
+checkpoint from the same authenticated proof witness before releasing it.
+A different proof at the same height still undergoes independent verification.
+An enclosing decoder budget retains both original validation passes and charges.
 
 The three-leg happy-day diagnostic joins all three authenticated auditor
 reads, checks each view against the original durable wallet material, then
@@ -3530,7 +3533,9 @@ same three-leg happy-day workflow with the protocol-default one-second
 cadence signed in genesis and in each participant policy. The original
 correctness and restart tests retain four seconds. Both paths require all
 sixteen validator observations, original carrier verification and replay
-checks. Record the cadence and exact entrypoint with every observation.
+checks. The harness reads each peer's prefix in intervals of at most sixteen
+heights under the same response byte limit. The target proof remains an
+independent request. Record the cadence and exact entrypoint with every observation.
 
 Separate ignored tests in `atomic_private_settlement_latency.rs` compare
 matched transparent and private transfers, vary the number of data spaces
@@ -3587,6 +3592,17 @@ without delaying the next wallet step. Timing ends when the wallet returns the S
 financial receipt. The harness then confirms every peer serves that exact receipt. The preparation clock includes authenticated context reads, proving and
 durable publication. Availability ends at observation of all promoted capsules.
 Auditor response spans the first capsule observation through the last approval.
+An independent auditor attempts the first capsule read immediately. While
+waiting for promotion it checks for wallet completion and the original
+deadline before every pass. The first delay is 10 ms. Subsequent delays
+double with a bundle-specific offset up to 320 ms. A longer typed admission
+delay takes precedence within the remaining time. This pacing applies only
+to authenticated capsule reads. The one-call observer checks an authenticated
+quorum and then the exact Collecting view at each pinned endpoint before
+the single approval fan-out. Validators may report different authenticated
+heights. The fourth member must have promoted the original material because
+the observer subsequently checks proofs from every member. The protocol's
+approval quorum is unchanged.
 Committee verification spans the independent all-member proof reads. Prepare spans
 the wallet’s durable availability checkpoint through its durable Prepare certificates. The registration
 and Commit clocks use completion of the original journal steps. Concurrent leg

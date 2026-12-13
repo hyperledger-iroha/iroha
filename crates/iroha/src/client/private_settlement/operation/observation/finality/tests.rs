@@ -358,6 +358,77 @@ async fn found(
         .unwrap()
 }
 
+#[test]
+fn checkpoint_witness_preserves_exact_prefix_bytes_and_same_height_checks() {
+    let mut native = NativeFinalityFixture::start("settlement-checkpoint-witness");
+    let mut cursor = native.verifier().into_genesis_verifier();
+    for height in 1_u64..=6 {
+        let proof = if height == 1 {
+            native.genesis_proof().clone()
+        } else {
+            let block = native.block_with_submitted_work(native.next_header());
+            native.certify(block)
+        };
+        let expected = native.checkpoint().encode_canonical().unwrap();
+        let (tip, checkpoint) = verify_and_checkpoint(&mut cursor, proof.clone()).unwrap();
+        assert_eq!(tip.height(), height);
+        assert_eq!(checkpoint.encode_canonical().unwrap(), expected);
+        cursor.retain_recent_decisions(3);
+        assert_eq!(
+            cursor.oldest_authenticated_height(),
+            Some(height.saturating_sub(2).max(1))
+        );
+
+        let (again, retained) = verify_and_checkpoint(&mut cursor, proof.clone()).unwrap();
+        assert_eq!(again.context_id(), tip.context_id());
+        assert_eq!(retained.encode_canonical().unwrap(), expected);
+        let mut changed = proof;
+        changed.committee[0].proof_of_possession[0] ^= 1;
+        assert!(verify_and_checkpoint(&mut cursor, changed).is_err());
+        assert_eq!(cursor.authenticated_height(), Some(height));
+    }
+}
+
+#[test]
+fn checkpoint_witness_respects_enclosing_decoder_charges_and_refusal() {
+    use norito::core::DecodeBudgetContext;
+
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut native = NativeFinalityFixture::start("settlement-checkpoint-limits");
+    let owner = native.verifier();
+    let block = native.block_with_submitted_work(native.next_header());
+    let proof = native.certify(block);
+    let run = |budget, independent| {
+        let limits =
+            DecodeBudgetContext::new(norito::DecodeLimits::new(LIMIT, LIMIT, LIMIT, budget, 64));
+        let mut cursor = owner.clone();
+        let result = limits.with(|| -> Result<_, PrivateSettlementError> {
+            if independent {
+                let block = cursor.verify(&proof)?;
+                let checkpoint = cursor.export_checkpoint(&proof)?;
+                Ok((block, checkpoint))
+            } else {
+                verify_and_checkpoint(&mut cursor, proof.clone())
+            }
+        });
+        (
+            result
+                .map(|(_, checkpoint)| checkpoint)
+                .map_err(|error| error.to_string()),
+            limits.consumed_allocated_bytes(),
+        )
+    };
+    let (baseline, bytes) = run(LIMIT, true);
+    assert!(baseline.is_ok());
+    let charge = usize::try_from(bytes).unwrap();
+    assert!(charge > 1);
+    for budget in [charge, charge - 1] {
+        let expected = run(budget, true);
+        assert_eq!(expected.0.is_ok(), budget == charge);
+        assert_eq!(run(budget, false), expected);
+    }
+}
+
 #[tokio::test]
 async fn pipeline_reads_each_missing_height_in_order_and_warm_recovery_reads_nothing() {
     let _files = FILE_TESTS.acquire().await.unwrap();

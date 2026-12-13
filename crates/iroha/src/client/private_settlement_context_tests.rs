@@ -9,10 +9,13 @@ use iroha_data_model::nexus::{
     PrivateSettlementContextRequestV1, PrivateSettlementContextsProofV1, PrivateSettlementPoolKeyV1,
 };
 use iroha_test_samples::private_settlement::context_fixture;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 #[derive(Debug)]
 struct Transport {
-    response: Mutex<Option<http::Response<Vec<u8>>>>,
+    responses: Mutex<VecDeque<http::Response<Vec<u8>>>>,
     requests: Mutex<Vec<TransportRequest>>,
 }
 impl HttpTransport for Transport {
@@ -22,10 +25,10 @@ impl HttpTransport for Transport {
     fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
         Box::pin(async move {
             self.requests.lock().unwrap().push(request);
-            self.response
+            self.responses
                 .lock()
                 .unwrap()
-                .take()
+                .pop_front()
                 .ok_or_else(|| eyre::eyre!("unexpected read"))
         })
     }
@@ -53,13 +56,11 @@ async fn account_context_transport_binds_exact_selector_and_enforces_codec_statu
             body.push(0);
         }
         let transport = Arc::new(Transport {
-            response: Mutex::new(Some(
-                http::Response::builder()
-                    .status(status)
-                    .header("content-type", media)
-                    .body(body)
-                    .unwrap(),
-            )),
+            responses: Mutex::new(VecDeque::from([http::Response::builder()
+                .status(status)
+                .header("content-type", media)
+                .body(body)
+                .unwrap()])),
             requests: Mutex::new(Vec::new()),
         });
         let client = client
@@ -111,7 +112,7 @@ async fn account_context_transport_binds_exact_selector_and_enforces_codec_statu
 #[tokio::test(flavor = "current_thread")]
 async fn account_context_genesis_selector_never_reaches_transport() {
     let transport = Arc::new(Transport {
-        response: Mutex::new(None),
+        responses: Mutex::new(VecDeque::new()),
         requests: Mutex::new(Vec::new()),
     });
     let client = client_with_base_url("http://context.invalid/".parse().unwrap())
@@ -236,13 +237,11 @@ async fn account_finality_transport_preserves_exact_height_scope_and_codec_check
     ] {
         for native_worker in [false, true] {
             let transport = Arc::new(Transport {
-                response: Mutex::new(Some(
-                    http::Response::builder()
-                        .status(200)
-                        .header("content-type", media)
-                        .body(norito::encode_canonical(response_proof).unwrap())
-                        .unwrap(),
-                )),
+                responses: Mutex::new(VecDeque::from([http::Response::builder()
+                    .status(200)
+                    .header("content-type", media)
+                    .body(norito::encode_canonical(response_proof).unwrap())
+                    .unwrap()])),
                 requests: Mutex::new(Vec::new()),
             });
             let client = client
@@ -345,7 +344,7 @@ async fn account_context_policy_refusal_precedes_generic_429_retry() {
         )
         .unwrap();
     let transport = Arc::new(Transport {
-        response: Mutex::new(Some(response)),
+        responses: Mutex::new(VecDeque::from([response])),
         requests: Mutex::new(Vec::new()),
     });
     let client = client
@@ -360,4 +359,71 @@ async fn account_context_policy_refusal_precedes_generic_429_retry() {
         .unwrap_err();
     assert_eq!(error.downcast_ref(), Some(&refusal));
     assert_eq!(transport.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn account_context_gateway_refusal_retries_only_the_exact_cut_within_its_deadline() {
+    let client = client_with_base_url(crate::client::evidence_http_tests::base_url());
+    let proof = context_fixture(client.network_id(), client.account());
+    let selectors = PrivateSettlementContextRequestV1 {
+        pools: vec![PrivateSettlementPoolKeyV1 {
+            route: proof.pool.pool.route,
+            pool_id: proof.pool.pool.pool_id,
+        }],
+    };
+    let expected = PrivateSettlementContextsProofV1 {
+        contexts: vec![proof],
+    };
+    let body = norito::encode_canonical(&selectors).unwrap();
+    for (budget, attempts) in [
+        (None, 1),
+        (Some(Duration::from_millis(500)), 1),
+        (Some(Duration::from_secs(60)), 2),
+    ] {
+        let busy = http::Response::builder()
+            .status(429)
+            .header("content-type", APPLICATION_NORITO)
+            .header("retry-after", "1")
+            .body(
+                norito::encode_canonical(&ErrorEnvelope::new(
+                    "query_validation_failed",
+                    "Reached the limit of parallel queries.",
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let ready = http::Response::builder()
+            .status(200)
+            .header("content-type", APPLICATION_NORITO)
+            .body(norito::encode_canonical(&expected).unwrap())
+            .unwrap();
+        let transport = Arc::new(Transport {
+            responses: Mutex::new(VecDeque::from([busy, ready])),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut reader = client
+            .clone()
+            .with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));
+        mark_data_model_compatible(&reader);
+        if let Some(limit) = budget {
+            reader = reader.with_request_deadline(std::time::Instant::now() + limit);
+        }
+        let result = reader
+            .account_client()
+            .unwrap()
+            .get_private_settlement_context_async(NonZeroU64::new(2).unwrap(), selectors.clone())
+            .await;
+        if attempts == 2 {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            assert!(result.is_err());
+        }
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), attempts);
+        for r in requests.iter() {
+            assert_eq!(r.method, http::Method::POST);
+            assert!(r.url.path().ends_with("/private-settlements/context/2"));
+            assert_eq!(r.body, body);
+        }
+    }
 }

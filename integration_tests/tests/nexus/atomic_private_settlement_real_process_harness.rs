@@ -13241,7 +13241,9 @@ fn native_history_reader<T>(
     tip: u64,
     mut fetch: impl FnMut(NonZeroU64, NonZeroU64) -> Result<Vec<T>>,
 ) -> impl FnMut(NonZeroU64) -> Result<T> {
-    const WINDOW: u64 = 8;
+    // The common nine-block prefix fits one interval. The SDK still checks the
+    // original response byte limit and 64-height protocol ceiling per request.
+    const WINDOW: u64 = 16;
     let mut pending = Vec::new().into_iter();
     let mut next = 1_u64;
     move |at| {
@@ -13270,18 +13272,29 @@ fn native_history_reader<T>(
 
 #[test]
 fn history_reader_bounds_intervals_and_rejects_gaps_or_wrong_counts() {
-    let mut ranges = Vec::new();
-    {
-        let mut read = native_history_reader(17, |first, last| {
-            ranges.push((first.get(), last.get()));
-            Ok((first.get()..=last.get()).collect::<Vec<_>>())
-        });
-        for h in 1..=17 {
-            assert_eq!(read(NonZeroU64::new(h).unwrap()).unwrap(), h);
+    for (tip, expected) in [
+        (9, vec![(1, 9)]),
+        (16, vec![(1, 16)]),
+        (17, vec![(1, 16), (17, 17)]),
+        (33, vec![(1, 16), (17, 32), (33, 33)]),
+    ] {
+        let mut ranges = Vec::new();
+        {
+            let mut read = native_history_reader(tip, |first, last| {
+                ranges.push((first.get(), last.get()));
+                Ok((first.get()..=last.get()).collect::<Vec<_>>())
+            });
+            for h in 1..=tip {
+                assert_eq!(read(NonZeroU64::new(h).unwrap()).unwrap(), h);
+            }
+            assert!(read(NonZeroU64::new(tip + 1).unwrap()).is_err());
         }
-        assert!(read(NonZeroU64::new(18).unwrap()).is_err());
+        assert_eq!(ranges, expected);
     }
-    assert_eq!(ranges, [(1, 8), (9, 16), (17, 17)]);
+    let mut reordered = native_history_reader(17, |_, _| Ok(vec![(); 16]));
+    reordered(NonZeroU64::MIN).unwrap();
+    assert!(reordered(NonZeroU64::new(3).unwrap()).is_err());
+    assert!(reordered(NonZeroU64::MIN).is_err());
     for count in [1, 3] {
         let mut read = native_history_reader(2, |_, _| Ok(vec![(); count]));
         assert!(read(NonZeroU64::MIN).is_err());

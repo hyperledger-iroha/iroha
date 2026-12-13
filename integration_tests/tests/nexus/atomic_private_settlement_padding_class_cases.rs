@@ -5136,15 +5136,20 @@ fn read_cut(
     chain: &mut QualificationChain,
     key: PrivateSettlementPoolKeyV1,
 ) -> Result<(QualificationCutEvidenceV1, VerifiedSumeragiBlock)> {
+    // Keep a single absolute budget for this cut. The SDK can honor a transient
+    // gateway Retry-After only with an explicit deadline. It reuses the exact
+    // signed selector and height, never a newer tip or a different pool.
+    let deadline = Instant::now() + FINALITY_TIMEOUT;
     let height = committed_height(case.sponsor)?;
     let block = chain.block_at(case.sponsor.client(), height)?;
     let request = PrivateSettlementContextRequestV1 { pools: vec![key] };
-    let contexts =
-        case.runtime
-            .block_on(case.sponsor.client().get_private_settlement_context_async(
-                NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
-                request.clone(),
-            ))?;
+    let reader = case.sponsor.client().with_request_deadline(deadline);
+    let contexts = case
+        .runtime
+        .block_on(reader.get_private_settlement_context_async(
+            NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
+            request.clone(),
+        ))?;
     contexts.verify(
         chain.network_id,
         native_world_schema_family_v1().as_slice(),
