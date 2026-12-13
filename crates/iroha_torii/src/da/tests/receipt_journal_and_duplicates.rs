@@ -1063,7 +1063,8 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
             request.sequence,
             &retry_manifest.storage_ticket,
             retry_manifest.fingerprint,
-            &request
+            &request,
+            |_| false,
         )
         .is_err()
     );
@@ -1076,6 +1077,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
         &retry_manifest.storage_ticket,
         retry_manifest.fingerprint,
         &request,
+        |_| false,
     )
     .expect("load duplicate artifacts");
     assert_eq!(duplicate.receipt, receipt);
@@ -1107,10 +1109,21 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
     assert_eq!(recovered_after_restart.pdp_commitment_bytes, pdp_bytes);
 }
 
+fn bound_manifest(
+    blob_class: BlobClass,
+    sequence: u64,
+) -> super::replay_manifest_and_metrics::ManifestFixtureContext {
+    let mut request = bound_sample_request();
+    request.blob_class = blob_class;
+    request.sequence = sequence;
+    resign_sample_request(&mut request);
+    super::replay_manifest_and_metrics::manifest_for_signed_request(request)
+}
+
 #[test]
 fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::TaikaiSegment);
+    let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let mut request = context.request;
     let manifest = context.artifacts;
     let operator = checked_fixture_ed25519_keypair(0x69);
@@ -1245,6 +1258,11 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     )
     .expect("exact producer scope finalizes");
     assert!(finalized);
+    assert!(!pin_intent_fails_owner_rule(
+        finalized_artifacts.pin_intent.as_ref().unwrap(),
+        |_| true,
+        |_| None
+    ));
     let intent = finalized_artifacts
         .pin_intent
         .expect("the finalized intent is returned");
@@ -1291,7 +1309,7 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
 #[test]
 fn finalization_never_verifies_the_authenticated_witnesses_again() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let context = bound_manifest(BlobClass::NexusLaneSidecar, 0);
     let mut request = context.request;
     let manifest = context.artifacts;
     let operator = checked_fixture_ed25519_keypair(0x6A);
@@ -1376,6 +1394,11 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
     )
     .expect("finalization verifies only the submitted pin scope");
     assert!(finalized);
+    assert!(!pin_intent_fails_owner_rule(
+        finalized_artifacts.pin_intent.as_ref().unwrap(),
+        |_| true,
+        |_| None
+    ));
     assert_eq!(
         verified() - before,
         2,
@@ -1417,6 +1440,7 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
         request.sequence,
         &manifest.storage_ticket,
         &manifest.fingerprint,
+        |_| false,
     )
     .expect_err("a different record cannot reuse this proof");
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1429,14 +1453,15 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
 #[test]
 fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalizes() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let mut request = context.request;
-    let manifest = context.artifacts;
+    let mut request = bound_sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    request.sequence = 0;
+    let ml = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let a = checked_fixture_ed25519_keypair(0x6E);
     let b = checked_fixture_ed25519_keypair(0x6F);
     let policy = iroha_data_model::account::MultisigPolicy::new(
         2,
-        [&a, &b]
+        [&a, &b, &ml]
             .into_iter()
             .map(|key| {
                 iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1).unwrap()
@@ -1446,7 +1471,9 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
     .unwrap();
     request.owner = AccountId::new_multisig(policy.clone());
     request.signatures.clear();
-    request.try_add_signature(&a).expect("first member");
+    request.try_add_signature(&ml).expect("one member");
+    let manifest =
+        super::replay_manifest_and_metrics::manifest_for_signed_request(request.clone()).artifacts;
     let operator = checked_fixture_ed25519_keypair(0x6C);
     let receipt = build_receipt(
         &operator,
@@ -1485,7 +1512,7 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
     )
     .unwrap();
     let proposal = DaPinScopeProposalV1::new(scope.clone(), commitment_digest);
-    // Both members approved the scope but only A signed the original authorization.
+    // Both Ed25519 members approved the scope. Only the ML-DSA member signed the stored authorization.
     push_pin_scope_witness(&mut request, &proposal, &a);
     push_pin_scope_witness(&mut request, &proposal, &b);
     let refused_by_owner =
@@ -1502,7 +1529,7 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         )
     };
     assert!(owner_rule(&refused_by_owner));
-    persistence::persist_da_pin_intent(
+    let path = persistence::persist_da_pin_intent(
         temp_dir.path(),
         &verified_pin_intent(&refused_by_owner, &commitment_digest),
         &commitment_digest,
@@ -1514,10 +1541,12 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
     )
     .expect("persist the stored intent")
     .expect("stored intent path");
-    request.try_add_signature(&b).expect("second member");
+    request.signatures.clear();
+    request.try_add_signature(&a).unwrap();
+    request.try_add_signature(&b).unwrap();
     let corrected = build_da_pin_intent(&request, request.pin_scope_authorization(scope.clone()));
     assert!(!owner_rule(&corrected));
-    let artifacts = || DuplicateDaArtifacts {
+    let artifacts = |pin_intent| DuplicateDaArtifacts {
         source: crate::da::source::verify_completion(
             temp_dir.path(),
             &manifest.manifest,
@@ -1530,7 +1559,7 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         receipt: receipt.clone(),
         pdp_commitment_bytes: Vec::new(),
         pin_scope: scope.clone(),
-        pin_intent: Some(refused_by_owner.clone()),
+        pin_intent,
     };
     let witnesses = verify_da_ingest_witnesses(&request).expect("the retry authenticates");
     let kept = finalize_duplicate_da_pin_intent(
@@ -1538,23 +1567,50 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         &request,
         lane_epoch,
         manifest.fingerprint,
-        artifacts(),
+        artifacts(Some(refused_by_owner.clone())),
         &witnesses,
         |_| false,
     )
     .expect_err("a stored intent the owner's rule accepts is kept and conflicts");
     assert!(matches!(kept, DuplicateDaArtifactsError::Conflict(_)));
+    let load = |refuses: &dyn Fn(&DaPinIntent) -> bool| {
+        load_duplicate_pin_intent(
+            temp_dir.path(),
+            lane_epoch,
+            request.sequence,
+            &scope,
+            &manifest.fingerprint,
+            &commitment_digest,
+            refuses,
+        )
+    };
+    let count = iroha_data_model::da::ingest::da_witness_verification_count;
+    let before = count();
+    persistence::MISSING_STORED_VERIFIER.set(Some(Algorithm::MlDsa));
+    assert!(matches!(
+        load(&|_| false),
+        Err(DuplicateDaArtifactsError::Client(
+            StatusCode::SERVICE_UNAVAILABLE,
+            _
+        ))
+    ));
+    assert!(path.exists(), "an undecidable record stays");
+    assert_eq!(count(), before, "the probe must precede real verification");
+    let recovered = load(&owner_rule).expect("a decisive owner refusal needs no verifier");
+    assert!(recovered.is_none() && !path.exists());
+    assert_eq!(count(), before, "the stored witnesses were never submitted");
     let (finalized_artifacts, finalized) = finalize_duplicate_da_pin_intent(
         temp_dir.path(),
         &request,
         lane_epoch,
         manifest.fingerprint,
-        artifacts(),
+        artifacts(recovered),
         &witnesses,
         owner_rule,
     )
     .expect("the refused stored intent is released and the corrected retry finalizes");
     assert!(finalized);
+    persistence::MISSING_STORED_VERIFIER.set(None);
     assert_eq!(finalized_artifacts.pin_intent, Some(corrected.clone()));
     assert_eq!(
         persistence::load_da_pin_intent(
@@ -1630,6 +1686,19 @@ fn persist_completed_duplicate_fixture(
     request: &DaIngestRequest,
     manifest: &ManifestArtifacts,
 ) -> DaReceiptLog {
+    if matches!(request.blob_class, BlobClass::TaikaiSegment) {
+        taikai_ingest::persist_envelope(
+            spool_dir,
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            b"envelope",
+        )
+        .unwrap()
+        .expect("readiness requires an envelope");
+    }
     let canonical = normalize_payload(request).expect("normalize duplicate fixture payload");
     let chunk_store = build_chunk_store(request, canonical.as_slice());
     crate::da::source::retain(
@@ -1750,8 +1819,9 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
         &manifest.storage_ticket,
         manifest.fingerprint,
         request,
+        |_| false,
     )?;
-    finalize_duplicate_da_pin_intent(
+    let (artifacts, finalized) = finalize_duplicate_da_pin_intent(
         spool_dir,
         request,
         lane_epoch,
@@ -1759,8 +1829,16 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
         artifacts,
         &verify_da_ingest_witnesses(request).expect("fixture request witnesses verify"),
         |_| false,
-    )
-    .map(|(artifacts, _)| artifacts)
+    )?;
+    if finalized {
+        let intent = artifacts
+            .pin_intent
+            .as_ref()
+            .expect("finalized durable pin");
+        offer_da_candidate(spool_dir, request, intent, || Ok(()))
+            .expect("a successful offer publishes readiness");
+    }
+    Ok(artifacts)
 }
 
 fn resign_duplicate_fixture_request(request: &mut DaIngestRequest) {
@@ -1787,7 +1865,7 @@ fn taikai_ready_path(
 #[test]
 fn completed_taikai_duplicate_rejects_changed_stripped_ssm_identity() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::TaikaiSegment);
+    let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let mut request = context.request;
     let manifest = context.artifacts;
     request.norito_manifest = Some(manifest.encoded.clone());
@@ -1806,6 +1884,7 @@ fn completed_taikai_duplicate_rejects_changed_stripped_ssm_identity() {
         &manifest.storage_ticket,
         manifest.fingerprint,
         &request,
+        |_| false,
     )
     .expect("matching completed Taikai duplicate must recover");
 
@@ -1837,7 +1916,7 @@ fn completed_taikai_duplicate_rejects_changed_stripped_ssm_identity() {
 #[test]
 fn completed_taikai_duplicate_rejects_changed_caller_manifest_timestamp() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::TaikaiSegment);
+    let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let mut request = context.request;
     let manifest = context.artifacts;
     request.norito_manifest = Some(manifest.encoded.clone());
@@ -1868,7 +1947,7 @@ fn completed_taikai_duplicate_rejects_changed_caller_manifest_timestamp() {
 #[test]
 fn completed_taikai_duplicate_fails_closed_on_corrupt_pin_intent() {
     let temp_dir = tempdir().expect("temp dir");
-    let context = zero_sequence_manifest_context_for(BlobClass::TaikaiSegment);
+    let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let request = context.request;
     let manifest = context.artifacts;
     let receipt_log = persist_completed_duplicate_fixture(temp_dir.path(), &request, &manifest);
@@ -1920,37 +1999,39 @@ fn completed_duplicate_identity_conflict_maps_to_http_conflict() {
 fn duplicate_taikai_ingest_does_not_publish_readiness_before_receipt_validation() {
     let temp_dir = tempdir().expect("temp dir");
     let spool_dir = temp_dir.path();
-    let context = sample_manifest_context_for(BlobClass::TaikaiSegment);
+    let context = bound_manifest(BlobClass::TaikaiSegment, 0);
     let request = context.request;
     let manifest = context.artifacts;
-    taikai_ingest::persist_envelope(
-        spool_dir,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        &manifest.storage_ticket,
-        &manifest.fingerprint,
-        b"envelope",
-    )
-    .expect("persist envelope fixture")
-    .expect("envelope path");
+    let receipt_log = persist_completed_duplicate_fixture(spool_dir, &request, &manifest);
     let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = checked_random_keypair();
-    let receipt_log =
-        open_receipt_log(spool_dir, &cursor_store, &signer).expect("open receipt log");
-    load_duplicate_da_artifacts_and_publish_taikai_ready(
-        &receipt_log,
-        spool_dir,
-        &request,
-        &manifest,
-        lane_epoch,
-    )
-    .expect_err("missing durable receipt artifacts must reject duplicate recovery");
+    let (receipt_path, _) = receipt_log
+        .inspect_duplicate_receipt(lane_epoch, request.sequence, manifest.fingerprint, None)
+        .unwrap()
+        .unwrap();
+    let bytes = fs::read(&receipt_path).unwrap();
+    fs::remove_file(&receipt_path).unwrap();
+    let recover = || {
+        load_duplicate_da_artifacts_and_publish_taikai_ready(
+            &receipt_log,
+            spool_dir,
+            &request,
+            &manifest,
+            lane_epoch,
+        )
+    };
+    let error =
+        recover().expect_err("missing durable receipt artifacts must reject duplicate recovery");
+    assert!(matches!(error, DuplicateDaArtifactsError::Internal(_)));
     let ready_path = taikai_ready_path(spool_dir, &request, &manifest);
     assert!(
         !ready_path.exists(),
         "an invalid in-memory duplicate must not become visible to the anchor worker"
+    );
+    fs::write(receipt_path, bytes).unwrap();
+    recover().expect("restoring only the matching receipt completes the duplicate");
+    assert!(
+        ready_path.is_file(),
+        "accepted duplicate publishes readiness"
     );
 }
 #[test]

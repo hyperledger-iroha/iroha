@@ -35,6 +35,36 @@ struct Candidate {
     intent: DaPinIntent,
 }
 
+/// Can no present or later policy admit this producer for this epoch?
+///
+/// A lane cannot be dropped. Any change, including a producer change or
+/// reactivation of a tombstone, advances its current epoch. The only grace
+/// allowed by `DaIngestAdmissionPolicyV1::validate_transition` is the
+/// preceding current epoch. A catalog change alone may restore a lane
+/// already authorized by policy, so do not decide from the catalog here.
+fn permanently_outside_policy(
+    policy: Option<&DaIngestAdmissionPolicyV1>,
+    candidate: &Candidate,
+) -> bool {
+    use iroha_data_model::da::ingest::MAX_DA_INGEST_ADMISSION_LANES_V1;
+    let record = &candidate.record;
+    let epoch = record.epoch;
+    if epoch == u64::MAX {
+        return true;
+    }
+    let Some(policy) = policy else {
+        return false;
+    };
+    let Some(lane) = policy.lane(record.lane_id) else {
+        return policy.revision == u64::MAX
+            || policy.lanes.len() == MAX_DA_INGEST_ADMISSION_LANES_V1;
+    };
+    if lane.authorizes(&candidate.intent.authorization.owner, epoch) {
+        return false;
+    }
+    epoch < lane.current_epoch || policy.revision == u64::MAX || lane.current_epoch == u64::MAX - 1
+}
+
 /// Whether `intent` names `record`: the same lane, epoch, sequence, manifest and storage ticket.
 ///
 /// The producer's pin-scope witnesses, which sign the digest of the exact record, are verified
@@ -162,7 +192,8 @@ fn refused(error: impl std::fmt::Display) -> io::Error {
 /// Whether an error of [`State::enqueue_da_proposal_candidate`] is a completed refusal of the
 /// offered candidate: its record does not pair with its pin, another record settled its slot,
 /// storage ticket or manifest (an exact committed retry succeeds instead), its journal entry
-/// alone exceeds the queue's byte limit, or its pin check judges its own bytes, network, owner
+/// alone exceeds the queue's byte limit, its producer epoch is irreversibly retired,
+/// or its pin check judges its own bytes, network, owner
 /// controller or a committed identity it reuses. No retry of the same candidate is admitted,
 /// so a submitter releases it instead of offering it again. Every other error (a witness this
 /// build cannot verify, a gapped sequence, a queue whose other entries fill its count or byte
@@ -595,7 +626,7 @@ impl State {
                     .get(view.nexus.lane_config.shard_id(r.lane_id), r.lane_id)
                     .is_some_and(|c| (r.epoch, r.sequence) <= (c.epoch, c.sequence))
         };
-        // Producer authority follows governance and the lane catalog, so it can change.
+        // A change of catalog can restore authority only within the policy epoch floor.
         let authorized = |entry: &Candidate| {
             let r = &entry.record;
             policy.as_ref().is_some_and(|policy| {
@@ -637,6 +668,9 @@ impl State {
             let record = &candidate.record;
             let intent = &candidate.intent;
             if !authorized(candidate) {
+                if permanently_outside_policy(policy.as_ref(), candidate) {
+                    return Err(refused("DA producer authority cannot be restored for this epoch"));
+                }
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists,
                     "DA candidate is outside current producer authority"));
             }
@@ -834,6 +868,10 @@ mod tests {
     };
 
     fn candidate(index: u8) -> Candidate {
+        candidate_with_alias(index, None)
+    }
+
+    fn candidate_with_alias(index: u8, alias: Option<String>) -> Candidate {
         let key = KeyPair::try_from_seed(vec![7; 32], Algorithm::Ed25519).unwrap();
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([3; 32]),
@@ -849,8 +887,48 @@ mod tests {
         let ticket = StorageTicketId::new([index; 32]);
         let manifest = ManifestDigest::new([index; 32]);
         let record = crate::da::test_pin_commitment(&auth, ticket, manifest);
-        let intent = crate::da::signed_test_pin_intent(auth, &key, ticket, manifest, None);
+        let intent = crate::da::signed_test_pin_intent(auth, &key, ticket, manifest, alias);
         Candidate { record, intent }
+    }
+
+    /// An absent producer can return when the current epoch becomes grace,
+    /// but the producer set of an existing grace epoch can no longer change.
+    #[test]
+    fn a_policy_can_restore_only_the_current_or_a_later_producer_epoch() {
+        use iroha_data_model::da::ingest::DaIngestAdmissionLaneV1;
+        let entry = candidate(1);
+        let retired =
+            |policy: Option<&DaIngestAdmissionPolicyV1>| permanently_outside_policy(policy, &entry);
+        assert!(!retired(None));
+        let mut policy = DaIngestAdmissionPolicyV1 {
+            version: DaIngestAdmissionPolicyV1::VERSION,
+            revision: 1,
+            expected_previous_policy_hash: None,
+            lanes: vec![DaIngestAdmissionLaneV1 {
+                lane_id: entry.record.lane_id,
+                lane_incarnation: Hash::prehashed([3; 32]),
+                producers: vec![],
+                current_epoch: 1,
+                grace_epoch: None,
+            }],
+        };
+        policy.validate_transition(None).unwrap();
+        assert!(!retired(Some(&policy)));
+        let mut restored = policy.clone();
+        restored.revision += 1;
+        restored.expected_previous_policy_hash = Some(policy.policy_hash());
+        restored.lanes[0].current_epoch = 2;
+        restored.lanes[0].grace_epoch = Some(1);
+        restored.lanes[0]
+            .producers
+            .push(entry.intent.authorization.owner.clone());
+        restored.validate_transition(Some(&policy)).unwrap();
+        assert!(!retired(Some(&restored)));
+        restored.lanes[0].producers.clear();
+        restored.validate_transition(Some(&policy)).unwrap();
+        assert!(retired(Some(&restored)));
+        policy.revision = u64::MAX;
+        assert!(retired(Some(&policy)));
     }
 
     /// A durable pair whose witness this build cannot verify is unavailable, never unpaired,
@@ -1115,16 +1193,17 @@ mod tests {
         let path = dir.path().canonicalize().unwrap();
         let mut queue = Loaded::open(OwnerDirectory::open(&path).unwrap()).unwrap();
         let sized = |index: u8, alias_bytes: usize| {
-            let mut entry = candidate(index);
-            entry.intent.alias = Some("a".repeat(alias_bytes));
+            let entry = candidate_with_alias(index, Some("a".repeat(alias_bytes)));
+            assert_eq!(matches(&entry.record, &entry.intent), Ok(true));
             entry.into_journal_entry(true)
         };
         let error = sized(1, MAX_BYTES).unwrap_err();
         assert!(is_refused_da_candidate(&error), "{error}");
         assert!(queue.entries.is_empty());
-        queue.insert(sized(2, MAX_BYTES / 2 + 1).unwrap()).unwrap();
+        // Each signed alias occurs twice, in the intent and in its signed scope.
+        queue.insert(sized(2, MAX_BYTES / 4 + 1).unwrap()).unwrap();
         let error = queue
-            .insert(sized(3, MAX_BYTES / 2 + 1).unwrap())
+            .insert(sized(3, MAX_BYTES / 4 + 1).unwrap())
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(!is_refused_da_candidate(&error), "{error}");

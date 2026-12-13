@@ -909,20 +909,39 @@ fn native_da_relay_rejects_stale_cursors_and_reclaims_retired_epochs() {
     );
     rotate(&mut fixture, 2_035, 3, Some(2));
     assert!(crate::da::proposal_queue::pending_after_sweep(&state).is_empty());
-    // Producer authority can return with governance, so this refusal stays retryable.
+    // Even a change of producers must advance the epoch. The oldest possible
+    // grace epoch after this transition is 2. Epoch 1 cannot come back.
     let error = relay(&five, &five_pin).unwrap_err();
+    assert!(crate::da::is_refused_da_candidate(&error), "{error}");
+    // An offer for the next epoch can become admissible.
+    let (future, future_pin) = offer(&fixture, 4, 1);
+    let error = relay(&future, &future_pin).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     assert!(!crate::da::is_refused_da_candidate(&error), "{error}");
-    let mut oversized = five_pin.clone();
-    oversized.alias = Some("a".repeat(crate::da::proposal_queue::MAX_RELAY_BYTES));
+    let (new, pin) = offer(&fixture, 3, 1);
+    let oversized = crate::da::signed_test_pin_intent(
+        pin.authorization.clone(),
+        &fixture.user,
+        pin.storage_ticket,
+        pin.manifest_hash,
+        Some("a".repeat(crate::da::proposal_queue::MAX_RELAY_BYTES)),
+    );
+    oversized
+        .pin_scope_authorization
+        .verify_canonical_signatures(&new.pin_scope_digest())
+        .unwrap();
     let too_large = state
-        .enqueue_da_proposal_candidate(&five, &oversized)
+        .enqueue_da_proposal_candidate(&new, &oversized)
         .unwrap_err();
     assert!(
         crate::da::is_refused_da_candidate(&too_large),
         "{too_large}"
     );
-    let (new, pin) = offer(&fixture, 3, 1);
+    assert_eq!(
+        too_large.to_string(),
+        "DA candidate alone exceeds the proposal queue's byte limit",
+        "the journal check must run before alias validation"
+    );
     relay(&new, &pin).unwrap();
     assert_eq!(
         crate::da::proposal_queue::pending_after_sweep(&state),

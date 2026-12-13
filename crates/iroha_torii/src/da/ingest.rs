@@ -1532,11 +1532,12 @@ pub async fn handler_post_da_ingest(
                 Some(
                     persistence::VerifiedPinIntent::assemble(&witnesses, scope_authorization)
                         .and_then(|candidate| {
-                            select_releasing_owner_refused_pin_intent(
+                            persistence::select_da_pin_intent_for_persistence(
                                 &app.da_ingest.manifest_store_dir,
                                 &candidate,
                                 &commitment_digest,
-                                LaneEpoch::new(request.lane_id, request.epoch),
+                                request.lane_id,
+                                request.epoch,
                                 request.sequence,
                                 &manifest.storage_ticket,
                                 &fingerprint,
@@ -1568,8 +1569,10 @@ pub async fn handler_post_da_ingest(
                     &manifest.storage_ticket,
                     &fingerprint,
                     &commitment_digest,
+                    |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
                 ) {
-                    Ok(existing) => {
+                    Ok(None) => None,
+                    Ok(Some(existing)) => {
                         if existing.intent().pin_scope_authorization.scope != pin_scope {
                             return Ok(build_error_response(
                                 StatusCode::CONFLICT,
@@ -1577,38 +1580,18 @@ pub async fn handler_post_da_ingest(
                                 format,
                             ));
                         }
-                        // A stored intent its owner's rule refuses, including one stored before
-                        // Torii applied that rule, is released: the request then awaits a pin
-                        // scope instead of conflicting with the frozen signer set.
-                        if stored_pin_intent_fails_owner_rule(&app.state, existing.intent()) {
-                            persistence::release_da_pin_intent(
-                                &app.da_ingest.manifest_store_dir,
-                                existing.intent(),
-                            )
-                            .map_err(|err| {
-                                ResponseError::from(build_error_response(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    &format!(
-                                        "failed to release a stored DA pin intent its owner's rule refuses: {err}"
-                                    ),
-                                    format,
-                                ))
-                            })?;
-                            None
-                        } else {
-                            persistence::validate_da_pin_intent_retry_authorization(
-                                existing.intent(),
-                                &witnesses,
-                            )
-                            .map_err(|err| {
-                                ResponseError::from(build_error_response(
-                                    StatusCode::CONFLICT,
-                                    &err.to_string(),
-                                    format,
-                                ))
-                            })?;
-                            Some(existing)
-                        }
+                        persistence::validate_da_pin_intent_retry_authorization(
+                            existing.intent(),
+                            &witnesses,
+                        )
+                        .map_err(|err| {
+                            ResponseError::from(build_error_response(
+                                StatusCode::CONFLICT,
+                                &err.to_string(),
+                                format,
+                            ))
+                        })?;
+                        Some(existing)
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => None,
                     Err(err) => {
@@ -2191,6 +2174,7 @@ fn duplicate_da_artifacts_response_error(
     ResponseError::from(build_error_response(status, &message, format))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_duplicate_da_artifacts(
     receipt_log: &persistence::DaReceiptLog,
     spool_dir: &Path,
@@ -2199,6 +2183,7 @@ fn load_duplicate_da_artifacts(
     storage_ticket: &StorageTicketId,
     fingerprint: ReplayFingerprint,
     request: &DaIngestRequest,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
 ) -> Result<DuplicateDaArtifacts, DuplicateDaArtifactsError> {
     let pin_scope = persistence::load_da_pin_scope(
         spool_dir,
@@ -2269,6 +2254,7 @@ fn load_duplicate_da_artifacts(
         &pin_scope,
         &fingerprint,
         &commitment.pin_scope_digest(),
+        owner_rule_refuses,
     )?;
     let source = super::source::verify_completion(
         spool_dir,
@@ -2304,8 +2290,9 @@ fn load_duplicate_pin_intent(
     pin_scope: &DaPinScopeV1,
     fingerprint: &ReplayFingerprint,
     commitment_digest: &BlobDigest,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
 ) -> Result<Option<DaPinIntent>, DuplicateDaArtifactsError> {
-    let pin_intent = match persistence::load_da_pin_intent(
+    let pin_intent = match persistence::load_verified_da_pin_intent(
         spool_dir,
         lane_epoch.lane_id,
         lane_epoch.epoch,
@@ -2313,8 +2300,9 @@ fn load_duplicate_pin_intent(
         &pin_scope.storage_ticket,
         fingerprint,
         commitment_digest,
+        owner_rule_refuses,
     ) {
-        Ok(intent) => Some(intent),
+        Ok(intent) => intent.map(persistence::VerifiedPinIntent::into_intent),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) if persistence::witness_implementation_unavailable(&error).is_some() => {
             return Err(unverifiable_pin_intent_witnesses(&error));
@@ -2384,6 +2372,7 @@ fn load_duplicate_da_artifacts_if_receipt_present(
         storage_ticket,
         fingerprint,
         request,
+        |_| false,
     )
     .map(Some)
 }
@@ -2440,6 +2429,7 @@ fn complete_verified_da_duplicate(
         &ticket,
         fingerprint,
         request,
+        |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
     )
     .map_err(|err| {
         duplicate_da_artifacts_response_error(
@@ -2500,6 +2490,7 @@ fn complete_verified_da_duplicate(
         &artifacts.pin_scope,
         &fingerprint,
         &artifacts.commitment.pin_scope_digest(),
+        |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
     )
     .map_err(|err| {
         duplicate_da_artifacts_response_error(err, "failed to recheck duplicate pin", format)
@@ -2571,10 +2562,11 @@ fn finalize_duplicate_da_pin_intent(
             request.sequence,
             &artifacts.pin_scope.storage_ticket,
             &fingerprint,
+            &owner_rule_refuses,
         )
     };
     let existing = match artifacts.pin_intent.take() {
-        Some(existing) => keep_stored_pin_intent(spool_dir, existing, owner_rule_refuses)
+        Some(existing) => keep_stored_pin_intent(spool_dir, existing, &owner_rule_refuses)
             .wrap_err("failed to release a stored DA pin intent its owner's rule refuses")
             .map_err(DuplicateDaArtifactsError::Internal)?,
         None => None,
@@ -2616,54 +2608,6 @@ fn finalize_duplicate_da_pin_intent(
         artifacts.pin_intent = Some(stored.into_intent());
     }
     Ok((artifacts, true))
-}
-/// Select the intent the candidate's replay slot persists
-/// ([`persistence::select_da_pin_intent_for_persistence`]). When the slot holds another signed
-/// identity whose witness sets fail its owner's rule
-/// (`owner_rule_refuses`), such as one stored before Torii applied that rule at ingest, that
-/// intent is released and the selection runs again, so the candidate replaces it instead of
-/// conflicting with it. Only that conflict reads the stored intent a second time.
-#[allow(clippy::too_many_arguments)]
-fn select_releasing_owner_refused_pin_intent(
-    spool_dir: &Path,
-    candidate: &persistence::VerifiedPinIntent,
-    commitment_digest: &BlobDigest,
-    lane_epoch: LaneEpoch,
-    sequence: u64,
-    storage_ticket: &StorageTicketId,
-    fingerprint: &ReplayFingerprint,
-    owner_rule_refuses: impl Fn(&DaPinIntent) -> bool,
-) -> std::io::Result<persistence::VerifiedPinIntent> {
-    let select = || {
-        persistence::select_da_pin_intent_for_persistence(
-            spool_dir,
-            candidate,
-            commitment_digest,
-            lane_epoch.lane_id,
-            lane_epoch.epoch,
-            sequence,
-            storage_ticket,
-            fingerprint,
-        )
-    };
-    match select() {
-        Err(conflict) if conflict.kind() == ErrorKind::AlreadyExists => {
-            let stored = persistence::load_da_pin_intent(
-                spool_dir,
-                lane_epoch.lane_id,
-                lane_epoch.epoch,
-                sequence,
-                storage_ticket,
-                fingerprint,
-                commitment_digest,
-            )?;
-            if keep_stored_pin_intent(spool_dir, stored, owner_rule_refuses)?.is_some() {
-                return Err(conflict);
-            }
-            select()
-        }
-        selected => selected,
-    }
 }
 /// Keep a stored pin intent unless its witness sets fail its owner's rule by their keys alone
 /// (`owner_rule_refuses`), a completed refusal Core gives it at every proposal. Such an intent,

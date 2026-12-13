@@ -4335,6 +4335,7 @@ pub(super) fn load_pdp_commitment_for_manifest_artifact(
     Ok(bytes)
 }
 /// Load the durable pin intent of one replay slot.
+#[cfg(test)]
 ///
 /// `commitment_digest` is the paired record's
 /// [`DaCommitmentRecord::pin_scope_digest`], derived by the caller from the slot's durable
@@ -4357,11 +4358,17 @@ pub(super) fn load_da_pin_intent(
         storage_ticket,
         fingerprint,
         commitment_digest,
-    )
+        |_| false,
+    )?
     .map(VerifiedPinIntent::into_intent)
+    .ok_or_else(|| std::io::Error::from(ErrorKind::NotFound))
 }
-/// [`load_da_pin_intent`], keeping the proof that the stored witnesses were verified. The
-/// spool is storage this process reads back, so its bytes are verified on every load.
+
+/// Load a stored pin and retain its proof of verification. Ingest recovery
+/// supplies the committed owner rule. Release a definitively refused slot
+/// before asking this node for either signature implementation. A writer
+/// already holding the slot lock only compares verified identities and
+/// supplies a non-releasing predicate. Only verified bytes can be returned.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_verified_da_pin_intent(
     spool_dir: &Path,
@@ -4371,7 +4378,8 @@ pub(super) fn load_verified_da_pin_intent(
     storage_ticket: &StorageTicketId,
     fingerprint: &ReplayFingerprint,
     commitment_digest: &BlobDigest,
-) -> std::io::Result<VerifiedPinIntent> {
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
+) -> std::io::Result<Option<VerifiedPinIntent>> {
     if spool_dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             ErrorKind::NotFound,
@@ -4412,6 +4420,21 @@ pub(super) fn load_verified_da_pin_intent(
             ),
         )
     })?;
+    // Never derive a removal path from an unchecked filename tuple.
+    if !pin_intent_body_matches(&intent, lane_id, epoch, sequence, storage_ticket)
+        .map_err(|err| loaded_pin_intent_refusal(&path, err))?
+    {
+        return Err(loaded_pin_intent_refusal(
+            &path,
+            invalid_artifact_input("DA pin-intent scope authorization does not match intent body"),
+        ));
+    }
+    if owner_rule_refuses(&intent) {
+        // Compare the actual frame. A decoded pin need not have the writer's
+        // default layout. A replacement belongs to a fresh recovery attempt.
+        release_matching_pin_intent(&path, |stored| Ok(stored == bytes))?;
+        return Ok(None);
+    }
     VerifiedPinIntent::verify(
         intent,
         commitment_digest,
@@ -4420,6 +4443,7 @@ pub(super) fn load_verified_da_pin_intent(
         sequence,
         storage_ticket,
     )
+    .map(Some)
     .map_err(|err| loaded_pin_intent_refusal(&path, err))
 }
 /// Report a stored pin intent that fails its checks as invalid data, except a missing
@@ -4791,6 +4815,13 @@ pub(super) struct VerifiedPinIntent {
     intent: DaPinIntent,
     commitment_digest: BlobDigest,
 }
+#[cfg(test)]
+std::thread_local! {
+    /// Simulate a node without a verifier when it reads a durable pin.
+    pub(super) static MISSING_STORED_VERIFIER: std::cell::Cell<Option<iroha_crypto::Algorithm>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl VerifiedPinIntent {
     /// Check `intent` against its replay slot and verify both of its witness sets, as for an
     /// intent read back from the spool: a refused witness refuses it, and a missing
@@ -4803,6 +4834,30 @@ impl VerifiedPinIntent {
         sequence: u64,
         storage_ticket: &StorageTicketId,
     ) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if let Some(algorithm) = MISSING_STORED_VERIFIER.get()
+            && intent
+                .authorization
+                .signatures
+                .iter()
+                .map(|w| &w.signer)
+                .chain(
+                    intent
+                        .pin_scope_authorization
+                        .signatures
+                        .iter()
+                        .map(|w| &w.signer),
+                )
+                .any(|key| key.algorithm() == algorithm)
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::Unsupported,
+                iroha_crypto::UnsupportedImplementation {
+                    algorithm,
+                    operation: iroha_crypto::CryptoOperation::VerifySignature,
+                },
+            ));
+        }
         validate_pin_intent_artifact_inputs(
             &intent,
             commitment_digest,
@@ -4999,6 +5054,7 @@ pub(super) fn select_da_pin_intent_for_persistence(
     sequence: u64,
     storage_ticket: &StorageTicketId,
     fingerprint: &ReplayFingerprint,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
 ) -> std::io::Result<VerifiedPinIntent> {
     if candidate.commitment_digest() != commitment_digest {
         return Err(invalid_artifact_input(
@@ -5022,8 +5078,10 @@ pub(super) fn select_da_pin_intent_for_persistence(
         storage_ticket,
         fingerprint,
         commitment_digest,
+        owner_rule_refuses,
     ) {
-        Ok(existing) if da_pin_intents_have_same_signed_identity(&existing, candidate) => {
+        Ok(None) => Ok(candidate.clone()),
+        Ok(Some(existing)) if da_pin_intents_have_same_signed_identity(&existing, candidate) => {
             Ok(existing)
         }
         Ok(_) => Err(std::io::Error::new(
@@ -5409,6 +5467,7 @@ fn write_da_pin_intent(
         sequence,
         storage_ticket,
         fingerprint,
+        |_| false,
     )?;
     create_spool_dir_no_follow(spool_dir)?;
     let lane = lane_id.as_u32();
@@ -5456,8 +5515,9 @@ fn write_da_pin_intent(
             storage_ticket,
             fingerprint,
             commitment_digest,
+            |_| false,
         ) {
-            Ok(existing)
+            Ok(Some(existing))
                 if da_pin_intents_have_same_signed_identity(&existing, &selected_intent) =>
             {
                 return Ok(Some((target_path, existing)));
@@ -5496,23 +5556,16 @@ pub(super) fn lock_da_pin_intent_slot(path: &Path) -> NonPoisoningMutexGuard<'st
         .expect("a lock index below SLOT_LOCKS fits usize");
     LOCKS[index].lock()
 }
-/// Remove the stored pin intent of a candidate Core refused with a completed verdict
-/// (`iroha_core::da::is_refused_da_candidate`), or one whose witness sets fail its owner's rule,
-/// so no retry of the slot offers it again. Only the exact stored intent is removed: a slot
-/// that holds other bytes is kept. The comparison and the unlink run under the slot's lock
-/// ([`lock_da_pin_intent_slot`]), and the removal is made durable before this returns. Returns
-/// whether a file was removed.
+/// Release a refused pin when the caller retained only the decoded intent.
+/// Compare every stored field, including both sets of signature bytes. The
+/// slot may contain another producer attempt with the same storage ticket.
 ///
 /// # Errors
 ///
-/// A failed read, unlink or directory sync: the intent may still be stored, so the caller
-/// must not report it released, and a retry that reads it again releases it again.
-pub(super) fn release_da_pin_intent(
-    spool_dir: &Path,
-    intent: &DaPinIntent,
-) -> std::io::Result<bool> {
+/// Missing or changed records and I/O failures require a fresh lookup.
+pub(super) fn release_da_pin_intent(spool_dir: &Path, intent: &DaPinIntent) -> std::io::Result<()> {
     if spool_dir.as_os_str().is_empty() {
-        return Ok(false);
+        return Err(ErrorKind::NotFound.into());
     }
     let fingerprint = ReplayFingerprint::from(*intent.storage_ticket.as_bytes());
     let path = da_pin_intent_file_path(
@@ -5523,22 +5576,32 @@ pub(super) fn release_da_pin_intent(
         &intent.storage_ticket,
         &fingerprint,
     );
-    let _slot = lock_da_pin_intent_slot(&path);
-    let stored = match read_regular_spool_artifact(
-        &path,
+    release_matching_pin_intent(&path, |stored| {
+        let current = decode_from_bytes::<DaPinIntent>(stored).map_err(std::io::Error::other)?;
+        Ok(&current == intent)
+    })
+}
+
+/// Compare and unlink under the same lock used for publication. A lost
+/// comparison must never be reported as a successful release.
+fn release_matching_pin_intent(
+    path: &Path,
+    matches: impl FnOnce(&[u8]) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let _slot = lock_da_pin_intent_slot(path);
+    let stored = read_regular_spool_artifact(
+        path,
         "DA pin-intent artifact",
         DA_PIN_INTENT_ARTIFACT_MAX_BYTES_V1,
-    ) {
-        Ok(stored) => stored,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if stored != to_bytes(intent).map_err(std::io::Error::other)? {
-        return Ok(false);
+    )?;
+    if !matches(&stored)? {
+        return Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            "DA pin intent changed before release",
+        ));
     }
-    fs::remove_file(&path)?;
-    sync_parent_dir(&path)?;
-    Ok(true)
+    fs::remove_file(path)?;
+    sync_parent_dir(path)
 }
 
 pub(super) fn persist_da_pin_scope(

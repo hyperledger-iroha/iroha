@@ -532,6 +532,7 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
     let ed = checked_fixture_ed25519_keypair(0x89);
     let ml = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let mut request = sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
     // The off-chain principal's members come from the owner's committed record.
     let owner_record = AccountController::Multisig(
         MultisigPolicy::new(
@@ -549,14 +550,20 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
         request.try_add_signature(key).unwrap();
     }
     let operator = checked_fixture_ed25519_keypair(0x8A);
-    let receipt = super::receipt_journal_and_duplicates::test_receipt(
-        &operator,
-        request.lane_id,
-        request.epoch,
-        request.sequence,
-        0x8B,
-    );
-    let record = receipt.commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3);
+    let spool = tempdir().unwrap();
+    let (candidate, proof_scheme) = assigned_receipt_candidate(spool.path(), &request, &operator);
+    let receipt = persistence::load_or_create_da_ingest_signed_receipt(
+        spool.path(),
+        &request,
+        operator.public_key(),
+        &candidate,
+    )
+    .unwrap();
+    let record = receipt.commitment_record(request.sequence, proof_scheme);
+    let issued = |retry: &DaIngestRequest| {
+        persistence::issued_da_commitment(spool.path(), retry, operator.public_key()).unwrap()
+    };
+    assert_eq!(issued(&request), Some(record.clone()));
     let scope =
         build_da_pin_scope(&request, receipt.storage_ticket, receipt.manifest_hash).unwrap();
     let proposal = DaPinScopeProposalV1::new(scope.clone(), record.pin_scope_digest());
@@ -586,7 +593,7 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
         });
     let deferred = da_witness_failure(&missing, (StatusCode::UNAUTHORIZED, "invalid"), "missing");
     assert_eq!(
-        da_ingest_witness_refusal(&request, deferred, || Some(record.clone())),
+        da_ingest_witness_refusal(&request, deferred, || issued(&request)),
         deferred
     );
     request
@@ -599,11 +606,17 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
         .expect_err("a full verifier refuses the bad signature");
     assert_eq!(full.0, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        da_ingest_witness_refusal(&request, deferred, || Some(record)),
+        da_ingest_witness_refusal(&request, deferred, || issued(&request)),
         (full.0, full.1.as_str())
     );
+    let empty = tempdir().unwrap();
     assert_eq!(
-        da_ingest_witness_refusal(&request, deferred, || None),
+        da_ingest_witness_refusal(&request, deferred, || persistence::issued_da_commitment(
+            empty.path(),
+            &request,
+            operator.public_key()
+        )
+        .unwrap()),
         deferred
     );
 }

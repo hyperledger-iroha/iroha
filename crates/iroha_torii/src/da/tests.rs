@@ -2078,34 +2078,33 @@ fn concurrent_server_assignment_publishers_converge_on_one_replay_slot() {
     assert_eq!(untrusted.kind(), ErrorKind::InvalidData);
 }
 
-#[test]
-fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
-    let spool = tempdir().expect("assignment spool");
-    let mut request = sample_request();
-    request.blob_class = BlobClass::NexusLaneSidecar;
-    resign_sample_request(&mut request);
+/// Persist the server assignment and sign a receipt covering its manifest and PDP.
+fn assigned_receipt_candidate(
+    spool: &Path,
+    request: &DaIngestRequest,
+    operator: &KeyPair,
+) -> (DaIngestReceipt, DaProofScheme) {
     let nexus = nexus_with_scheme(request.lane_id, DaProofScheme::SorafsPorBlake3);
-    let operator = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let computed = compute_da_manifest_artifacts(
-        &request,
+        request,
         &nexus,
         1,
         None,
         None,
         &DaReplicationPolicy::default(),
         &DaRentPolicyV1::default(),
-        spool.path(),
-        &operator,
+        spool,
+        operator,
         None,
     )
-    .expect("compute ML-DSA assignment fixture");
+    .expect("compute assignment fixture");
     persistence::load_or_create_da_ingest_server_assignment(
-        spool.path(),
-        &request,
+        spool,
+        request,
         operator.public_key(),
         &computed.server_assignment,
     )
-    .expect("persist ML-DSA server assignment");
+    .expect("persist server assignment");
     let pdp = compute_pdp_commitment(
         &computed.manifest.manifest_hash,
         &computed.manifest.manifest,
@@ -2114,10 +2113,10 @@ fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
     )
     .expect("compute PDP commitment");
     let pdp_bytes = encode_pdp_commitment_bytes(&pdp).expect("encode PDP commitment");
-    let build_candidate = || {
+    let receipt = {
         build_receipt(
-            &operator,
-            &request,
+            operator,
+            request,
             computed.queued_at_secs,
             computed.manifest.blob_hash,
             computed.manifest.chunk_root,
@@ -2128,10 +2127,20 @@ fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
             stripe_layout_from_manifest(&computed.manifest.manifest),
             computed.manifest.manifest.retention_policy.clone(),
         )
-        .expect("sign ML-DSA receipt candidate")
+        .expect("sign receipt candidate")
     };
-    let first = build_candidate();
-    let second = build_candidate();
+    (receipt, computed.proof_scheme)
+}
+
+#[test]
+fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
+    let spool = tempdir().expect("assignment spool");
+    let mut request = sample_request();
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    resign_sample_request(&mut request);
+    let operator = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    let (first, proof_scheme) = assigned_receipt_candidate(spool.path(), &request, &operator);
+    let (second, _) = assigned_receipt_candidate(spool.path(), &request, &operator);
     assert_ne!(first.operator_signature, second.operator_signature);
     let frozen = persistence::load_or_create_da_ingest_signed_receipt(
         spool.path(),
@@ -2151,7 +2160,7 @@ fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
     assert_eq!(retried, first);
     assert_eq!(
         persistence::issued_da_commitment(spool.path(), &request, operator.public_key()).unwrap(),
-        Some(first.commitment_record(request.sequence, computed.proof_scheme)),
+        Some(first.commitment_record(request.sequence, proof_scheme)),
         "scope checks use the original randomized signature",
     );
     let mut foreign = request;
@@ -2257,6 +2266,7 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
         request.sequence,
         &storage_ticket,
         &fingerprint,
+        |_| false,
     )
     .expect_err("a different pin-scope signer set must conflict with the frozen intent");
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
@@ -2267,7 +2277,7 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
 #[tokio::test]
 async fn a_completed_queue_refusal_releases_the_stored_pin_intent_and_a_retryable_one_keeps_it() {
     let spool = tempdir().expect("temp dir");
-    let request = sample_request();
+    let request = bound_sample_request();
     let storage_ticket = StorageTicketId::new([0xE1; 32]);
     let intent = signed_pin_intent(
         &request,
@@ -2330,12 +2340,21 @@ async fn a_completed_queue_refusal_releases_the_stored_pin_intent_and_a_retryabl
         stored().expect("a retryable failure keeps the intent"),
         intent
     );
-    let mut other = intent.clone();
-    other.alias = Some("other/bytes".to_owned());
-    assert!(
-        !persistence::release_da_pin_intent(spool.path(), &other).expect("compare stored bytes"),
-        "a slot holding other bytes is kept"
+    let other = signed_pin_intent(
+        &request,
+        storage_ticket,
+        intent.manifest_hash,
+        Some("other/bytes".to_owned()),
     );
+    assert_eq!(
+        persistence::release_da_pin_intent(spool.path(), &other)
+            .expect_err("a slot holding other bytes is kept")
+            .kind(),
+        ErrorKind::WouldBlock,
+    );
+    let (status, _) = da_candidate_offer_failure(spool.path(), &other, &refusal);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stored().unwrap(), intent);
     assert!(path.exists());
     let (status, message) = da_candidate_offer_failure(spool.path(), &intent, &refusal);
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
@@ -2343,9 +2362,11 @@ async fn a_completed_queue_refusal_releases_the_stored_pin_intent_and_a_retryabl
         stored().expect_err("the refused intent is released").kind(),
         ErrorKind::NotFound
     );
-    assert!(
-        !persistence::release_da_pin_intent(spool.path(), &intent).expect("nothing to release"),
-        "a released slot is not released twice"
+    assert_eq!(
+        persistence::release_da_pin_intent(spool.path(), &intent)
+            .expect_err("a released slot is not released twice")
+            .kind(),
+        ErrorKind::NotFound,
     );
 }
 
@@ -2398,7 +2419,7 @@ fn stored_pin_intent_and_unpaired_record(
 async fn a_release_that_fails_is_not_reported_released_and_a_retry_releases_it() {
     use std::os::unix::fs::PermissionsExt as _;
     let spool = tempdir().expect("temp dir");
-    let request = sample_request();
+    let request = bound_sample_request();
     let (intent, path, unpaired) =
         stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xE6);
     let app = crate::mk_app_state_for_tests();
@@ -2437,7 +2458,7 @@ fn selection_releases_a_stored_pin_its_owner_rule_refuses() {
     refused_by_owner.pin_scope_authorization = hand_signed_pin_scope(
         candidate.pin_scope_authorization.scope.clone(),
         &FIXTURE_COMMITMENT_DIGEST,
-        &checked_fixture_ed25519_keypair(0xEE),
+        &checked_random_keypair_with_algorithm(Algorithm::MlDsa),
     );
     let owner_rule = |intent: &DaPinIntent| pin_intent_fails_owner_rule(intent, |_| true, |_| None);
     assert!(owner_rule(&refused_by_owner) && !owner_rule(&candidate));
@@ -2453,12 +2474,14 @@ fn selection_releases_a_stored_pin_its_owner_rule_refuses() {
     )
     .expect("persist the stored intent")
     .expect("stored intent path");
+    let proof = verified_pin_intent(&candidate, &FIXTURE_COMMITMENT_DIGEST);
     let select = |owner_rule_refuses: &dyn Fn(&DaPinIntent) -> bool| {
-        select_releasing_owner_refused_pin_intent(
+        persistence::select_da_pin_intent_for_persistence(
             spool.path(),
-            &verified_pin_intent(&candidate, &FIXTURE_COMMITMENT_DIGEST),
+            &proof,
             &FIXTURE_COMMITMENT_DIGEST,
-            LaneEpoch::new(request.lane_id, request.epoch),
+            request.lane_id,
+            request.epoch,
             request.sequence,
             &storage_ticket,
             &fingerprint,
@@ -2471,12 +2494,22 @@ fn selection_releases_a_stored_pin_its_owner_rule_refuses() {
             .kind(),
         ErrorKind::AlreadyExists
     );
+    let count = iroha_data_model::da::ingest::da_witness_verification_count;
+    // Only the scope signer uses ML-DSA. Simulate the missing verifier before
+    // submitting either witness set, including in the undecidable case.
+    persistence::MISSING_STORED_VERIFIER.set(Some(Algorithm::MlDsa));
+    let before = count();
+    let error = select(&|_| false).expect_err("no owner verdict and a missing verifier");
+    assert!(persistence::witness_implementation_unavailable(&error).is_some());
+    assert_eq!(count(), before);
     assert_eq!(
         select(&owner_rule)
             .expect("the refused stored intent is released")
             .intent(),
         &candidate
     );
+    assert_eq!(count(), before, "owner refusal precedes both witness sets");
+    persistence::MISSING_STORED_VERIFIER.set(None);
     assert_eq!(
         persistence::load_da_pin_intent(
             spool.path(),
@@ -2492,13 +2525,62 @@ fn selection_releases_a_stored_pin_its_owner_rule_refuses() {
         ErrorKind::NotFound
     );
 }
+/// Owner recovery compares the bytes originally read under the slot lock.
+/// A changed frame must be considered again even if its decoded fields agree.
+#[test]
+fn owner_refusal_releases_the_original_frame_and_rechecks_a_replacement() {
+    let spool = tempdir().unwrap();
+    let request = bound_sample_request();
+    let (intent, path, _) = stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xE7);
+    let original = fs::read(&path).unwrap();
+    let fixed =
+        norito::encode_canonical_with_layout(&intent, norito::core::WireLayout::Fixed).unwrap();
+    assert_ne!(original, fixed);
+    assert_eq!(
+        norito::decode_from_bytes::<DaPinIntent>(&fixed).unwrap(),
+        intent
+    );
+    let load = |refuses: &dyn Fn(&DaPinIntent) -> bool| {
+        persistence::load_verified_da_pin_intent(
+            spool.path(),
+            intent.lane_id,
+            intent.epoch,
+            intent.sequence,
+            &intent.storage_ticket,
+            &ReplayFingerprint::from(*intent.storage_ticket.as_bytes()),
+            &FIXTURE_COMMITMENT_DIGEST,
+            refuses,
+        )
+    };
+    let replaced = load(&|_| {
+        fs::write(&path, &fixed).unwrap();
+        true
+    });
+    assert_eq!(
+        replaced
+            .expect_err("the replacement needs a fresh lookup")
+            .kind(),
+        ErrorKind::WouldBlock,
+    );
+    assert_eq!(fs::read(&path).unwrap(), fixed);
+    assert!(load(&|_| true).unwrap().is_none());
+    assert!(!path.exists());
+    fs::write(&path, &fixed).unwrap();
+    assert!(
+        keep_stored_pin_intent(spool.path(), intent, |_| true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.exists());
+}
+
 /// A release compares and unlinks under its slot's lock, which every writer of the slot takes,
 /// so it never unlinks bytes a writer installed after its comparison (second review of B3,
 /// synchronized release).
 #[test]
 fn a_release_compares_and_unlinks_under_its_slot_lock() {
     let spool = tempdir().expect("temp dir");
-    let request = sample_request();
+    let request = bound_sample_request();
     let (intent, path, _) = stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xEA);
     let slot = persistence::lock_da_pin_intent_slot(&path);
     let released = std::thread::scope(|scope| {
@@ -2512,7 +2594,7 @@ fn a_release_compares_and_unlinks_under_its_slot_lock() {
         drop(slot);
         releaser.join().expect("release thread")
     });
-    assert!(released.expect("release the stored intent"));
+    released.expect("release the stored intent");
     assert!(!path.exists());
 }
 #[test]
