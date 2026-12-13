@@ -122,14 +122,13 @@ const LEG_COUNT: usize = 3;
 const ROTATED_ORDINAL: u8 = 1;
 /// Exact proof length of the genuine APZ1 finite profile, asserted by the producer.
 const GENUINE_PROOF_BYTES: u64 = 2_527_280;
-/// Canonical capsule length of the `KiB16` class with one Ed25519 auditor: recorded by the
-/// passed M smoke on each leg and by LD's sealing tests.
-const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_025;
-/// `KiB64` capsule length with one Ed25519 auditor. Measured by LD's sealing tests and derived
-/// below from the shared frame capacity; REASONED for T until a qualification run prints it.
-const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_177;
-/// `KiB256` capsule length with one Ed25519 auditor (LD's sealing tests).
-const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_785;
+/// Canonical sizes for a single Ed25519 auditor with a committed account ID.
+/// The sealing tests independently pin all three classes against actual frames.
+const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_004;
+/// Canonical `KiB64` capsule with the same signer and recipient layout.
+const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_156;
+/// Canonical `KiB256` capsule with the same signer and recipient layout.
+const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_764;
 /// Bound on attempts to land a rotation at its executing height.
 const ROTATION_MAX_ATTEMPTS: usize = 6;
 const ROTATION_APPLIED: &str = "applied";

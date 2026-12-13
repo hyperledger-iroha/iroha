@@ -17,10 +17,9 @@
 // World layout change at that base.
 //
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
-// base had, installed or not. A release addition after the base (the priced private swap
-// tables) is uninstalled under the base selection and absent from the snapshot: the test
-// reads each such member as its empty default and re-encodes the World without it, as a
-// release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
+// base had, installed or not. The base selection predates the account controller and
+// priced private swap tables. The test reads each absent, uninstalled member as its
+// empty default and re-encodes the World without it (`specs/live_runtime_upgrades.md`
 // §5.5).
 
 const BASE_WORLD: &str =
@@ -97,6 +96,7 @@ fn rotated_pool_world_from_base_replays() {
     assert_eq!(
         added,
         [
+            "account_controllers",
             "priced_settlement_bundles",
             "private_swap_head_locks",
             "private_swap_pools",
@@ -116,6 +116,7 @@ fn rotated_pool_world_from_base_replays() {
     )
     .map_err(crate::state::deserialize::snapshot_format_error_for_test)
     .expect("the base World restores");
+    assert!(restored.account_controllers.view().is_empty());
     assert_eq!(
         written_without(&restored, &added),
         BASE_WORLD,
