@@ -30,13 +30,21 @@ def test_every_account_class_is_the_counted_id(name):
 
 
 def test_ml_dsa_account_matches_the_rust_payload():
-    # Rust-generated fixture: red until the phase-4 regeneration writes 50-byte IDs.
     fixture = json.loads(ML_DSA_FIXTURE_PATH.read_text(encoding="utf-8"))
     authority = fixture["transfer_input"]["authority"]
-    _, account = AccountIdBytes.from_i105(authority)
+    discriminant, account = AccountIdBytes.from_i105(authority)
+    approval = fixture["connect"]["approval_frame"]
+    assert discriminant == fixture["transfer_input"]["account_chain_discriminant"]
+    assert approval["account_id"] == authority
+    assert approval["signature_algorithm"] == "ml-dsa"
+    public_key = bytes.fromhex(approval["signing_public_key_hex"])
+    assert len(public_key) == 1952
+    assert account == AccountIdBytes.single_key("ml-dsa", public_key)
     encoded = _identifier_account_id_payload(authority, lambda _literal: account.bytes)
     assert encoded == (50).to_bytes(8, "little") + account.bytes
-    assert encoded in bytes.fromhex(fixture["expected"]["payload_bytes_hex"])
+    payload = bytes.fromhex(fixture["expected"]["payload_bytes_hex"])
+    assert encoded in payload
+    assert public_key not in payload
 
 
 @pytest.mark.parametrize(

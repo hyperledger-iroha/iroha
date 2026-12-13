@@ -1897,8 +1897,9 @@ def _sponsored_fee_quote_fixture() -> tuple[Dict[str, Any], Dict[str, Any]]:
 
 
 # The witness a fee quote names, in its JSON form (spec section 11 item 10): the
-# Ed25519 base point, a prime-order key.
-_FEE_QUOTE_KEY = "ed0120" + "58" + "66" * 31
+# RFC 8032 Ed25519 key committed by CANONICAL_OWNER. The uppercase payload
+# makes the lowercase rejection case distinct from the canonical witness.
+_FEE_QUOTE_KEY = "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
 _FEE_QUOTE_WITNESS = {"kind": "Single", "payload": _FEE_QUOTE_KEY}
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import pytest
+from client_test_support import CANONICAL_OWNER, CANONICAL_OWNER_HEADER
 from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -18,12 +19,6 @@ from iroha_torii_client import (  # noqa: E402
     ToriiCanonicalRequestAuth,
     ToriiClient,
     canonical_network_request_signature_message,
-)
-
-CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
-CANONICAL_OWNER_HEADER = (
-    "0x02000120"
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 )
 
 
