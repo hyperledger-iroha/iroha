@@ -496,6 +496,12 @@ final class KagemushaSpartanWalletV1Tests: XCTestCase {
     XCTAssertEqual(try AccountAddress.fromCanonicalBytes(beneficiary).canonicalBytes(), beneficiary)
     XCTAssertEqual(try AccountAddress.fromCanonicalBytes(review.credentialAccountBytes).canonicalBytes(),
       review.credentialAccountBytes)
+    for (bytes, digest) in [(beneficiary, review.beneficiaryAccountDigest),
+                            (review.credentialAccountBytes, review.credentialAccountDigest)] {
+      let account = try AccountAddress.fromCanonicalBytes(bytes).toI105(chainDiscriminant: 753)
+      let original = try KagemushaWalletAccountOriginalV1.encode(account)
+      XCTAssertEqual(KagemushaWalletWireV1.digest(role: .account, body: original), digest)
+    }
     XCTAssertThrowsError(try KagemushaSpartanReviewProjectionV1(wire))
     XCTAssertThrowsError(try KagemushaSpartanTimeAnchorProjectionV2(wire))
 
