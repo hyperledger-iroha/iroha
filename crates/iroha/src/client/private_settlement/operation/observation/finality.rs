@@ -568,7 +568,7 @@ impl SettlementLedger {
             .min(height);
         // A native finality read can reserve the endpoint's entire working set.
         // Pipeline the next read with verification, never with another read.
-        // Charge each height once and surface failures in height order.
+        // Charge each HTTP attempt and surface failures in height order.
         let mut heights = first..=height;
         let first = heights.next().ok_or(PrivateSettlementError::Binding)?;
         let mut pending = Some(self.proof_response(first).await);

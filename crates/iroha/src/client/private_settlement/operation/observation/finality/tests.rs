@@ -99,6 +99,9 @@ impl Fixture {
         Self::with_prepare_quorum(success_height, false)
     }
     fn with_prepare_quorum(success_height: u64, alternate: bool) -> Self {
+        Self::with_capacity_refusals(success_height, alternate, 0)
+    }
+    fn with_capacity_refusals(success_height: u64, alternate: bool, refusals: usize) -> Self {
         let mut native = NativeFinalityFixture::start("private-settlement-cold-phase-custody");
         let selected = native.verifier().into_genesis_verifier();
         let mut client = client_with_base_url(base_url());
@@ -173,8 +176,25 @@ impl Fixture {
         let observed = reads.clone();
         let transport = with_mock_http(
             move |http| {
+                assert_eq!(http.method, http::Method::GET);
                 let height = http.url.path().rsplit('/').next().unwrap().parse::<u64>()?;
-                observed.lock().unwrap().push(height);
+                let mut sequence = observed.lock().unwrap();
+                sequence.push(height);
+                if height == 2 && sequence.iter().filter(|&&h| h == 2).count() <= refusals {
+                    let code = "query_capacity_exceeded";
+                    let envelope = iroha_torii_shared::ErrorEnvelope::new(code, "busy")
+                        .with_details(iroha_torii_shared::ErrorDetails {
+                            retry_after_seconds: Some(1),
+                            ..Default::default()
+                        });
+                    return Ok(Response::builder()
+                        .status(429)
+                        .header("x-iroha-reject-code", code)
+                        .header("retry-after", "1")
+                        .header("content-type", "application/x-norito")
+                        .body(norito::encode_canonical(&envelope)?)?);
+                }
+                drop(sequence);
                 Ok(Response::builder()
                     .status(200)
                     .header("content-type", "application/x-norito")
@@ -236,6 +256,92 @@ impl Fixture {
     fn reopen(&self) -> SettlementLedger {
         self.ledger(MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES)
     }
+}
+
+#[tokio::test]
+async fn two_capacity_waits_repeat_only_the_refused_proof_then_publish_in_order() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let fixture = Fixture::with_capacity_refusals(3, false, 2);
+    let ledger = fixture.reopen();
+    ledger.begin_call(5).unwrap();
+    let started = std::time::Instant::now();
+    let (block, evidence) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert!(evidence.result().is_ok());
+    assert_eq!(block.height(), 3);
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 3]);
+    drop(ledger);
+    let ledger = fixture.reopen();
+    ledger.begin_call(0).unwrap();
+    let (block, _) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
+    assert_eq!(block.height(), 3);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 3]);
+}
+
+#[tokio::test]
+async fn proof_capacity_refusal_never_borrows_reads_or_extends_the_deadline() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    for short_deadline in [false, true] {
+        let mut fixture = Fixture::with_capacity_refusals(3, false, 1);
+        let mut builder = fixture.client.to_builder();
+        let budget = if short_deadline { 9 } else { 2 };
+        // The first proof must complete even on a loaded test host. Bound
+        // the next wait independently by the Torii per-read timeout.
+        if short_deadline {
+            builder.torii_request_timeout = Duration::from_millis(900);
+        }
+        fixture.client = builder.build().unwrap();
+        crate::client::evidence_http_tests::mark_data_model_compatible(&fixture.client);
+        let ledger = fixture.reopen();
+        ledger.begin_call(budget).unwrap();
+        assert!(matches!(
+            ledger
+                .finality_located(FinalityPhase::Register, Some(fixture.register), Some(2))
+                .await,
+            Err(PrivateSettlementError::Protocol(_))
+        ));
+        assert_eq!(*fixture.reads.lock().unwrap(), [1, 2]);
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), budget - 2);
+        assert_eq!(
+            lock(&ledger.verifier).unwrap().authenticated_height(),
+            Some(1)
+        );
+        assert_eq!(
+            ledger
+                .finality
+                .load()
+                .unwrap()
+                .record
+                .prefix
+                .unwrap()
+                .checkpoint
+                .height(),
+            1
+        );
+        drop(ledger);
+        let ledger = fixture.reopen();
+        ledger.begin_call(1).unwrap();
+        found(&ledger, FinalityPhase::Register, fixture.register, 2).await;
+        assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_capacity_wait_never_dispatches_a_background_retry() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let fixture = Fixture::with_capacity_refusals(3, false, 1);
+    let ledger = fixture.reopen();
+    ledger.begin_call(3).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), ledger.proof_response(2))
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*fixture.reads.lock().unwrap(), [2]);
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 2);
+    assert!(ledger.finality.load().unwrap().record.prefix.is_none());
 }
 
 async fn found(

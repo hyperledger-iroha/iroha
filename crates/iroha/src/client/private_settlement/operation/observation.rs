@@ -86,16 +86,11 @@ impl SettlementLedger {
     ) -> std::result::Result<crate::client::SumeragiFinalityProofResponse, PrivateSettlementError>
     {
         let height = NonZeroU64::new(height).ok_or(PrivateSettlementError::Binding)?;
-        self.reads
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .map_err(|_| PrivateSettlementError::ReadBudget)?;
-        let response = self
-            .account
-            .client()
-            .read_sumeragi_finality_proof_response_async(height, SumeragiRootScope::Global)
+        self.account
+            .read_private_settlement_finality_proof_response_async(height, &self.reads)
             .await
-            .map_err(PrivateSettlementError::from_protocol)?;
-        Ok(response)
+            .map_err(PrivateSettlementError::from_protocol)?
+            .ok_or(PrivateSettlementError::ReadBudget)
     }
     // Only a finality-verified result can close an identity. A locator or exact
     // absence leaves a signed carrier unresolved, including after a cold reopen.

@@ -391,8 +391,12 @@ SHA3 dependency; the FRI and ZK-ACE verifiers rebuild their terminal trees
 this way.
 
 Private row preparation retains at most 4,096 frames and 32 MiB of complete
-framed bytes per batch. Exact length admission precedes allocation; payload
-buffers, cloned hash cores and partial block buffers are wiped on drop. Ordered
+framed bytes per batch. The prover partitions the ordered leaf buffer into
+at most 256 disjoint ranges. Each range reuses space for two rows, or one
+at a frame limit of one. The range count respects both limits even if all
+workers run simultaneously. Odd batches keep their scalar last row. Exact
+length admission precedes allocation. The prover wipes payload buffers,
+cloned hash cores and partial block buffers on drop. Ordered
 CPU/Rayon hashing uses the existing Core `simd` feature for the SHA3 dependency's
 runtime-detected ARM acceleration, with the deterministic software path on
 other supported hardware. The prover has one outer suite and no digest-device
@@ -410,9 +414,19 @@ not depend on this choice.
 For native column extension, the forward FFT uses the public coefficient count.
 Grouping degrees modulo the largest power of two within that count leaves at
 most two terms per group. Evaluating these constant or linear polynomials
-directly skips the first FFT stages over padding. In the quartic extension
-field, multiplication sums the low and high limbs for each output coefficient
+directly skips the first FFT stages over padding. The forward transform stores
+each public twiddle `w` as `w * 2^64 mod p` in the same power table allocation.
+Montgomery reduction yields the ordinary canonical product at every butterfly.
+The trace, masks and committed values keep their canonical representation.
+In the quartic extension field, multiplication sums the low and high limbs
+for each output coefficient
 before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
+
+The SHA-256 constraints evaluate the same polynomials at arbitrary field
+points. Each 32-bit word accumulates in at most 96 bits before reduction.
+For schedule selection, the prover sums the two 64-bit product limbs
+separately over at most 64 rounds. Combining them with `2^64 = 2^32 - 1 mod p`
+gives a value below `2^102`, so a single 128-bit reduction suffices.
 
 The prover retains the coefficients of the masked trace columns and quotient
 chunks when it constructs their commitments. The base and auxiliary columns
@@ -1349,6 +1363,13 @@ closed. The exact-row entry point `reconcile_terminal_state` keeps refusing a
 height below the record's as an invalid transition.
 
 ## Prepared Rust SDK operation
+
+The Rust request constructor verifies the canonical restricted bytes against
+each availability body's digest and size before it retains the material.
+Clones share immutable data. The workflow uses those verified content addresses
+across checkpoint reads. Every certificate snapshot still has to match every
+leg, authority and signature. A new request or direct promotion validates the
+caller-supplied bytes again.
 
 `AccountClient::private_settlement` uses the existing durable workflow owner for
 caller-retained prepared artifacts. It persists the exact availability snapshot
@@ -2350,6 +2371,13 @@ signed request and its response must name the expected bundle, leg and digest.
 
 Finality catch-up can read one height ahead. Each HTTP read costs one unit
 of the caller's budget, including a speculative read discarded on failure.
+Preparation and settlement share the allowance (64 reads by default).
+On a global proof GET, Torii's HTTP 429 `query_capacity_exceeded` permits
+up to two repeats at that height. The reject header and bounded error
+envelope must agree, and a single `Retry-After` of 1–5 seconds must match
+the envelope. Both the wait and the repeated GET use the original deadline,
+the earlier of the inherited deadline and the configured request timeout
+when present. This policy never repeats a submission or a failed proof check.
 Only the next contiguous verified decision can advance the durable checkpoint.
 The client publishes it before exposing the new cursor. A saved terminal
 decision can still be recovered with no new reads.

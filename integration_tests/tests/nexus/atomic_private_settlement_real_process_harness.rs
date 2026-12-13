@@ -8360,7 +8360,7 @@ fn capture_fault_state_observation(
 fn capture_fault_state_snapshot(network: &Network, label: &str) -> Result<FaultStateSnapshotV1> {
     let peers = network.all_peers().cloned().enumerate().collect();
     // Each process has an independent read-only endpoint. Preserve every peer and
-    // its input index while bounding concurrency exactly as receipt/finality reads.
+    // its input index while bounding concurrency exactly as for pending receipt reads.
     let validators = collect_bounded_observations(peers, TEST_STACK_BYTES, |(peer_index, peer)| {
         capture_fault_state_observation(peer_index, &peer)
     })
@@ -10103,21 +10103,22 @@ fn collect_signed_rs16_finality_using(
         })
         .collect::<Result<Vec<_>>>()?;
     let jobs = peers.iter().cloned().enumerate().collect();
-    let responses = collect_bounded_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
-        let client = peer.client();
-        let response = (|| -> Result<_> {
-            let root_scope =
-                iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
-                    .sumeragi_context
-                    .root_scope;
-            let proof = client
-                .client()
-                .get_sumeragi_finality_proof(height, root_scope)?;
-            let certified = certified_at(index, peer.id(), pids[index], &client)?;
-            Ok((proof, certified))
-        })();
-        (peer.id(), response)
-    });
+    let responses =
+        peer_observation::collect_finality_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
+            let client = peer.client();
+            let response = (|| -> Result<_> {
+                let root_scope =
+                    iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
+                        .sumeragi_context
+                        .root_scope;
+                let proof = client
+                    .client()
+                    .get_sumeragi_finality_proof(height, root_scope)?;
+                let certified = certified_at(index, peer.id(), pids[index], &client)?;
+                Ok((proof, certified))
+            })();
+            (peer.id(), response)
+        });
     let mut observations = 0_u64;
     let mut anchor = observation.prior_anchor();
     let mut files = Vec::new();
@@ -13289,6 +13290,54 @@ fn history_reader_bounds_intervals_and_rejects_gaps_or_wrong_counts() {
     assert!(read(NonZeroU64::new(2).unwrap()).is_err());
 }
 
+// The SDK interval reader already calls decode_checked on *each* response
+// before returning. Keep its original frame private until we compare the
+// signed genesis scope. These checks confer no trust in the peer's committee:
+// CertifiedPrefix below still authenticates the entire history independently.
+mod history_row {
+    use super::{NonZeroU64, Result, SdkClient, ensure};
+    use iroha::data_model::{
+        block::consensus::SumeragiRootScope, sumeragi_finality::SumeragiFinalityProof,
+    };
+
+    pub(super) struct Checked(SumeragiRootScope, SumeragiFinalityProof);
+
+    impl Checked {
+        pub(super) fn interval(
+            client: &SdkClient,
+            from: NonZeroU64,
+            to: NonZeroU64,
+            scope: SumeragiRootScope,
+        ) -> Result<Vec<Self>> {
+            Ok(client
+                .get_sumeragi_finality_interval(from, to, scope)?
+                .into_iter()
+                .map(|proof| Self(scope, proof))
+                .collect())
+        }
+
+        pub(super) fn from_proof(
+            scope: SumeragiRootScope,
+            proof: SumeragiFinalityProof,
+        ) -> Result<Self> {
+            proof.decode_checked(scope.into())?;
+            Ok(Self(scope, proof))
+        }
+
+        pub(super) fn frame(self, scope: SumeragiRootScope, height: u64) -> Result<Vec<u8>> {
+            ensure!(
+                self.0 == scope,
+                "native history scope differs from signed genesis"
+            );
+            ensure!(
+                self.1.height() == height,
+                "native history proof differs from requested height"
+            );
+            Ok(self.1.block_wire)
+        }
+    }
+}
+
 fn authenticated_native_history(
     network: &Network,
     client: &Client,
@@ -13312,7 +13361,7 @@ fn authenticated_native_history(
             height,
             deadline,
             native_history_reader(height, |from, to| {
-                client.get_sumeragi_finality_interval(from, to, root_scope)
+                history_row::Checked::interval(&client, from, to, root_scope)
             }),
         )
     })();
@@ -13367,9 +13416,7 @@ fn certified_native_history_from_proofs(
     network_id: iroha::data_model::NetworkId,
     height: u64,
     deadline: Instant,
-    mut fetch: impl FnMut(
-        NonZeroU64,
-    ) -> Result<iroha::data_model::sumeragi_finality::SumeragiFinalityProof>,
+    mut fetch: impl FnMut(NonZeroU64) -> Result<history_row::Checked>,
 ) -> Result<Vec<iroha_core::sumeragi::certified_chain::CertifiedBlock>> {
     const MAX_NATIVE_HISTORY_HEIGHT: u64 = 4_096;
     ensure!(
@@ -13388,13 +13435,9 @@ fn certified_native_history_from_proofs(
             Instant::now() < deadline,
             "native history verification deadline elapsed"
         );
-        let proof = fetch(NonZeroU64::new(at).expect("history heights start at one"))?;
-        ensure!(
-            proof.height() == at,
-            "native history proof differs from requested height"
-        );
-        proof.decode_checked(root_scope.into())?;
-        let block = iroha::data_model::block::decode_framed_signed_block(&proof.block_wire)?;
+        let frame = fetch(NonZeroU64::new(at).expect("history heights start at one"))?
+            .frame(root_scope, at)?;
+        let block = iroha::data_model::block::decode_framed_signed_block(&frame)?;
         let block = iroha::data_model::block::SharedSignedBlock::try_new(block, &budget)
             .map_err(|(_, error)| error)?;
         if at == 1 {
@@ -13464,6 +13507,16 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                 .collect::<Vec<_>>();
             let chain_id = view.chain_id().clone();
             drop(view);
+            let scope = iroha_genesis::signed_genesis_consensus_metadata(chain.genesis())
+                .unwrap()
+                .sumeragi_context
+                .root_scope;
+            assert!(
+                history_row::Checked::from_proof(scope, proofs[0].clone())
+                    .unwrap()
+                    .frame(scope, 2)
+                    .is_err()
+            );
             let verify =
                 |height, proofs: &[iroha::data_model::sumeragi_finality::SumeragiFinalityProof]| {
                     certified_native_history_from_proofs(
@@ -13477,6 +13530,7 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                                 .get(height.get() as usize - 1)
                                 .cloned()
                                 .ok_or_else(|| eyre!("requested proof is missing"))
+                                .and_then(|proof| history_row::Checked::from_proof(scope, proof))
                         },
                     )
                 };

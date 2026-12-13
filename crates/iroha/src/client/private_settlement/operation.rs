@@ -200,7 +200,12 @@ impl PrivateSettlementRequest {
             {
                 return Err(PrivateSettlementError::Binding);
             }
-            bindings.push((material.payload_digest()?, material.availability_body));
+            // validate() matched the canonical payload digest and byte length to
+            // this body. Prepared owns the checked bytes and exposes no mutator.
+            bindings.push((
+                material.availability_body.payload_digest,
+                material.availability_body,
+            ));
         }
         let bytes = norito::encode_canonical(&(first.manifest.clone(), bindings))?;
         let digest = domain_digest(b"iroha:private-settlement:prepared-request:v1\0", &[&bytes]);
@@ -282,8 +287,11 @@ impl PrivateSettlementRequest {
         &self,
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
     ) -> std::result::Result<AtomicPrivateSettlementV1, PrivateSettlementError> {
-        private_settlement_manifest_with_availability_v1(&self.0.materials, certificates)
-            .map_err(PrivateSettlementError::Protocol)
+        private_settlement_manifest_with_availability_v1(
+            AvailabilityMaterials::Prepared(self),
+            certificates,
+        )
+        .map_err(PrivateSettlementError::Protocol)
     }
 
     fn barrier(
@@ -374,7 +382,8 @@ pub struct PrivateSettlementRunOptions {
     /// Interval between the passes of the wait for a pending independent Prepare audit;
     /// `None` uses `workflow.poll_interval`. It paces nothing else.
     pub prepare_audit_poll_interval: Option<std::time::Duration>,
-    /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
+    /// Maximum new finality HTTP reads, including authenticated-prefix catch-up
+    /// and any retries of explicit query-capacity refusals.
     /// Zero permits authenticated cached recovery without acquiring another proof.
     pub max_finality_proof_reads: u16,
 }
@@ -943,7 +952,9 @@ impl SettlementDriver {
             return Err(PrivateSettlementError::Binding);
         }
         self.phases.forget_settled(journal)?;
-        if journal.steps[AVAILABILITY].is_done() {
+        // Rebuilding the barrier already validates the availability transcript.
+        // Publish the complete recovered context once, after all checks succeed.
+        if journal.steps[AVAILABILITY].is_done() && !journal.steps[PREPARE].is_done() {
             let manifest = self.request.manifest_with(&transcript::<
                 Vec<PrivateSettlementSidecarAvailabilityV1>,
             >(journal, AVAILABILITY)?)?;

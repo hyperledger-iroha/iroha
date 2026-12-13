@@ -1691,7 +1691,7 @@ fn commit_serialized_rows_v1(
     )
 }
 
-/// Hash every row leaf of one commitment, one canonical preparation batch at a time.
+/// Hash one commitment in disjoint, ordered ranges of leaf indices.
 ///
 /// Each worker serializes two adjacent rows with one call into its own reused, wiped payload
 /// buffers and frames both after the public prefix, which is read into Keccak lanes once per
@@ -1793,25 +1793,43 @@ fn commit_serialized_rows_with_preparation_limit_v1(
     leaves
         .try_reserve_exact(rows)
         .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for start in (0..rows).step_by(batch_rows) {
-        let end = start.saturating_add(batch_rows).min(rows);
-        let batch = (start..end)
-            .into_par_iter()
-            .step_by(2)
-            .map_init(
-                || {
-                    [
-                        zeroize::Zeroizing::new(Vec::new()),
-                        zeroize::Zeroizing::new(Vec::new()),
-                    ]
-                },
-                |scratch, first| leaves_from(scratch, first, end),
-            )
-            .collect::<Vec<_>>();
-        for pair in batch {
-            let (digests, count) = pair?;
-            leaves.extend_from_slice(&digests[..count]);
-        }
+    // Bound live preparation by the number of ranges, even in a larger
+    // pool. Each range holds at most two row buffers (only one at cap 1).
+    // Reuse that scratch across batch boundaries in a single indexed pass.
+    let ranges = (batch_rows / 2).clamp(1, 256);
+    // Preserve the exact scalar tail of every odd batch. An even batch
+    // can be split at any pair boundary without changing the serializer.
+    let alignment = if batch_rows.is_multiple_of(2) {
+        2
+    } else {
+        batch_rows
+    };
+    let range_rows = rows.div_ceil(ranges).next_multiple_of(alignment);
+    leaves.resize(rows, PrivacyOuterDigestV1::default());
+    let results = leaves
+        .par_chunks_mut(range_rows)
+        .enumerate()
+        .map(|(index, output)| {
+            let mut scratch = [
+                zeroize::Zeroizing::new(Vec::new()),
+                zeroize::Zeroizing::new(Vec::new()),
+            ];
+            let start = index * range_rows;
+            let end = start + output.len();
+            let mut first = start;
+            while first < end {
+                let batch_end = end.min(first + (batch_rows - first % batch_rows));
+                let (pair, count) = leaves_from(&mut scratch, first, batch_end)?;
+                let offset = first - start;
+                output[offset..offset + count].copy_from_slice(&pair[..count]);
+                first += count;
+            }
+            Ok::<_, AggregateStarkErrorV1>(())
+        })
+        .collect::<Vec<_>>();
+    // The first failure in leaf order wins regardless of scheduling.
+    for result in results {
+        result?;
     }
     PrivacyOuterMerkleTreeV1::from_leaves(leaves, context, node_role)
         .map_err(map_transparent_error_v1)
@@ -7430,7 +7448,11 @@ mod tests {
         let width = 3_u16.to_be_bytes();
         for cap in [
             1,
+            2,
             3,
+            5,
+            6,
+            7,
             crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1,
         ] {
             let serialized = std::sync::Mutex::new(Vec::new());
@@ -7448,6 +7470,8 @@ mod tests {
                 24,
                 cap,
                 |first, rows| {
+                    let batch_end = (first + (cap - first % cap)).min(8);
+                    assert_eq!(rows.len(), 2.min(batch_end - first));
                     serialized
                         .lock()
                         .expect("serialized rows")

@@ -16,7 +16,37 @@ where
     R: Send,
     F: Fn(J) -> R + Sync,
 {
-    let worker_count = jobs.len().min(4);
+    collect_observations::<4, _, _, _>(jobs, stack_size, observe)
+}
+
+/// Once the wallets have joined, verify up to eight independent histories at
+/// once. Each job reads one peer serially and owns its 32 MiB inspection pool.
+/// Keep polling and availability traffic under the smaller four-worker bound.
+pub(super) fn collect_finality_observations<J, R, F>(
+    jobs: Vec<J>,
+    stack_size: usize,
+    observe: F,
+) -> Vec<R>
+where
+    J: Send,
+    R: Send,
+    F: Fn(J) -> R + Sync,
+{
+    collect_observations::<8, _, _, _>(jobs, stack_size, observe)
+}
+
+fn collect_observations<const LIMIT: usize, J, R, F>(
+    jobs: Vec<J>,
+    stack_size: usize,
+    observe: F,
+) -> Vec<R>
+where
+    J: Send,
+    R: Send,
+    F: Fn(J) -> R + Sync,
+{
+    const { assert!(LIMIT != 0) };
+    let worker_count = jobs.len().min(LIMIT);
     if worker_count == 0 {
         return Vec::new();
     }
@@ -104,19 +134,28 @@ mod tests {
 
     #[test]
     fn four_live_workers_overlap_and_join_before_return() {
+        assert_overlap(4);
+    }
+
+    #[test]
+    fn finality_workers_overlap_and_join_before_return() {
+        assert_overlap(8);
+    }
+
+    fn assert_overlap(count: usize) {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx): (Vec<_>, Vec<_>) =
-            (0..4).map(|_| mpsc::channel::<()>()).unzip();
+            (0..count).map(|_| mpsc::channel::<()>()).unzip();
         let mut releases = release_rx.into_iter();
         let jobs = (0..16)
-            .map(|peer| (peer, (peer < 4).then(|| releases.next().unwrap())))
+            .map(|peer| (peer, (peer < count).then(|| releases.next().unwrap())))
             .collect();
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let seen_threads = Mutex::new(BTreeSet::new());
         std::thread::scope(|scope| {
             let collector = scope.spawn(|| {
-                collect_bounded_observations(jobs, STACK_BYTES, |(peer, release)| {
+                let observe = |(peer, release): (usize, Option<mpsc::Receiver<()>>)| {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     seen_threads
@@ -129,22 +168,27 @@ mod tests {
                     }
                     active.fetch_sub(1, Ordering::SeqCst);
                     peer
-                })
+                };
+                match count {
+                    4 => collect_bounded_observations(jobs, STACK_BYTES, observe),
+                    8 => super::collect_finality_observations(jobs, STACK_BYTES, observe),
+                    _ => unreachable!(),
+                }
             });
-            let mut started = (0..4)
+            let mut started = (0..count)
                 .map(|_| started_rx.recv_timeout(Duration::from_secs(10)).unwrap())
                 .collect::<Vec<_>>();
             started.sort_unstable();
-            assert_eq!(started, [0, 1, 2, 3]);
-            assert_eq!(active.load(Ordering::SeqCst), 4);
+            assert_eq!(started, (0..count).collect::<Vec<_>>());
+            assert_eq!(active.load(Ordering::SeqCst), count);
             for release in release_tx.into_iter().rev() {
                 release.send(()).unwrap();
             }
             assert_eq!(collector.join().unwrap(), (0..16).collect::<Vec<_>>());
         });
-        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(peak.load(Ordering::SeqCst), count);
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(seen_threads.into_inner().unwrap().len(), 4);
+        assert_eq!(seen_threads.into_inner().unwrap().len(), count);
     }
 
     #[test]

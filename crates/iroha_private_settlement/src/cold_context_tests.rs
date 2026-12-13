@@ -1272,6 +1272,7 @@ async fn private_onecall_original_failure_category_survives_store_reopen_without
 struct PrefixTransport {
     proofs: Vec<SumeragiFinalityProof>,
     reads: Mutex<Vec<u64>>,
+    busy_first: bool,
 }
 impl HttpTransport for PrefixTransport {
     fn send_blocking(&self, _: TransportRequest) -> eyre::Result<http::Response<Vec<u8>>> {
@@ -1290,7 +1291,17 @@ impl HttpTransport for PrefixTransport {
                 .expect("only finality acquisition is permitted")
                 .parse()
                 .unwrap();
-            self.reads.lock().unwrap().push(height);
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(height);
+            if self.busy_first && reads.len() == 1 {
+                return Ok(http::Response::builder()
+                    .status(429)
+                    .header("x-iroha-reject-code", "query_capacity_exceeded")
+                    .header("retry-after", "1")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .body(br#"{"code":"query_capacity_exceeded","message":"busy","details":{"retry_after_seconds":1}}"#.to_vec())?);
+            }
+            drop(reads);
             let proof = self
                 .proofs
                 .iter()
@@ -1327,6 +1338,64 @@ impl PrivateSettlementContextSource for SelectedCutSource {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn private_preparation_charges_refused_finality_get_before_settlement_handoff() {
+    let mut native = NativeFinalityFixture::start("private-prefix-busy");
+    let genesis = native.verifier();
+    let mut builder = client_with_base_url(&"http://prefix.invalid/".parse().unwrap()).to_builder();
+    builder.network_id = native.network_id();
+    builder.chain = native.chain_id().parse().unwrap();
+    let client = builder.build().unwrap();
+    let (context, intent) = context(&client);
+    let block = native.block_with_submitted_work(native.next_header());
+    let proof =
+        native.certify_with_world_root(block, context.contexts[0].pool.world.root().unwrap());
+    let transport = Arc::new(PrefixTransport {
+        proofs: vec![proof],
+        reads: Mutex::new(Vec::new()),
+        busy_first: true,
+    });
+    let client = client
+        .to_builder()
+        .http_transport(transport.clone())
+        .build()
+        .unwrap();
+    let source = Arc::new(Source {
+        proof: Some(context.clone()),
+        reads: AtomicUsize::new(0),
+    });
+    let wallet = Arc::new(RefusingWallet::default());
+    let root = tempfile::tempdir().unwrap();
+    let operation = OneCallPrivateSettlementOperation::with_source(
+        client.account_client().unwrap(),
+        request(&client, &context, &intent),
+        Arc::new(FileWorkflowStorage::open_or_create(root.path().join("journals")).unwrap()),
+        Arc::new(
+            FilePrivateSettlementArtifacts::open(root.path().join("artifacts"), &[54; 32]).unwrap(),
+        ),
+        source.clone(),
+        wallet.clone(),
+        genesis,
+    )
+    .unwrap();
+    let options = PrivateSettlementRunOptions {
+        max_finality_proof_reads: 3,
+        ..Default::default()
+    };
+    // Only the test wallet refuses, after successful authentication of the selected cut.
+    assert!(matches!(
+        operation.run(&options).await,
+        Err(OneCallPrivateSettlementError::Provider(_))
+    ));
+    let (verifier, remaining) = operation.driver.settlement_handoff(&options).unwrap();
+    assert_eq!(verifier.authenticated_height(), Some(2));
+    assert_eq!(remaining.max_finality_proof_reads, 1);
+    assert_eq!(*transport.reads.lock().unwrap(), [2, 2]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.open.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn private_onecall_pending_prefix_advances_across_cold_genesis_restarts_past_read_budget() {
     cold_prefix_preparation(false).await;
 }
@@ -1356,6 +1425,7 @@ async fn cold_prefix_preparation(prepare_only: bool) {
     let transport = Arc::new(PrefixTransport {
         proofs,
         reads: Mutex::new(Vec::new()),
+        busy_first: false,
     });
     let client = client
         .to_builder()
@@ -1881,6 +1951,7 @@ async fn private_onecall_fresh_custody_uses_original_older_cut_from_newer_caller
     let transport = Arc::new(PrefixTransport {
         proofs: vec![selected],
         reads: Mutex::new(Vec::new()),
+        busy_first: false,
     });
     let client = client
         .to_builder()
