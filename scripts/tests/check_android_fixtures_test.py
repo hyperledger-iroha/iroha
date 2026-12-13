@@ -32,7 +32,7 @@ def _field(value: bytes) -> bytes:
 
 
 def _signed_transaction(payload: bytes, signature: bytes) -> bytes:
-    return _field(signature) + _field(payload) + _field(b"\x00")
+    return _field(signature) + _field(payload) + _field(b"\x00") + _field(b"witness")
 
 
 def _crc64_xz(data: bytes) -> int:

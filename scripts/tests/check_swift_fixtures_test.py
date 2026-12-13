@@ -45,7 +45,7 @@ def signed_envelope(name: str, payload: bytes) -> bytes:
         + signature
         + MODULE.compact_length(len(payload))
         + payload
-        + b"\x00"
+        + b"\x01\x00\x07witness"
     )
 
 

@@ -31,7 +31,7 @@ def _field(value: bytes) -> bytes:
 
 
 def _signed_transaction(payload: bytes, signature: bytes = b"signature") -> bytes:
-    return _field(signature) + _field(payload) + _field(b"\x00")
+    return _field(signature) + _field(payload) + _field(b"\x00") + _field(b"witness")
 
 
 def _crc64_xz(data: bytes) -> int:
@@ -597,3 +597,12 @@ def test_load_manifest_rejects_non_object_root(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="must contain a JSON object"):
         MODULE.load_manifest(path)
+
+
+def test_signed_payload_requires_one_nonempty_witness_and_no_suffix() -> None:
+    fields = _field(b"signature") + _field(b"payload") + _field(b"\x00")
+    valid = fields + _field(b"witness")
+    assert MODULE.signed_transaction_payload(valid) == b"payload"
+    for malformed in (fields, fields + _field(b""), valid[:-1], valid + _field(b"extra")):
+        with pytest.raises(ValueError):
+            MODULE.signed_transaction_payload(malformed)

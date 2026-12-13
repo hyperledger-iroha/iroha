@@ -124,6 +124,9 @@ def signed_transaction_payload(data: bytes) -> bytes:
     _, offset = _read_field(data, 0, "SignedTransaction.signature")
     payload, offset = _read_field(data, offset, "SignedTransaction.payload")
     _, offset = _read_field(data, offset, "SignedTransaction.multisig_signatures")
+    witness, offset = _read_field(data, offset, "SignedTransaction.authority_witness")
+    if not witness:
+        raise ValueError("empty SignedTransaction.authority_witness")
     if offset != len(data):
         raise ValueError("SignedTransaction has trailing or legacy envelope fields")
     return payload

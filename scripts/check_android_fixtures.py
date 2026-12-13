@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from norito_fixture_frame import (
+    signed_transaction_payload,
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
@@ -474,18 +475,6 @@ def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, in
     if end > len(data):
         raise ValueError(f"truncated {context}")
     return data[payload_offset:end], end
-
-
-def signed_transaction_payload(data: bytes) -> bytes:
-    """Extract the signed intent from the canonical first-release envelope."""
-    _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
-    payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
-    _, offset = read_norito_field(
-        data, offset, "SignedTransaction.multisig_signatures"
-    )
-    if offset != len(data):
-        raise ValueError("SignedTransaction has trailing or legacy envelope fields")
-    return payload
 
 
 def transaction_payload_network_id(data: bytes, context: str) -> bytes:
