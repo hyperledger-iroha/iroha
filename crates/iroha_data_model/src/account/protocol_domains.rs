@@ -8,15 +8,8 @@
 //! owner, and only this module can construct a [`ProtocolDomain`], so a
 //! protocol account cannot be derived from an unregistered domain.
 //!
-//! The strings are the derivation domains of the retired non-signing Ed25519
-//! derivation byte for byte; a protocol ID is
-//! `AccountIdBytes::protocol(domain, fields)` (section 3.2), and changing a
-//! string would change a live ID.
-//!
-//! TODO(account-id cutover): the owners in this crate and in `iroha_config`
-//! derive through `AccountId::protocol`; the owners in `iroha_deploy`,
-//! `iroha_core` and the client still define their own copies of these strings,
-//! and each consumer package replaces its copy with the registry constant.
+//! Use the registry constants in every owner. Domain strings are part of the
+//! commitment preimage, so changing one changes the derived account ID.
 
 /// A registered protocol-account domain and the owner that derives accounts
 /// from it.

@@ -2012,9 +2012,6 @@ mod tests {
 
     #[test]
     fn audit_account_authorization_binds_the_account_before_any_signature() {
-        // TODO(account-id cutover): a protocol authorized account is refused at
-        // `Binding` by its class. No protocol ID exists before the cutover, so
-        // that row is not exercised here.
         let mut keys: Vec<_> = (0xA0..0xA4_u8)
             .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
             .collect();
@@ -2030,6 +2027,18 @@ mod tests {
             (forgers[0].public_key(), true),
             (forgers[1].public_key(), true),
         ]);
+
+        // A protocol account binds neither a single signer nor a supplied policy.
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::BOND_VAULT,
+            &[b"vault"],
+        );
+        for carried in [None, Some(&forged)] {
+            assert_eq!(
+                probe(&protocol, carried, &forged_entries[..1]),
+                (Err(AuditAccountRefusalV1::Binding), 0)
+            );
+        }
 
         // Binding: a forged policy with genuine signatures meeting its own
         // threshold, a missing policy, and a policy for a single-key account.

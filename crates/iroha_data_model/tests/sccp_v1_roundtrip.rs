@@ -2145,14 +2145,15 @@ fn escrow_derivation_is_pinned() {
             ],
         )
     );
-    // TODO(account-id cutover): pin the 50 ID bytes once the fixture lane
-    // regenerates the SCCP vectors; this draft did not run a generator.
+    assert_eq!(
+        hex::encode(escrow.id_bytes().as_bytes()),
+        "1400ac6b1b67e8f9f1181e984d72a551dbf79b2869cda62eee0d1dae3d7d6e6ff6f92a55625c34cbe8af051fe98b557d19fd"
+    );
 }
 
 #[test]
 fn escrow_is_not_a_seeded_signing_key() {
-    // The escrow point is rejection-sampled from a domain-separated transcript, not derived from
-    // a seed; it therefore differs from the key of any seeded account built from the same bytes.
+    // A protocol commitment has a distinct class from every single-key account.
     let id = network_id(0x11);
     let escrow = sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "xor");
     for seed in [0x01_u8, 0x11, 0xff] {

@@ -1342,7 +1342,13 @@ mod tests {
             validate_private_settlement_sponsor_v1(&single, Some(&sponsor_policy)),
             Err(PrivateSettlementValidityErrorV1::SponsorWitness)
         );
-        // TODO(account-id cutover): a protocol sponsor (`AccountClass::Protocol`) is refused as
-        // `SponsorWitness`; protocol IDs are constructible only once IDs carry their class.
+        let protocol =
+            AccountId::protocol(crate::account::protocol_domains::BOND_VAULT, &[b"vault"]);
+        for carried in [None, Some(&sponsor_policy)] {
+            assert_eq!(
+                validate_private_settlement_sponsor_v1(&protocol, carried),
+                Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+            );
+        }
     }
 }
