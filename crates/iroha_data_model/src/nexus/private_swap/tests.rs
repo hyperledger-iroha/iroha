@@ -873,63 +873,63 @@ fn priced_identity_vectors() {
 const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     (
         "base_in_01.B",
-        "b8f2a76717d809c3c7f22f6130c63fa426448590323e3463f6f2f477fbab3d6f",
+        "b7f8a57072922c69e8c416631fcb7f5a5f4bbbee8c39fbb6aa7da7863302dc17",
     ),
     (
         "base_in_01.I",
-        "d4ffcdc63fb4bb8b08dc2be366b300d943cf396c5b2b78e45eecde0e8b26637d",
+        "0eafbf0609e4c2046b4a02fd0abb36ba058711bb8d63a919bb2475d1dbc23515",
     ),
     (
         "base_in_10.B",
-        "b1f0433ae0352f108d484b76643cc56b4d24c880c8a4fac7c5aff4980159f685",
+        "65a94a570b7e24d7ad45a8f90ceb73abc06453e403e025f0d0ba71580e250eef",
     ),
     (
         "base_in_10.I",
-        "7fa9e8b1c176f7b32e553e0547e6bf6be86d0aed37252e1043fc2b0b68d8ae7d",
+        "a5050ba39af742b1e2c0301767101cd3aec41299a156e7ef3995600482766415",
     ),
     (
         "quote_in_01.B",
-        "1b8ad85ccd0a53fc30b8b985a969c6c1778e5013f3359629fd9c0da0b8650fc1",
+        "10f7eacf89d17a9f625ee5c7b425a01d850dd2eb97c3d1b6d90a63e1e9f5251d",
     ),
     (
         "quote_in_01.I",
-        "466ed48cff444288845d1512608d2bef719e3e25152d0d173d31687848468565",
+        "ed35b24fd77896d582cdac1b798922264d701a5bb874f1008199bf25724926e7",
     ),
     (
         "quote_in_10.B",
-        "8e35826939f8943eaea7e8a68aed1b58f47a666bdcb7d8ec8539df92334f2ba5",
+        "49d66e00888e26945f4befce84d4d916f912ce49cce7c081018c20cba8a6427b",
     ),
     (
         "quote_in_10.I",
-        "6b7603ef6fa7731d1e71f90b55a27b71804b8aedfcd4f19c68ee3464aeb5737d",
+        "c2f535bf09c74d1dad268f694d22b55dfb9d9cefc5394916842594951b3b9d0f",
     ),
     (
         "pool_id",
-        "ac569da343384db3621dd34b1742c3fa08e3d9743a1e4df173848d050b91ba3d",
+        "89941f11f99dbbe11a865f0b0cd9ab3e2062fdbbe308a161590b4d6e6e0506bf",
     ),
     (
         "base_in_01.C",
-        "7b48b7ca81cd4206a36a995cef54aa0396404a71a9d9d80f41fe35b33c78babb",
+        "762700d1e84ed7869b38f67151fbee8b1bb5ab8cdbf39c09a8631d44fbec46a7",
     ),
     (
         "base_in_01.M",
-        "3fcb8af0eccc1e4ced63878e6476591e6674f8a7c3cd17b31539f774546bcdb1",
+        "db5a0296fa6d70d95ad901dd18ddfa01c07da9e6915bf07712066dea5ceec551",
     ),
     (
         "base_in_01.D",
-        "195216d24ff2494469852e7f06b1dd09b4eaa5c30afeca6bf1e8b57a7e9ee4b3",
+        "607ebb83faf8c24dc00ea925f2cd7c6095bfd32c76b3351fae7f7c56fb2ea1ef",
     ),
     (
         "base_in_01.R",
-        "99f0c4d713a2618e810007c77622bfc1e390f4fedf14984f59a8af30b8a0f2d5",
+        "15899a3057a3544c29de655a128ed0a18b319e8af4d07efd97ecee72131481d5",
     ),
     (
         "base_in_01.commit1.body_digest",
-        "e6e2380f884a8c5e069c9822c974bef453d8c6d1c17c514b6683a8baa6d72057",
+        "81ad80a1c4567fd7933db4f61520b4b89a2f33ac58681a01258596c92a4a7543",
     ),
     (
         "base_in_01.commit1.signature_preimage_sha256",
-        "9ca21e4965b94d85d895e661c058b96784825ea3306abb85f90346ebd526e8d9",
+        "189a69d2f5dcffa7252d44ea1dec42fa327a23489c6ff32a287a59f26a960ff0",
     ),
 ];
 

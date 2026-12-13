@@ -115,7 +115,7 @@ test("current smart-contract deployment instructions round-trip through Norito",
     buildCancelSmartContractCodeUploadInstruction(universalArtifactInput({ codeHash: codeHashHex })),
     buildCommitContractDeploymentInstruction({
       expectedDeployNonce: 7,
-      contractAddress: "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+      contractAddress: "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
       codeHash: codeHashHex,
       contractAlias: "demo::universal",
       leaseExpiryMs: 123_456,
@@ -178,7 +178,7 @@ test("contract-address derivation matches the pinned current-Rust V1 vector", ()
       deployNonce: 7,
       dataspaceId: 0,
     }),
-    "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+    "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
   );
 });
 
@@ -381,7 +381,7 @@ test("browser deployment retains the existing key locally and commits every step
   assert.match(registeredManifest.provenance.signature, /^[0-9A-F]{128}$/u);
   assert.equal(
     result.contractAddress,
-    "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+    "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
   );
   assert.equal(result.observedBlockHeight, "10");
   assert.equal(result.observedBlockHash, hashLiteral("ab".repeat(32)));

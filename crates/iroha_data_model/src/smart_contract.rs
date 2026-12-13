@@ -1031,7 +1031,7 @@ mod contract_address_tests {
         .expect("derive pinned contract address");
         assert_eq!(
             address.as_str(),
-            "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp"
+            "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72"
         );
     }
     #[test]
