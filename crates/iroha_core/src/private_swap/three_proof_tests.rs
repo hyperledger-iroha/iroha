@@ -557,8 +557,24 @@ fn check_upload_refusals(
                     MultisigMember::new(key.public_key().clone(), 1).unwrap()
                 })
                 .collect();
-            intent.material.sponsor =
-                AccountId::new_multisig(MultisigPolicy::new(threshold, members).unwrap());
+            let policy = MultisigPolicy::new(threshold, members).unwrap();
+            let original = &upload.intent.material;
+            // Bind the actual policy to the committed sponsor identity while
+            // keeping the original priced bundle and proof bytes unchanged.
+            intent.material = iroha_data_model::nexus::PrivateSettlementProofIntentV1::new(
+                original.network_id,
+                original.authority_context_height,
+                original.expiry_height,
+                AccountId::new_multisig(policy.clone()),
+                Some(policy.clone()),
+                upload.intent.public_fee_intent.clone(),
+                original.reimbursement_terms_commitment,
+                original.reimbursement_leg_ordinal,
+                original.legs.clone(),
+            )
+            .unwrap()
+            .material;
+            assert_eq!(intent.material.sponsor_policy().unwrap(), Some(&policy));
             let changed = PricedAvailabilityRequestV1 {
                 intent: &intent,
                 ..upload
