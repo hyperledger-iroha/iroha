@@ -100,6 +100,14 @@ fn native_payment_full_return_identity_is_canonical_and_original_stays_successfu
     let original_receipt = original.settlement().clone();
     let first = request(original.clone());
     let independent = request(original.clone());
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("returns");
+    first.open_finality(&path, &[7; 32]).unwrap();
+    independent
+        .payment()
+        .open_finality(&path, &[7; 32])
+        .unwrap();
+    assert_eq!(path.read_dir().unwrap().count(), 1);
     let link_json = norito::json::to_json(first.link()).unwrap();
     assert_eq!(
         norito::json::from_str::<NativePaymentReturnLink>(&link_json).unwrap(),

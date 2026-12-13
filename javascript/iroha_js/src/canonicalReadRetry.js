@@ -29,10 +29,7 @@ const READ_GET_PATTERNS = [
   /^\/v1\/explorer\/transactions\/[0-9a-fA-F]{64}(?:\/proof)?$/u,
 ];
 const RETRYABLE_CODES = new Set([
-  "query_validation_failed",
   "query_capacity_exceeded",
-  "capacity_limit",
-  "authority_quota_exceeded",
   "request_rate_limited",
   "preauth_rate_limited",
   "rate_limited",

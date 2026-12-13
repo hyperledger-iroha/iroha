@@ -31,12 +31,14 @@ public enum InstructionTransactionV1 {
         -> SignedTransactionEnvelope {
         guard !payload.isEmpty, signature.count == 64 else { throw ExecutableBatchInputError.invalidInstructionFrame }
         if let ed25519PublicKey {
-            guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
+            let signer = try AccountIdCodec.singleSigner(in: payload, layout: .compact)
+            guard signer.algorithm == .ed25519, signer.publicKey == ed25519PublicKey,
+                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
                   key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
                 throw SigningKeyError.publicKeyUnavailable
             }
         }
-        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
     }
 
     /// The Native ABI-bound decoder's JSON form of the envelope's unsigned payload, in the

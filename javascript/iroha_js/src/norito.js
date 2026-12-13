@@ -36,6 +36,8 @@ import {
   decodeMetadataValue,
   encodeAccountIdValue,
   decodeAccountIdValue,
+  curveIdForAlgorithmTag,
+  encodeSingleAuthorityWitnessValue,
   encodePublicKeyValue,
   decodePublicKeyValue,
   encodeConstVecU8Value,
@@ -2007,7 +2009,7 @@ function validatePrivacyExact12FixtureRowBindingsCompactV1(
 
   }
 
-  validatePrivacyExact12SignedTransactionV1(row, context);
+  validatePrivacyExact12SignedTransactionV1(row, unsignedFields.authority, context);
 
   const transactionHashPreimage = Buffer.concat([
     u32ToLittleEndianBuffer(0),
@@ -2095,23 +2097,24 @@ function assertPrivacyExact12CanonicalStructPayloadV1(
   }
 }
 
-function validatePrivacyExact12SignedTransactionV1(row, context) {
+function validatePrivacyExact12SignedTransactionV1(row, authority, context) {
   const signed = row.signedTransactionVersionedNorito;
   if (signed[0] !== 1) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must use version 1`);
   }
   const payload = signed.subarray(1);
+  const fieldNames = ["signature", "payload", "multisig_signatures", "authority_witness"];
   const fields = withNoritoCompactLengths(() =>
     decodeStructFields(
       payload,
       `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
-      ["signature", "payload", "multisig_signatures"],
+      fieldNames,
     ),
   );
   assertPrivacyExact12CanonicalStructPayloadV1(
     payload,
     fields,
-    ["signature", "payload", "multisig_signatures"],
+    fieldNames,
     `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
   );
   if (fields.signature.length === 0) {
@@ -2127,6 +2130,22 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
   );
   if (multisig !== null) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must not carry multisig signatures`);
+  }
+  // Bind the raw witness to the exact controller carried by the fixture.
+  // This byte-level check does not admit a public key as an account.
+  const expectedWitness = withNoritoCompactLengths(() => {
+    const reader = new BufferReader(authority, `${context}.authority`);
+    if (reader.readEnumTag("kind") !== 0) {
+      rejectType(`${context}.authority must use a single-key controller`);
+    }
+    const key = decodeConstVecU8Value(readNoritoField(reader, "key"), `${context}.authority.key`);
+    reader.assertEof();
+    if (key.length < 2) rejectType(`${context}.authority has no key`);
+    const curve = curveIdForAlgorithmTag(key[0], `${context}.authority.algorithm`);
+    return encodeSingleAuthorityWitnessValue(curve, key.subarray(1));
+  });
+  if (!fields.authority_witness.equals(expectedWitness)) {
+    rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}has a mismatched authority witness`);
   }
 }
 

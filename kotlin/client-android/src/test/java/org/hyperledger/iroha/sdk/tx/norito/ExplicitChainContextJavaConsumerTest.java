@@ -212,7 +212,7 @@ class ExplicitChainContextJavaConsumerTest {
 
   private static byte[] replaceSizedField(
       final byte[] encoded, final int fieldIndex, final byte[] replacement) {
-    final byte[][] fields = decodeSizedFields(encoded, 3);
+    final byte[][] fields = decodeSizedFields(encoded, 4);
     fields[fieldIndex] = replacement.clone();
     return encodeSizedFields(fields);
   }

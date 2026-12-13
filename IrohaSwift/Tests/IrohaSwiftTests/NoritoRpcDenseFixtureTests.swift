@@ -125,7 +125,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             )
             XCTAssertEqual(rebuiltPayload, fixture.densePayload, "\(name): rebuilt dense payload")
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: rebuiltPayload,
                     signature: inspected.signature,
                     layout: .dense
@@ -190,7 +190,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 "\(name): rebuilt compact payload"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: fixture.compactPayload,
                     signature: compact.signature,
                     layout: .compact
@@ -199,7 +199,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 "\(name): rebuilt compact signed transaction"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
                     transactionPayload: fixture.compactPayload,
                     signature: compact.signature
                 ).signedTransaction,
@@ -245,7 +245,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
 
             // The SDK signs the hash of the dense payload bytes.
             let signature = try signingKey.sign(IrohaHash.hash(fixture.densePayload))
-            let signed = SingleInstructionSwiftNoritoEncoder.signedTransaction(
+            let signed = try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                 transactionPayload: fixture.densePayload,
                 signature: signature,
                 layout: .dense

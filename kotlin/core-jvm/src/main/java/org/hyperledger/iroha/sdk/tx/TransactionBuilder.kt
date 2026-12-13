@@ -1,5 +1,8 @@
 package org.hyperledger.iroha.sdk.tx
 
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
+import org.hyperledger.iroha.sdk.address.curveIdForAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SigningException
 import org.hyperledger.iroha.sdk.crypto.Signer
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
@@ -43,6 +46,16 @@ class TransactionBuilder(
             throw SigningException("Unsupported signer algorithm", error)
         }
         val encoded = codecAdapter.encodeTransaction(payload)
+        val publicKey = signer.publicKey().copyOf()
+        try {
+            val authority = AccountIdCodec.controllerOf(AccountIdCodec.parse(payload.authority, null))
+            val curveId = curveIdForAlgorithm(algorithm.wireName).toInt()
+            require(authority.isSingle &&
+                authority.publicKeyPayload().contentEquals(compactPublicKeyPayload(curveId, publicKey))
+            ) { "Signer does not match transaction authority" }
+        } catch (error: Exception) {
+            throw SigningException("Signer does not match transaction authority", error)
+        }
         val signature = signer.sign(encoded)
         if (!SignatureAdmission.isValid(algorithm, signature)) {
             val expectedLength = when (algorithm) {
@@ -59,7 +72,7 @@ class TransactionBuilder(
         return SignedTransaction.builder()
             .setEncodedPayload(encoded)
             .setSignature(signature)
-            .setPublicKey(signer.publicKey())
+            .setPublicKey(publicKey)
             .setSchemaName(codecAdapter.schemaName())
             .setKeyAlias(alias)
             .setBlsPublicKey(signer.blsPublicKey())

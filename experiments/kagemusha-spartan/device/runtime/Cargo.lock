@@ -494,6 +494,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7575182f7272186991736b70173b0ea045398f984bf5ebbb3804736ce1330c9d"
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -662,7 +668,9 @@ dependencies = [
  "blake3",
  "cc",
  "hex",
+ "iroha",
  "iroha_accel",
+ "iroha_allocation",
  "iroha_core_privacy",
  "iroha_core_zk",
  "iroha_crypto",
@@ -685,8 +693,8 @@ dependencies = [
  "sorafs_car",
  "sorafs_manifest",
  "tempfile",
+ "tokio",
  "tracing",
- "x25519-dalek",
  "zeroize",
 ]
 
@@ -926,6 +934,12 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "der"
@@ -1397,6 +1411,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1423,6 +1448,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-io",
+ "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",
@@ -1950,6 +1976,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
+name = "iroha"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "error-stack",
+ "eyre",
+ "futures-util",
+ "hex",
+ "http",
+ "hyper",
+ "iroha_allocation",
+ "iroha_config_base",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_executor_data_model",
+ "iroha_fs",
+ "iroha_model_base",
+ "iroha_primitives",
+ "iroha_sccp",
+ "iroha_service_model",
+ "iroha_torii_shared",
+ "iroha_version",
+ "norito",
+ "rand 0.10.3",
+ "reqwest",
+ "rustls",
+ "sha2 0.11.1",
+ "sorafs_manifest",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "tracing",
+ "tungstenite",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_accel"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -2034,6 +2101,7 @@ dependencies = [
  "iroha_execution_stark",
  "iroha_fhe",
  "iroha_model_base",
+ "iroha_private_swap_math",
  "iroha_schema",
  "iroha_zkp_halo2",
  "ivm",
@@ -2232,9 +2300,13 @@ name = "iroha_execution_stark"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "blake2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
  "rayon",
  "rustix",
  "thiserror",
+ "wide",
  "windows-sys 0.61.2",
 ]
 
@@ -2438,6 +2510,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_private_swap_math"
+version = "2.0.0-rc.2.0"
+
+[[package]]
+name = "iroha_sccp"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "blstrs",
+ "group 0.13.0",
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_model_base",
+ "norito",
+ "sha2 0.11.1",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "iroha_schema"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -2484,6 +2575,7 @@ dependencies = [
  "iroha_schema",
  "norito",
  "sha2 0.11.1",
+ "soranet_pq",
  "zstd",
 ]
 
@@ -3878,6 +3970,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3991,6 +4092,17 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4529,6 +4641,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+]
+
+[[package]]
 name = "toml"
 version = "1.1.8+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4664,6 +4792,25 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.3",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "sha1",
+ "thiserror",
+]
 
 [[package]]
 name = "typenum"
@@ -4896,6 +5043,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
 ]
 
 [[package]]

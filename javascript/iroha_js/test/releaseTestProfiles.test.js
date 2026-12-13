@@ -23,6 +23,10 @@ test("release test profiles separate provisioned lanes and reject skipped result
     packageDocument.scripts["test:sorafs-native"],
     "node ./scripts/run-test-profile.mjs sorafs-native",
   );
+  assert.equal(
+    packageDocument.scripts["test:payment-native"],
+    "node ./scripts/run-test-profile.mjs payment-native",
+  );
   const retiredArtifactProfile = "test:release-" + "artifacts";
   assert.equal(Object.hasOwn(packageDocument.scripts, retiredArtifactProfile), false);
   assert.equal(
@@ -37,6 +41,8 @@ test("release test profiles separate provisioned lanes and reject skipped result
   for (const required of [
     '"integrationTorii.test.js"',
     '"sorafsChunker.oneGib.test.js"',
+    '"nativePayment.native.test.js"',
+    '"nativePayment.positive.native.test.js"',
     '"sorafsAppealFinanceValidation.test.js"',
     '"sorafsFixtureBundleValidation.test.js"',
     '"sorafsOrderbookSubmission.test.js"',
@@ -52,6 +58,8 @@ test("release test profiles separate provisioned lanes and reject skipped result
 test("release-scoped JavaScript tests contain no capability skip declarations", () => {
   for (const relativePath of [
     "javascript/iroha_js/test/currentRustContractArtifact.test.js",
+    "javascript/iroha_js/test/nativePayment.native.test.js",
+    "javascript/iroha_js/test/nativePayment.positive.native.test.js",
     "javascript/iroha_js/test/helpers/native.js",
     "javascript/iroha_js/test/helpers/nativeRequirements.js",
     "javascript/iroha_js/test/sorafsNativeSuites/cancelAssetLockV1.js",

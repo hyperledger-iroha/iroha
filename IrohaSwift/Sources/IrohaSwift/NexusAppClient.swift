@@ -359,7 +359,7 @@ public struct SwiftNexusTransactionCodec: NexusTransactionCodec {
 
     public func finalizeSignedTransaction(signable: NexusSignableTransaction,
                                           signature: NexusWalletSignature) throws -> SignedTransactionEnvelope {
-        let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+        let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
             transactionPayload: signable.payloadBytes, signature: signature.signature
         )
         guard NoritoNativeBridge.shared.decodeSignedTransaction(envelope.norito) != nil else {
@@ -910,26 +910,13 @@ private enum SwiftNexusTransferPayloadEncoder {
                                 accountChainDiscriminant: accountChainDiscriminant)
         )
         writer.writeField(encodeAssetDefinitionAddress(definitionBytes))
-        writer.writeField(encodeAssetBalanceScope(dataspaceId: parsed.dataspaceId))
+        writer.writeField(CompactNorito.encodeAssetBalanceScope(parsed.dataspaceId))
         return writer.data
     }
 
     private static func encodeAssetDefinitionAddress(_ bytes: Data) -> Data {
         var writer = CompactNoritoWriter()
         writer.writeByteFields(bytes)
-        return writer.data
-    }
-
-    private static func encodeAssetBalanceScope(dataspaceId: UInt64?) -> Data {
-        var writer = CompactNoritoWriter()
-        guard let dataspaceId else {
-            writer.writeUInt32LE(0)
-            return writer.data
-        }
-        writer.writeUInt32LE(1)
-        var dataspaceWriter = CompactNoritoWriter()
-        dataspaceWriter.writeUInt64LE(dataspaceId)
-        writer.writeField(dataspaceWriter.data)
         return writer.data
     }
 

@@ -3976,12 +3976,12 @@ mod tests {
             properties["canonical.prefix.hex"],
             format!("00000000{}", properties["compact.length.hex"])
         );
-        assert_eq!(properties["versioned.bytes"], "619");
+        assert_eq!(properties["versioned.bytes"], "670");
         assert_eq!(
             properties["versioned.sha256"],
-            "f8a4e12f40d0d5d92d74a032a4b782b6b3361363a1a313161f2336b68006087f"
+            "67229dae37ba4984213638aa0304ffbeeba998cc0734f5aeb2f3c8586f379344"
         );
-        assert_eq!(properties["bare.bytes"], "618");
+        assert_eq!(properties["bare.bytes"], "669");
         assert_eq!(properties["compact.length.hex"], "da03");
         assert_eq!(properties["canonical.prefix.hex"], "00000000da03");
         assert_eq!(

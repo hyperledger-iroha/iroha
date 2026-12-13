@@ -338,6 +338,22 @@ test("Exact12 protocol rows reject reorder, duplicate, unknown, and substitution
   );
 });
 
+test("Exact12 signed rows require a witness matching the unsigned authority", () => {
+  const bundle = noritoDecodePrivacyExact12FixtureBundleV1(BUNDLE_BYTES);
+  const signed = bundle.rows[0].signedTransactionVersionedNorito;
+  const signature = readCompactField(signed, 1, "signature");
+  const payload = readCompactField(signed, signature.next, "payload");
+  const multisig = readCompactField(signed, payload.next, "multisig");
+  const witness = readCompactField(signed, multisig.next, "authority witness");
+  assert.equal(witness.end, signed.length);
+  const missing = cloneBundle(bundle);
+  missing.rows[0].signedTransactionVersionedNorito = signed.subarray(0, witness.start);
+  assert.throws(() => noritoEncodePrivacyExact12FixtureBundleV1(missing), /authority_witness/);
+  const substituted = cloneBundle(bundle);
+  substituted.rows[0].signedTransactionVersionedNorito[witness.end - 1] ^= 1;
+  assert.throws(() => noritoEncodePrivacyExact12FixtureBundleV1(substituted), /authority witness/);
+});
+
 test("Exact12 encoder authenticates every byte-complete row field", () => {
   const bundle = noritoDecodePrivacyExact12FixtureBundleV1(BUNDLE_BYTES);
   for (const field of [

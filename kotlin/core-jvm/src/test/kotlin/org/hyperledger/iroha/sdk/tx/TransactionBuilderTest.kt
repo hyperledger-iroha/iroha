@@ -6,6 +6,7 @@ import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.Signer
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 import org.hyperledger.iroha.sdk.crypto.SigningException
@@ -61,6 +62,8 @@ class TransactionBuilderTest {
         val codec = NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT)
         val builder = TransactionBuilder(codec)
         val payload = payload(metadata = emptyMap())
+        val mlDsaKey = nonzeroBytes(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH)
+        val mlDsaPayload = payload.copy(authority = AccountAddress.fromAccount(mlDsaKey, "ml-dsa").toI105Default())
         val invalidMlDsaSignatures = listOf(
             "1 byte" to nonzeroBytes(1),
             "64 bytes" to nonzeroBytes(64),
@@ -70,7 +73,7 @@ class TransactionBuilderTest {
         )
         for ((name, signature) in invalidMlDsaSignatures) {
             assertFailsWith<SigningException>(name) {
-                builder.encodeAndSign(payload, CapturingSigner(signature, "ML-DSA-65"))
+                builder.encodeAndSign(mlDsaPayload, CapturingSigner(signature, "ML-DSA-65", mlDsaKey))
             }
         }
 
@@ -85,10 +88,20 @@ class TransactionBuilderTest {
 
         val validMlDsaSignature = nonzeroBytes(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)
         val signed = builder.encodeAndSign(
-            payload,
-            CapturingSigner(validMlDsaSignature, "ML-DSA-65"),
+            mlDsaPayload,
+            CapturingSigner(validMlDsaSignature, "ML-DSA-65", mlDsaKey),
         )
         assertContentEquals(validMlDsaSignature, signed.signature())
+    }
+
+    @Test
+    fun `a signer for another authority is rejected before signing`() {
+        val signer = CapturingSigner(key = TestEd25519Keys.publicKey(0x42))
+        val codec = NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        assertFailsWith<SigningException> {
+            TransactionBuilder(codec).encodeAndSign(payload(emptyMap()), signer)
+        }
+        assertContentEquals(byteArrayOf(), signer.lastMessage)
     }
 
     private fun payload(
@@ -109,6 +122,7 @@ class TransactionBuilderTest {
     private class CapturingSigner(
         private val signature: ByteArray = nonzeroBytes(SignatureAdmission.ED25519_SIGNATURE_LENGTH),
         private val algorithmName: String = "Ed25519",
+        private val key: ByteArray = TestEd25519Keys.publicKey(0x41),
     ) : Signer {
         var lastMessage: ByteArray = byteArrayOf()
             private set
@@ -118,7 +132,7 @@ class TransactionBuilderTest {
             return signature.copyOf()
         }
 
-        override fun publicKey(): ByteArray = byteArrayOf(0x52)
+        override fun publicKey(): ByteArray = key.copyOf()
 
         override fun algorithm(): String = algorithmName
     }

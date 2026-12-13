@@ -54,7 +54,7 @@ class StakingScopeV1(_Value):
 
 @dataclass(frozen=True)
 class StakingAssetScopeV1(_Value):
-    """Global scope (None) or one exact dataspace balance bucket."""
+    """Global scope (None) or one exact data space balance bucket."""
 
     dataspace: int | None
 
@@ -611,7 +611,7 @@ def _encode(kind, value):
         return (
             _uint(0, 32)
             if value.dataspace is None
-            else _uint(1, 32) + _record([_uint(value.dataspace, 64)])
+            else _uint(1, 32) + _record([_record([_uint(value.dataspace, 64)])])
         )
     if kind in _SCHEMAS:
         return _record(
@@ -667,7 +667,11 @@ def _decode(kind, payload):
         if tag != 1:
             raise ValueError("unknown scope")
         (part,) = _parts(body, 1)
-        return kind(_decode("network" if kind is StakingScopeV1 else "u64", part))
+        if kind is StakingScopeV1:
+            return kind(_decode("network", part))
+        # AssetBalanceScope wraps DataSpaceId, itself a single-field record.
+        (identifier,) = _parts(part, 1)
+        return kind(_decode("u64", identifier))
     if kind in _SCHEMAS:
         return kind(
             *(

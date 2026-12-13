@@ -6,9 +6,11 @@ func canonicalSignedTransactionPayload(_ signedTransaction: Data) throws -> Data
     _ = try reader.readCompactField()
     let payload = try reader.readCompactField()
     _ = try reader.readCompactField()
-    guard reader.remaining() == 0 else {
+    let witness = try reader.readCompactField()
+    let signer = try AccountIdCodec.singleSigner(in: payload, layout: .compact)
+    guard reader.remaining() == 0, witness == AccountIdCodec.singleKeyWitness(signer, layout: .compact) else {
         throw CanonicalNoritoDecodingError.invalidField(
-            "signed transaction must contain exactly three fields"
+            "signed transaction must contain exactly four fields with a matching authority witness"
         )
     }
     return payload
@@ -40,7 +42,7 @@ func canonicalSignedTransactionUsingReferenceSignature(
     _ = try actualReader.readCompactField()
     var referenceReader = CanonicalNoritoReader(data: Data(referenceWire.dropFirst()))
     _ = try referenceReader.readCompactField()
-    // Retain all original payload/attachment bytes, including their length prefixes.
+    // Retain all original payload, multisig and authority witness bytes, including their length prefixes.
     return Data(referenceWire.prefix(1 + referenceReader.offset))
         + Data(envelope.norito.dropFirst(1 + actualReader.offset))
 }

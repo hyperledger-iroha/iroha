@@ -26,12 +26,12 @@ function splitEnvelope(value) {
     fields.push(value.subarray(offset, offset + count)); offset += count;
   }
   assert.equal(offset, value.length);
-  assert.equal(fields.length, 3);
+  assert.equal(fields.length, 4);
   return fields;
 }
-const [signature, payload, multisig] = splitEnvelope(canonicalEnvelope);
+const [signature, payload, multisig, authorityWitness] = splitEnvelope(canonicalEnvelope);
 const envelope = (payloadValue = payload, multisigValue = multisig, signatureValue = signature) =>
-  Buffer.concat([Buffer.of(1), field(signatureValue), field(payloadValue), field(multisigValue)]);
+  Buffer.concat([Buffer.of(1), field(signatureValue), field(payloadValue), field(multisigValue), field(authorityWitness)]);
 assert.deepEqual(envelope(), canonicalEnvelope);
 
 test('transfer-only hashing rejects execution-sized payloads before parsing their contents', () => {

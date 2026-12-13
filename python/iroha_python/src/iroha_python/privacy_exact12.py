@@ -825,7 +825,7 @@ def _validate_signed_transaction_v1(signed: bytes, unsigned: bytes, context: str
     if not signed or signed[0] != 1:
         raise PrivacyExact12FixtureErrorV1(f"{context} must use signed transaction version 1")
     fields = _decode_fields_v1(
-        signed[1:], 3, f"{context}.payload", PRIVACY_EXACT12_MAX_SIGNED_TRANSACTION_BYTES_V1
+        signed[1:], 4, f"{context}.payload", PRIVACY_EXACT12_MAX_SIGNED_TRANSACTION_BYTES_V1
     )
     if not fields[0]:
         raise PrivacyExact12FixtureErrorV1(f"{context} must contain a signature")
@@ -833,6 +833,22 @@ def _validate_signed_transaction_v1(signed: bytes, unsigned: bytes, context: str
         raise PrivacyExact12FixtureErrorV1(f"{context} does not contain the unsigned payload")
     if fields[2] != b"\x00":
         raise PrivacyExact12FixtureErrorV1(f"{context} must not carry multisig signatures")
+
+    # Exact12 uses a single Ed25519 key. The embedded AccountId contains
+    # a ConstVec (algorithm byte + key), the witness has enum and Vec fields.
+    reader = _ReaderV1(unsigned, context)
+    reader.read_field("domain", maximum=PRIVACY_EXACT12_MAX_UNSIGNED_TRANSACTION_BYTES_V1)
+    authority = reader.read_field("authority", maximum=79)
+    controller = _decode_tagged_v1(authority, 0, f"{context}.authority")
+    if len(controller) != 74 or controller[:8] != struct.pack("<Q", 33):
+        raise PrivacyExact12FixtureErrorV1(f"{context} needs an Ed25519 authority")
+    elements = _decode_fields_v1(controller[8:], 33, f"{context}.controller", 1)
+    if elements[0] != b"\x00" or any(len(element) != 1 for element in elements):
+        raise PrivacyExact12FixtureErrorV1(f"{context} needs an Ed25519 authority")
+    key = b"".join(elements[1:])
+    witness = struct.pack("<I", 0) + _encode_fields_v1((struct.pack("<I", 0), _raw_vector_v1(key)))
+    if not hmac.compare_digest(fields[3], witness):
+        raise PrivacyExact12FixtureErrorV1(f"{context} authority witness differs from the payload")
 
 
 def _validate_x509_row_v1(

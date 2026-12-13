@@ -4,6 +4,7 @@
 package org.hyperledger.iroha.sdk.consensus
 
 import java.math.BigInteger
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.NetworkId
@@ -409,20 +410,26 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Exact asset balance bucket, including its dataspace scope. */
+    /** Exact asset balance bucket, including its data space scope. */
     class AssetId private constructor(payload: ByteArray) : Record(payload, 3) {
         val account: Bytes = raw(0)
         val definition: Bytes = decodeFixedByteArray(fields[1], 16)
         val scopeDataspace: Long?
 
         init {
+            val controller = AccountIdCodec.decodePayload(fields[0], FLAGS)
+            AccountIdCodec.accountOf(controller)
+            require(AccountIdCodec.encodePayload(controller, FLAGS).contentEquals(fields[0])) {
+                "asset account is not canonical"
+            }
             val scope = variant(2)
             scopeDataspace = when (scope.first) {
                 0L -> {
                     require(fields[2].size == 4) { "global asset scope must be a unit variant" }
                     null
                 }
-                1L -> decodeUInt(scope.second, 64)
+                // DataSpaceId is a one-field Norito newtype inside the scope variant.
+                1L -> decodeUInt(decodeFields(scope.second, 1)[0], 64)
                 else -> throw IllegalArgumentException("unknown asset balance scope")
             }
         }

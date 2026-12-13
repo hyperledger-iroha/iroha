@@ -5,6 +5,8 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.core.model.ActionAuthorityBindingV1
 import org.hyperledger.iroha.sdk.core.model.ActionIntentV1
 import org.hyperledger.iroha.sdk.core.model.ActionInvocationBindingV1
@@ -442,12 +444,15 @@ class TransactionDenseFixtureParityTest {
 
     @Test
     fun `dense signed transactions round-trip multisig signatures with raw keys`() {
-        val payloadBytes = payloadBytes(dense.single { it.name == "transfer_asset" })
+        val payload = denseAdapter.decodeTransaction(payloadBytes(dense.single { it.name == "transfer_asset" }))
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
+        val policy = MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x01, 1, memberPublicKey)))
+        val authority = AccountAddress.fromMultisigPolicy(policy).toI105Default()
+        val payloadBytes = denseAdapter.encodeTransaction(payload.copy(authority = authority))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
+            .setSignature(memberSignature)
             .setPublicKey(ByteArray(0))
             .setSchemaName(SIGNED_SCHEMA)
             .setMultisigSignatures(listOf(MultisigSignature.fromCurveId(0x01, memberPublicKey, memberSignature)))

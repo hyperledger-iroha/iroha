@@ -141,6 +141,45 @@ class ValidatorStakingNoritoV1FixtureTest {
     }
 
     @Test
+    fun assetScopeRequiresCanonicalDataSpaceId() {
+        val plan = fields(fixtureRows().getValue("monetary_plan"))
+        val source = fields(plan[2])
+        val tag = uint(1, 32)
+        for (id in listOf(0L, 42L, -1L)) {
+            val scope = tag + record(listOf(record(listOf(uint(id, 64)))))
+            if (id == 42L) {
+                // Rust asset_balance_scope_dataspace_encoding_shape.
+                assertContentEquals(byteArrayOf(1, 0, 0, 0, 9, 8, 42, 0, 0, 0, 0, 0, 0, 0), scope)
+            }
+            val payload = replacing(source, 2, scope)
+            val asset = ValidatorStakingNoritoV1.AssetId.decode(payload)
+            assertEquals(id, asset.scopeDataspace)
+            assertContentEquals(payload, asset.encode())
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(replacing(plan, 2, payload)) }
+        }
+        for (body in listOf(
+            uint(42, 64), record(listOf(ByteArray(7))), record(listOf(ByteArray(9))),
+            record(listOf(uint(42, 64), byteArrayOf())),
+        )) {
+            assertFails {
+                ValidatorStakingNoritoV1.AssetId.decode(replacing(source, 2, tag + record(listOf(body))))
+            }
+        }
+    }
+
+    @Test
+    fun assetRejectsNoncanonicalAccountController() {
+        val plan = fields(fixtureRows().getValue("monetary_plan"))
+        val source = fields(plan[2])
+        val invalidKey = uint(0, 32) + record(listOf(vector(listOf(byteArrayOf(-1)))))
+        for (account in listOf(byteArrayOf(), uint(127, 32), invalidKey, source[0] + byteArrayOf(0))) {
+            val payload = replacing(source, 0, account)
+            assertFails { ValidatorStakingNoritoV1.AssetId.decode(payload) }
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(replacing(plan, 2, payload)) }
+        }
+    }
+
+    @Test
     fun monetaryOperationFixturesBindExactTypedFieldsAndNetworkXor() {
         val rows = fixtureRows()
         val registration = ValidatorStakingNoritoV1.MonetaryPlan.decode(rows.getValue("monetary_plan"))
@@ -461,6 +500,13 @@ class ValidatorStakingNoritoV1FixtureTest {
         val claim = fields(fee.encode())
         val source = fields(claim[3])
         val destination = fields(claim[4])
+        val scope = uint(1, 32) + record(listOf(record(listOf(uint(7, 64)))))
+        val scopedSource = replacing(source, 2, scope)
+        val scopedDestination = replacing(destination, 2, scope)
+        val bothScoped = claim.toMutableList().apply {
+            this[3] = scopedSource
+            this[4] = scopedDestination
+        }
         val invalid = listOf(
             record(claim.dropLast(1)), record(claim + listOf(byteArrayOf(0))),
             replacing(claim, 0, ByteArray(32)),
@@ -468,9 +514,10 @@ class ValidatorStakingNoritoV1FixtureTest {
             replacing(claim, 0, ByteArray(33) { 0x77 }),
             replacing(claim, 0, record(List(32) { byteArrayOf(0x77) })),
             replacing(claim, 5, quantity(byteArrayOf(), 0)),
-            replacing(claim, 3, replacing(source, 2, uint(1, 32) + record(listOf(uint(7, 64))))),
+            replacing(claim, 3, scopedSource),
             replacing(claim, 4, replacing(destination, 1, record(List(16) { byteArrayOf(9) }))),
-            replacing(claim, 4, replacing(destination, 2, uint(1, 32) + record(listOf(uint(7, 64))))),
+            replacing(claim, 4, scopedDestination),
+            record(bothScoped),
         )
         for (bytes in invalid) {
             assertFails { ValidatorStakingNoritoV1.FeeRewardClaim.decode(bytes) }

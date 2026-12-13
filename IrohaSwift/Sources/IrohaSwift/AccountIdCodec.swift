@@ -30,6 +30,25 @@ enum AccountIdCodec {
         AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(payload, layout: layout)
     }
 
+    /// Read the authority from the signed payload itself, after its domain.
+    static func singleSigner(in payload: Data, layout: NoritoWireLayout) throws -> AccountAddress.ControllerInfo {
+        var fields = CanonicalNoritoReader(data: payload)
+        _ = try fields.readField(layout: layout)
+        let account = try decode(fields.readField(layout: layout), layout: layout)
+        guard let signer = singleKey(of: account) else {
+            throw CanonicalNoritoDecodingError.invalidField("expected a single-key transaction authority")
+        }
+        return signer
+    }
+
+    /// AuthorityWitness::Single uses an Algorithm enum and a raw Vec<u8> key.
+    static func singleKeyWitness(_ signer: AccountAddress.ControllerInfo, layout: NoritoWireLayout) -> Data {
+        var algorithm = NoritoLayoutWriter(layout: layout)
+        algorithm.writeEnumTag(UInt32(signer.algorithm.noritoDiscriminant))
+        let key = NoritoLayoutCodec.encodeBytesVec(signer.publicKey, layout: layout)
+        return NoritoLayoutCodec.encodeEnum(tag: 0, fields: [algorithm.data, key], layout: layout)
+    }
+
     /// The signing algorithm and public key of a single-key account; `nil` for a multisig account.
     static func singleKey(of account: AccountAddress) -> AccountAddress.ControllerInfo? {
         account.singleControllerInfo()

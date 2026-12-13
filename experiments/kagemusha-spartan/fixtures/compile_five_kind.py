@@ -25,7 +25,7 @@ TEST_OUTPUT = "KAGEMUSHA_SPARTAN_TEST_OUTPUT"
 
 
 def test_case(crate, name, env):
-    cmd = ["cargo", "iroha-fast", "--", "test", "--manifest-path", str(crate / "Cargo.toml"),
+    cmd = [str(REPO / "scripts/cargo_fast.sh"), "--", "test", "--manifest-path", str(crate / "Cargo.toml"),
            "--target-dir", str(crate / "target"), "--release", "--locked", "--offline",
            "--lib", name, "--", "--exact", "--ignored", "--nocapture"]
     print(f"Running {name}", flush=True)

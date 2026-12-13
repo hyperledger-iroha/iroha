@@ -104,14 +104,15 @@ enum PrivacyX509WireV1 {
 
     /// Exact current versioned wire length for the sole supported Ed25519 signer.
     /// Count the signature's vector, newtype and outer field, the payload field,
-    /// the absent proof field and the version byte before requesting a signature.
+    /// the absent multisig bundle, the Ed25519 witness and the version byte.
     static func signedTransactionByteCount(payloadBytes: Int) throws -> Int {
         guard payloadBytes >= 0, payloadBytes <= maximumTransactionBytes else {
             throw PrivacyX509TransactionErrorV1.transactionBounds
         }
         let signatureVectorBytes = 8 + 64 * fieldLength(1)
+        let witnessBytes = 4 + fieldLength(4) + fieldLength(8 + 32)
         return 1 + fieldLength(fieldLength(signatureVectorBytes))
-            + fieldLength(payloadBytes) + fieldLength(1)
+            + fieldLength(payloadBytes) + fieldLength(1) + fieldLength(witnessBytes)
     }
     private static var instructionTupleLimit: Int {
         fieldLength(string(wireId).count) + fieldLength(8 + requestLimit)
@@ -175,7 +176,7 @@ enum PrivacyX509WireV1 {
                   publicKey.isValidSignature(signature, for: message) else {
                 throw PrivacyX509TransactionErrorV1.authorityMismatch
             }
-            let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
                 transactionPayload: payload, signature: signature
             )
             // Charge the actual versioned signature and field framing, just as the

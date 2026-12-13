@@ -164,9 +164,12 @@ class DenseTransactionWireTest {
             // the fixture signature, and with it the exact signed transaction bytes.
             val signature = sign(key, signingHash)
             assertContentEquals(signed.signature, signature, "$name: reproduced signature")
+            // Single, field(Ed25519), field(count 32 and raw key), all with dense tags.
+            val witness = byteArrayOf(0, 1, 0, 33, 32) + publicKey.encoded
+            assertContentEquals(witness, signed.witness, "$name: bound dense witness")
             assertContentEquals(
                 signedBytes,
-                NoritoCodec.encodeBare(SignedWire(signature, payloadBytes, Optional.empty()), SIGNED_WIRE, WireLayout.DENSE),
+                NoritoCodec.encodeBare(SignedWire(signature, payloadBytes, Optional.empty(), witness), SIGNED_WIRE, WireLayout.DENSE),
                 "$name: reproduced signed transaction",
             )
         }
@@ -304,6 +307,7 @@ class DenseTransactionWireTest {
         val signature: ByteArray,
         val payload: ByteArray,
         val multisigSignatures: Optional<ByteArray>,
+        val witness: ByteArray,
     )
 
     private class EnvelopeWire(val wireName: String, val payload: ByteArray)
@@ -385,10 +389,12 @@ class DenseTransactionWireTest {
                 SIGNATURE.encode(encoder, value.signature)
                 RAW_FIELD.encode(encoder, value.payload)
                 OPTIONAL_REST.encode(encoder, value.multisigSignatures)
+                RAW_FIELD.encode(encoder, value.witness)
             }
 
             override fun decode(decoder: NoritoDecoder): SignedWire =
-                SignedWire(SIGNATURE.decode(decoder), RAW_FIELD.decode(decoder), OPTIONAL_REST.decode(decoder))
+                SignedWire(SIGNATURE.decode(decoder), RAW_FIELD.decode(decoder),
+                    OPTIONAL_REST.decode(decoder), RAW_FIELD.decode(decoder))
         }
 
         /** The instruction envelope: `(wire_id, payload)`, a framed payload or a bare dense one. */

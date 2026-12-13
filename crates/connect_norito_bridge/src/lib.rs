@@ -152,6 +152,7 @@ use connect_approval_ffi::{
 };
 mod confidential_note_ffi;
 mod confidential_prover_ffi;
+mod native_payment_ffi;
 mod zk_x509_holder_ffi;
 mod zk_x509_transaction_ffi;
 pub use zk_x509_holder_ffi::connect_norito_zk_x509_prepare_ownership_signing_v1;

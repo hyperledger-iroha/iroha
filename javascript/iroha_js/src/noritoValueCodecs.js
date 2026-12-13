@@ -479,6 +479,17 @@ function decodePublicKeyValue(payload, context) {
   return { curve, publicKey: Buffer.from(publicKey) };
 }
 
+// AuthorityWitness::Single is a struct variant: its two fields follow tag 0
+// directly. The key uses raw Vec<u8>, unlike a PublicKey's tagged ConstVec.
+function encodeSingleAuthorityWitnessValue(curve, publicKey) {
+  const algorithm = algorithmTagForCurveId(curve, "authority witness");
+  return Buffer.concat([
+    encodeNoritoEnumTag(0),
+    encodeNoritoField(encodeNoritoEnumTag(algorithm)),
+    encodeNoritoField(encodeNoritoByteVec(publicKey)),
+  ]);
+}
+
 function encodeConstVecU8Value(bytes) {
   const normalized = Buffer.from(normalizeFlexibleBytes(bytes, "ConstVec<u8>"));
   if (noritoWireLayout === "dense") {
@@ -1257,6 +1268,7 @@ export {
   decodeAccountIdValue,
   encodePublicKeyValue,
   decodePublicKeyValue,
+  encodeSingleAuthorityWitnessValue,
   encodeConstVecU8Value,
   decodeConstVecU8Value,
   algorithmTagForCurveId,

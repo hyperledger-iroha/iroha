@@ -1459,7 +1459,9 @@ dependencies = [
  "blake3",
  "cc",
  "hex",
+ "iroha",
  "iroha_accel",
+ "iroha_allocation",
  "iroha_core",
  "iroha_core_privacy",
  "iroha_core_zk",
@@ -1484,6 +1486,7 @@ dependencies = [
  "sorafs_chunker",
  "sorafs_manifest",
  "tempfile",
+ "tokio",
  "tracing",
  "zeroize",
 ]

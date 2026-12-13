@@ -4,6 +4,8 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Base64
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.ExecutableBatchItem
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
@@ -585,13 +587,15 @@ class TransactionFixtureParityTest {
         val payload = AndroidFixtureSupport.loadPayloadFixtures()
             .single { it.name == "transfer_asset" }
             .materializePayload()
-        val payloadBytes = adapter.encodeTransaction(payload)
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
         val multisigSignature = MultisigSignature.fromCurveId(0x01, memberPublicKey, memberSignature)
+        val policy = MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x01, 1, memberPublicKey)))
+        val authority = AccountAddress.fromMultisigPolicy(policy).toI105Default()
+        val payloadBytes = adapter.encodeTransaction(payload.copy(authority = authority))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
+            .setSignature(memberSignature)
             .setPublicKey(ByteArray(0))
             .setSchemaName(SIGNED_SCHEMA)
             .setMultisigSignatures(listOf(multisigSignature))
@@ -615,16 +619,18 @@ class TransactionFixtureParityTest {
         val payload = AndroidFixtureSupport.loadPayloadFixtures()
             .single { it.name == "transfer_asset" }
             .materializePayload()
-        val payloadBytes = adapter.encodeTransaction(payload)
         val memberPublicKey = ByteArray(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH) {
             ((it % 251) + 1).toByte()
         }
         val memberSignature = ByteArray(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH) {
             ((it % 251) + 1).toByte()
         }
+        val policy = MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x02, 1, memberPublicKey)))
+        val authority = AccountAddress.fromMultisigPolicy(policy).toI105Default()
+        val payloadBytes = adapter.encodeTransaction(payload.copy(authority = authority))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
+            .setSignature(memberSignature)
             .setPublicKey(ByteArray(0))
             .setSchemaName(SIGNED_SCHEMA)
             .setMultisigSignatures(
@@ -888,6 +894,8 @@ class TransactionFixtureParityTest {
         val signatureField = readField(decoder, "$name.signed.signature")
         val payloadField = readField(decoder, "$name.signed.payload")
         val multisigField = readField(decoder, "$name.signed.multisig_signatures")
+        val witness = readField(decoder, "$name.signed.authority_witness")
+        assertEquals(50, witness.size, "$name: Ed25519 witness length")
         require(decoder.remaining() == 0) { "$name: signed transaction has trailing bytes" }
 
         val signature = decodeSignature(name, signatureField)

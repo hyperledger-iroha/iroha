@@ -353,7 +353,8 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     var signed = CanonicalNoritoReader(data: Data(wire.dropFirst()))
     let signatureWrapper = try signed.readCompactField()
     let payload = try signed.readCompactField()
-    let attachments = try signed.readCompactField()
+    let multisig = try signed.readCompactField()
+    let witness = try signed.readCompactField()
     guard signed.remaining() == 0 else {
       throw ToriiClientError.invalidPayload("golden signed transaction contains trailing bytes")
     }
@@ -383,7 +384,8 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     var canonicalSigned = CompactNoritoWriter()
     canonicalSigned.writeField(canonicalWrapper.data)
     canonicalSigned.writeField(payload)
-    canonicalSigned.writeField(attachments)
+    canonicalSigned.writeField(multisig)
+    canonicalSigned.writeField(witness)
     var substituted = Data([1])
     substituted.append(canonicalSigned.data)
     return substituted

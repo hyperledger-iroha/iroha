@@ -1362,7 +1362,10 @@ not accepted. Only global, state-resolved `Applied` succeeds; `Rejected` and
 When supplying a custom `transactionCodec` to `NexusAppClient`, payload hash
 aliases must be exact lowercase 64-character hex and must match the returned
 payload bytes. Finalization must return canonical version-1, single-signature
-`Transfer::Asset` bytes plus the exact compact-entrypoint hash. Before any
+`Transfer::Asset` bytes plus the exact compact-entrypoint hash. The signed
+envelope ends with an empty multisig option and the single-key authority
+witness. Its algorithm and key must match the payload authority. The witness
+does not change the signing prehash or the transaction ID. Before any
 submission, the facade independently finalizes and hashes those bytes with the
 transaction codec with native account admission, rejects conflicting byte/hash
 aliases, and rechecks the signable payload prehash. Torii response hash aliases are likewise conflict-checked
@@ -2642,8 +2645,9 @@ pinned to the configured base.
   exponent), with up to 28 fractional digits and a 512-bit mantissa.
 - Keep asset IDs in canonical holding form
   (`<base58-asset-definition-id>#<i105-account-id>` with optional `#dataspace:<id>`) when
-  chaining mint and transfer steps. The helpers do not guess missing account or
-  scope suffixes, ensuring all peers derive the same destination.
+  chaining mint and transfer steps. Pass a data space ID to `composeAssetHoldingId`
+  as a safe integer or a canonical decimal string in the unsigned 64-bit range.
+  Omit it for a global balance.
 - Reuse the exported `normalizeAccountId()` / `normalizeAssetId()` helpers when you
   accept human input. They canonicalise multihash identifiers into the uppercase
   format expected by the data model, preventing subtle casing mismatches before
@@ -5741,6 +5745,14 @@ consensus recovery and proof-derived outcomes are application-independent. The
 closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
+The same value codecs support the separate Arena payloads `ArenaTermsV1`,
+`ArenaParticipantV1`, `GamePayoutAllocationV1` and `ArenaResultV1`. Allocation
+slots must increase strictly and amounts must be positive exact quantities.
+These codecs do not activate a game profile or authorize debits. Verifying
+roster membership, deposit precision and the sum of awards requires the
+original admission and an authorized proof relation. The current race policies
+remain unchanged.
+
 `buildJoinGameSessionV1` requires the exact terms shown for wallet approval:
 
 ```js
@@ -5869,3 +5881,52 @@ The portable browser transport never derives an occurrence or encodes native
 instructions: its native admission transport binds the returned identity and exact
 prepared executable. Multisig HTTP helpers send strict JSON. Retired hand-written
 Norito request-DTO encoders are removed.
+
+### Durable native payments (Node)
+
+`NativePaymentSession.open` authenticates the exact signed genesis against
+independently selected pins. Supply the authority's runtime signing key as
+`privateKey` and a **separate nonzero 32-byte encryption key** as `finalityKey`.
+The bridge clears its temporary copies. The caller controls the original keys
+and must retain the same finality key securely across restarts.
+
+Set `journals` and `finalityCheckpoints` to private directories. The SDK
+selects a separate encrypted finality record for each request under the latter.
+To reopen a payment, use the same genesis, pins, keys, directories, exact
+intent and fee authorization. Pass the saved `expectedWorkflowId` when
+recreating the operation. Losing the key or rolling back the directory can
+prevent recovery.
+
+- `submit` authorizes at most one new paid transaction per call. Set
+  `retryRejectedStep` only to replace an independently verified ledger
+  rejection. The payment can have up to eight transaction identities in total.
+- `resume` reuses the exact retained carrier without authorizing replacement.
+- `recover` checks the outcome without signing or dispatching.
+- Cancelling an observation leaves any ledger effect intact. Reopen the same
+  workflow and recover its outcome.
+
+Only a successful `outcome.receipt` grants a `VerifiedPaymentReceipt`. A
+receiver can use `NativePaymentReceiptVerifier` with its own genesis pins,
+expected terms, consecutive proofs and original execution evidence. Await each
+`verifyNext` before continuing. The verifier retains its authenticated prefix
+across calls. Its `allocationBudgetBytes` bounds the proof and evidence
+snapshots retained by native workers. Synchronous argument copies and verifier
+scratch have separate limits. A `NativePaymentVerificationError` with
+`localUnavailable` indicates that local capacity prevented verification.
+Resolve the capacity issue and retry the same proof.
+
+Pass the opaque receipt and an independently selected customer mapping to
+`PaymentInbox`. Its unique credit and pending notification share one atomic
+record. A separate balance increment could double-credit the customer.
+
+`NativePaymentSession.fullReturn(originalReceipt, expiryHeight, feePaymentJson)`
+derives the exact reverse terms. Supply a positive canonical decimal `u64`
+expiry height. Review `returnTermsJson` and retain the return workflow ID.
+The same three operation methods apply. A verified return provides
+`linkedReturn` and its reverse `receipt`, while the original success remains
+unchanged. `VerifiedPaymentReturn.verify` independently checks the two
+receipts against the return terms.
+
+The [native boundary tests](test/README.md) exercise the authenticated addon
+using synthetic execution. The facade tests use an injected binding. Real
+network and release qualification remain open.

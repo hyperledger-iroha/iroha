@@ -47,6 +47,8 @@ pub mod account;
 pub mod alias;
 /// Declarative alias/SNS setup names, intents, plans, and diagnostics.
 pub mod alias_setup;
+/// Arena application payloads independent of the installed game interfaces.
+pub mod arena;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
 mod base58;

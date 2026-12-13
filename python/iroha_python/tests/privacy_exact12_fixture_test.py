@@ -955,28 +955,38 @@ def test_projection_zeroes_every_protocol_specific_derived_statement_field(
 def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound() -> None:
     bundle = _bundle()
     row = bundle.rows[0]
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     for signed, match in (
         (b"\x00" + row.signed_transaction_versioned_norito[1:], "version 1"),
-        (b"\x01" + _encode_fields([b"", signed_fields[1], signed_fields[2]]), "signature"),
+        (b"\x01" + _encode_fields([b"", *signed_fields[1:]]), "signature"),
         (
             b"\x01"
             + _encode_fields(
                 [
                     signed_fields[0],
                     bundle.rows[1].unsigned_transaction_payload_norito,
-                    signed_fields[2],
+                    *signed_fields[2:],
                 ]
             ),
             "unsigned payload",
         ),
-        (b"\x01" + _encode_fields([signed_fields[0], signed_fields[1], b"\x01\x00"]), "multisig"),
+        (b"\x01" + _encode_fields([*signed_fields[:2], b"\x01\x00", signed_fields[3]]), "multisig"),
+        (b"\x01" + _encode_fields(signed_fields[:3]), "field"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], b""]), "authority witness"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], signed_fields[3][:-1]]), "authority witness"),
     ):
         _assert_row_rejected(
             bundle,
             0,
             replace(row, signed_transaction_versioned_norito=signed),
             match,
+        )
+    for offset in (0, 5, 10, -1):
+        witness = bytearray(signed_fields[3])
+        witness[offset] ^= 1
+        signed = b"\x01" + _encode_fields([*signed_fields[:3], bytes(witness)])
+        _assert_row_rejected(
+            bundle, 0, replace(row, signed_transaction_versioned_norito=signed), "authority witness"
         )
     changed_hash = bytearray(row.signed_transaction_hash)
     changed_hash[0] ^= 1
@@ -1020,7 +1030,7 @@ def test_trusted_archive_identity_closes_signature_and_opaque_proof_substitution
         require_trusted_privacy_exact12_fixture_bundle_v1(FIXTURE_BYTES, FIXTURE_BYTES[:-1])
 
     row = canonical.rows[0]
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     signature = bytearray(signed_fields[0])
     signature[-1] ^= 1
     signed_fields[0] = bytes(signature)
@@ -1045,7 +1055,7 @@ def test_trusted_archive_identity_closes_signature_and_opaque_proof_substitution
     unsigned = row.unsigned_transaction_payload_norito.replace(
         row.submit_proof_instruction_norito, instruction, 1
     )
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     signed_fields[1] = unsigned
     proof_row = replace(
         row,

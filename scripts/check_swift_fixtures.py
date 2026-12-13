@@ -22,6 +22,9 @@ from norito_fixture_frame import (
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
+    iroha_hash_hex,
+    signed_transaction_entrypoint_hash_hex,
+    signed_transaction_payload,
 )
 
 DEFAULT_SOURCE = Path("fixtures/norito_rpc")
@@ -278,66 +281,6 @@ def require_lower_hex(value: object, length: int, context: str) -> str:
     if len(text) != length or any(ch not in "0123456789abcdef" for ch in text):
         raise ValueError(f"{context} must be exactly {length} lowercase hexadecimal digits")
     return text
-
-
-def iroha_hash(data: bytes) -> str:
-    digest = bytearray(hashlib.blake2b(data, digest_size=32).digest())
-    digest[-1] |= 1
-    return digest.hex()
-
-
-def compact_length(value: int) -> bytes:
-    output = bytearray()
-    remaining = value
-    while True:
-        byte = remaining & 0x7F
-        remaining >>= 7
-        if remaining:
-            byte |= 0x80
-        output.append(byte)
-        if not remaining:
-            return bytes(output)
-
-
-def decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
-    start = offset
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if byte & 0x80 == 0:
-            if data[start:offset] != compact_length(value):
-                raise ValueError("non-canonical compact field length")
-            return value, offset
-        shift += 7
-    raise ValueError("truncated or overflowing compact field length")
-
-
-def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    length, payload_offset = decode_compact_length(data, offset)
-    end = payload_offset + length
-    if end > len(data):
-        raise ValueError(f"truncated {context}")
-    return data[payload_offset:end], end
-
-
-def signed_transaction_payload(data: bytes) -> bytes:
-    _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
-    payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
-    _, offset = read_norito_field(
-        data, offset, "SignedTransaction.multisig_signatures"
-    )
-    if offset != len(data):
-        raise ValueError("SignedTransaction has trailing or legacy envelope fields")
-    return payload
-
-
-def signed_transaction_entrypoint_hash(data: bytes) -> str:
-    payload = signed_transaction_payload(data)
-    preimage = b"\x00\x00\x00\x00" + compact_length(len(payload)) + payload
-    return iroha_hash(preimage)
 
 
 def validate_encoded_file(name: str, encoded_file: object, context: str) -> str:
@@ -638,11 +581,11 @@ def load_payload_records(path: Path, *, shared: bool) -> Dict[str, PayloadRecord
             signed_hash = require_lower_hex(
                 entry["signed_hash"], 64, f"{context}.signed_hash"
             )
-            if iroha_hash(payload_bytes) != payload_hash:
+            if iroha_hash_hex(payload_bytes) != payload_hash:
                 raise ValueError(f"{context}.payload_hash does not match payload bytes")
             if signed_transaction_payload(signed_bare) != payload_bare:
                 raise ValueError(f"{context}.signed_base64 does not contain payload bytes")
-            if signed_transaction_entrypoint_hash(signed_bare) != signed_hash:
+            if signed_transaction_entrypoint_hash_hex(signed_bare) != signed_hash:
                 raise ValueError(f"{context}.signed_hash does not match signed bytes")
             body = PayloadRecord(
                 name=name,
@@ -758,7 +701,7 @@ def load_manifest_records(path: Path, *, swift: bool) -> Dict[str, ManifestRecor
             raise ValueError(f"{context}.encoded_len does not match payload_base64")
         if len(signed_bytes) != signed_len:
             raise ValueError(f"{context}.signed_len does not match signed_base64")
-        if iroha_hash(payload_bytes) != payload_hash:
+        if iroha_hash_hex(payload_bytes) != payload_hash:
             raise ValueError(f"{context}.payload_hash does not match payload bytes")
         payload_codec_bytes = payload_bytes
         signed_codec_bytes = signed_bytes
@@ -775,7 +718,7 @@ def load_manifest_records(path: Path, *, swift: bool) -> Dict[str, ManifestRecor
             )
         if signed_transaction_payload(signed_codec_bytes) != payload_codec_bytes:
             raise ValueError(f"{context}.signed_base64 does not contain payload bytes")
-        if signed_transaction_entrypoint_hash(signed_codec_bytes) != signed_hash:
+        if signed_transaction_entrypoint_hash_hex(signed_codec_bytes) != signed_hash:
             raise ValueError(f"{context}.signed_hash does not match signed bytes")
         for identity, seen, label in (
             (payload_hash, payload_hashes, "payload_hash"),

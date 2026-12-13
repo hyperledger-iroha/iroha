@@ -210,6 +210,7 @@ from .address import (
     normalize_i105_discriminant,
 )
 from .address import (
+    is_asset_balance_scope as _is_asset_balance_scope,
     require_canonical_asset_definition_id as _require_canonical_asset_definition_id,
 )
 from .connect import (
@@ -272,6 +273,7 @@ from .torii_client_governance_ballots import (
     bind_governance_ballot_network_id,
     create_torii_client_governance_ballot_mixin,
 )
+from .torii_client_identifiers import ToriiClientIdentifiersMixin
 from .torii_client_iso20022 import (
     OperatorSigningContext,
     ToriiClientIsoOperatorContextMixin,
@@ -11832,6 +11834,7 @@ class _StakingPreparationHTTPError(requests.HTTPError):
 
 
 class ToriiClient(
+    ToriiClientIdentifiersMixin,
     _ToriiClientSpaceDirectoryMixin,
     ToriiClientIsoOperatorContextMixin,
     _ToriiClientRuntimeAuthMixin,
@@ -16211,20 +16214,17 @@ class ToriiClient(
         *,
         scope: Optional[str] = None,
     ) -> str:
-        """Build a canonical asset balance bucket literal."""
+        """Build a global balance ID or use an exact `dataspace:<u64>` scope."""
 
-        definition = _require_non_empty_string(
-            asset_definition_id,
-            "compose_asset_id.asset_definition_id",
+        definition = _require_canonical_asset_definition_id(
+            asset_definition_id, "compose_asset_id.asset_definition_id"
         )
-        account = _require_non_empty_string(account_id, "compose_asset_id.account_id")
-        literal = f"{definition}#{account}"
-        if scope:
-            scope_text = _require_non_empty_string(scope, "compose_asset_id.scope")
-            if scope_text.isdigit():
-                scope_text = f"dataspace:{scope_text}"
-            literal = f"{literal}#{scope_text}"
-        return literal
+        account = _normalize_exact_any_i105_account_id(account_id, "compose_asset_id.account_id")
+        if scope is None:
+            return f"{definition}#{account}"
+        if not _is_asset_balance_scope(scope):
+            raise ValueError("compose_asset_id.scope must use canonical dataspace:<u64> syntax")
+        return f"{definition}#{account}#{scope}"
 
     @staticmethod
     def _envelope_hash_hex(envelope: "SignedTransactionEnvelope") -> str:

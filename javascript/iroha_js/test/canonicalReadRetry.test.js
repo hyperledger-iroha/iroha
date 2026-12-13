@@ -16,7 +16,7 @@ import {
 const READ = { method: "POST", path: "/v1/multisig/proposals/query" };
 const NOW = 1_800_000_000_000;
 const refusal = (extra = {}) => Object.assign(new Error("capacity is busy"), {
-  status: 429, code: "query_validation_failed", ...extra,
+  status: 429, code: "query_capacity_exceeded", ...extra,
 });
 
 function mockClock(t) {
@@ -125,6 +125,37 @@ test("authentication, validation, transport and untyped failures execute once", 
     refusal({ code: undefined }), refusal({ status: "429" }),
     new TypeError("Failed to fetch"),
   ]) {
+    let calls = 0;
+    await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
+      calls += 1;
+      throw error;
+    } }), (actual) => actual === error);
+    assert.equal(calls, 1);
+  }
+});
+
+test("generic validation cannot acquire capacity retry authority from its message", async () => {
+  for (const message of [
+    "capacity is busy",
+    "Reached the limit of parallel queries. Either wait for previous queries to complete, or increase the limit in the config.",
+  ]) {
+    const error = refusal({
+      code: "query_validation_failed",
+      message,
+      retryAfterSeconds: 1,
+    });
+    let calls = 0;
+    await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
+      calls += 1;
+      throw error;
+    } }), (actual) => actual === error);
+    assert.equal(calls, 1);
+  }
+});
+
+test("retired query capacity aliases execute once and preserve their error", async () => {
+  for (const code of ["capacity_limit", "authority_quota_exceeded"]) {
+    const error = refusal({ code, retryAfterSeconds: 1 });
     let calls = 0;
     await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
       calls += 1;

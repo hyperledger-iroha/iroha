@@ -15308,13 +15308,6 @@ function requireExactAssetHoldingId(value, context) {
   if (canonical !== literal) {
     rejectType(`${context} must be an exact canonical asset holding id`);
   }
-  const parts = literal.split("#");
-  if (parts.length === 3) {
-    const match = /^dataspace:(0|[1-9][0-9]*)$/u.exec(parts[2]);
-    if (match === null) {
-      rejectType(`${context} must use a canonical dataspace scope`);
-    }
-  }
   return literal;
 }
 

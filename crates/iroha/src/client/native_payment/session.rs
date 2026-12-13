@@ -33,6 +33,83 @@ impl core::fmt::Debug for NativePaymentSession {
 }
 
 impl NativePaymentSession {
+    /// Check the caller's separate storage key before opening any payment files.
+    ///
+    /// Callers must provision an independent random key. This check can detect
+    /// direct reuse of the signing payload, but cannot verify key provenance.
+    /// # Errors
+    /// Rejects the wrong length, an all-zero key or the signing bytes themselves.
+    pub fn check_finality_key<'a>(
+        key: &'a [u8],
+        signing_payload: &[u8],
+    ) -> Result<&'a [u8; 32], NativePaymentError> {
+        const INVALID: &str = "pending finality requires a dedicated nonzero 32-byte key";
+        let key: &[u8; 32] = key
+            .try_into()
+            .map_err(|_| NativePaymentError::InvalidRequest(INVALID))?;
+        if key.iter().all(|byte| *byte == 0) || key.as_slice() == signing_payload {
+            return Err(NativePaymentError::InvalidRequest(INVALID));
+        }
+        Ok(key)
+    }
+
+    /// Decode the independently provisioned Norito JSON pins shared by payment clients.
+    ///
+    /// This only parses the caller's trust input. Authenticate the signed genesis
+    /// against these pins before constructing a verifier.
+    /// # Errors
+    /// Rejects missing, malformed, oversized or ambiguous inputs. Preserves
+    /// typed local resource failures so callers can distinguish a failed read.
+    pub fn parse_genesis_pins(
+        bytes: &[u8],
+    ) -> Result<iroha_data_model::sumeragi_finality::SignedGenesisPinsV1, norito::json::Error> {
+        use iroha_crypto::PublicKey;
+        use iroha_data_model::{
+            NetworkId, block::BlockHeader, parameter::system::ConsensusMode,
+            sumeragi_finality::SignedGenesisPinsV1,
+        };
+        use iroha_model_base::peer::PeerId;
+
+        #[derive(norito::derive::JsonDeserialize)]
+        #[norito(deny_unknown_fields)]
+        struct Pins {
+            chain_id: String,
+            network_id: NetworkId,
+            genesis_hash: HashOf<BlockHeader>,
+            signed_genesis_sha256: String,
+            genesis_public_key: PublicKey,
+            roster: Vec<PeerId>,
+            mode: ConsensusMode,
+        }
+
+        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+            return Err(norito::json::Error::Message(
+                "payment genesis pins must fit in one MiB".into(),
+            ));
+        }
+        let pins: Pins = norito::json::from_slice(bytes)?;
+        let mut digest = [0; 32];
+        if pins
+            .signed_genesis_sha256
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+            || hex::decode_to_slice(&pins.signed_genesis_sha256, &mut digest).is_err()
+        {
+            return Err(norito::json::Error::Message(
+                "signed genesis digest must contain 64 lowercase hexadecimal digits".into(),
+            ));
+        }
+        Ok(SignedGenesisPinsV1 {
+            chain_id: pins.chain_id,
+            network_id: pins.network_id,
+            genesis_hash: pins.genesis_hash,
+            signed_genesis_sha256: digest,
+            genesis_public_key: pins.genesis_public_key,
+            roster: pins.roster,
+            mode: pins.mode,
+        })
+    }
+
     /// Retain an independently selected verifier with a finite local history capacity.
     ///
     /// The capacity includes the tip and its witness parents. At least three decisions

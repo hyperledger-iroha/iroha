@@ -2576,6 +2576,102 @@ int32_t connect_norito_kagemusha_wallet_registration_source_relocate_v1(
     const uint8_t* source, size_t source_length, const uint8_t* root, size_t root_length,
     connect_norito_kagemusha_wallet_result_v1* out);
 
+/* First-release C/JNI payment ownership contract. Original Rust workflow ownership.
+ * All spans must remain readable and immutable for the synchronous call.
+ * All output handles are reset to zero before admission. Handles are positive,
+ * type checked, bounded and never reused; each returned owner must be closed.
+ * 0=success, -1=invalid, -2=closed/wrong owner, -3=local resource refusal,
+ * -4=already consumed/busy, -100=internal. Never infer payment success from status.
+ */
+
+uint32_t connect_norito_native_payment_revision_v1(void);
+/* Config contains explicit network, chain, authority, endpoint, key algorithm,
+ * journal/checkpoint paths, original byte-pool size, retained decisions,
+ * max accepted calls and max blocking workers. Key, token and the independent 32-byte finality key stay separate runtime
+ * secrets; canonical JSON contains no key and is never persisted by the bridge.
+ */
+int32_t connect_norito_native_payment_session_open_v1(
+    const uint8_t *config, unsigned long config_len,
+    const uint8_t *genesis, unsigned long genesis_len,
+    const uint8_t *pins, unsigned long pins_len,
+    const uint8_t *key, unsigned long key_len,
+    const uint8_t *token, unsigned long token_len,
+    const uint8_t *finality_key, unsigned long finality_key_len, uint64_t *session);
+int32_t connect_norito_native_payment_session_close_v1(uint64_t session);
+int32_t connect_norito_native_payment_operation_create_v1(uint64_t session,
+    const uint8_t *intent, unsigned long intent_len,
+    const uint8_t *fees, unsigned long fees_len, uint64_t *operation);
+int32_t connect_norito_native_payment_operation_id_v1(uint64_t operation, uint64_t *bytes);
+int32_t connect_norito_native_payment_operation_close_v1(uint64_t operation);
+/* Construct one original future; no paid action occurs until wait starts.
+ * Only submit may authorize a replacement attempt after authenticated rejection.
+ */
+int32_t connect_norito_native_payment_start_submit_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+int32_t connect_norito_native_payment_start_resume_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+int32_t connect_norito_native_payment_start_recover_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+/* wait blocks only the caller-supplied executor thread. cancel requests observation
+ * cancellation; wait may continue joining already accepted blocking workers.
+ * Admission and original pool custody survive close/cancel until actual completion.
+ */
+int32_t connect_norito_native_payment_call_wait_v1(uint64_t call, uint64_t *outcome);
+int32_t connect_norito_native_payment_call_cancel_v1(uint64_t call);
+int32_t connect_norito_native_payment_call_close_v1(uint64_t call);
+int32_t connect_norito_native_payment_outcome_info_v1(uint64_t outcome, uint64_t *bytes);
+/* Absent receipt is zero and is not an error. Only successful native verification
+ * can yield a nonzero receipt. Original typed failures stay in outcome until close.
+ */
+int32_t connect_norito_native_payment_outcome_receipt_v1(uint64_t outcome, uint64_t *receipt);
+int32_t connect_norito_native_payment_outcome_close_v1(uint64_t outcome);
+/* projection: 0=transaction hash, 1=settlement JSON, 2=fee JSON, 3=execution Norito.
+ * Every projection is informational and cannot reconstitute a receipt capability.
+ */
+int32_t connect_norito_native_payment_receipt_bytes_v1(uint64_t receipt, uint8_t projection, uint64_t *bytes);
+int32_t connect_norito_native_payment_receipt_close_v1(uint64_t receipt);
+/* Receiver options contain exact expected hash (optional), byte budget and account
+ * discriminant. Pins/complete expected intent are independently caller selected.
+ */
+int32_t connect_norito_native_payment_receiver_open_v1(
+    const uint8_t *options, unsigned long options_len,
+    const uint8_t *genesis, unsigned long genesis_len,
+    const uint8_t *pins, unsigned long pins_len,
+    const uint8_t *intent, unsigned long intent_len, uint64_t *receiver);
+int32_t connect_norito_native_payment_receiver_verify_next_v1(uint64_t receiver,
+    const uint8_t *proof, unsigned long proof_len, uint64_t *outcome);
+int32_t connect_norito_native_payment_receiver_receipt_v1(uint64_t receiver,
+    const uint8_t *evidence, unsigned long evidence_len, uint64_t *outcome);
+int32_t connect_norito_native_payment_receiver_close_v1(uint64_t receiver);
+int32_t connect_norito_native_payment_inbox_open_v1(
+    const uint8_t *options, unsigned long options_len, uint64_t *inbox);
+int32_t connect_norito_native_payment_inbox_credit_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len, uint8_t *credit_status);
+int32_t connect_norito_native_payment_inbox_notification_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len, uint64_t *bytes);
+int32_t connect_norito_native_payment_inbox_acknowledge_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len);
+int32_t connect_norito_native_payment_inbox_close_v1(uint64_t inbox);
+/* Output snapshots retain their original WorkflowBytes pool. Read never allocates
+ * a second Rust backing. A short caller buffer reports required length without copy.
+ */
+int32_t connect_norito_native_payment_bytes_read_v1(uint64_t bytes,
+    uint8_t *destination, unsigned long capacity, unsigned long *required);
+int32_t connect_norito_native_payment_bytes_close_v1(uint64_t bytes);
+
+/* Canonical full returns retain the original successful payment unchanged. */
+int32_t connect_norito_native_payment_full_return_create_v1(uint64_t id, uint64_t original, const uint8_t* expiry, unsigned long expiry_len, const uint8_t* fees, unsigned long fees_len, uint64_t* out);
+int32_t connect_norito_native_payment_operation_return_terms_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_outcome_linked_return_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_original_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_reverse_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_link_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_full_return_verify_v1(uint64_t original, uint64_t reverse, const uint8_t* expiry, unsigned long expiry_len, const uint8_t* fees, unsigned long fees_len, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_close_v1(uint64_t id);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

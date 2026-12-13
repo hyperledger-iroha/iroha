@@ -926,8 +926,16 @@ public enum PrivacyExact12FixtureCodecV1 {
             label: "signed payload"
         )
         let multisig = try reader.readField(maximum: 1, label: "multisig option")
+        let witness = try reader.readField(maximum: 50, label: "Ed25519 authority witness")
         try reader.requireFinished(label: "signed transaction")
-        guard !signature.isEmpty,
+        var payload = CanonicalNoritoReader(data: unsignedPayload)
+        _ = try payload.readCompactField()
+        let key = try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
+            payload.readCompactField(), context: "Exact12 authority"
+        )
+        let signer = AccountAddress.ControllerInfo(algorithm: .ed25519, publicKey: key)
+        guard witness == AccountIdCodec.singleKeyWitness(signer, layout: .compact),
+              !signature.isEmpty,
               embeddedPayload == unsignedPayload,
               multisig == Data([0]) else {
             throw PrivacyExact12FixtureCodecErrorV1.invalidCrossFieldBinding(

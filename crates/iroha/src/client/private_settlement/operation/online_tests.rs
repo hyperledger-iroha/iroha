@@ -25,6 +25,8 @@ struct World {
     hold_finalize: bool,
     reject_register: bool,
     reject_finalize: bool,
+    fail_next_proof_at: Option<u64>,
+    fail_next_receipt: bool,
     shed_forwarded_register: bool,
     // Refuse Register as Torii does once fewer than two inclusion heights remain.
     refuse_late_register: bool,
@@ -35,6 +37,8 @@ struct Transport(Mutex<World>);
 
 #[path = "tests/crash_recovery.rs"]
 mod crash_recovery;
+#[path = "tests/precedence.rs"]
+mod precedence;
 
 #[derive(Debug, thiserror::Error)]
 #[error("restricted-original-phase-cause")]
@@ -264,6 +268,11 @@ impl Transport {
             );
         }
         if path.ends_with("/receipt") {
+            if std::mem::take(&mut world.fail_next_receipt) {
+                return Err(eyre::Report::new(norito::Error::AllocationFailed {
+                    bytes: 29,
+                }));
+            }
             let response = match &world.receipt {
                 Some(receipt) if !world.defer_terminal_observation => receipt.clone(),
                 _ => PrivateSettlementBundleReceiptResponseV1::Pending {
@@ -312,6 +321,12 @@ impl Transport {
             );
         }
         let height: u64 = path.rsplit('/').next().unwrap().parse()?;
+        if world.fail_next_proof_at == Some(height) {
+            world.fail_next_proof_at = None;
+            return Err(eyre::Report::new(norito::Error::AllocationFailed {
+                bytes: 17,
+            }));
+        }
         let proof = world
             .proofs
             .get(&height)
@@ -425,6 +440,8 @@ fn restart_fixture(
         hold_finalize: false,
         reject_register: false,
         reject_finalize: false,
+        fail_next_proof_at: None,
+        fail_next_receipt: false,
         shed_forwarded_register: false,
         refuse_late_register: false,
         sidecars: None,

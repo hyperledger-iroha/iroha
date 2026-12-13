@@ -14,6 +14,8 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, Numeric, Quantity, RoundingMode};
 use mv::storage::StorageReadOnly;
 use norito::codec::Encode;
+#[path = "game_arena.rs"]
+pub mod arena;
 #[path = "game_items.rs"]
 pub(crate) mod items;
 #[path = "game_resources.rs"]
@@ -1467,7 +1469,7 @@ mod tests {
     pub(super) fn key(slot: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![slot + 1; 32], Algorithm::Ed25519).unwrap()
     }
-    fn fixture() -> GameSessionRecordV1 {
+    pub(super) fn fixture() -> GameSessionRecordV1 {
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([3; 32]),
         ));
@@ -1534,7 +1536,7 @@ mod tests {
         refresh_fixture_admission(&mut session);
         session
     }
-    fn refresh_fixture_admission(session: &mut GameSessionRecordV1) {
+    pub(super) fn refresh_fixture_admission(session: &mut GameSessionRecordV1) {
         session.manifest_hash =
             game_message_hash_v1(&session.network_id, "session-manifest", &session.manifest);
         session.roster_hash = game_roster_hash_v1(

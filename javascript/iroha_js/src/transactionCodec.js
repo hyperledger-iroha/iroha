@@ -1,3 +1,4 @@
+import { parseAssetBalanceScope } from "./normalizers.js";
 import {
   connectSignatureLength, connectSignatureTag, verifyConnectSignature,
   MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_ACCOUNT_SIGNATURE_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD,
@@ -19,7 +20,11 @@ import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
 import { blake2b256 } from "./blake2b.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
-import { getNoritoWireLayout, withNoritoWireLayout } from "./noritoValueCodecs.js";
+import {
+  encodeSingleAuthorityWitnessValue,
+  getNoritoWireLayout,
+  withNoritoWireLayout,
+} from "./noritoValueCodecs.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import {
   encodeAccountIdNoritoValue,
@@ -1122,11 +1127,10 @@ function assetScopeArchive(scope) {
   if (scope === null) {
     return enumTag(0);
   }
-  const match = /^dataspace:(0|[1-9]\d*)$/u.exec(scope);
-  if (!match) {
+  const value = parseAssetBalanceScope(scope);
+  if (value === null) {
     fail(INVALID_ASSET, ("asset scope must use" + TEXT_CANONICAL + "dataspace:<u64> syntax"));
   }
-  const value = normalizeUnsigned(match[1], UINT64_MAX, "asset dataspace scope");
   return Buffer.concat([enumTag(1), field(field(u64(value)))]);
 }
 
@@ -2747,8 +2751,15 @@ function signatureArchive(signature) {
   return field(constVecBytes(signature));
 }
 
-function bareSignedTransaction(payload, signature) {
-  return struct([signatureArchive(signature), payload, Buffer.of(0)]);
+function authorityWitnessArchive(authority) {
+  const curve = getCurveEntryByAlgorithm(authority.algorithm).id;
+  return withNoritoWireLayout(getNoritoWireLayout(), () =>
+    encodeSingleAuthorityWitnessValue(curve, authority.publicKey),
+  );
+}
+
+function bareSignedTransaction(payload, signature, authority) {
+  return struct([signatureArchive(signature), payload, Buffer.of(0), authorityWitnessArchive(authority)]);
 }
 
 function transactionHashFromPayload(payload) {
@@ -3100,7 +3111,7 @@ function finalizeBrowserTransaction(
   if (!verified) {
     fail(INVALID_SIGNATURE, SIGNATURE_VERIFY_MESSAGE);
   }
-  const bare = bareSignedTransaction(payload, signatureBytes);
+  const bare = bareSignedTransaction(payload, signatureBytes, authority);
   const signedTransaction = format === "bare" ? bare : Buffer.concat([Buffer.of(1), bare]);
   const hash = transactionHashFromPayload(payload);
   return {
@@ -3148,7 +3159,7 @@ export function finalizeBrowserExecutableBatchTransaction(
 /**
  * Read the signed envelope before interpreting its payload under a specific admission policy.
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @returns {{payload: Buffer, signatureLength: number}}
+ * @returns {{payload: Buffer, signatureLength: number, authorityWitness: Buffer}}
  */
 function signedTransactionParts(signedTransaction, format = "versioned") {
   const versioned = bytes(signedTransaction, "signedTransaction", {
@@ -3177,6 +3188,7 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
   signatureValue.assertEof();
   const payload = reader.readField("payload");
   const multisig = reader.readField("multisigSignatures");
+  const authorityWitness = reader.readField("authorityWitness");
   reader.assertEof();
   if (
     !multisig.equals(Buffer.of(0)) ||
@@ -3188,20 +3200,25 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
       "signedTransaction is not a supported single-signature external transaction",
     );
   }
-  return { payload, signatureLength: rawSignature.length };
+  return { payload, signatureLength: rawSignature.length, authorityWitness };
 }
 
-function requireSignedTransactionSignatureLength(signatureLength, authority) {
+function requireSignedTransactionController({ signatureLength, authorityWitness }, authority) {
   if (signatureLength !== connectSignatureLength(authority.algorithm)) {
     fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction signature length does not match its controller");
+  }
+  // Comparing the complete archive checks the binding and canonical field framing.
+  if (!authorityWitness.equals(authorityWitnessArchive(authority))) {
+    fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction authority witness does not match its controller");
   }
 }
 
 /** @internal Exact Transfer::Asset hash for the transfer-only Nexus contract. */
 export function _browserSignedTransferTransactionHashHex(signedTransaction, networkPrefix) {
-  const { payload, signatureLength } = signedTransactionParts(signedTransaction);
+  const parts = signedTransactionParts(signedTransaction);
+  const { payload } = parts;
   const authority = validateTransactionPayload(payload, null, null, networkPrefix);
-  requireSignedTransactionSignatureLength(signatureLength, authority);
+  requireSignedTransactionController(parts, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
 
@@ -3214,7 +3231,8 @@ export function browserSignedTransactionHashHex(signedTransaction, networkPrefix
 }
 
 function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, format) {
-  const { payload, signatureLength } = signedTransactionParts(signedTransaction, format);
+  const parts = signedTransactionParts(signedTransaction, format);
+  const { payload } = parts;
   let transferError;
   let authority;
   try {
@@ -3243,7 +3261,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       );
     }
   }
-  requireSignedTransactionSignatureLength(signatureLength, authority);
+  requireSignedTransactionController(parts, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
 

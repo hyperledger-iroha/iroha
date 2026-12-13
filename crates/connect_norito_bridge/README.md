@@ -309,3 +309,29 @@ for the witness constructor. The subject signing key stays with the caller.
 Both C output buffers use `iroha_privacy_free_buffer`; failure publishes neither.
 This signing preparation does not authenticate governance State or provide
 proving, paired-host transport, transaction submission, or release qualification.
+
+## Native payments
+
+The C `connect_norito_native_payment_*_v1` functions and Kotlin/JVM
+`NativePaymentNative` methods use the Rust SDK's native payment workflow.
+Open a session with independently pinned signed genesis, explicit account and
+network settings, a journal directory and a finality directory. Supply the
+software signing key, optional API token and a separate 32-byte finality key
+as runtime inputs. Keep the finality key and both directories across restarts.
+Each exact request has its own encrypted finality record.
+
+Creating an operation binds payment terms and fees without sending anything.
+Submit authorizes at most one new transaction per call. A replacement needs
+an independently verified ledger rejection and explicit `retry_rejected_step`
+on that submit. The journal holds at most eight transaction identities, including
+the original. Resume can retransmit an existing carrier.
+Recover only observes. Cancellation stops observation and leaves the durable
+operation available for recovery. Wait joins accepted blocking work before
+releasing its permit. Close all handles, including returned byte handles.
+The allocation budget covers retained bridge bytes and receiver snapshots.
+Workflow storage, transport and encoding scratch have separate limits.
+
+A successful bridge call reports that the call completed. Only a verified
+receipt can authorize inbox credit. An independent receiver checks consecutive
+finality proofs and the expected payment intent. A full return has its own
+expiry, fees, workflow and receipt linked to the verified original.

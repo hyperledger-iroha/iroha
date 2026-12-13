@@ -167,7 +167,7 @@ enum CanonicalUnsignedTransactionTestSupport {
       }
       scope.writeUInt32LE(1)
       var dataspacePayload = CompactNoritoWriter()
-      dataspacePayload.writeUInt64LE(dataspace)
+      dataspacePayload.writeField(CompactNorito.encodeUInt64(dataspace))
       scope.writeField(dataspacePayload.data)
     }
     source.writeField(scope.data)

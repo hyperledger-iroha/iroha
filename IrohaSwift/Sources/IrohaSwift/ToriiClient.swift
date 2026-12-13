@@ -13954,14 +13954,14 @@ fileprivate func normalizeDetachedAssetTransferDefinition(
     return normalized
 }
 
-fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> String {
+fileprivate func detachedAssetTransferDataSpaceId(_ value: String) throws -> UInt64? {
     guard !value.isEmpty, value.utf8.count <= 30 else {
         throw ToriiClientError.invalidPayload(
             "asset_balance_scope must be exactly global or dataspace:<u64>."
         )
     }
     if value == "global" {
-        return value
+        return nil
     }
     let prefix = "dataspace:"
     guard value.hasPrefix(prefix) else {
@@ -13979,7 +13979,7 @@ fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> 
             "asset_balance_scope must contain a canonical decimal u64 dataspace id."
         )
     }
-    return value
+    return parsed
 }
 
 fileprivate func normalizeDetachedAssetTransferAmount(_ value: String) throws -> String {
@@ -14191,7 +14191,7 @@ public struct ToriiAssetTransferRequest: Codable, Sendable, Equatable {
     ) throws -> Self {
         let authority = try normalizeDetachedAssetTransferAccount(authority, field: "authority")
         let assetDefinitionId = try normalizeDetachedAssetTransferDefinition(assetDefinitionId)
-        let assetBalanceScope = try normalizeDetachedAssetTransferScope(assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(assetBalanceScope)
         let amount = try normalizeDetachedAssetTransferAmount(amount)
         let destination = try normalizeDetachedAssetTransferAccount(destination, field: "destination")
         let memo = try normalizeDetachedAssetTransferMemo(memo)
@@ -14341,9 +14341,9 @@ public struct ToriiAssetTransferIntent: Decodable, Sendable, Equatable {
         assetDefinitionId = try normalizeDetachedAssetTransferDefinition(
             container.decode(String.self, forKey: .assetDefinitionId)
         )
-        assetBalanceScope = try normalizeDetachedAssetTransferScope(
-            container.decode(String.self, forKey: .assetBalanceScope)
-        )
+        let scope = try container.decode(String.self, forKey: .assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(scope)
+        assetBalanceScope = scope
         amount = try normalizeDetachedAssetTransferAmount(
             container.decode(String.self, forKey: .amount)
         )
@@ -14899,20 +14899,8 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
         source.writeField(encodedDefinition.data)
-        var scope = CompactNoritoWriter()
-        if request.assetBalanceScope == "global" {
-            scope.writeUInt32LE(0)
-        } else {
-            let literal = String(request.assetBalanceScope.dropFirst("dataspace:".count))
-            guard let dataspace = UInt64(literal) else {
-                throw ToriiClientError.invalidPayload("asset balance scope is not canonical.")
-            }
-            scope.writeUInt32LE(1)
-            var dataspacePayload = CompactNoritoWriter()
-            dataspacePayload.writeUInt64LE(dataspace)
-            scope.writeField(dataspacePayload.data)
-        }
-        source.writeField(scope.data)
+        let dataspaceId = try detachedAssetTransferDataSpaceId(request.assetBalanceScope)
+        source.writeField(CompactNorito.encodeAssetBalanceScope(dataspaceId))
         return source.data
     }
 

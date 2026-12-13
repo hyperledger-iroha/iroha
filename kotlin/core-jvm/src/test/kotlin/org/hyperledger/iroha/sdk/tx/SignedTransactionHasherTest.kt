@@ -82,7 +82,7 @@ class SignedTransactionHasherTest {
         val transaction = signed(adapter.encodeTransaction(samplePayload()), 0x44)
 
         assertEquals(9, countSizedFields(transaction.encodedPayload()))
-        assertEquals(3, countSizedFields(SignedTransactionEncoder.encode(transaction)))
+        assertEquals(4, countSizedFields(SignedTransactionEncoder.encode(transaction)))
     }
 
     @Test

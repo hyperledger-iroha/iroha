@@ -52,6 +52,20 @@ def __getattr__(name: str):
 
 
 
+def is_asset_balance_scope(value: object) -> bool:
+    """Check the exact data space suffix of an asset holding, excluding the leading #."""
+    if not isinstance(value, str) or not value.startswith("dataspace:"):
+        return False
+    digits = value.removeprefix("dataspace:")
+    return (
+        1 <= len(digits) <= 20
+        and digits.isascii()
+        and digits.isdecimal()
+        and (len(digits) == 1 or digits[0] != "0")
+        and int(digits) < 1 << 64
+    )
+
+
 def require_canonical_asset_definition_id(value: object, context: str) -> str:
     """Return one exact V1 asset-definition address or raise ``ValueError``."""
 

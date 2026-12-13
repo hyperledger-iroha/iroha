@@ -287,7 +287,7 @@ class ExplicitChainContextTest {
         fieldIndex: Int,
         replacement: ByteArray,
     ): ByteArray {
-        val fields = decodeSizedFields(encoded, 3)
+        val fields = decodeSizedFields(encoded, 4)
         fields[fieldIndex] = replacement.copyOf()
         return encodeSizedFields(fields)
     }

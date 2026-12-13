@@ -264,11 +264,11 @@ class NoritoJavaCodecAdapterParityTest {
         )
         val encodedPayload = adapter.encodeTransaction(payload)
         val sigA = MultisigSignature.fromCurveId(0x01, TestEd25519Keys.publicKey(0x11), fill(0x22, 64))
-        val sigBKeyLiteral = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x33))
+        val sigBKeyLiteral = encodePublicKeyMultihash(0x01, memberKeyB)
         val sigB = MultisigSignature.fromPublicKeyLiteral(sigBKeyLiteral, fill(0x44, 64))
         val signed = SignedTransaction(encodedPayload, fill(0x44, 64), fill(0x55, 32), adapter.schemaName())
             .toBuilder()
-            .setMultisigSignatures(MultisigSignatures.of(listOf(sigA, sigB)))
+            .setMultisigSignatures(MultisigSignatures.of(listOf(sigB, sigA)))
             .build()
 
         val encodedAuthorityPayload = adapter.encodeTransaction(payload)
@@ -319,6 +319,12 @@ class NoritoJavaCodecAdapterParityTest {
         readField(signedDecoder, "signed.payload")
         val multisigField = readField(signedDecoder, "signed.multisig_signatures")
         val multisigPayload = assertNotNull(decodeOptionPayload(multisigField, "signed.multisig_signatures"))
+        val witness = readField(signedDecoder, "signed.authority_witness")
+        assertContentEquals(witness, byteArrayOf(1, 0, 0, 0) + byteArrayOf(114, 1, 1, 2, 2, 0, 108, 2) +
+            ByteArray(7) + listOf(memberB, memberA).fold(byteArrayOf()) { bytes, member ->
+                bytes + byteArrayOf(49, 4, 0, 0, 0, 0, 40, 32) + ByteArray(7) + member.publicKey +
+                    byteArrayOf(2, member.weight.toByte(), 0)
+            })
         assertEquals(0, signedDecoder.remaining())
 
         // Rust `MultisigSignatures { signatures }` frames its one named field.
@@ -330,12 +336,12 @@ class NoritoJavaCodecAdapterParityTest {
         val compact = multisigDecoder.compactLenActive()
         assertMultisigSignaturePayload(
             canonicalDecoder(readSequenceElement(multisigDecoder, compact, "multisig[0]")),
-            sigA,
+            0, sigB,
             "multisig[0]",
         )
         assertMultisigSignaturePayload(
             canonicalDecoder(readSequenceElement(multisigDecoder, compact, "multisig[1]")),
-            sigB,
+            1, sigA,
             "multisig[1]",
         )
         assertEquals(0, multisigDecoder.remaining())
@@ -677,15 +683,13 @@ class NoritoJavaCodecAdapterParityTest {
 
     private fun assertMultisigSignaturePayload(
         decoder: NoritoDecoder,
+        index: Int,
         signature: MultisigSignature,
         field: String,
     ) {
-        // Rust `MultisigSignature { signer, signature }` frames each named field.
-        val publicKeyPayload = decodeFieldPayload(readField(decoder, "$field.signer"), BYTE_VECTOR_ADAPTER, "$field.signer")
+        val member = decodeFieldPayload(readField(decoder, "$field.member"), NoritoAdapters.uint(16), "$field.member")
         val signaturePayload = decodeFieldPayload(readField(decoder, "$field.signature"), BYTE_VECTOR_ADAPTER, "$field.signature")
-        assertEquals(signature.publicKey().size + 1, publicKeyPayload.size, "$field public key payload length mismatch")
-        assertEquals(signature.algorithmTag, publicKeyPayload[0].toInt() and 0xFF, "$field algorithm tag mismatch")
-        assertContentEquals(signature.publicKey(), publicKeyPayload.copyOfRange(1, publicKeyPayload.size))
+        assertEquals(index.toLong(), member, "$field member index")
         assertContentEquals(signature.signature(), signaturePayload, "$field signature payload mismatch")
         assertEquals(0, decoder.remaining(), "$field payload should not have trailing bytes")
     }

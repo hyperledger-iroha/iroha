@@ -185,7 +185,7 @@ pub(super) struct NativePaymentLedger {
     source: Arc<dyn PaymentSource>,
     reads_remaining: AtomicUsize,
     receipt: Mutex<Option<VerifiedPaymentReceipt>>,
-    error: Mutex<Option<NativePaymentObservationError>>,
+    error: Mutex<Option<(TransactionIdentityV1, NativePaymentObservationError)>>,
     storage: Arc<dyn WorkflowStorage>,
     finality: BoundNativePaymentFinality,
     observation_lease: WorkflowId,
@@ -248,7 +248,7 @@ impl NativePaymentLedger {
     pub fn take_error(
         &self,
     ) -> Result<Option<NativePaymentObservationError>, NativePaymentObservationError> {
-        Ok(lock(&self.error)?.take())
+        Ok(lock(&self.error)?.take().map(|(_, cause)| cause))
     }
 
     async fn read_proof(&self, height: u64) -> Result<PaymentProof, NativePaymentObservationError> {
@@ -282,11 +282,20 @@ impl NativePaymentLedger {
     ) -> Result<Option<VerifiedPaymentReceipt>, NativePaymentObservationError> {
         self.finality_business(marker).await
     }
-    async fn read_carrier(
+    pub(super) async fn read_carrier(
         &self,
         identity: &TransactionIdentityV1,
     ) -> Result<CommittedOutcome, NativePaymentObservationError> {
         let (outcome, receipt) = self.finality_carrier(*identity).await?;
+        // The verifier has authenticated and durably pinned this exact execution.
+        // Retire its earlier failed read here, before a replacement can record its
+        // own failure. Status, absence and admission refusal never enter this path.
+        if matches!(outcome, CommittedOutcome::Rejected { .. }) {
+            let mut slot = lock(&self.error)?;
+            if slot.as_ref().is_some_and(|(failed, _)| failed == identity) {
+                *slot = None;
+            }
+        }
         if let Some(receipt) = receipt {
             *lock(&self.receipt)? = Some(receipt);
         }
@@ -327,7 +336,7 @@ impl WorkflowLedger for NativePaymentLedger {
                     if let Ok(mut slot) = lock(&self.error)
                         && slot.is_none()
                     {
-                        *slot = Some(error);
+                        *slot = Some((*identity, error));
                     }
                     CommittedOutcome::ReadFailed { detail }
                 }

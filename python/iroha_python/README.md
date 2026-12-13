@@ -14,6 +14,30 @@ key algorithms and complete weighted multisig policies. `AccountId` is always
 domainless. Missing native validation fails explicitly, and canonical parsers
 reject surrounding whitespace.
 
+## Native identifier policies and claims
+
+`TransactionDraft` registers inactive RAM-LFE programs and identifier policies
+under its authority, activates them separately, deactivates programs and
+revokes opaque identifiers. Program registration takes the full native policy
+record with a signed HKDF-SHA3-512 commitment. The public summaries returned by
+`ToriiClient.list_ram_lfe_program_policies()` and `list_identifier_policies()`
+omit that commitment.
+
+For owner requests, select a chain discriminant and the same exact network in
+`LocalSigningContext` and `ToriiCanonicalRequestAuth`. Call
+`prepare_identifier_claim` with the beneficiary, policy, normalized input and a
+fresh private 32-byte nonce encoded as lowercase hex. Keep the input and nonce
+out of logs. Pass the same values and the original `output_opening` to
+`issue_identifier_claim_receipt`. The `phone#retail` policy requires
+`phone_e164`, the `phone_retail` program and an independent attestor. Supply its
+signed canonicality statement separately. Use `resolve_identifier` to look up a
+live binding under the same owner policy.
+
+`TransactionDraft.claim_identifier(account, receipt)` accepts the exact public
+response and checks the network, beneficiary and original opening. The ledger
+verifies signatures, live permissions and expiry. Use
+`get_identifier_claim_by_receipt` to read the persisted binding after commitment.
+
 ## Local contract argument verification
 
 `iroha_python.encode_contract_arguments_v1` is the exact callable from the
@@ -529,8 +553,9 @@ from this authenticated page API.
 `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64`. It validates the
 outer Norito frame and canonical Base64, bounded compact lengths and row order,
 and every nested statement, proof envelope, submission instruction, intent
-projection, unsigned payload, signed payload, and pipeline-hash binding. The
-decoded models are frozen and snapshot mutable byte inputs.
+projection, unsigned payload, signed payload, and pipeline-hash binding.
+Each signed row must include an Ed25519 authority witness matching the
+unsigned payload. The decoded models are frozen and snapshot mutable byte inputs.
 
 ```python
 from pathlib import Path
@@ -858,8 +883,9 @@ revoke_draft = client.revoke_dataspace_manifest(
 # pipeline; Torii never accepts private signing material on these routes.
 ```
 
-For dataspace-scoped balances, build the concrete asset bucket with
-`compose_asset_id` and submit mutations through the SDK transaction helpers.
+Use `compose_asset_id` with a canonical asset definition and an I105 account ID.
+Omit `scope` for a global balance. For a balance in a data space, pass
+`dataspace:<id>` with a canonical unsigned 64-bit decimal ID.
 `mint_fee_payment` and `transfer_fee_payment` are recommended intents quoted
 for their respective exact unsigned payloads:
 

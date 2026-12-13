@@ -365,7 +365,8 @@ pub struct WorkflowRunOptions {
     /// fresh exact-absence read.
     pub retransmit_identical_bytes: bool,
     /// Explicitly authorize a replacement transaction identity for a step whose
-    /// previous identity is authoritatively closed.
+    /// previous identity is authoritatively closed. One run may sign at most
+    /// one new identity per step, even when a further replacement would fit.
     pub retry_rejected_step: bool,
 }
 
@@ -414,6 +415,21 @@ pub struct WorkflowHandle {
 enum Mode {
     Run,
     Recover,
+}
+
+#[derive(Clone, Copy)]
+enum JournalExpectation<'a> {
+    Latest,
+    // None means the caller selected a workflow with no journal yet.
+    Selected(Option<&'a WorkflowProgressV1>),
+}
+
+#[derive(Default)]
+struct CallEffects {
+    retransmitted: bool,
+    // Steps advance in order. A new signature consumes this call's authority
+    // for that step, including when it finishes a previously prepared payload.
+    newly_signed_step: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -702,14 +718,30 @@ impl WorkflowEngine {
         &self,
         id: WorkflowId,
         plan: Option<&WorkflowPlanV1>,
+        expectation: JournalExpectation<'_>,
     ) -> Result<Session<'_>, WorkflowError> {
         let lease = self
             .storage
             .acquire_runner(&id)
             .map_err(|error| storage_error(&error))?;
-        // A lost creation race reloads the winner's journal.
+        // A lost creation race reloads the winner's journal and checks it
+        // against the original selection before starting any work.
         for _ in 0..2 {
-            if let Some((journal, stored)) = self.load(&id)? {
+            let loaded = self.load(&id)?;
+            if let JournalExpectation::Selected(expected) = expectation
+                && loaded
+                    .as_ref()
+                    .map(|(journal, _)| journal.progress())
+                    .as_ref()
+                    != expected
+            {
+                return Err(WorkflowError::new(
+                    WorkflowErrorCode::JournalConflict,
+                    WorkflowStage::Load,
+                    "the journal changed after the caller selected its transaction attempts",
+                ));
+            }
+            if let Some((journal, stored)) = loaded {
                 return Ok(Session {
                     engine: self,
                     id,
@@ -777,7 +809,7 @@ impl WorkflowEngine {
         options: &WorkflowRunOptions,
     ) -> Result<WorkflowProgressV1, WorkflowError> {
         check_options(options)?;
-        let mut session = self.open(id, None)?;
+        let mut session = self.open(id, None, JournalExpectation::Latest)?;
         // A refused driver still reports the progress of the journal this call validated.
         let result =
             match driver.map(|driver| check_driver(driver, &session.journal.identity.driver)) {
@@ -853,7 +885,7 @@ impl WorkflowEngine {
         options: &WorkflowRunOptions,
         mode: Mode,
     ) -> Result<(), WorkflowError> {
-        let mut retransmitted = false;
+        let mut effects = CallEffects::default();
         loop {
             if session.journal.native_payment_completion.is_some() {
                 return Err(WorkflowError::new(
@@ -884,7 +916,7 @@ impl WorkflowEngine {
                         driver,
                         options,
                         read_only,
-                        &mut retransmitted,
+                        &mut effects,
                     )
                     .await?
                 }
@@ -914,7 +946,7 @@ impl WorkflowEngine {
         driver: Option<&dyn WorkflowDriver>,
         options: &WorkflowRunOptions,
         read_only: bool,
-        retransmitted: &mut bool,
+        effects: &mut CallEffects,
     ) -> Result<bool, WorkflowError> {
         use TransactionStateV1 as S;
         let state = session.transaction_state(index);
@@ -930,7 +962,13 @@ impl WorkflowEngine {
             }
             S::OutcomeUnknown | S::Pending => {
                 return self
-                    .observe(session, index, options, read_only, retransmitted)
+                    .observe(
+                        session,
+                        index,
+                        options,
+                        read_only,
+                        &mut effects.retransmitted,
+                    )
                     .await;
             }
             _ if read_only => return Ok(false),
@@ -948,7 +986,7 @@ impl WorkflowEngine {
                 })?;
             }
             S::Rejected => {
-                if !options.retry_rejected_step {
+                if !options.retry_rejected_step || effects.newly_signed_step == Some(index) {
                     return Err(closed_identity_error(&session.journal, index));
                 }
                 session.commit(|journal| {
@@ -965,7 +1003,10 @@ impl WorkflowEngine {
                 })?;
             }
             S::Proving => self.build(session, index, driver).await?,
-            S::ReadyToSign => self.sign(session, index).await?,
+            S::ReadyToSign => {
+                self.sign(session, index).await?;
+                effects.newly_signed_step = Some(index);
+            }
             S::Signed => self.dispatch_persisted(session, index, false).await?,
             // Handled above, or never the current step of a workflow that is not terminal.
             S::Submitting
@@ -1577,7 +1618,9 @@ impl WorkflowHandle {
         &self,
         completion: &NativePaymentCompletionV1,
     ) -> Result<WorkflowProgressV1, WorkflowError> {
-        let mut session = self.engine.open(self.id, Some(&self.plan))?;
+        let mut session =
+            self.engine
+                .open(self.id, Some(&self.plan), JournalExpectation::Latest)?;
         if session.journal.native_payment_completion.as_ref() == Some(completion) {
             return Ok(session.journal.progress());
         }
@@ -1625,7 +1668,20 @@ impl WorkflowHandle {
         driver: &dyn WorkflowDriver,
         options: &WorkflowRunOptions,
     ) -> Result<WorkflowProgressV1, WorkflowError> {
-        self.run_session(driver, options)
+        self.run_session(driver, options, JournalExpectation::Latest)
+            .await
+            .map_err(|error| self.engine.with_stored_progress(&self.id, error))
+    }
+
+    /// Run only if the engine still sees the caller's exact selection under
+    /// its runner lease. A missing journal authorizes only initial creation.
+    pub(crate) async fn run_at_progress(
+        &self,
+        driver: &dyn WorkflowDriver,
+        options: &WorkflowRunOptions,
+        expected: Option<&WorkflowProgressV1>,
+    ) -> Result<WorkflowProgressV1, WorkflowError> {
+        self.run_session(driver, options, JournalExpectation::Selected(expected))
             .await
             .map_err(|error| self.engine.with_stored_progress(&self.id, error))
     }
@@ -1634,10 +1690,11 @@ impl WorkflowHandle {
         &self,
         driver: &dyn WorkflowDriver,
         options: &WorkflowRunOptions,
+        expectation: JournalExpectation<'_>,
     ) -> Result<WorkflowProgressV1, WorkflowError> {
         check_options(options)?;
         check_driver(driver, &self.plan.driver)?;
-        let mut session = self.engine.open(self.id, Some(&self.plan))?;
+        let mut session = self.engine.open(self.id, Some(&self.plan), expectation)?;
         let result = self
             .engine
             .drive(&mut session, Some(driver), options, Mode::Run)

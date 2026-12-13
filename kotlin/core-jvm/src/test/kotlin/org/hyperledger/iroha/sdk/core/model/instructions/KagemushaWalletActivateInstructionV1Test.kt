@@ -107,7 +107,7 @@ class KagemushaWalletActivateInstructionV1Test {
         assertContentEquals(exactWire, SignedTransactionEncoder.encodeVersioned(retained))
         assertContentEquals(signed.encodedPayload(), retained.encodedPayload())
         assertContentEquals(signed.signature(), retained.signature())
-        // The existing public key is retained independently; it is not in SignedTransaction wire.
+        assertContentEquals(signer.publicKey(), retained.publicKey())
         assertContentEquals(signer.publicKey(), signed.publicKey())
         val decoded = codec.decodeTransaction(retained.encodedPayload())
         assertEquals(instruction.toInstructionBox(), assertIs<Executable.Instructions>(decoded.executable).instructions.single())
