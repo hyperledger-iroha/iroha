@@ -409,6 +409,89 @@ impl MatchedBenchmarkWorkloadV1 {
     }
 }
 
+/// Author the benchmark's original signed entries before the FASTPQ bootstrap
+/// check. Keep every instruction in order, including registration before mint
+/// and each validator's registration before activation. A stake registration
+/// consumes one monetary slot even though it is not a Mint instruction.
+fn matched_genesis_batches(transactions: Vec<Vec<InstructionBox>>) -> Vec<Vec<InstructionBox>> {
+    let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
+    let capacity = intrinsic.max_deltas.min(intrinsic.max_transcripts);
+    let mut result = Vec::new();
+    let mut entry = Vec::new();
+    let mut used = 0;
+    for instruction in transactions.into_iter().flatten() {
+        let monetary = instruction.as_any().is::<RegisterPublicLaneValidator>()
+            || matches!(
+                instruction
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::MintBox>(),
+                Some(iroha::data_model::isi::MintBox::Asset(_))
+            );
+        if monetary && used == capacity {
+            result.push(std::mem::take(&mut entry));
+            used = 0;
+        }
+        used += u32::from(monetary);
+        entry.push(instruction);
+    }
+    if !entry.is_empty() {
+        result.push(entry);
+    }
+    result
+}
+
+#[test]
+fn matched_genesis_keeps_instruction_order_and_bounds_each_signed_entry() -> Result<()> {
+    for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (3, 8)] {
+        let shape = TopologyShape::new(participants);
+        let entries = (0..shape.process_count())
+            .map(|i| {
+                let key = KeyPair::try_from_seed(
+                    vec![u8::try_from(i + 1).unwrap(); 32],
+                    Algorithm::BlsNormal,
+                )
+                .unwrap();
+                let pop = iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap();
+                GenesisTopologyEntry::new(PeerId::new(key.public_key().clone()), pop)
+            })
+            .collect::<Vec<_>>();
+        let peers = entries.iter().map(|e| e.peer.clone()).collect::<Vec<_>>();
+        let mut original = genesis_post_topology(
+            shape,
+            &peers,
+            &entries[shape.global_validator_count()..],
+            REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
+        );
+        for i in 0..count {
+            let payment = MatchedBenchmarkWorkloadV1::new(participants, 7, i, false)?;
+            original.extend(payment.genesis()?.into_iter().skip(usize::from(i != 0)));
+        }
+        let batches = matched_genesis_batches(original.clone());
+        // Five signed network inputs precede the fixture's post-topology entries.
+        assert!(batches.len() + 5 <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize);
+        assert!(batches.iter().flatten().eq(original.iter().flatten()));
+        let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
+        let cap = intrinsic.max_deltas.min(intrinsic.max_transcripts) as usize;
+        let mut total = 0;
+        for batch in batches {
+            let count = batch
+                .iter()
+                .filter(|i| {
+                    i.as_any().is::<RegisterPublicLaneValidator>()
+                        || i.as_any().is::<iroha::data_model::isi::MintBox>()
+                })
+                .count();
+            assert!((1..=cap).contains(&count));
+            total += count;
+        }
+        assert_eq!(
+            total,
+            1 + 2 * shape.process_count() + 2 * participants * usize::try_from(count)?
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn matched_benchmark_builder(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
@@ -434,7 +517,7 @@ pub(super) fn matched_benchmark_builder(
             transactions.extend(post.clone());
             unexecuted_genesis_factory_with_post_topology(
                 Vec::new(),
-                transactions,
+                matched_genesis_batches(transactions),
                 topology,
                 entries,
                 genesis_staking_policy(),

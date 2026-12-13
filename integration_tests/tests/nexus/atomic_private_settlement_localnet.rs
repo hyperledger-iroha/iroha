@@ -5752,15 +5752,18 @@ fn participant_assets_execute_paid_setup_after_signed_genesis_domain_transfer() 
                 )
                 .into(),
             ]);
-            let mut nexus = iroha_config::parameters::actual::Nexus::default();
-            nexus.fees.fee_asset_id = nexus_fee_asset_definition_id().clone();
-            nexus.fees.fee_sink_account_id = BOB_ID.clone();
-            nexus.fees.base_fee = Quantity::zero();
-            nexus.fees.per_byte_fee = Quantity::zero();
-            nexus.fees.per_instruction_fee =
-                NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
-            nexus.fees.per_gas_unit_fee = Quantity::zero();
-            config.nexus = Some(nexus);
+            // TestChainConfig defaults to a signed zero-fee genesis. Author the
+            // actual rates here so registration exercises the production fee path.
+            let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+            fees.fee_asset_id = nexus_fee_asset_definition_id();
+            fees.fee_sink_account_id = BOB_ID.clone();
+            fees.base_fee = Quantity::zero();
+            fees.per_byte_fee = Quantity::zero();
+            fees.per_instruction_fee = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
+            fees.per_gas_unit_fee = Quantity::zero();
+            config.genesis_parameters.push(Parameter::Custom(
+                fees.into_custom_parameter().expect("signed setup fees"),
+            ));
             let mut chain = CertifiedTestChain::start(config)
                 .expect("the actual signed genesis registers and transfers the bootstrap domain");
             assert_eq!(chain.genesis_account(), &SAMPLE_GENESIS_ACCOUNT_ID.clone());
