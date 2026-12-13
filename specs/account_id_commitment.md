@@ -4241,8 +4241,8 @@ The coordinator's provisional rulings:
     recognizers return an attempt result that carries a deferral, under one
     observer over the whole multisig parse.
   - F3 goes to B12 (below).
-  - F5 is an instance of open item 48: an instruction frame of length L whose
-    nested sequence count exceeds its own canonical ceiling of 8L defers on a
+  - F5 illustrates item 48. An instruction frame of length L whose nested
+    sequence count exceeds its own canonical ceiling of 8L defers on a
     node whose unobserved outer sequence ceiling is also 8L, while a node with a
     wider ceiling rejects it. B13 fixes it at the source with one shared Norito
     helper for every base64 form, which observes the nested decode before it
@@ -4474,12 +4474,9 @@ The coordinator's provisional rulings:
     as an enclosing budget, a local deferral. If an FI assertion can exceed
     the ceiling, which nobody has shown either way, every node would defer it
     forever. That contradicts the rule B8's module states.
-  - Open item 48: a parse that no observer watches, under a node-local outer
-    scope whose ceiling equals the inner one, can have a forged inner length
-    absorbed by the outer layer. It stays open (coordinator default, 2026-12-12;
-    the owner may overturn it). B13 fixed F5 above. Item 48 below records
-    the HTTP witness correction and the remaining review of callers before
-    network qualification.
+  - Item 48 covers coincident input and caller limits. B13 fixes F5 above.
+    The entry below records the HTTP witness correction and the review
+    of the other production callers.
   - Lane ivm's two query notes, outside the consensus path, form
     `B14-query-decode-resource-classification` (the above-Core lane, after
     `1b-torii-handler-work`; it gates network qualification, not step 2;
@@ -4957,9 +4954,9 @@ list hold the evidence.
     `account_object_controller_state_follows_the_configured_route_bound`.
 
 Outstanding work includes the SCCP codec (item 7), access to the claim
-application (item 13), the authenticated XOR inventory at `H` (item 19)
-and the remaining caller review under item 48. Item 10 records the
-Rust-produced frame vectors.
+application (item 13) and the authenticated XOR inventory at `H` (item 19).
+Item 10 records the Rust-produced frame vectors. Item 48 records the
+decode-budget review.
 
 Decisions and open items in detail
 
@@ -5484,19 +5481,14 @@ Decisions and open items in detail
     writer and independent read-back. Assign their implementation and
     operation, verify source completeness and rehearse against the
     predecessor's root rule before adoption (section 9.3.1).
-48. An unobserved parse under a node-local outer decode scope (lane ivm,
-    2026-12-12, while re-cutting B8; section 11). Where no observer watches a
-    parse, and a node-local outer scope has the same ceiling as an inner scope
-    that the parse derives from its input, the outer layer can absorb a forged
-    inner length: the refusal then matches the live outer scope and is
-    classified as local, so that node defers what other nodes reject. It stays
-    open (coordinator default, 2026-12-12; the owner may overturn it). The B10
-    review found one instance (its F5, section 11): an instruction frame whose
-    nested sequence count exceeds its own canonical ceiling defers on a node
-    whose outer ceiling coincides and is rejected by a node with a wider one.
-    B13 fixes it at the source, with a shared Norito helper that observes the
-    nested decode before installing the limits the input derives, and an
-    equal-ceiling control.
+48. **Decode limits and caller ownership.** A malformed frame can exceed
+    an input-derived ceiling that happens to equal a node's outer budget.
+    If a decoder classifies the error after dropping the inner scope, the
+    remaining outer ceiling can turn a deterministic rejection into a local
+    deferral. B10 found this for nested sequence counts in instructions.
+    B13 uses Norito's `decode_nested_attempt` to observe the nested decode
+    before installing the limits derived from the input. Its equal-ceiling
+    regression distinguishes the two causes.
 
     The same issue occurred in Torii HTTP authentication, outside consensus
     execution. In `app_auth.rs`, `decode_witness_value` now observes both
@@ -5504,9 +5496,26 @@ Decisions and open items in detail
     `bounded_witness_attributes_field_limits_to_the_frame_or_the_caller`
     checks that an invalid field length is rejected at equal and wider
     caller limits. A valid witness that exhausts a narrower HTTP budget
-    still returns `CapacityLimit`. The coordinator must review the remaining
-    callers that can install input-derived limits under a live node-local
-    budget before network qualification.
+    still returns `CapacityLimit`.
+
+    Static review of the remaining candidate callers found no independent
+    node-local Norito ceiling active during error classification.
+
+    - The Sumeragi execution worker starts with an empty thread-local
+      budget chain. Transaction dispatch, the VM host, key-session
+      instructions, Musubi, retail fees and reward settlement carry
+      resource reservations without installing another decode scope.
+      The raw beacon envelope helper has only test callers in this tree.
+    - Signed-query JSON closes its ingress scope before classifying
+      errors. Authentication also closes its decode scope before the
+      receipt readers run. Signer checks use a distinct read scope.
+    - Body and lane record readers retain storage credits through restart,
+      replay, merge and evidence reads. Those credits install no Norito
+      ceiling around the layout decoders.
+
+    Recheck ownership whenever a caller wraps these operations in
+    `DecodeBudgetContext::with`. Keep the observer outside input-derived
+    limits and retain tests for both coincident and wider caller budgets.
 49. The owner approved the Android downloads. Both `:client-android` and
     `:kagemusha-wallet-android` passed `testDebugUnitTest` and
     `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
