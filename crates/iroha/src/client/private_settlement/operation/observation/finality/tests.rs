@@ -259,24 +259,24 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn two_capacity_waits_repeat_only_the_refused_proof_then_publish_in_order() {
+async fn three_capacity_waits_repeat_only_the_refused_proof_then_publish_in_order() {
     let _files = FILE_TESTS.acquire().await.unwrap();
-    let fixture = Fixture::with_capacity_refusals(3, false, 2);
+    let fixture = Fixture::with_capacity_refusals(3, false, 3);
     let ledger = fixture.reopen();
-    ledger.begin_call(5).unwrap();
+    ledger.begin_call(6).unwrap();
     let started = std::time::Instant::now();
     let (block, evidence) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
-    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert!(started.elapsed() >= Duration::from_secs(7));
     assert!(evidence.result().is_ok());
     assert_eq!(block.height(), 3);
     assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
-    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 3]);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 2, 3]);
     drop(ledger);
     let ledger = fixture.reopen();
     ledger.begin_call(0).unwrap();
     let (block, _) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
     assert_eq!(block.height(), 3);
-    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 3]);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 2, 3]);
 }
 
 #[tokio::test]

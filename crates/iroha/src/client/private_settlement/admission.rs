@@ -120,7 +120,10 @@ pub(in crate::client) struct AdmissionBudget {
 }
 
 impl AdmissionBudget {
+    // Signed requests retain their existing admission policy. Only a
+    // refused, idempotent proof read can use the longer backoff below.
     const MAX_RETRIES: u8 = 2;
+    const FINALITY_RETRIES: u8 = 5;
 
     pub(in crate::client) fn new(client: &Client) -> Result<Self> {
         let configured = if client.torii_request_timeout.is_zero() {
@@ -190,19 +193,24 @@ impl AdmissionBudget {
         }
         let delay = crate::error::retry_after(response.headers())?;
         let envelope = refusal_envelope(response)?;
-        if envelope.code() != CODE
+        if !(1..=5).contains(&delay.as_secs())
+            || envelope.code() != CODE
             || envelope.details.as_ref()?.retry_after_seconds != Some(delay.as_secs())
         {
             return None;
         }
-        self.reserve_delay(delay)
+        // A burst can last longer than two server hints. Give queued
+        // readers time to drain, without shortening the advertised delay.
+        let used = Self::FINALITY_RETRIES - self.retries_left;
+        let backoff = Duration::from_secs(1 << used.min(2));
+        self.reserve_delay(delay.max(backoff))
     }
 }
 
 impl AccountClient {
     /// Acquire one global proof for private-settlement preparation or observation.
     /// Every attempt, including a repeated GET, spends one of `remaining` reads.
-    /// A typed Torii query-capacity refusal permits up to two repeats under the
+    /// A typed Torii query-capacity refusal permits up to five repeats under the
     /// same deadline. Exhaustion before dispatch returns `None`. A final refusal
     /// remains in the opaque response for the caller's original native decoder.
     ///
@@ -213,7 +221,10 @@ impl AccountClient {
         height: NonZeroU64,
         remaining: &AtomicUsize,
     ) -> Result<Option<SumeragiFinalityProofResponse>> {
-        let mut budget = AdmissionBudget::new(self.client())?;
+        let mut budget = AdmissionBudget {
+            retries_left: AdmissionBudget::FINALITY_RETRIES,
+            ..AdmissionBudget::new(self.client())?
+        };
         let client = match budget.deadline {
             Some(end) => self.client().with_request_deadline(end),
             None => self.client().clone(),
@@ -246,12 +257,12 @@ impl AccountClient {
                 continue;
             }
             if response.status() == StatusCode::OK
-                && budget.retries_left < AdmissionBudget::MAX_RETRIES
+                && budget.retries_left < AdmissionBudget::FINALITY_RETRIES
             {
                 // Transport recovery alone never authenticates a proof. Avoid
                 // logging the requested height, client identity or response.
                 tracing::warn!(
-                    refusals = AdmissionBudget::MAX_RETRIES - budget.retries_left,
+                    refusals = AdmissionBudget::FINALITY_RETRIES - budget.retries_left,
                     "Private settlement finality GET returned HTTP 200 after HTTP 429 query_capacity_exceeded"
                 );
             }
@@ -324,7 +335,7 @@ mod tests {
         let too_many = StatusCode::TOO_MANY_REQUESTS;
         let mut budget = AdmissionBudget {
             deadline: None,
-            retries_left: 2,
+            retries_left: AdmissionBudget::FINALITY_RETRIES,
         };
         for response in [
             wire(StatusCode::SERVICE_UNAVAILABLE, capacity, 1),
@@ -360,12 +371,21 @@ mod tests {
         budget.deadline = Some(Instant::now() + Duration::from_millis(500));
         assert_eq!(budget.finality_delay(&response), None);
         budget.deadline = None;
-        for _ in 0..2 {
+        for seconds in [1, 2, 4, 4, 4] {
             assert_eq!(
                 budget.finality_delay(&response),
-                Some(Duration::from_secs(1))
+                Some(Duration::from_secs(seconds))
             );
         }
+        assert_eq!(budget.finality_delay(&response), None);
+        budget.retries_left = AdmissionBudget::FINALITY_RETRIES;
+        let mut longer = wire(too_many, capacity, 5);
+        longer
+            .headers_mut()
+            .insert("retry-after", "5".parse().unwrap());
+        assert_eq!(budget.finality_delay(&longer), Some(Duration::from_secs(5)));
+        // There is room for the header but not for the second wait's backoff.
+        budget.deadline = Some(Instant::now() + Duration::from_millis(1500));
         assert_eq!(budget.finality_delay(&response), None);
     }
 

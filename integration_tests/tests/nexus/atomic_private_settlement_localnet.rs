@@ -2762,24 +2762,27 @@ fn wait_for_identical_receipt(
             "receipt observations omitted every peer"
         );
         let diagnostic_context = SmokeDiagnosticScopeV1::capture();
-        let observations = collect_bounded_observations(peers, TEST_STACK_BYTES, |peer| {
-            let response = observe_smoke_receipt_job_v1(
-                diagnostic_context.clone(),
-                &reported_finalized,
-                || {
-                    peer.client()
-                        .client()
-                        .private_settlement_bundle_receipt_v1(bundle_id)
-                },
-                |response| match response {
-                    Ok(PrivateSettlementBundleReceiptResponseV1::Finalized(receipt)) => {
-                        Some(receipt.finalized_height)
-                    }
-                    _ => None,
-                },
-            );
-            (peer.id(), response)
-        });
+        // Independent terminal reads use the finality worker bound. Each
+        // peer still contributes one response to this exact comparison.
+        let observations =
+            peer_observation::collect_finality_observations(peers, TEST_STACK_BYTES, |peer| {
+                let response = observe_smoke_receipt_job_v1(
+                    diagnostic_context.clone(),
+                    &reported_finalized,
+                    || {
+                        peer.client()
+                            .client()
+                            .private_settlement_bundle_receipt_v1(bundle_id)
+                    },
+                    |response| match response {
+                        Ok(PrivateSettlementBundleReceiptResponseV1::Finalized(receipt)) => {
+                            Some(receipt.finalized_height)
+                        }
+                        _ => None,
+                    },
+                );
+                (peer.id(), response)
+            });
         let mut receipts = Vec::new();
         let mut not_finalized = Vec::new();
         for (peer_id, response) in observations {

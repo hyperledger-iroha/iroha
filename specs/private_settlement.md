@@ -2372,10 +2372,21 @@ signed request and its response must name the expected bundle, leg and digest.
 Finality catch-up can read one height ahead. Each HTTP read costs one unit
 of the caller's budget, including a speculative read discarded on failure.
 Preparation and settlement share the allowance (64 reads by default).
+
+Torii's single-height and interval GETs can require the full shared query
+memory pool. An original read that encounters contention releases both
+worker permits before waiting in the bounded memory queue. It must reclaim
+both workers immediately upon receipt of memory or give the memory back.
+The queue shares the request's original time limit, and a zero queue timeout
+keeps admission nonblocking. A read with an inherited reservation keeps
+the existing memory charge and limits.
+
 On a global proof GET, Torii's HTTP 429 `query_capacity_exceeded` permits
-up to two repeats at that height. The reject header and bounded error
+up to five repeats at that height. The reject header and bounded error
 envelope must agree, and a single `Retry-After` of 1–5 seconds must match
-the envelope. Both the wait and the repeated GET use the original deadline,
+the envelope. The client waits at least the server delay, with a backoff
+floor of one second on the first wait, two on the second and four thereafter.
+Both the wait and the repeated GET use the original deadline,
 the earlier of the inherited deadline and the configured request timeout
 when present. This policy never repeats a submission or a failed proof check.
 Only the next contiguous verified decision can advance the durable checkpoint.

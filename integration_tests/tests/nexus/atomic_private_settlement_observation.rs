@@ -19,9 +19,9 @@ where
     collect_observations::<4, _, _, _>(jobs, stack_size, observe)
 }
 
-/// Once the wallets have joined, verify up to eight independent histories at
-/// once. Each job reads one peer serially and owns its 32 MiB inspection pool.
-/// Keep polling and availability traffic under the smaller four-worker bound.
+/// Collect terminal receipts or signed histories from at most eight peers
+/// at once. Each job reads a peer serially. A history has its own 32 MiB
+/// inspection pool. Keep pending observations under the four-worker bound.
 pub(super) fn collect_finality_observations<J, R, F>(
     jobs: Vec<J>,
     stack_size: usize,
