@@ -68,7 +68,7 @@ test("ML-DSA account defaults and wallet transfers match the Rust signed transac
   const signable = { networkId, networkPrefix, authority: input.authority, signingPublicKey,
     payloadBytes, payloadHashHex: vector.expected.payload_hash_hex, signatureAlgorithm: "ml-dsa" };
   const client = new NexusAppClient({
-    networkId, chainDiscriminant: networkPrefix, authority: input.authority,
+    networkId, chainDiscriminant: networkPrefix, authority: input.authority, signingPublicKey,
     connectTransport: { requestSignature: () => ({ algorithm: "ml-dsa", signature }) },
     toriiClient: { async submitTransaction(bytes) { assert.deepEqual(Buffer.from(bytes), signedTransaction); return { accepted: true }; } },
   });

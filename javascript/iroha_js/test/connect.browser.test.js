@@ -2111,7 +2111,10 @@ function nativeInspectedTestSession(inspectAccountIdentity) {
   socket.open();
   const approve = (sequence = 1, privateKey = account.privateKey) => socket.receive(encodeControlFrame({
     sidBytes: preview.sidBytes, dir: 1, seq: sequence,
-    control: encodeApproveControl(preview, walletCiphertext, account.accountId, privateKey, "relay-token"),
+    // Keep the account witness bound when testing a signature made by another key.
+    control: encodeApproveControl(
+      preview, walletCiphertext, account.accountId, privateKey, "relay-token", account.publicKey,
+    ),
   }));
   return { account, preview, session, socket, approve };
 }
