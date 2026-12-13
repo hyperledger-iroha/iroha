@@ -921,6 +921,27 @@ fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountIdBytesError> {
     Ok(bytes)
 }
 
+/// Bound the cumulative heap reservations before an account JSON parse.
+///
+/// For a payload of S symbols the digits cost S bytes. The u32 limbs cost
+/// at most one byte per significant body digit plus four bytes of
+/// rounding. The output adds the leading zero bytes to that bound. Both
+/// fit within S because the body excludes the six checksum symbols.
+/// UTF-8 length bounds S without another scan of the entire literal.
+pub(super) fn i105_decode_scratch(literal: &str) -> Option<usize> {
+    let mut symbols = literal.len();
+    if let Some(rest) = literal.strip_prefix(NUMERIC_SENTINEL_PREFIX) {
+        // Only one reading can be longer than a valid ID. All other
+        // conversions fit the short bound, even for an ambiguous sentinel.
+        let readings =
+            (1..=MAX_NUMERIC_SENTINEL_DIGITS).filter_map(|digits| numeric_sentinel(rest, digits));
+        for (_, payload) in readings.skip(1) {
+            symbols = symbols.checked_add(payload.len().min(LONGEST_ID_PAYLOAD_SYMBOLS))?;
+        }
+    }
+    symbols.checked_mul(3)
+}
+
 /// Section 2.4 decoding of an I105 literal. For a numeric sentinel, `expected`
 /// selects the reading that is converted and reported first.
 fn decode_i105(
@@ -1563,6 +1584,22 @@ mod tests {
         let error = AccountIdBytes::from_i105_for_discriminant(bech32, SORA).unwrap_err();
         assert_eq!(error, AccountIdBytesError::ChecksumMismatch);
         assert_eq!(error.code(), "ERR_CHECKSUM_MISMATCH");
+    }
+
+    #[test]
+    fn json_scratch_bounds_named_and_ambiguous_numeric_readings() {
+        let named = format!("sora{}", "2".repeat(66));
+        assert_eq!(i105_decode_scratch(&named), Some(3 * named.len()));
+        let short = "n123ABCXYZABC";
+        assert_eq!(
+            i105_decode_scratch(short),
+            Some(3 * (short.len() + "3ABCXYZABC".len() + "ABCXYZABC".len()))
+        );
+        let long = format!("n65535{}", "Z".repeat(500));
+        assert_eq!(
+            i105_decode_scratch(&long),
+            Some(3 * (long.len() + 4 * LONGEST_ID_PAYLOAD_SYMBOLS))
+        );
     }
 
     #[test]

@@ -256,7 +256,7 @@ impl norito::json::JsonObjectKeyOwned for AccountId {
 }
 
 fn account_id_from_json_str(value: &str) -> Result<AccountId, norito::json::Error> {
-    reserve_account_literal_json_decode(value.len())?;
+    reserve_account_literal_json_decode(value)?;
     AccountId::parse_encoded(value).map_err(|error| match error {
         AccountIdParseError::Address(error) if error.is_decode_resource_limit() => {
             address::map_account_address_json_error(error)
@@ -275,23 +275,10 @@ fn invalid_account_id_json() -> norito::json::Error {
 }
 
 pub(super) fn reserve_account_literal_json_decode(
-    raw_bytes: usize,
+    literal: &str,
 ) -> Result<(), norito::json::Error> {
-    // Raw-length upper bound charged before the I105 parser runs. The ID
-    // parser (`AccountIdBytes::from_i105`) retains at most a digit buffer and
-    // its byte output, each no longer than the literal, so this bound, derived
-    // for the retired embedded-controller parser (digit buffer 1S, radix work
-    // and output 3S, checksum work 2S, re-encode 5S, member topology 4S,
-    // payload families 3S), over-approximates it.
-    // TODO(account-id cutover): re-derive the factor for the ID parser; JSON
-    // budget tests pin the current one.
-    let components = [1_usize, 3, 2, 5, 4, 3];
-    let bytes = components.into_iter().try_fold(0_usize, |total, units| {
-        raw_bytes
-            .checked_mul(units)
-            .and_then(|component| total.checked_add(component))
-    });
-    let bytes = bytes.ok_or(norito::json::Error::DecodeResourceLimit)?;
+    let bytes =
+        commitment::i105_decode_scratch(literal).ok_or(norito::json::Error::DecodeResourceLimit)?;
     norito::core::reserve_decode_allocation(bytes).map_err(|error| {
         // SPEC: §13.4 DM56 replaces the reservation's original scoped refusal
         // with a fieldless bound.

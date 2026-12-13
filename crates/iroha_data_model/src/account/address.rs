@@ -332,7 +332,7 @@ impl json::JsonObjectKeyOwned for AccountAddress {
 /// An I105 literal of any chain, or the canonical hex form (`0x` and
 /// lowercase digits only).
 fn account_address_from_json_str(literal: &str) -> Result<AccountAddress, json::Error> {
-    super::reserve_account_literal_json_decode(literal.len())?;
+    super::reserve_account_literal_json_decode(literal)?;
     match AccountAddress::from_str(literal) {
         Ok(address) => Ok(address),
         Err(AccountAddressError::UnsupportedAddressFormat) => {
