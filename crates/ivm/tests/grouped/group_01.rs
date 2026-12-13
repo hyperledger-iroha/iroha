@@ -12,6 +12,8 @@ mod abi_policy;
 mod abi_syscall_list_golden;
 #[path = "../abi_syscall_sorted.rs"]
 mod abi_syscall_sorted;
+#[path = "../../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
+mod abi_v1_fixture;
 #[path = "../acceleration_simd.rs"]
 mod acceleration_simd;
 #[path = "../api.rs"]

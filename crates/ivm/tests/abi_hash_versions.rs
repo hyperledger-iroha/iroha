@@ -1,8 +1,6 @@
 //! ABI hash tests ensure the hash is stable for the same policy.
+use crate::abi_v1_fixture::{self, ABI_V1_HASH_GOLDEN};
 use ivm::syscalls::compute_abi_hash;
-#[path = "../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
-mod abi_v1_fixture;
-use abi_v1_fixture::ABI_V1_HASH_GOLDEN;
 #[test]
 fn abi_hash_is_stable() {
     let h1 = compute_abi_hash(ivm::SyscallPolicy::AbiV1);
