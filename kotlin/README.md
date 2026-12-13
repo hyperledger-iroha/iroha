@@ -11,10 +11,10 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ```
 
 Account and public-key admission requires the ABI-34 `connect_norito_bridge`
-native library, including `nativeValidateAccountAddressCanonical`. Address
-construction and parsing use Rust to validate every key and complete multisig
-policy, then require identical canonical bytes. The V1 identity catalog includes
-all eleven algorithms without a process-global curve selector. Missing native
+native library, including `nativeValidateAccountAddressCanonical`. The native
+address parser admits exactly 50 commitment bytes and returns them unchanged.
+Constructing an ID from a key or policy separately validates the supplied keys.
+Parsing an ID alone establishes no control over the account. Missing native
 admission returns `ERR_NATIVE_BRIDGE_UNAVAILABLE`; account literals must be exact
 I105 strings without surrounding whitespace. For host tests, set
 `IROHA_NATIVE_LIBRARY_PATH` to the absolute directory containing the freshly
