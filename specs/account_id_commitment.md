@@ -6011,49 +6011,29 @@ Decisions and open items in detail
     to the source chain. Series step 4's commit adds the matching sentence to
     `specs/sccp.md` section 4.16, its only change to that file, because it
     changes what `refund` does. Owner decision: confirm, or choose (a) or (c).
-44. The baseline storage layouts (section 9.1):
-    `specs/runtime_baseline_storage_layouts.tsv`, pinned by `iroha_core`
-    `baseline_storage_layouts_stay_frozen`. Unlike item 41's pins, it is already
-    red on main: 135 rows drift, the layouts that reach `Algorithm` among them,
-    for reasons that predate the cutover (measured in box `sbx` at `fa03c3bd69`,
-    with the message main gives). Series step 4 moves it again
-    (`world.account_controllers`, the `NewAccount` controller), and so does the
-    flip (every row whose layout holds `AccountId`). Its message asks to
-    preserve the codec or publish a governed storage successor and migration,
-    and says the fixture "must not be regenerated to conceal drift". The only
-    source that writes the file, the ignored
-    `capture_runtime_baseline_storage_layouts`, creates it only when it is
-    absent and reports no moved rows, so it cannot give the tables below. Ruling
-    by the coordinator (2026-12-11), in effect for the local candidate only: the
-    regeneration phase re-derives the baseline with a printer that exists as
-    source (`2dad89d8a1`, below), and the regeneration commit lists every moved
-    row in two separate tables: rows that the cutover alone moved, each with its
-    step and cause, and rows that were already drifting at main, each with the
-    commit that moved it (the contracts lane supplies these). No ruling accepts
-    the second table. It is an owner decision, and an adoption blocker for any
-    network that keeps State (Minamoto's checkpoint State inventory, item 19),
-    not for a fresh genesis. Owner decision: accept the second table into the
-    baseline, or require each of its rows to keep its codec or move to a
-    governed storage successor with a migration.
+44. The local storage baseline (section 9.1) now contains 460 layouts.
+    The two new positions are the key and value of
+    `world.account_controllers`. The [storage layout
+    printer](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
+    compares every position with the [local
+    capture](runtime_baseline_storage_layouts.tsv). The regeneration commit
+    lists the new positions separately from the 136 positions that had
+    already changed since `f3bebe5cdd`. Of those 136, 112 also changed when
+    `AccountId` became a commitment.
 
-    The origin of the drift on main is measured (the formal lane, 2026-12-12;
-    the decision stays with the owner). The pin, 458 rows, was last written by
-    `f3bebe5cdd` (2026-11-27). Since then `iroha_crypto::algorithm::Algorithm`
-    gained two variants: `MlDsa87` (`c4fcdb2710`, 2026-11-30) and `AigisSig2Sm3`
-    (`0c4b976d5e`, 2026-12-02; not `b5344f425c`, the commit the contracts lane
-    named). Exactly the 135 rows whose layout reaches `Algorithm` drift: 112
-    through `AccountId`, 14 through `PublicKey` without `AccountId` or `PeerId`,
-    8 through `PeerId` and 1 directly; 131 under `world.` and 4 under
-    `triggers.`; 26 key layouts and 109 value layouts. With both variants
-    removed, the printer reproduces the pin for 134 of them. The 135th, the
-    `world.asset_definitions` value, also reaches `MintabilityTokens`, whose
-    count became a `NonZeroU32` (`51ca3d92fe`, 2026-12-09); no other change on
-    main moved a row. The printer landed as `2dad89d8a1` (test-only,
-    `state/authority_registry/storage_layout.rs`): the ignored
-    `print_baseline_storage_layouts` and `print_baseline_storage_layout_types`
-    print the pinned table and the types each row reaches, and a test checks
-    that it reproduces every pinned row outside the types changed since the pin,
-    which it names (`Algorithm` and `MintabilityTokens`).
+    The earlier survey found 135 positions reaching `Algorithm` after the
+    additions of `MlDsa87` (`c4fcdb2710`) and `AigisSig2Sm3`
+    (`0c4b976d5e`). One also reaches the new `NonZeroU32` count in
+    `MintabilityTokens` (`51ca3d92fe`). The private settlement change
+    (`c7086ce3e9`) affected two of those values and one further position,
+    the key of `world.private_settlement_staged_locks`.
+
+    The capture is local evidence for a fresh genesis. A network retaining
+    State, including Minamoto at its adoption checkpoint (item 19), still
+    needs the owner's decision on each of the 136 positions. The owner may
+    accept the change, require the original codec or require a governed
+    storage successor and migration. Regenerating a capture cannot approve
+    adoption or replace that decision.
 45. The stored multisig policy bound (section 7.1; the above-Core lane's finding
     on series step 4). Creation carries the controller in the transaction, so
     `max_tx_bytes` (committed, 10 MiB by default) bounds it, but `AddSignatory`
