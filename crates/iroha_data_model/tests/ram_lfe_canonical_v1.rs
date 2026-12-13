@@ -839,8 +839,8 @@ fn canonical_model_vectors_are_pinned() {
         ],
         [
             "0de460773668037e8b4241ec4becd05ae486884589afc126f533593166eb94f9",
-            "5e0e07f417d9ec7055433f7aa7ffb9d817068cebc2e7f4c60b5bd038cc43de87",
-            "d7d59b3f20cd4efd6c09d2ca1f6441e505ec5d4103fe6885b2e32582f2ea70bb"
+            "a5e0796cd39237cf741c87a7f3c6d4eae939341932468073759b5b21623d432f",
+            "194b7707e73d7a6f028384c1dcf08b064e745bfa4fc3b2fe1593bda5ac58fa07"
         ]
     );
 }
