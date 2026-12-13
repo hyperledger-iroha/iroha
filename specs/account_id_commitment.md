@@ -3523,6 +3523,12 @@ The cutover is one first-release change. Intermediate revisions must never
 run against a deployed chain. Keep fixture updates separate from changes to
 what a node accepts.
 
+The six steps below are implemented. The representation and fee change
+(`96a31615f5`) and data model version 5 (`6232541283`) followed the move to
+bridge ABI 34. The local four-validator checks apply to the binaries tested.
+Qualification of the complete candidate and the network decisions in
+sections 9.2 and 9.3 remain separate.
+
 1. Add the transaction witness and enforce section 5.3. Preserve the original
    refusal through every handoff. Genesis and DA verification must defer when
    a verifier is unavailable. Both authorization sets must meet the owner's
@@ -4122,7 +4128,7 @@ The coordinator's provisional rulings:
     recovery-controller decode adds a caller of `decode_tlv_typed` (section
     6.6). It lands before step 2.
 
-    The unit as re-cut by lane ivm (2026-12-12, not landed) puts the rule in
+    The B8 implementation (`7541a1a7ca`) puts the rule in
     one host module, `host::decode_refusal`. An ivm codec failure keeps its
     deferral; a Norito or JSON failure goes through Core's Norito rule (JSON
     through B10's, below); and a fallback reading treats only bytes that are
@@ -4143,7 +4149,7 @@ The coordinator's provisional rulings:
     B8 needs B10. Its host JSON callers do decode nested archives. For each
     caller, `B8-decode-refusal-defers` must say in its commit message whether
     the completed error's detail reaches committed bytes. Where it does, B8
-    commits one ceiling-independent reason until B16 and tests the production
+    requires one ceiling-independent reason and tests of the production
     caller under both ceilings (rulings 16 and 17, coordinator defaults of
     2026-12-12 that the owner may overturn).
 
@@ -4191,12 +4197,12 @@ The coordinator's provisional rulings:
     a test covers the changed allocator reason; and `queue/router.rs`
     `account_matches_literal_or_encoded`, which maps every address resource
     error to `ActiveMemoryCapacity`, goes through the rule.
-  - F1, the configured archive ceiling: Norito's slice decoders check the
-    node-configured archive ceiling (`norito::core::max_archive_len`, which
-    `irohad`'s `apply_norito_config` sets) before they check that the declared
-    payload exists. A short frame that declares a length between two nodes'
-    ceilings therefore completes `ArchiveLengthExceeded` on one node and a
-    length mismatch on the other. B10 keeps that refusal a completed error,
+  - F1, the configured archive ceiling. Before B16, Norito's slice decoders
+    checked the node-configured ceiling (`norito::core::max_archive_len`, set
+    by `irohad`'s `apply_norito_config`) before checking for the declared
+    payload. A short frame declaring a length between two nodes'
+    ceilings therefore produced `ArchiveLengthExceeded` on one node and a
+    length mismatch on the other. B10 kept that refusal a completed error,
     because a deferral would let one short forged frame stall every node that
     runs the same ceiling, the default included. The second review below sets
     B10's landing condition. A genuine payload between the ceilings cannot
@@ -4212,9 +4218,9 @@ The coordinator's provisional rulings:
     expansion allowance for compressed data. No completed error may depend on
     the node's configuration. Streaming readers return a distinct error
     because they cannot check existence in advance. Once the input checks
-    pass, a configured ceiling refusal defers. `norito.md` changes in the
-    same unit. B16 does not gate step 2 and is decided before any network
-    qualification. Open item 50 records the alternative protocol bound.
+    pass, a configured ceiling refusal defers. Commit `500c8753e0` implemented
+    B16 and updated `norito.md`. Item 50 records the current two-ceiling test
+    and the alternative protocol bound.
   - F2 and F4 form `B15-multisig-recognizers-carry-refusals` (lane ivm, after B8
     and before B13; it lands before step 2). The multisig recognizers
     (`tx/authority_admission.rs`
@@ -4251,7 +4257,8 @@ The coordinator's provisional rulings:
     and `queue::router::account_pattern_refusal`. Each must take the same
     branch and yield the same verdict class under both ceilings. Compare
     committed bytes for the executor, block and router for exact equality.
-    Pin the differing trigger and SNS internal diagnostics under `TODO(B16)`.
+    The interim `TODO(B16)` pinned the differing trigger and SNS internal
+    diagnostics. B16 now requires identical results there too (item 50).
     One test build must revert all five callers together and show that the
     test detects all five reversions.
   - Ruling 17 adopts P1. Delete `completed_json_error`. B10 normalizes
@@ -4260,7 +4267,7 @@ The coordinator's provisional rulings:
     work there. `ArchiveLengthExceeded` can also reflect an explicit caller
     bound or compressed expansion. A wider decoder may report
     `TotalAllocationExceeded` instead of `LengthMismatch`. The decoder
-    ordering change stays in B16.
+    ordering change was implemented in B16 (item 50).
   - Finish F7 by checking the exact resource cause and ceiling in both
     the observed and unrelated-scope cases. `Rejected(_)` alone is too weak.
   - B10's message must describe the changed grant, trigger and SNS outcomes,
@@ -4280,7 +4287,7 @@ The coordinator's provisional rulings:
     sites, `block.rs` `AuthenticatedGenesisOutputSource::transaction_for` and
     `authenticate_genesis_block_intents`, are in B3, which edits them anyway.
     B9 is its own commit on top of B3 (`B9-genesis-refusal-typed-cause`, lane
-    b3, not landed): the data model's genesis readers keep a local encode
+    b3, `9463949adb`): the data model's genesis readers keep a local encode
     refusal as `GenesisReadError::MessageUnencoded`, through
     `GenesisReadError::from_transaction_signature` (which B3 adds) and
     `authenticate_signed_genesis_v1`, including that function's re-encode of
@@ -4465,10 +4472,9 @@ The coordinator's provisional rulings:
   - Open item 48: a parse that no observer watches, under a node-local outer
     scope whose ceiling equals the inner one, can have a forged inner length
     absorbed by the outer layer. It stays open (coordinator default, 2026-12-12;
-    the owner may overturn it): B13 fixes the instance the B10 review found (F5,
-    above); lane ivm then lists every unobserved parse under a node-local outer
-    scope that installs an inner scope derived from its input; and the
-    coordinator decides the rest before any network qualification.
+    the owner may overturn it). B13 fixed F5 above. Item 48 below records
+    the HTTP witness correction and the remaining review of callers before
+    network qualification.
   - Lane ivm's two query notes, outside the consensus path, form
     `B14-query-decode-resource-classification` (the above-Core lane, after
     `1b-torii-handler-work`; it gates network qualification, not step 2;
@@ -4711,10 +4717,10 @@ list hold the evidence.
     only coarsely (a short `SetAccountQuorum` can write a policy close to
     `max_tx_bytes`, and several fit in one block). None recorded for
     triggers.
-  - Blocks: the form of `enforce_transaction_gas_fits_block` and the step 4
-    gas goldens.
-  - Meanwhile: step 4 is drafted with (b) and record gas counted toward the
-    block as separate components; `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
+  - The candidate implements (b) with record gas counted toward the block.
+    The owner's decision affects `enforce_transaction_gas_fits_block` and
+    the gas fixtures. Setting
+    `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
     false` (`executor_execution_fee.rs`) would stop the count and skip the
     reservation's block check, leaving the fee basis unchanged.
   - Quote and charge: ruled in section 7.1 (spec lane, at the coordinator's
@@ -4754,8 +4760,7 @@ list hold the evidence.
   - Ruling: Torii reads the record, from series step 4, by the spec lane at
     the coordinator's request (2026-12-11), in effect unless the owner
     decides otherwise.
-  - Blocks: nothing under the ruling; Torii changes in step 4.
-  - Meanwhile: until step 4 Torii reads the policy from the ID.
+  - Torii now reads the committed record for this check (step 4).
 - **Item 23, account inspection response size.**
   - Options: a bound that fits the largest record, or a large controller only
     through `FindAccountController`.
@@ -4864,11 +4869,10 @@ list hold the evidence.
     solely because of the cutover (series steps 2 to 6 and the flip). The
     regeneration commit lists each such row with its step and cause; a row that
     moves for any other reason is not covered and stops the regeneration.
-  - Blocks: phase 4's regeneration of
-    `specs/runtime_baseline_instruction_layouts.tsv`.
-  - Meanwhile: each row is expected red from the step that moves it. The two
-    step 4 rows need no separate acceptance before step 4 (ruling 21,
-    coordinator default of 2026-12-12 that the owner may overturn).
+  - Commit `f5e842ff23` refreshed 148 rows in
+    `specs/runtime_baseline_instruction_layouts.tsv`, including the two step 4
+    rows covered by ruling 21 (coordinator default of 2026-12-12 that the
+    owner may overturn). All 410 wire IDs kept their order.
 - **Item 42, telling the changed KAGEMUSHA exports apart before step 6.**
   - Question: during series steps 3 to 5 old and new bridge builds both report
     ABI 33 and wallet revision 1, so a caller built against the old header or
@@ -4881,8 +4885,8 @@ list hold the evidence.
   - Ruling: (b), by the coordinator (2026-12-11), in effect unless the owner
     decides otherwise; the bridge ABI still moves once, to 34, at step 6, and
     the wallet revision stays 1. Section 6.7 states the general rule.
-  - Blocks: series step 3.
-  - Meanwhile: nothing has landed; the names are in section 6.7.
+  - Step 3 renamed the affected exports and callers (section 6.7).
+    Step 6 moved the bridge to ABI 34. The wallet revision remains 1.
 - **Item 43, SCCP refunds to a sender without an account row.**
   - Question: from series step 4 an unregistered multisig ID cannot be
     registered without its controller, so `refund` would strand a voided
@@ -4894,8 +4898,8 @@ list hold the evidence.
   - Ruling: (b), by the spec lane at the coordinator's request (2026-12-11), in
     effect unless the owner decides otherwise: it returns all the value the base
     commit returned and needs no new stored state (section 7.3).
-  - Blocks: series step 4.
-  - Meanwhile: nothing has landed.
+  - Step 4 implemented (b). `ensure_refund_sender_registered` uses the
+    retained controller for an eligible unregistered multisig sender.
 - **Item 44, baseline storage layouts.** The local capture records earlier
   drift separately. Retaining a changed storage definition still requires
   an explicit decision. See the evidence in item 44.
@@ -4911,8 +4915,7 @@ list hold the evidence.
   - Ruling: the first, 262,144 bytes, with a 1 MiB floor on `max_tx_bytes`, by
     the spec lane at the coordinator's request (2026-12-11), in effect unless
     the owner decides otherwise (section 7.1).
-  - Blocks: series step 4, which must land with it.
-  - Meanwhile: nothing has landed; the largest multisig falls from 65,535
+  - Step 4 applied the bound. The largest stored multisig fell from 65,535
     members to about 3,318 for Ed25519 and 50 for ML-DSA-87.
 - **Item 47, checkpoint tooling.** Assign an operator and author for the
   authenticated export, target import and independent read-back of section
@@ -4920,18 +4923,16 @@ list hold the evidence.
 - **Item 49, SDK downloads.** Approved. See the scope of the SDK checks in
   item 49.
 - **Item 50, the configured archive ceiling in consensus decoding.**
-  - Question: how a refusal at the node-configured Norito archive ceiling is
-    classified, given that two nodes with different ceilings complete different
-    errors for the same short frame (the B10 review's F1, section 11).
+  - How should a refusal at the configured ceiling be classified? The B10
+    review found different errors for the same short frame under two
+    ceilings (F1 above).
   - Option (a) puts all input-derived checks before the configured ceiling
     in B16's slice decoders. Option (b) sets a protocol archive bound for
     consensus decoding and keeps the configured ceiling for operational
     readers.
   - Rulings 16 and 17 (coordinator defaults of 2026-12-12 that the owner may
-    overturn) keep the refusal a completed error in B10 without normalization.
-    B8 accounts for committed error detail per caller. B16 implements (a).
-  - Blocks: network qualification, before which B16 is decided; not step 2.
-  - B10's second review above gives the five-caller test under two ceilings.
+    overturn) adopted (a). B16 implemented it in `500c8753e0`. The detailed
+    entry below updates the five-caller test from B10's second review.
 - **Item 51, Connect's default frame bound.**
   - Question: whether a relay with the default `torii.connect.frame_max_bytes`
     carries an ML-DSA-87 approval from series step 6 (section 6.4).
@@ -4940,8 +4941,7 @@ list hold the evidence.
     keeps 64,000, so ML-DSA-87 wallets need an operator-raised bound.
   - Rulings 18 and 27 adopt (a) as the coordinator default of 2026-12-12,
     which the owner may overturn.
-  - Blocks: series step 6.
-  - Meanwhile: nothing has landed.
+  - Step 6 raised the default to 96,000 bytes (section 6.4).
 - **Item 52, the controller status in the App API's fan-out.**
   - Question: whether `GET /v1/accounts/{account_id}` and the internal account
     read decide the controller status against the node-configured route bound
@@ -4951,15 +4951,13 @@ list hold the evidence.
     two routes.
   - Ruling: the first, pinned by a test (coordinator default, 2026-12-12; the
     owner may overturn it).
-  - Blocks: series step 6.
-  - Meanwhile: nothing has landed.
+  - Step 6 implemented the route-specific bound. The regression is
+    `account_object_controller_state_follows_the_configured_route_bound`.
 
-Open work and evidence that need no owner decision: items 7 (SCCP workstream),
-10 (Norito frame vectors), 13 (access to the claim application, adoption blocker
-1) and 19 (the authenticated XOR inventory at `H`, adoption blocker 2). Item 48 (a
-decode-scope question from lane ivm) stays open for the coordinator: B13 fixes
-the instance the B10 review found, lane ivm sizes the rest after B13, and the
-coordinator decides it before any network qualification.
+Outstanding work includes the SCCP codec (item 7), access to the claim
+application (item 13), the authenticated XOR inventory at `H` (item 19)
+and the remaining caller review under item 48. Item 10 records the
+Rust-produced frame vectors.
 
 Decisions and open items in detail
 
@@ -5492,19 +5490,27 @@ Decisions and open items in detail
     whose outer ceiling coincides and is rejected by a node with a wider one.
     B13 fixes it at the source, with a shared Norito helper that observes the
     nested decode before installing the limits the input derives, and an
-    equal-ceiling control. Lane ivm then lists every unobserved parse under a
-    node-local outer scope that installs an inner scope derived from its input,
-    and the coordinator decides the rest before any network qualification.
+    equal-ceiling control.
+
+    The same issue occurred in Torii HTTP authentication, outside consensus
+    execution. In `app_auth.rs`, `decode_witness_value` now observes both
+    the bounded canonical decode and witness conversion (`ef53d3322a`).
+    `bounded_witness_attributes_field_limits_to_the_frame_or_the_caller`
+    checks that an invalid field length is rejected at equal and wider
+    caller limits. A valid witness that exhausts a narrower HTTP budget
+    still returns `CapacityLimit`. The coordinator must review the remaining
+    callers that can install input-derived limits under a live node-local
+    budget before network qualification.
 49. The owner approved the Android downloads. Both `:client-android` and
     `:kagemusha-wallet-android` passed `testDebugUnitTest` and
     `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
     The external BOI activation corpus belongs to BOI and is outside the
     Iroha cutover. These checks do not qualify physical devices.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
-    section 11). Norito's slice decoders check the node-configured archive
-    ceiling before they check that a declared payload exists, so a short frame
-    that declares a length between two nodes' ceilings completes different
-    errors on the two. In option (a),
+    section 11). Before B16, Norito's slice decoders checked the configured
+    ceiling before establishing that the declared payload existed. A short
+    frame declaring a length between two nodes' ceilings produced different
+    errors. In option (a),
     `B16-norito-existence-before-configured-cap` moves all input-derived
     checks, including payload existence and the frame's expansion allowance,
     ahead of the configured ceiling in every slice decoder. Streaming readers
@@ -5513,13 +5519,17 @@ Decisions and open items in detail
     the configured ceiling for operational readers.
 
     Rulings 16 and 17 (coordinator defaults of 2026-12-12 that the owner may
-    overturn) adopt (a) after B13 and series step 5, before any network
-    qualification. Until then B10 keeps the error distinct and completed.
-    Its two-ceiling test requires equal branches and verdict classes at all
-    five callers, byte-identical committed results at the executor, block and
-    router, and explicit pins for the differing internal trigger and SNS
-    diagnostics. B8 must show per host JSON caller whether detail reaches
-    committed bytes and use one ceiling-independent reason wherever it does.
+    overturn) adopted (a). B16 now checks the frame extent, integrity and
+    applicable expansion bound before the configured ceiling (see
+    [Norito](../norito.md)). Only a verified envelope can produce
+    `ConfiguredArchiveLimit`, a local refusal. A stream's excessive length
+    declaration still yields `ArchiveLengthExceeded`, a completed error.
+
+    The Core test `two_archive_ceilings_complete_a_short_frame_without_deferral`
+    now requires identical results at all five callers, including the trigger
+    and SNS diagnostics that differed under B10. It also checks that a complete
+    frame exceeding only the configured ceiling defers and can be retried
+    unchanged.
 51. Connect's default frame bound (Q-S6-7 and Q-S6-8, section 6.4). From
     series step 6 an ML-DSA-87 approval carries a key field of 23,345 bytes and
     no longer fits the pre-step 6 default of 64,000 bytes.
