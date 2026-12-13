@@ -2381,6 +2381,15 @@ The queue shares the request's original time limit, and a zero queue timeout
 keeps admission nonblocking. A read with an inherited reservation keeps
 the existing memory charge and limits.
 
+The account-signed private context POST reads exactly one current cut.
+Only a typed admission refusal or a matching `query_capacity_exceeded`
+HTTP 429 can trigger a repeat. Both share the two-repeat signed-request
+budget. A capacity refusal needs the same single header and envelope
+agreement as a finality read below. Each retry signs the original height
+and selector bytes with a fresh nonce under the original deadline.
+An unclassified query validation failure, a quota or permission denial,
+and a bad proof are terminal. No approval or carrier is resubmitted.
+
 On a global proof GET, Torii's HTTP 429 `query_capacity_exceeded` permits
 up to five repeats at that height. The reject header and bounded error
 envelope must agree, and a single `Retry-After` of 1–5 seconds must match

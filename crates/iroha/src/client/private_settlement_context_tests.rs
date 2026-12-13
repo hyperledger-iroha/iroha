@@ -325,7 +325,7 @@ fn opaque_finality_response_keeps_original_deadline_before_native_decode() {
 }
 
 #[tokio::test]
-async fn account_context_policy_refusal_precedes_generic_429_retry() {
+async fn account_context_policy_refusal_is_terminal_even_with_time_remaining() {
     let client = client_with_base_url(crate::client::evidence_http_tests::base_url());
     let proof = context_fixture(client.network_id(), client.account());
     let selectors = PrivateSettlementContextRequestV1 {
@@ -375,22 +375,40 @@ async fn account_context_gateway_refusal_retries_only_the_exact_cut_within_its_d
         contexts: vec![proof],
     };
     let body = norito::encode_canonical(&selectors).unwrap();
-    for (budget, attempts) in [
-        (None, 1),
-        (Some(Duration::from_millis(500)), 1),
-        (Some(Duration::from_secs(60)), 2),
+    let capacity = "query_capacity_exceeded";
+    let ample = Some(Duration::from_secs(60));
+    for (code, header, seconds, budget, attempts) in [
+        (capacity, capacity, 1, None, 2),
+        (capacity, capacity, 1, Some(Duration::from_millis(500)), 1),
+        (capacity, capacity, 1, ample, 2),
+        (capacity, capacity, 2, ample, 1),
+        ("query_validation_failed", capacity, 1, ample, 1),
+        (
+            capacity,
+            "private_settlement_sponsor_quota_exceeded",
+            1,
+            ample,
+            1,
+        ),
+        (
+            "query_validation_failed",
+            "query_validation_failed",
+            1,
+            ample,
+            1,
+        ),
     ] {
+        let envelope =
+            ErrorEnvelope::new(code, "busy").with_details(iroha_torii_shared::ErrorDetails {
+                retry_after_seconds: Some(seconds),
+                ..Default::default()
+            });
         let busy = http::Response::builder()
             .status(429)
             .header("content-type", APPLICATION_NORITO)
+            .header("x-iroha-reject-code", header)
             .header("retry-after", "1")
-            .body(
-                norito::encode_canonical(&ErrorEnvelope::new(
-                    "query_validation_failed",
-                    "Reached the limit of parallel queries.",
-                ))
-                .unwrap(),
-            )
+            .body(norito::encode_canonical(&envelope).unwrap())
             .unwrap();
         let ready = http::Response::builder()
             .status(200)
@@ -420,6 +438,19 @@ async fn account_context_gateway_refusal_retries_only_the_exact_cut_within_its_d
         }
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests.len(), attempts);
+        if attempts == 2 {
+            let nonces = requests
+                .iter()
+                .map(|r| {
+                    r.headers
+                        .iter()
+                        .find(|(name, _)| name.as_str().eq_ignore_ascii_case("x-iroha-nonce"))
+                        .map(|(_, value)| value)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_ne!(nonces[0], nonces[1]);
+        }
         for r in requests.iter() {
             assert_eq!(r.method, http::Method::POST);
             assert!(r.url.path().ends_with("/private-settlements/context/2"));

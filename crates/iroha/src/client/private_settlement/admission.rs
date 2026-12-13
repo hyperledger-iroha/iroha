@@ -183,7 +183,7 @@ impl AdmissionBudget {
     // The routed read owner reports transient fanout exhaustion as HTTP 429.
     // Require both its code and the normalized Torii retry metadata. Neither
     // a diagnostic string nor an unrelated 429 authorizes a second dispatch.
-    fn finality_delay(&mut self, response: &Response<Vec<u8>>) -> Option<Duration> {
+    fn query_capacity_hint(response: &Response<Vec<u8>>) -> Option<Duration> {
         const CODE: &str = "query_capacity_exceeded";
         if response.status() != StatusCode::TOO_MANY_REQUESTS
             || exact_single_response_header_bytes(response, "x-iroha-reject-code").ok()?
@@ -199,6 +199,20 @@ impl AdmissionBudget {
         {
             return None;
         }
+        Some(delay)
+    }
+
+    // The context POST is a read of one exact height and pool set. Its repeats
+    // share the existing signed-request allowance with any admission refusals.
+    pub(in crate::client) fn context_capacity_delay(
+        &mut self,
+        response: &Response<Vec<u8>>,
+    ) -> Option<Duration> {
+        self.reserve_delay(Self::query_capacity_hint(response)?)
+    }
+
+    fn finality_delay(&mut self, response: &Response<Vec<u8>>) -> Option<Duration> {
+        let delay = Self::query_capacity_hint(response)?;
         // A burst can last longer than two server hints. Give queued
         // readers time to drain, without shortening the advertised delay.
         let used = Self::FINALITY_RETRIES - self.retries_left;
@@ -332,6 +346,20 @@ mod tests {
                 .unwrap()
         };
         let capacity = "query_capacity_exceeded";
+        let mut context = AdmissionBudget {
+            deadline: None,
+            retries_left: AdmissionBudget::MAX_RETRIES,
+        };
+        let refused = wire(StatusCode::TOO_MANY_REQUESTS, capacity, 1);
+        let unrelated = wire(StatusCode::TOO_MANY_REQUESTS, "query_validation_failed", 1);
+        assert_eq!(AdmissionBudget::query_capacity_hint(&unrelated), None);
+        assert_eq!(context.context_capacity_delay(&unrelated), None);
+        let wait = Some(Duration::from_secs(1));
+        assert_eq!(AdmissionBudget::query_capacity_hint(&refused), wait);
+        assert_eq!(context.context_capacity_delay(&refused), wait);
+        assert_eq!(context.context_capacity_delay(&refused), wait);
+        assert_eq!(context.context_capacity_delay(&refused), None);
+
         let too_many = StatusCode::TOO_MANY_REQUESTS;
         let mut budget = AdmissionBudget {
             deadline: None,
