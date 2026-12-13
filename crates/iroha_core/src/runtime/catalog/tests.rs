@@ -59,13 +59,13 @@ fn baseline_host_profile_is_the_frozen_engine_descriptor() {
     let id = descriptor.id().expect("host profile id");
     assert_eq!(
         hex::encode(id.0),
-        "d50c38a8d0d0a229f54a43f9f7568fd45561774cb58f40668eb703ae79611b99"
+        "2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05"
     );
     assert!(catalog.baseline.active.contains(&id));
     assert!(catalog.baseline_definitions.contains(&id));
     assert_eq!(
         hex::encode(catalog.baseline_id.0),
-        "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
     );
 }
 

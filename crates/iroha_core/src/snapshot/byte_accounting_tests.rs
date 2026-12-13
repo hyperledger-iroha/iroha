@@ -261,7 +261,6 @@ fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     // The account-ID commitment cutover (`specs/account_id_commitment.md` §6.6) changed the
     // `ACCOUNT_RECOVERY_PROPOSE` argument to `r11=&NoritoBytes(AccountController)`, which moved
     // the ABI V1 hash once, from 7531b45d to 9efc1799, and with it the wire identity.
-    // TODO(account-id cutover): re-pin the wire identity below from the regenerated build.
     // The certified C10 execution row extends the SignedBlock closure under the owner-approved
     // decoder rollout (f06b6d0e). The installed interface still selects exactly the baseline ABI.
     // The DA proof scheme's label (tag 0, `SorafsPorBlake3`) and the exact BLAKE3 commitment
@@ -269,7 +268,7 @@ fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     // keep the frozen baseline layout of `world.da_pin_intents_by_ticket`.
     assert_eq!(
         wire,
-        "6dd75f608b5935ee4de7fb9c72b1c192c6c906b0963b52cbc83a9865184727b1"
+        "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
     );
     assert_eq!(
         abi,

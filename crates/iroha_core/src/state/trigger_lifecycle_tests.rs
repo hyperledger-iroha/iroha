@@ -570,7 +570,7 @@ fn lifecycle_compact_wire_identity_and_unchanged_ivm_abi() {
     println!("ivm_abi_hash={}", iroha_crypto::Hash::prehashed(abi));
     assert_eq!(
         hex::encode(wire),
-        "6dd75f608b5935ee4de7fb9c72b1c192c6c906b0963b52cbc83a9865184727b1"
+        "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
     );
     assert_eq!(
         abi,
