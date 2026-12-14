@@ -1023,7 +1023,24 @@ fn parse_proxy_value(raw: &str) -> std::result::Result<Proxy, String> {
 
 // ---- TCP socket option helpers ----
 
-fn build_connect_request(target: &str, proxy: &Proxy) -> String {
+/// Returns true when `target` can be written into a CONNECT request line and
+/// `Host` header without altering the framing of the request.
+///
+/// An authority-form request target is `host:port`, so every byte is expected to
+/// be an ASCII graphic character. Rejecting everything else keeps CR, LF, NUL,
+/// spaces and other control characters out of the generated request.
+fn is_valid_connect_target(target: &str) -> bool {
+    !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Build the HTTP CONNECT request used to open a tunnel to `target`.
+fn build_connect_request(target: &str, proxy: &Proxy) -> Result<String> {
+    if !is_valid_connect_target(target) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "proxy CONNECT target is not a valid HTTP authority",
+        ));
+    }
     let mut headers =
         format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nConnection: keep-alive\r\n");
     if let Some((user, pass)) = &proxy.auth {
@@ -1034,7 +1051,7 @@ fn build_connect_request(target: &str, proxy: &Proxy) -> String {
         headers.push_str("\r\n");
     }
     headers.push_str("\r\n");
-    headers
+    Ok(headers)
 }
 
 async fn socks5_negotiate_method<S>(stream: &mut S, proxy: &Proxy) -> Result<u8>
@@ -1216,7 +1233,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let target = target.to_string();
-    let req = build_connect_request(&target, proxy);
+    let req = build_connect_request(&target, proxy)?;
     stream.write_all(req.as_bytes()).await?;
     // Read until end of headers (\r\n\r\n) or small cap
     let mut buf = vec![0u8; 1024];
@@ -1421,7 +1438,7 @@ mod tests {
             port: 8080,
             auth: Some(("user".into(), "pass".into())),
         };
-        let req = build_connect_request("dest:443", &proxy);
+        let req = build_connect_request("dest:443", &proxy).expect("valid target");
         assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
 
         let proxy_no_auth = Proxy {
@@ -1430,8 +1447,50 @@ mod tests {
             port: 8080,
             auth: None,
         };
-        let req = build_connect_request("dest:443", &proxy_no_auth);
+        let req = build_connect_request("dest:443", &proxy_no_auth).expect("valid target");
         assert!(!req.contains("Proxy-Authorization"));
+    }
+
+    #[test]
+    fn connect_request_rejects_targets_that_split_the_request() {
+        use iroha_primitives::addr::SocketAddrHost;
+
+        let proxy = Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "example.com".into(),
+            port: 8080,
+            auth: None,
+        };
+
+        // A gossiped peer address carries an arbitrary hostname, so the authority
+        // reaching the CONNECT builder can contain CRLF or spaces.
+        const SMUGGLED: &str =
+            "allowed.example:443\r\nX-Injected: 1\r\n\r\nCONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: x";
+        let smuggled = SocketAddr::Host(SocketAddrHost {
+            host: SMUGGLED.into(),
+            port: 443,
+        });
+        let err = build_connect_request(&smuggled.to_string(), &proxy)
+            .expect_err("CRLF in the authority must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        for host in ["space host", "tab\thost", "nul\0host"] {
+            let target = SocketAddr::Host(SocketAddrHost {
+                host: host.into(),
+                port: 443,
+            });
+            assert!(
+                build_connect_request(&target.to_string(), &proxy).is_err(),
+                "target `{host}` must be rejected"
+            );
+        }
+
+        for target in ["1.2.3.4:443", "[::1]:443", "peer-1.example.com:1337"] {
+            assert!(
+                build_connect_request(target, &proxy).is_ok(),
+                "target `{target}` must still be accepted"
+            );
+        }
     }
 
     #[test]

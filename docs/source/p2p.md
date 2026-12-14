@@ -191,6 +191,7 @@ p2p_scion_outbound_total 0
   - Basic authentication is supported via `user:pass@...` in the proxy URL.
   - Exemptions are matched as simple host suffixes (e.g., `.example.com`, `localhost`) when `p2p_proxy_required=false`.
   - Disabling `p2p_proxy_tls_verify` may expose proxy credentials (and proxy traffic metadata) to MITM on the proxy hop.
+  - HTTP `CONNECT` dials are rejected before any bytes are written when the target authority contains a byte that is not an ASCII graphic character (CR, LF, NUL, space), so a hostname learned from peer gossip or the on-chain topology cannot inject headers into the proxy request.
   - Proxies apply only to TCP-based dials (TCP/TLS/WS). QUIC (UDP) bypasses the proxy; set `quic_enabled=false` and `p2p_proxy_required=true` (with no `p2p_no_proxy` exemptions) if you must force all outbound P2P traffic through a proxy.
   - If no proxy is configured, connections go direct.
 
