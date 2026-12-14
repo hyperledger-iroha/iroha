@@ -217,15 +217,28 @@ the ledger statement and the pool configuration field for field (`apx1_statement
 `apx1_config_input_v1`). A priced registration recomputes `S` of its statement under the pool's
 authenticated configuration and refuses a barrier whose certified digest differs; the ledger never
 sees the proof. `verify_private_swap_proof_v1` is the committee check (exact wire length, at most
-8 MiB, then verification). A member of each leg's committee runs it before its priced Prepare
-vote (`verify_priced_prepare_leg_v1`, `crates/iroha_core/src/private_swap/committee.rs`) on the
-object both committees receive (both leg statements, the swap statement and the APX1 wire, whose
-address is the manifest's `shared_evidence_digest`), after the registration gates, both leg
-statements, the slot-zero pair of each economic role (output commitment 0 and the bytes of
-`audit_plaintext_commitment`) and `P` matched, and before the APZ1 proof of its own leg. The
-phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) checks the restricted
-evidence below and stages the verified result before signing. A verifier resource stop or
-local fault retains its class and produces no stage or vote. Other refusals are uniform.
+8 MiB, then verification). Every member independently verifies APX1
+on the shared statement and APZ1 on its own leg before signing availability. The
+public `verify_priced_prepare_leg_v1` always runs both checks after the registration
+gates, both leg statements, the slot-zero pair of each economic role (output
+commitment 0 and the bytes of `audit_plaintext_commitment`) and `P` match.
+
+The native phase signer may reuse its own successful pair at Prepare. Its store
+remembers a domain-separated digest only after the second committed view agrees,
+both objects persist and the member signs availability. The fixed-width inputs
+are a hash of the validator identity, network, committed height, hashes of the
+full priced intent and authenticated pool configuration, and the two addresses
+recomputed from the actual local and shared objects. These cover both proof
+wires, statements and the local delta. The entries share the ordinary store's
+bounded FIFO for verification verdicts. No entry survives restart. An eviction,
+different input, unavailable memory or missing verdict requires fresh verification
+of both proofs. A verifier resource stop or local fault retains its class and
+produces no stage or vote. A certificate or retained file cannot create an entry.
+
+Prepare always checks the exact APX1 wire bound, statement digests, live policy,
+membership, heads, locks, local audit approvals and durable custody. The signer
+stages the verified result and rereads it before signing. Commit and ledger
+execution do not consult the verification memory.
 The native `Apz1PricedLegProofSystemV1` receives the canonical genesis hash from the ledger.
 It invokes `verify_priced_private_settlement_intent_v1` on the typed priced intent. Both the
 internal action and the APZ1 transcript bind the priced intent digest. The ordinary verifier
@@ -288,7 +301,7 @@ the local evaluator. Approval binds the auditor, policy, committee, statement, p
 delta, roots, capsule, context and expiry. Prepare requires a strictly ordered list of
 authorized approvals meeting the governed threshold. It recomputes both addresses,
 lengths and the deadline, checks the certificate and rereads the retained payment and
-shared object before verifying the proofs and staging the leg.
+shared object before the proof checks and durable staging described above.
 
 The restricted store holds one `.apl1` per local payment, one `.apw1` per shared address
 and one `.apq1` per staged result. Admission charges the sponsor for both full records on

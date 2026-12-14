@@ -95,7 +95,8 @@ pub(crate) fn priced_approval_body_v1(
 /// The caller supplies the committed pool projection and committee at the
 /// authority context. The evaluator may inspect the validated plaintext only
 /// during this call and must keep the opened material confidential. The
-/// committee verifies availability and both proofs independently at Prepare.
+/// committee checks availability and requires its own verification of both
+/// proofs before it signs Prepare.
 ///
 /// # Errors
 ///

@@ -262,6 +262,61 @@ fn member(fixture: &PricedCoreFixtureV1, index: usize) -> PeerId {
     PeerId::from(fixture.keys[index].public_key().clone())
 }
 
+#[test]
+fn priced_verification_identity_separates_members_heights_networks_and_all_proof_inputs() {
+    use super::availability::priced_proof_key_v1;
+    use three_proof_tests::{ExchangeProofsV1, exchange_with_proofs};
+
+    let (fixture, evidence, _) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
+    let request = evidence.request(0);
+    let context = fixture.context((20, 0));
+    let config = &fixture.market.config;
+    let key = |i,
+               at: &super::planner::PricedExecutionContextV1,
+               pool: &iroha_data_model::nexus::SwapPoolConfigV1,
+               r: &PricedPrepareRequestV1| {
+        priced_proof_key_v1(
+            &member(&fixture, i),
+            at,
+            &r.manifest.intent,
+            pool,
+            r.shared.digest().unwrap(),
+            r.local.digest().unwrap(),
+        )
+        .unwrap()
+    };
+    let original = key(0, &context, config, &request);
+    assert_eq!(original, key(0, &context, config, &request));
+    assert_ne!(original, key(1, &context, config, &request));
+    assert_ne!(
+        original,
+        key(0, &fixture.context((21, 0)), config, &request)
+    );
+    let mut foreign = fixture.context((20, 0));
+    foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"different network")),
+    );
+    assert_ne!(original, key(0, &foreign, config, &request));
+    let mut other = config.clone();
+    other.bin_step += 1;
+    assert_ne!(original, key(0, &context, &other, &request));
+    let mut changed = request.clone();
+    changed.manifest.intent.material.expiry_height += 1;
+    assert_ne!(original, key(0, &context, config, &changed));
+    let mut changed = request.clone();
+    changed.shared.apx_proof.push(1);
+    assert_ne!(original, key(0, &context, config, &changed));
+    let mut changed = request.clone();
+    changed.local.apz_proof.push(1);
+    assert_ne!(original, key(0, &context, config, &changed));
+    let mut changed = request.clone();
+    changed.shared.swap_statement.paying = changed.shared.swap_statement.delivering;
+    assert_ne!(original, key(0, &context, config, &changed));
+    let mut changed = request.clone();
+    changed.local.statement.leg_ordinal = 1;
+    assert_ne!(original, key(0, &context, config, &changed));
+}
+
 /// Verify `request` as fixture member `index` against `ledger` at height 20.
 fn verify_as(
     fixture: &PricedCoreFixtureV1,

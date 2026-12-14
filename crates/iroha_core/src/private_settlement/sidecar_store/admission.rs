@@ -293,6 +293,8 @@ fn ordinary_proof_verifier_input_v1(
 }
 
 /// Bounded in-memory record of native verifications of provisional proofs.
+/// Priced availability shares the bound for successful pairs in a separate
+/// digest domain. It never reuses a verdict during upload itself.
 ///
 /// Admission needs a verified proof for every upload, an exact durable retry
 /// included, because a record on disk is evidence of its bytes, not of a
@@ -313,6 +315,9 @@ pub(super) struct ProvisionalProofVerificationsV1 {
     verdicts: BTreeMap<Hash, bool>,
     /// The remembered inputs, oldest first.
     order: VecDeque<Hash>,
+    /// Successful native priced Prepare lookups on this store since it was opened.
+    #[cfg(test)]
+    priced_hits: std::cell::Cell<usize>,
 }
 
 impl ProvisionalProofVerificationsV1 {
@@ -351,6 +356,35 @@ impl Drop for ProvisionalProofVerificationRunV1<'_> {
 }
 
 impl PrivateSettlementFileSidecarStoreV1 {
+    /// Share the ordinary store's bounded FIFO. Only a native, successful pair
+    /// can be recorded. This memory holds no statements or proof bytes.
+    pub(in crate::private_settlement) fn remember_priced_proofs_v1(
+        &self,
+        verified: crate::private_swap::availability::VerifiedPricedProofsV1,
+    ) {
+        if let Ok(mut memory) = self.proof_verifications.lock() {
+            memory.remember(verified.into_key(), true, self.config.max_records);
+        }
+    }
+
+    /// A miss, evicted entry or unavailable memory always requires verification.
+    pub(crate) fn has_verified_priced_proofs_v1(&self, input: Hash) -> bool {
+        self.proof_verifications.lock().is_ok_and(|memory| {
+            let found = memory.verdicts.get(&input) == Some(&true);
+            #[cfg(test)]
+            if found {
+                memory.priced_hits.set(memory.priced_hits.get() + 1);
+            }
+            found
+        })
+    }
+
+    /// Test-only observation of native Prepare reuse, without recording any inputs.
+    #[cfg(test)]
+    pub(crate) fn priced_prepare_proof_hits_v1(&self) -> usize {
+        self.proof_verifications.lock().unwrap().priced_hits.get()
+    }
+
     /// Check this validator's own successful admission verification for Prepare.
     ///
     /// The full proof verifier validates the final manifest and then calls the
@@ -1130,6 +1164,44 @@ mod tests {
             );
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn priced_prepare_memory_accepts_only_complete_positive_verdicts_within_the_store_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("priced-memory"),
+            PrivateSettlementSidecarStoreConfigV1::new(1, 1 << 30).unwrap(),
+        )
+        .unwrap();
+        let first = Hash::new(b"first");
+        let second = Hash::new(b"second");
+        assert!(!store.has_verified_priced_proofs_v1(first));
+        for verdict in [
+            ProvisionalProofVerdictV1::Faulted,
+            ProvisionalProofVerdictV1::Refused,
+        ] {
+            assert!(
+                store
+                    .verify_provisional_proof_once_v1(first, || {
+                        assert!(!store.has_verified_priced_proofs_v1(first));
+                        verdict
+                    })
+                    .is_err()
+            );
+            assert!(!store.has_verified_priced_proofs_v1(first));
+        }
+        assert_eq!(store.priced_prepare_proof_hits_v1(), 0);
+        store
+            .verify_provisional_proof_once_v1(second, || ProvisionalProofVerdictV1::Verified)
+            .unwrap();
+        assert!(store.has_verified_priced_proofs_v1(second));
+        store
+            .verify_provisional_proof_once_v1(first, || ProvisionalProofVerdictV1::Verified)
+            .unwrap();
+        assert!(!store.has_verified_priced_proofs_v1(second));
+        assert!(store.has_verified_priced_proofs_v1(first));
+        assert_eq!(store.priced_prepare_proof_hits_v1(), 2);
     }
 
     #[test]

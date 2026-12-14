@@ -2421,12 +2421,21 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
     let stores: Vec<_> = (0..6)
         .map(|_| tempfile::tempdir().expect("tempdir"))
         .collect();
+    let members: Vec<_> = stores
+        .iter()
+        .enumerate()
+        .map(|(i, root)| {
+            let signer = PrivateSettlementPhaseSignerV1::new(keys[i / 3][i % 3].clone())
+                .expect("phase signer");
+            (open_store(root.path()), signer)
+        })
+        .collect();
     let certified = certify_payments(
         &fixture,
         &mut evidence,
         &audits,
         &harness.state,
-        &stores,
+        &members,
         PREPARE_HEIGHT,
         keys,
     );
@@ -2457,19 +2466,18 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
             &audits[0],
             &certified[0],
             &view,
-            stores[0].path(),
+            &members[0],
             PREPARE_HEIGHT,
         );
 
+        let mut members = members.into_iter();
         [0_usize, 1].map(|leg| {
             let authority = priced_authority_for_leg_v1(&evidence.authorities, &routes, leg)
                 .expect("leg authority");
             let request = evidence.request(leg);
             let votes = [0_usize, 1, 2].map(|member| {
                 let root = stores[leg * 3 + member].path();
-                let store = open_store(root);
-                let signer = PrivateSettlementPhaseSignerV1::new(keys[leg][member].clone())
-                    .expect("phase signer");
+                let (store, signer) = members.next().expect("availability issuer");
                 assert!(authority.validators.contains(signer.peer_id()));
                 if member == 0 && quote_keys.is_some() {
                     let foreign =
@@ -2507,7 +2515,10 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                         PREPARE_HEIGHT,
                     )
                 };
+                // The invalid approvals and certificates above must fail before reuse.
+                assert_eq!(store.priced_prepare_proof_hits_v1(), 0);
                 let vote = prepare().expect("a member's priced Prepare vote");
+                assert_eq!(store.priced_prepare_proof_hits_v1(), 1);
                 assert_custody_files(root, &["apl1", "apq1", "apw1"]);
                 if leg == 0 && member == 0 {
                     for extension in ["apl1", "apw1"] {
@@ -2515,7 +2526,9 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                             assert_eq!(prepare(), Err(PrivateSettlementCommitteeErrorV1::Rejected));
                         });
                     }
+                    assert_eq!(store.priced_prepare_proof_hits_v1(), 1);
                     assert_eq!(prepare(), Ok(vote.clone()));
+                    assert_eq!(store.priced_prepare_proof_hits_v1(), 2);
                     assert_custody_files(root, &["apl1", "apq1", "apw1"]);
                 }
                 let staged = store
@@ -2538,6 +2551,23 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                     Err(PrivateSettlementPhaseErrorV1),
                     "a staged Prepare alone cannot authorize Commit"
                 );
+                if leg == 0 && member == 0 {
+                    // Reopening keeps both objects and the stage, but no proof verdict.
+                    drop(store);
+                    let cold = open_store(root);
+                    assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
+                    assert_eq!(
+                        signer.priced_prepare_vote(
+                            &view,
+                            &cold,
+                            &request,
+                            &certified[leg],
+                            PREPARE_HEIGHT,
+                        ),
+                        Ok(vote.clone())
+                    );
+                    assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
+                }
                 vote
             });
             if quote_keys.is_some() {

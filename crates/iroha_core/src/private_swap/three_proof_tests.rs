@@ -22,7 +22,7 @@ use rand::{SeedableRng as _, rngs::StdRng};
 
 use super::{
     Apx1SwapV1, EXPIRY_HEIGHT, PricedCoreFixtureV1, PricedEvidenceV1, PricedLegProofSystemV1,
-    open_store, priced_fixture_with_market, shape_apx1_market_v1,
+    priced_fixture_with_market, shape_apx1_market_v1,
 };
 use crate::{
     privacy_engines::{
@@ -616,12 +616,18 @@ fn check_upload_refusals(
     }
 }
 
+/// Keep the member that actually verified and signed availability alive through Prepare.
+pub(crate) type IssuingMemberV1 = (
+    PrivateSettlementFileSidecarStoreV1,
+    PrivateSettlementPhaseSignerV1,
+);
+
 fn certify_leg(
     fixture: &PricedCoreFixtureV1,
     request: &PricedPrepareRequestV1,
     audit: &AuditLegV1,
     state: &State,
-    stores: &[tempfile::TempDir],
+    members: &[IssuingMemberV1],
     height: u64,
     keys: [&[KeyPair]; 2],
 ) -> PricedAvailabilityCertificateV1 {
@@ -631,22 +637,21 @@ fn certify_leg(
     let other = fixture.authority(&fixture.market, 1 - index);
     let (upload, expected_body) = fixture_upload(request, audit);
     let shares = [0_usize, 1, 2].map(|member| {
-        let root = stores[index * 3 + member].path();
-        let store = open_store(root);
-        let signer = PrivateSettlementPhaseSignerV1::new(keys[index][member].clone()).unwrap();
+        let (store, signer) = &members[index * 3 + member];
+        let root = store.root().parent().unwrap();
         if member == 0 && authority.validator_set_hash != other.validator_set_hash {
             let outsider = PrivateSettlementPhaseSignerV1::new(keys[1 - index][0].clone()).unwrap();
             assert_eq!(
-                outsider.priced_availability_share(state, &store, &upload, height),
+                outsider.priced_availability_share(state, store, &upload, height),
                 Err(Rejected)
             );
             assert_custody_files(root, &[]);
         }
         if index == 0 && member == 0 {
-            check_upload_refusals(upload, state, &store, &signer, root, height);
+            check_upload_refusals(upload, state, store, signer, root, height);
         }
         let share = signer
-            .priced_availability_share(state, &store, &upload, height)
+            .priced_availability_share(state, store, &upload, height)
             .expect("the member persists both verified objects before signing");
         assert_custody_files(root, &["apl1", "apw1"]);
         assert_eq!(
@@ -657,13 +662,13 @@ fn certify_leg(
             for extension in ["apl1", "apw1"] {
                 with_missing_record(root, extension, || {
                     assert_eq!(
-                        signer.priced_availability_share(state, &store, &upload, height),
+                        signer.priced_availability_share(state, store, &upload, height),
                         Err(Rejected)
                     );
                 });
             }
             assert_eq!(
-                signer.priced_availability_share(state, &store, &upload, height),
+                signer.priced_availability_share(state, store, &upload, height),
                 Ok(share.clone())
             );
             assert_custody_files(root, &["apl1", "apw1"]);
@@ -869,7 +874,7 @@ pub(crate) fn certify_payments(
     evidence: &mut PricedEvidenceV1,
     audits: &[AuditLegV1; 2],
     state: &State,
-    stores: &[tempfile::TempDir],
+    members: &[IssuingMemberV1],
     height: u64,
     keys: [&[KeyPair]; 2],
 ) -> [PricedPrepareEvidenceV1; 2] {
@@ -879,7 +884,7 @@ pub(crate) fn certify_payments(
             &evidence.request(i),
             &audits[i],
             state,
-            stores,
+            members,
             height,
             keys,
         )
@@ -1011,15 +1016,15 @@ pub(crate) fn check_prepare_refusals(
     audit: &AuditLegV1,
     proof: &PricedPrepareEvidenceV1,
     view: &StateView<'_>,
-    root: &Path,
+    member: &IssuingMemberV1,
     height: u64,
 ) {
-    let store = open_store(root);
-    let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).unwrap();
+    let (store, signer) = member;
+    let root = store.root().parent().unwrap();
     let request = evidence.request(0);
     let refuse = |request: &PricedPrepareRequestV1, proof: &PricedPrepareEvidenceV1, at| {
         assert_eq!(
-            signer.priced_prepare_vote(view, &store, request, proof, at),
+            signer.priced_prepare_vote(view, store, request, proof, at),
             Err(Rejected)
         );
         assert_eq!(
