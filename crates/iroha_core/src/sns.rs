@@ -2950,9 +2950,12 @@ fn resolve_active_dataspace_by_id(
     dataspace_id: DataSpaceId,
     now_ms: u64,
 ) -> Result<ActiveDataspaceResolution, SnsError> {
-    let prefix = StatePath::from_str(&format!("sns/records/{DATASPACE_ALIAS_SUFFIX_ID}/"))
-        .expect("static dataspace SNS record prefix is valid");
-    let prefix_literal = prefix.as_ref().to_owned();
+    use std::{fmt::Write as _, ops::Bound};
+    // The suffix is a u16. Borrow this exact decimal prefix for the lower
+    // bound and the stopping condition, including the trailing separator.
+    let mut prefix = arrayvec::ArrayString::<{ "sns/records/65535/".len() }>::new();
+    write!(prefix, "sns/records/{DATASPACE_ALIAS_SUFFIX_ID}/").expect("bounded SNS suffix");
+    let prefix = prefix.as_str();
     let mut resolution = catalog
         .by_id(dataspace_id)
         .map(|entry| {
@@ -2966,8 +2969,11 @@ fn resolve_active_dataspace_by_id(
             })
         })
         .transpose()?;
-    for (storage_key, bytes) in world.smart_contract_state().range(prefix..) {
-        if !storage_key.as_ref().starts_with(&prefix_literal) {
+    for (storage_key, bytes) in world
+        .smart_contract_state()
+        .range::<str>((Bound::Included(prefix), Bound::Unbounded))
+    {
+        if !storage_key.as_ref().starts_with(prefix) {
             break;
         }
         let limits = if crate::smartcontracts::isi::query::singular_query_limits_active() {

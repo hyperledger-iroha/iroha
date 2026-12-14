@@ -3,6 +3,7 @@
 use super::*;
 use iroha_config::base::toml::WriteExt as _;
 use iroha_data_model::{
+    account::{AccountController, NewAccount},
     block::consensus::SumeragiGenesisContextParameters,
     isi::{Grant, Mint, Register},
     parameter::Parameter,
@@ -350,6 +351,35 @@ pub enum BankFeeProfile {
     Metered,
     UnfundedRelay,
 }
+
+impl BankFeeProfile {
+    fn relay_registration(self, key: &KeyPair) -> NewAccount {
+        let registration = Account::new(account(key));
+        match self {
+            Self::Metered => registration,
+            // The rotation fixture funds exactly one native Prepare after its
+            // first dispatch. Record the public controller at registration so
+            // that first signature needs no additional controller-write gas.
+            Self::UnfundedRelay => registration
+                .with_controller(Some(AccountController::single(key.public_key().clone()))),
+        }
+    }
+}
+
+#[test]
+fn exact_fee_relay_registers_its_controller_before_the_first_prepare() {
+    let key = relay(2);
+    let exact = BankFeeProfile::UnfundedRelay.relay_registration(&key);
+    let metered = BankFeeProfile::Metered.relay_registration(&key);
+    assert_eq!(exact.id, account(&key));
+    assert_eq!(metered.id, exact.id);
+    assert_eq!(
+        exact.controller(),
+        Some(&AccountController::single(key.public_key().clone()))
+    );
+    assert_eq!(metered.controller(), None);
+}
+
 pub struct Root {
     pub network: Network,
     pub scope: SumeragiRootScope,
@@ -391,7 +421,7 @@ impl Root {
             AssetBalanceScope::Dataspace(DATASPACES[bank])
         });
         let mut instructions: Vec<InstructionBox> = vec![
-            Register::account(Account::new(account(&relay(index)))).into(),
+            Register::account(fees.relay_registration(&relay(index))).into(),
             Register::domain(Domain::new(domain.clone())).into(),
             Register::asset_definition(AssetDefinition::numeric(
                 fee_asset(),
@@ -814,14 +844,19 @@ impl Root {
         .await?
         .blocks;
         self.network.shutdown().await;
-        self.network.start_all().await?;
-        // Readiness and replay publication share this original finite phase.
-        // A completed relay restart does not grant a fresh polling deadline.
+        self.restart_stopped_from(height).await
+    }
+
+    pub(super) async fn restart_stopped_from(&self, height: u64) -> Result<()> {
+        // Reopen the original relay journal on the first launch of its owner.
+        // A second shutdown and replay would consume signed payment lifetime.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        self.restart_peer_until(true, deadline).await?;
         // Startup can expose Kura before replay publishes the applied State. This
         // locator only schedules proof reads; the independent verifier remains authority.
         tokio::time::timeout_at(deadline, async {
+            self.network
+                .restart_with_first_validator_layer(&self.relay_layer)
+                .await?;
             loop {
                 let mut ready = true;
                 for peer in self.network.validators() {
@@ -843,6 +878,18 @@ impl Root {
         })??;
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn service_restart_refuses_uninitialized_validators_before_spawn() {
+    let network = NetworkBuilder::new().with_peers(4).build();
+    let error = network
+        .restart_with_first_validator_layer(&Table::new())
+        .await
+        .err()
+        .expect("a service restart cannot bootstrap a fresh network");
+    assert!(error.to_string().contains("retained genesis"));
+    assert!(network.all_peers().all(|peer| !peer.is_running()));
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {

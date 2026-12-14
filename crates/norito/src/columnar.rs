@@ -12,13 +12,12 @@
 //! - Column 1 (u64): pad to 8-byte alignment, then `[u64; n]` little-endian
 //! - Column 2 (str): pad to 4-byte alignment, `[u32; n+1]` offsets then
 //!   `data: [u8; offsets[n]]` (UTF-8 bytes, not NUL-terminated)
-//!   Offsets start at 0, are non-decreasing, and the final offset equals the blob length.
+//!   Offsets start at zero, increase monotonically along UTF-8 character
+//!   boundaries (empty names may repeat an offset), and end at the blob length.
 //! - Column 3 (bool): packed bitset of length `ceil(n/8)` bytes (LSB-first)
 //!
 //! All padding bytes are zeroed and at most 7 bytes are inserted before a
 //! column to meet alignment.
-//!
-//! This module purposely avoids `unsafe` and uses only safe slice operations.
 //!
 //! Adaptive API
 //! - Helpers in this module produce a one-byte tagged payload and hide the
@@ -28,7 +27,8 @@
 //!   when enabled, fixed u64 otherwise).
 //! - Tag values are an internal detail: `0x00` = AoS, `0x01` = columnar.
 
-// Shared AoS helpers for ad-hoc small-row layouts
+use std::borrow::Cow;
+
 use crate::{
     aos,
     core::{self, ByteSink, Error},
@@ -45,15 +45,10 @@ fn mul_checked(a: usize, b: usize) -> Result<usize, Error> {
 }
 
 #[inline]
-fn slice_range(bytes: &[u8], off: usize, len: usize) -> Result<&[u8], Error> {
-    let end = add_offset(off, len)?;
-    bytes.get(off..end).ok_or_else(|| Error::LengthMismatch)
-}
-
-#[inline]
 fn take_bytes<'a>(bytes: &'a [u8], off: &mut usize, len: usize) -> Result<&'a [u8], Error> {
-    let slice = slice_range(bytes, *off, len)?;
-    *off = add_offset(*off, len)?;
+    let end = add_offset(*off, len)?;
+    let slice = bytes.get(*off..end).ok_or(Error::LengthMismatch)?;
+    *off = end;
     Ok(slice)
 }
 
@@ -80,22 +75,6 @@ fn read_ncb_header(bytes: &[u8]) -> Result<(usize, u8, usize), Error> {
         return Err(Error::LengthMismatch);
     }
     Ok((read_row_count_prefix(bytes)?, bytes[4], 5))
-}
-
-#[inline]
-fn read_aos_len(bytes: &[u8], off: &mut usize) -> Result<usize, Error> {
-    let tail = bytes.get(*off..).ok_or_else(|| Error::LengthMismatch)?;
-    let (len, used) = crate::core::read_len_from_slice(tail)?;
-    *off = add_offset(*off, used)?;
-    Ok(len)
-}
-
-#[inline]
-fn read_aos_sequence_len(bytes: &[u8], off: &mut usize) -> Result<usize, Error> {
-    let tail = bytes.get(*off..).ok_or_else(|| Error::LengthMismatch)?;
-    let (len, used) = crate::core::read_sequence_len_from_slice(tail)?;
-    *off = add_offset(*off, used)?;
-    Ok(len)
 }
 
 #[inline]
@@ -136,16 +115,21 @@ fn take_bitset_tail<'a>(bytes: &'a [u8], off: &mut usize, n: usize) -> Result<&'
     Ok(bits)
 }
 
-fn optional_column_prefix(bytes: &[u8], n: usize) -> Result<(&[u8], usize, usize), Error> {
-    let bit_bytes = n.div_ceil(8);
-    let presence = bytes
-        .get(..bit_bytes)
-        .ok_or_else(|| Error::LengthMismatch)?;
+fn take_presence<'a>(
+    bytes: &'a [u8],
+    off: &mut usize,
+    n: usize,
+) -> Result<(&'a [u8], usize), Error> {
+    // Padding is relative to the start of the optional column, even when
+    // a variable-width ID column precedes it.
+    let column = bytes.get(*off..).ok_or(Error::LengthMismatch)?;
+    let mut used = 0;
+    let presence = take_bytes(column, &mut used, n.div_ceil(8))?;
     validate_bitset_padding(presence, n)?;
+    align_offset_checked(column, &mut used, 4)?;
+    *off += used;
     let present = presence.iter().map(|byte| byte.count_ones() as usize).sum();
-    let mut data_start = bit_bytes;
-    align_offset_checked(bytes, &mut data_start, 4)?;
-    Ok((presence, present, data_start))
+    Ok((presence, present))
 }
 
 #[inline]
@@ -162,30 +146,80 @@ fn ensure_no_trailing(bytes: &[u8], off: usize) -> Result<(), Error> {
     }
 }
 
-#[inline]
-fn validate_u32_offsets(offs_bytes: &[u8], count: usize) -> Result<usize, Error> {
-    let entries = count.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-    let expected_len = entries
-        .checked_mul(4)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    if offs_bytes.len() != expected_len {
+// Each field occupies the range between adjacent offsets. Once the table is
+// monotone, bounding its last entry bounds every field, including empty ones.
+fn take_offsets<'a>(
+    bytes: &'a [u8],
+    off: &mut usize,
+    count: usize,
+) -> Result<(&'a [u8], u32), Error> {
+    let entries = add_offset(count, 1)?;
+    let offsets = take_bytes(bytes, off, mul_checked(entries, 4)?)?;
+    let (words, _) = offsets.as_chunks::<4>();
+    if words[0] != [0; 4] {
         return Err(Error::LengthMismatch);
     }
-    let mut prev = read_u32_at(offs_bytes, 0) as usize;
-    if prev != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    for i in 1..=count {
-        let cur = read_u32_at(offs_bytes, i) as usize;
-        if cur < prev {
+    let mut last = 0;
+    for &word in &words[1..] {
+        let next = u32::from_le_bytes(word);
+        if next < last {
             return Err(Error::LengthMismatch);
         }
-        prev = cur;
+        last = next;
     }
-    crate::core::enforce_decode_field_length(
-        u64::try_from(prev).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    Ok(prev)
+    Ok((offsets, last))
+}
+
+fn take_name_data<'a>(
+    bytes: &'a [u8],
+    off: &mut usize,
+    count: usize,
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    let (offsets, len) = take_offsets(bytes, off, count)?;
+    core::enforce_decode_field_length(u64::from(len))?;
+    Ok((offsets, take_bytes(bytes, off, len as usize)?))
+}
+
+// A valid blob can still contain an offset inside a multibyte character.
+// Validate every split before exposing a view or an infallible iterator.
+fn validated_name_blob<'a>(offsets: &[u8], data: &'a [u8]) -> Result<&'a str, Error> {
+    let blob = validated_str(data)?;
+    for &word in offsets.as_chunks::<4>().0 {
+        if !blob.is_char_boundary(u32::from_le_bytes(word) as usize) {
+            return Err(Error::InvalidUtf8);
+        }
+    }
+    Ok(blob)
+}
+
+// The base has the column's width. Every subsequent delta is a signed i64,
+// so addition in i128 is exact even at either end of the u64 range.
+fn decode_deltas<T, const WIDTH: usize>(
+    bytes: &[u8],
+    off: &mut usize,
+    n: usize,
+    from_le_bytes: fn([u8; WIDTH]) -> T,
+) -> Result<Vec<T>, Error>
+where
+    T: Copy + Into<i128> + TryFrom<i128>,
+{
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let base = take_bytes(bytes, off, WIDTH)?
+        .try_into()
+        .expect("fixed-width base");
+    let mut value = from_le_bytes(base);
+    let mut values = Vec::with_capacity(n);
+    values.push(value);
+    for _ in 1..n {
+        let (encoded, used) = read_varint_u64(&bytes[*off..])?;
+        *off += used;
+        let next = value.into() + i128::from(zigzag_decode(encoded));
+        value = T::try_from(next).map_err(|_| Error::LengthMismatch)?;
+        values.push(value);
+    }
+    Ok(values)
 }
 
 fn decode_ids_column<'a>(
@@ -193,48 +227,26 @@ fn decode_ids_column<'a>(
     off: &mut usize,
     n: usize,
     use_delta: bool,
-) -> Result<IdsRep<'a>, Error> {
+) -> Result<Cow<'a, [u64]>, Error> {
     align_offset_checked(bytes, off, 8)?;
     if use_delta {
-        if n == 0 {
-            return Ok(IdsRep::Rebuilt(Vec::new()));
-        }
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(take_bytes(bytes, off, 8)?);
-        let base = u64::from_le_bytes(buf);
-        let mut vec = Vec::with_capacity(n);
-        vec.push(base);
-        let mut p = *off;
-        for _ in 1..n {
-            let tail = bytes.get(p..).ok_or_else(|| Error::LengthMismatch)?;
-            let (v, used) = read_varint_u64(tail)?;
-            p = add_offset(p, used)?;
-            let prev = *vec.last().unwrap() as i128;
-            let d = zigzag_decode(v) as i128;
-            let curr = prev + d;
-            if curr < 0 || curr > u64::MAX as i128 {
-                return Err(Error::LengthMismatch);
-            }
-            vec.push(curr as u64);
-        }
-        *off = p;
-        Ok(IdsRep::Rebuilt(vec))
-    } else {
-        let len = mul_checked(n, 8)?;
-        let ids_bytes = take_bytes(bytes, off, len)?;
-        let (head, body, tail) = unsafe { ids_bytes.align_to::<u64>() };
-        if head.is_empty() && tail.is_empty() {
-            Ok(IdsRep::Slice(body))
-        } else {
-            let mut v = Vec::with_capacity(n);
-            for chunk in ids_bytes.as_chunks::<8>().0 {
-                let mut lb = [0u8; 8];
-                lb.copy_from_slice(chunk);
-                v.push(u64::from_le_bytes(lb));
-            }
-            Ok(IdsRep::Rebuilt(v))
-        }
+        return decode_deltas(bytes, off, n, u64::from_le_bytes).map(Cow::Owned);
     }
+    let raw = take_bytes(bytes, off, mul_checked(n, 8)?)?;
+    // SAFETY: All u64 bit patterns are valid. Only borrow a fully aligned
+    // slice when the host byte order matches the wire.
+    let (head, words, tail) = unsafe { raw.align_to::<u64>() };
+    if cfg!(target_endian = "little") && head.is_empty() && tail.is_empty() {
+        return Ok(Cow::Borrowed(words));
+    }
+    Ok(Cow::Owned(
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect(),
+    ))
 }
 
 fn decode_u32_column<'a>(
@@ -242,38 +254,25 @@ fn decode_u32_column<'a>(
     off: &mut usize,
     n: usize,
     use_delta: bool,
-) -> Result<U32Rep<'a>, Error> {
+) -> Result<Cow<'a, [u32]>, Error> {
     align_offset_checked(bytes, off, 4)?;
     if use_delta {
-        if n == 0 {
-            return Ok(U32Rep::Rebuilt(Vec::new()));
-        }
-        let mut buf = [0u8; 4];
-        buf.copy_from_slice(take_bytes(bytes, off, 4)?);
-        let mut values = Vec::with_capacity(n);
-        values.push(u32::from_le_bytes(buf));
-        for _ in 1..n {
-            let tail = bytes.get(*off..).ok_or_else(|| Error::LengthMismatch)?;
-            let (value, used) = read_varint_u64(tail)?;
-            *off = add_offset(*off, used)?;
-            let current = i128::from(*values.last().unwrap()) + i128::from(zigzag_decode(value));
-            if !(0..=i128::from(u32::MAX)).contains(&current) {
-                return Err(Error::LengthMismatch);
-            }
-            values.push(current as u32);
-        }
-        Ok(U32Rep::Rebuilt(values))
-    } else {
-        let values_bytes = take_bytes(bytes, off, mul_checked(n, 4)?)?;
-        let (head, body, tail) = unsafe { values_bytes.align_to::<u32>() };
-        if head.is_empty() && tail.is_empty() {
-            Ok(U32Rep::Slice(body))
-        } else {
-            Ok(U32Rep::Rebuilt(
-                (0..n).map(|i| read_u32_at(values_bytes, i)).collect(),
-            ))
-        }
+        return decode_deltas(bytes, off, n, u32::from_le_bytes).map(Cow::Owned);
     }
+    let raw = take_bytes(bytes, off, mul_checked(n, 4)?)?;
+    // SAFETY: All u32 bit patterns are valid and align_to supplies alignment.
+    let (head, words, tail) = unsafe { raw.align_to::<u32>() };
+    if cfg!(target_endian = "little") && head.is_empty() && tail.is_empty() {
+        return Ok(Cow::Borrowed(words));
+    }
+    Ok(Cow::Owned(
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect(),
+    ))
 }
 
 /// Descriptor for `(u64, str, bool)` columns.
@@ -431,7 +430,7 @@ fn try_encode_ncb_str(rows: &[(u64, &str, bool)], plain_len: Option<u32>) -> Opt
     write_str_columns(rows, delta_bytes, EncodedStrNames::Offsets(plain_len?))
 }
 
-/// Borrowed view over an NCB `(u64, str, bool)` block.
+/// UTF-8 names in row order or referenced by dictionary codes.
 enum NamesRep<'a> {
     Offsets {
         /// Raw little-endian u32 offsets bytes (len = n+1).
@@ -482,16 +481,10 @@ fn decode_offset_names<'a>(
     rows: usize,
 ) -> Result<NamesRep<'a>, Error> {
     align_offset_checked(bytes, offset, 4)?;
-    let offsets_count = rows.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-    let offsets_len = mul_checked(offsets_count, 4)?;
-    let offs_bytes = slice_range(bytes, *offset, offsets_len)?;
-    *offset = add_offset(*offset, offsets_len)?;
-    let data_len = validate_u32_offsets(offs_bytes, rows)?;
-    let data = slice_range(bytes, *offset, data_len)?;
-    *offset = add_offset(*offset, data_len)?;
+    let (offs_bytes, data) = take_name_data(bytes, offset, rows)?;
     Ok(NamesRep::Offsets {
         offs_bytes,
-        blob_str: validated_str(data)?,
+        blob_str: validated_name_blob(offs_bytes, data)?,
     })
 }
 
@@ -503,23 +496,12 @@ fn decode_dict_names<'a>(
     validate_codes: bool,
 ) -> Result<NamesRep<'a>, Error> {
     align_offset_checked(bytes, offset, 4)?;
-    let dict_len_raw = read_u32_at(slice_range(bytes, *offset, 4)?, 0);
-    crate::core::enforce_decode_sequence_length(u64::from(dict_len_raw))?;
+    let dict_len_raw = read_u32_at(take_bytes(bytes, offset, 4)?, 0);
+    core::enforce_decode_sequence_length(u64::from(dict_len_raw))?;
     let dict_len = dict_len_raw as usize;
-    *offset = add_offset(*offset, 4)?;
-    let offsets_count = dict_len
-        .checked_add(1)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let offsets_len = mul_checked(offsets_count, 4)?;
-    let dict_offs_bytes = slice_range(bytes, *offset, offsets_len)?;
-    *offset = add_offset(*offset, offsets_len)?;
-    let data_len = validate_u32_offsets(dict_offs_bytes, dict_len)?;
-    let data = slice_range(bytes, *offset, data_len)?;
-    *offset = add_offset(*offset, data_len)?;
+    let (dict_offs_bytes, data) = take_name_data(bytes, offset, dict_len)?;
     align_offset_checked(bytes, offset, 4)?;
-    let codes_len = mul_checked(rows, 4)?;
-    let codes_bytes = slice_range(bytes, *offset, codes_len)?;
-    *offset = add_offset(*offset, codes_len)?;
+    let codes_bytes = take_bytes(bytes, offset, mul_checked(rows, 4)?)?;
     if validate_codes {
         for index in 0..rows {
             if read_u32_at(codes_bytes, index) as usize >= dict_len {
@@ -529,37 +511,15 @@ fn decode_dict_names<'a>(
     }
     Ok(NamesRep::Dict {
         dict_offs_bytes,
-        dict_blob: validated_str(data)?,
+        dict_blob: validated_name_blob(dict_offs_bytes, data)?,
         codes_bytes,
     })
 }
 
-enum IdsRep<'a> {
-    Slice(&'a [u64]),
-    Rebuilt(Vec<u64>),
-}
-
-impl<'a> IdsRep<'a> {
-    #[inline]
-    fn get(&self, i: usize) -> u64 {
-        match self {
-            Self::Slice(values) => values[i],
-            Self::Rebuilt(values) => values[i],
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> Option<&'a [u64]> {
-        match self {
-            Self::Slice(values) => Some(*values),
-            Self::Rebuilt(_) => None,
-        }
-    }
-}
-
+/// Borrowed view over an NCB `(u64, str, bool)` block.
 pub struct NcbU64StrBoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     names: NamesRep<'a>,
     bits: &'a [u8],
 }
@@ -575,7 +535,7 @@ impl<'a> NcbU64StrBoolView<'a> {
     }
     /// Access id column.
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     /// Access string column. Returns `&str` over the shared blob.
     pub fn name(&self, i: usize) -> Result<&'a str, Error> {
@@ -585,9 +545,12 @@ impl<'a> NcbU64StrBoolView<'a> {
     pub fn flag(&self, i: usize) -> bool {
         bit_at(self.bits, i)
     }
-    /// When ids are stored as a contiguous slice (non-delta), return it for slice-wide projections.
+    /// Return IDs when the encoded column can be borrowed directly as native integers.
     pub fn ids_slice(&self) -> Option<&'a [u64]> {
-        self.ids.as_slice()
+        match self.ids {
+            Cow::Borrowed(ids) => Some(ids),
+            Cow::Owned(_) => None,
+        }
     }
 }
 
@@ -667,9 +630,6 @@ pub const ADAPTIVE_TAG_NCB: u8 = 1u8;
 pub const ADAPTIVE_ENUM_TAG_AOS: u8 = 0u8;
 /// Tag used to mark Columnar (NCB) encoding for the enum-shaped adaptive payloads.
 pub const ADAPTIVE_ENUM_TAG_NCB: u8 = 1u8;
-
-// Re-exported AoS header helpers are used throughout this file
-use crate::aos::read_len_and_ver as aos_read_len_and_ver;
 
 // Lightweight, in-crate telemetry for adaptive AoS vs NCB selection.
 // Counts selections and accumulated bytes saved by the two-pass probe.
@@ -1076,7 +1036,7 @@ fn should_use_id_delta_opt(rows: &[(u64, Option<&str>, bool)]) -> bool {
 
 pub struct NcbU64OptStrBoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     opt: OptStrColView<'a>,
     bits: &'a [u8],
 }
@@ -1089,7 +1049,7 @@ impl<'a> NcbU64OptStrBoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn name(&self, i: usize) -> Result<Option<&'a str>, Error> {
         self.opt.get(i)
@@ -1105,26 +1065,12 @@ pub fn view_ncb_u64_optstr_bool(bytes: &[u8]) -> Result<NcbU64OptStrBoolView<'_>
         return Err(Error::Message("invalid NCB optstr descriptor".into()));
     }
     let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_OPTSTR_BOOL)?;
-    let opt_start = off;
-    let (_, present, data_start) = optional_column_prefix(&bytes[opt_start..], n)?;
-    let p = add_offset(opt_start, data_start)?;
-    let offs_count = present
-        .checked_add(1)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let offs_len = mul_checked(offs_count, 4)?;
-    let end_offs = add_offset(p, offs_len)?;
-    if end_offs > bytes.len() {
-        return Err(Error::LengthMismatch);
-    }
-    let offs_bytes = &bytes[p..end_offs];
-    let last = read_u32_at(offs_bytes, present) as usize;
-    let end_blob = add_offset(end_offs, last)?;
-    if end_blob > bytes.len() {
-        return Err(Error::LengthMismatch);
-    }
-    let column_bytes = &bytes[opt_start..end_blob];
-    let opt = view_opt_str_column_inner(column_bytes, n)?;
-    off = end_blob;
+    let (presence, present) = take_presence(bytes, &mut off, n)?;
+    let (offsets, len) = take_offsets(bytes, &mut off, present)?;
+    // An embedded column must fit in the block before its field is charged.
+    let blob = take_bytes(bytes, &mut off, len as usize)?;
+    core::enforce_decode_field_length(u64::from(len))?;
+    let opt = OptStrColView::from_parts(n, presence, offsets, blob)?;
     let bits = take_bitset_tail(bytes, &mut off, n)?;
     Ok(NcbU64OptStrBoolView { n, ids, opt, bits })
 }
@@ -1166,7 +1112,7 @@ fn should_use_id_delta_optu32(rows: &[(u64, Option<u32>, bool)]) -> bool {
 
 pub struct NcbU64OptU32BoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     opt: OptU32ColView<'a>,
     bits: &'a [u8],
 }
@@ -1179,7 +1125,7 @@ impl<'a> NcbU64OptU32BoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn val(&self, i: usize) -> Option<u32> {
         self.opt.get(i)
@@ -1195,18 +1141,11 @@ pub fn view_ncb_u64_optu32_bool(bytes: &[u8]) -> Result<NcbU64OptU32BoolView<'_>
         return Err(Error::Message("invalid NCB optu32 descriptor".into()));
     }
     let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_OPTU32_BOOL)?;
-    let opt_start = off;
-    let (_, present, data_start) = optional_column_prefix(&bytes[opt_start..], n)?;
-    let p = add_offset(opt_start, data_start)?;
-    let need = mul_checked(present, 4)?;
-    let opt_end = add_offset(p, need)?;
-    if opt_end > bytes.len() {
-        return Err(Error::LengthMismatch);
-    }
-    let column_bytes = &bytes[opt_start..opt_end];
-    let opt = view_opt_u32_column_inner(column_bytes, n)?;
-    off = opt_end;
-    // flags
+    let (presence, vals_bytes) = take_optional_values(bytes, &mut off, n)?;
+    let opt = OptU32ColView {
+        rank: Rank256Cache::build(presence, n)?,
+        vals_bytes,
+    };
     let bits = take_bitset_tail(bytes, &mut off, n)?;
     Ok(NcbU64OptU32BoolView { n, ids, opt, bits })
 }
@@ -1305,7 +1244,7 @@ pub fn decode_rows_u64_optu32_bool_adaptive(
 
 pub struct NcbU64BytesBoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     offs_bytes: &'a [u8],
     blob: &'a [u8],
     bits: &'a [u8],
@@ -1319,7 +1258,7 @@ impl<'a> NcbU64BytesBoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn data(&self, i: usize) -> &'a [u8] {
         let s = read_u32_at(self.offs_bytes, i) as usize;
@@ -1385,31 +1324,8 @@ pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, 
     }
     let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_BYTES_BOOL)?;
     align_offset_checked(bytes, &mut off, 4)?;
-    let offs_count = n.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-    let offs_len = mul_checked(offs_count, 4)?;
-    let offs_bytes = slice_range(bytes, off, offs_len)?;
-    off = add_offset(off, offs_len)?;
-    let mut last = read_u32_at(offs_bytes, 0) as usize;
-    if last != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    for i in 1..=n {
-        let cur = read_u32_at(offs_bytes, i) as usize;
-        if cur < last {
-            return Err(Error::LengthMismatch);
-        }
-        last = cur;
-    }
-    let blob = slice_range(bytes, off, last)?;
-    off = add_offset(off, last)?;
-    // Validate monotonic offsets for safety (non-decreasing and within blob)
-    for i in 0..n {
-        let s = read_u32_at(offs_bytes, i) as usize;
-        let e = read_u32_at(offs_bytes, i + 1) as usize;
-        if e < s || e > last {
-            return Err(Error::LengthMismatch);
-        }
-    }
+    let (offs_bytes, len) = take_offsets(bytes, &mut off, n)?;
+    let blob = take_bytes(bytes, &mut off, len as usize)?;
     let bits = take_bitset_tail(bytes, &mut off, n)?;
     Ok(NcbU64BytesBoolView {
         n,
@@ -1456,116 +1372,12 @@ pub fn decode_rows_u64_bytes_bool_adaptive(
     }
 }
 
-// ===== AoS borrowed views for (u64, &str, bool) and (u64, &[u8], bool) =====
-
-pub struct AosU64StrBoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosVarBoolIdx>,
-}
-
-struct AosVarBoolIdx {
-    id: u64,
-    data_off: usize,
-    data_len: usize,
-    flag: bool,
-}
-
-#[inline]
-fn parse_aos_u64_var_bool(body: &[u8]) -> Result<(usize, Vec<AosVarBoolIdx>), Error> {
-    let (n, mut offset) = aos_read_len_and_ver(body)?;
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        let id_end = offset.checked_add(8).ok_or_else(|| Error::LengthMismatch)?;
-        let mut id_bytes = [0; 8];
-        id_bytes.copy_from_slice(
-            body.get(offset..id_end)
-                .ok_or_else(|| Error::LengthMismatch)?,
-        );
-        let id = u64::from_le_bytes(id_bytes);
-        offset = id_end;
-
-        let data_len = read_aos_len(body, &mut offset)?;
-        let data_off = offset;
-        offset = data_off
-            .checked_add(data_len)
-            .filter(|&end| end < body.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let flag = body[offset] != 0;
-        offset += 1;
-        rows.push(AosVarBoolIdx {
-            id,
-            data_off,
-            data_len,
-            flag,
-        });
-    }
-    Ok((n, rows))
-}
-
-impl<'a> AosU64StrBoolView<'a> {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
-    pub fn name(&self, i: usize) -> Result<&'a str, Error> {
-        let r = &self.rows[i];
-        let s = r.data_off;
-        let e = s + r.data_len;
-        let bytes = &self.body[s..e];
-        validated_str(bytes)
-    }
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
-    }
-}
-
-pub fn view_aos_u64_str_bool(body: &[u8]) -> Result<AosU64StrBoolView<'_>, Error> {
-    let (n, rows) = parse_aos_u64_var_bool(body)?;
-    Ok(AosU64StrBoolView { n, body, rows })
-}
-
-pub struct AosU64BytesBoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosVarBoolIdx>,
-}
-
-impl<'a> AosU64BytesBoolView<'a> {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
-    pub fn data(&self, i: usize) -> &'a [u8] {
-        let r = &self.rows[i];
-        &self.body[r.data_off..r.data_off + r.data_len]
-    }
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
-    }
-}
-
-pub fn view_aos_u64_bytes_bool(body: &[u8]) -> Result<AosU64BytesBoolView<'_>, Error> {
-    let (n, rows) = parse_aos_u64_var_bool(body)?;
-    Ok(AosU64BytesBoolView { n, body, rows })
-}
-
 // ===== (u64, u32, bool) =====
 
 pub struct NcbU64U32BoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
-    vals: U32Rep<'a>,
+    ids: Cow<'a, [u64]>,
+    vals: Cow<'a, [u32]>,
     bits: &'a [u8],
 }
 impl<'a> NcbU64U32BoolView<'a> {
@@ -1576,10 +1388,10 @@ impl<'a> NcbU64U32BoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn val(&self, i: usize) -> u32 {
-        self.vals.get(i)
+        self.vals[i]
     }
     pub fn flag(&self, i: usize) -> bool {
         bit_at(self.bits, i)
@@ -1657,27 +1469,15 @@ fn should_use_u32_delta(rows: &[(u64, u32, bool)]) -> bool {
 
 pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Error> {
     let (n, desc, mut off) = read_ncb_header(bytes)?;
-    if !matches!(
-        desc,
-        DESC_U64_U32_BOOL
-            | DESC_U64_DELTA_U32_BOOL
-            | DESC_U64_U32DELTA_BOOL
-            | DESC_U64_DELTA_U32DELTA_BOOL
-    ) {
-        return Err(Error::Message("invalid NCB u64-u32 descriptor".into()));
-    }
-    let ids = decode_ids_column(
-        bytes,
-        &mut off,
-        n,
-        matches!(desc, DESC_U64_DELTA_U32_BOOL | DESC_U64_DELTA_U32DELTA_BOOL),
-    )?;
-    let vals = decode_u32_column(
-        bytes,
-        &mut off,
-        n,
-        matches!(desc, DESC_U64_U32DELTA_BOOL | DESC_U64_DELTA_U32DELTA_BOOL),
-    )?;
+    let (id_delta, value_delta) = match desc {
+        DESC_U64_U32_BOOL => (false, false),
+        DESC_U64_DELTA_U32_BOOL => (true, false),
+        DESC_U64_U32DELTA_BOOL => (false, true),
+        DESC_U64_DELTA_U32DELTA_BOOL => (true, true),
+        _ => return Err(Error::Message("invalid NCB u64-u32 descriptor".into())),
+    };
+    let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
+    let vals = decode_u32_column(bytes, &mut off, n, value_delta)?;
     let bits = take_bitset_tail(bytes, &mut off, n)?;
     Ok(NcbU64U32BoolView { n, ids, vals, bits })
 }
@@ -2031,26 +1831,11 @@ fn try_encode_ncb_str_u32(
     Some(sink.into_inner())
 }
 
-enum U32Rep<'a> {
-    Slice(&'a [u32]),
-    Rebuilt(Vec<u32>),
-}
-
-impl U32Rep<'_> {
-    #[inline]
-    fn get(&self, i: usize) -> u32 {
-        match self {
-            Self::Slice(values) => values[i],
-            Self::Rebuilt(values) => values[i],
-        }
-    }
-}
-
 pub struct NcbU64StrU32BoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     names: NamesRep<'a>,
-    vals: U32Rep<'a>,
+    vals: Cow<'a, [u32]>,
     bits: &'a [u8],
 }
 
@@ -2062,13 +1847,13 @@ impl<'a> NcbU64StrU32BoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn name(&self, i: usize) -> Result<&'a str, Error> {
         self.names.get(i)
     }
     pub fn val(&self, i: usize) -> u32 {
-        self.vals.get(i)
+        self.vals[i]
     }
     pub fn flag(&self, i: usize) -> bool {
         bit_at(self.bits, i)
@@ -2077,48 +1862,26 @@ impl<'a> NcbU64StrU32BoolView<'a> {
 
 pub fn view_ncb_u64_str_u32_bool(bytes: &[u8]) -> Result<NcbU64StrU32BoolView<'_>, Error> {
     let (n, desc, mut off) = read_ncb_header(bytes)?;
-    let is_dict = matches!(
-        desc,
-        DESC_U64_DICT_STR_U32_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32_BOOL
-            | DESC_U64_DICT_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL
-    );
-    let id_delta = matches!(
-        desc,
-        DESC_U64_DELTA_STR_U32_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32_BOOL
-            | DESC_U64_DELTA_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL
-    );
-    let u32_delta = matches!(
-        desc,
-        DESC_U64_STR_U32DELTA_BOOL
-            | DESC_U64_DICT_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL
-    );
-    if !matches!(
-        desc,
-        DESC_U64_STR_U32_BOOL
-            | DESC_U64_DELTA_STR_U32_BOOL
-            | DESC_U64_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_STR_U32DELTA_BOOL
-            | DESC_U64_DICT_STR_U32_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32_BOOL
-            | DESC_U64_DICT_STR_U32DELTA_BOOL
-            | DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL
-    ) {
-        return Err(Error::Message(
-            "invalid NCB u64-str-u32-bool descriptor".into(),
-        ));
-    }
+    let (id_delta, is_dict, u32_delta) = match desc {
+        DESC_U64_STR_U32_BOOL => (false, false, false),
+        DESC_U64_DELTA_STR_U32_BOOL => (true, false, false),
+        DESC_U64_STR_U32DELTA_BOOL => (false, false, true),
+        DESC_U64_DELTA_STR_U32DELTA_BOOL => (true, false, true),
+        DESC_U64_DICT_STR_U32_BOOL => (false, true, false),
+        DESC_U64_DELTA_DICT_STR_U32_BOOL => (true, true, false),
+        DESC_U64_DICT_STR_U32DELTA_BOOL => (false, true, true),
+        DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL => (true, true, true),
+        _ => {
+            return Err(Error::Message(
+                "invalid NCB u64-str-u32-bool descriptor".into(),
+            ));
+        }
+    };
     let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
-    // names
-    let names = if !is_dict {
-        decode_offset_names(bytes, &mut off, n)?
-    } else {
+    let names = if is_dict {
         decode_dict_names(bytes, &mut off, n, false)?
+    } else {
+        decode_offset_names(bytes, &mut off, n)?
     };
     let vals = decode_u32_column(bytes, &mut off, n, u32_delta)?;
     let bits = take_bitset_tail(bytes, &mut off, n)?;
@@ -2185,10 +1948,10 @@ pub fn decode_rows_u64_str_u32_bool_adaptive(
 
 pub struct NcbU64BytesU32BoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     offs_bytes: &'a [u8],
     blob: &'a [u8],
-    vals: U32Rep<'a>,
+    vals: Cow<'a, [u32]>,
     bits: &'a [u8],
 }
 
@@ -2200,7 +1963,7 @@ impl<'a> NcbU64BytesU32BoolView<'a> {
         self.n == 0
     }
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     pub fn data(&self, i: usize) -> &'a [u8] {
         let s = read_u32_at(self.offs_bytes, i) as usize;
@@ -2208,7 +1971,7 @@ impl<'a> NcbU64BytesU32BoolView<'a> {
         &self.blob[s..e]
     }
     pub fn val(&self, i: usize) -> u32 {
-        self.vals.get(i)
+        self.vals[i]
     }
     pub fn flag(&self, i: usize) -> bool {
         bit_at(self.bits, i)
@@ -2344,52 +2107,21 @@ pub fn encode_ncb_u64_bytes_u32_bool(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u8
 
 pub fn view_ncb_u64_bytes_u32_bool(bytes: &[u8]) -> Result<NcbU64BytesU32BoolView<'_>, Error> {
     let (n, desc, mut off) = read_ncb_header(bytes)?;
-    let id_delta = matches!(
-        desc,
-        DESC_U64_DELTA_BYTES_U32_BOOL | DESC_U64_DELTA_BYTES_U32DELTA_BOOL
-    );
-    let u32_delta = matches!(
-        desc,
-        DESC_U64_BYTES_U32DELTA_BOOL | DESC_U64_DELTA_BYTES_U32DELTA_BOOL
-    );
-    if !matches!(
-        desc,
-        DESC_U64_BYTES_U32_BOOL
-            | DESC_U64_DELTA_BYTES_U32_BOOL
-            | DESC_U64_BYTES_U32DELTA_BOOL
-            | DESC_U64_DELTA_BYTES_U32DELTA_BOOL
-    ) {
-        return Err(Error::Message(
-            "invalid NCB u64-bytes-u32-bool descriptor".into(),
-        ));
-    }
+    let (id_delta, u32_delta) = match desc {
+        DESC_U64_BYTES_U32_BOOL => (false, false),
+        DESC_U64_DELTA_BYTES_U32_BOOL => (true, false),
+        DESC_U64_BYTES_U32DELTA_BOOL => (false, true),
+        DESC_U64_DELTA_BYTES_U32DELTA_BOOL => (true, true),
+        _ => {
+            return Err(Error::Message(
+                "invalid NCB u64-bytes-u32-bool descriptor".into(),
+            ));
+        }
+    };
     let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
     align_offset_checked(bytes, &mut off, 4)?;
-    let offs_count = n.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-    let offs_len = mul_checked(offs_count, 4)?;
-    let offs_bytes = slice_range(bytes, off, offs_len)?;
-    off = add_offset(off, offs_len)?;
-    let mut prev = read_u32_at(offs_bytes, 0) as usize;
-    if prev != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    for i in 1..=n {
-        let cur = read_u32_at(offs_bytes, i) as usize;
-        if cur < prev {
-            return Err(Error::LengthMismatch);
-        }
-        prev = cur;
-    }
-    let last = prev;
-    for i in 0..n {
-        let s = read_u32_at(offs_bytes, i) as usize;
-        let e = read_u32_at(offs_bytes, i + 1) as usize;
-        if e < s || e > last {
-            return Err(Error::LengthMismatch);
-        }
-    }
-    let blob = slice_range(bytes, off, last)?;
-    off = add_offset(off, last)?;
+    let (offs_bytes, len) = take_offsets(bytes, &mut off, n)?;
+    let blob = take_bytes(bytes, &mut off, len as usize)?;
     let vals = decode_u32_column(bytes, &mut off, n, u32_delta)?;
     let bits = take_bitset_tail(bytes, &mut off, n)?;
     Ok(NcbU64BytesU32BoolView {
@@ -2449,430 +2181,271 @@ pub fn decode_rows_u64_bytes_u32_bool_adaptive(
     }
 }
 
-// ===== AoS borrowed views for (u64, str/bytes, u32, bool) =====
+// ===== Borrowed AoS views =====
 
-/// Borrowed view over an AoS ad-hoc body for rows shaped as `(u64, &str, u32, bool)`.
-///
-/// The view indexes the variable-length string field and returns borrowed `&str`
-/// slices into the original `body` input. Parsing performs strict bounds checks
-/// and returns `Error::LengthMismatch` on truncation. UTF-8 validity is checked
-/// at access time for the specific row.
-pub struct AosU64StrU32BoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosVarU32Idx>,
+// Retain slices into the input. Structural checks happen once, while UTF-8
+// validation stays local to the requested row.
+struct AosRow<T> {
+    id: u64,
+    value: T,
+    flag: bool,
 }
 
-struct AosVarU32Idx {
+impl<T> AosRow<T> {
+    fn new(id: u64, value: T, flag: bool) -> Self {
+        Self { id, value, flag }
+    }
+}
+
+macro_rules! aos_view_accessors {
+    () => {
+        /// Number of rows.
+        pub fn len(&self) -> usize {
+            self.rows.len()
+        }
+
+        /// True if there are no rows.
+        pub fn is_empty(&self) -> bool {
+            self.rows.is_empty()
+        }
+
+        /// Row identifier.
+        pub fn id(&self, i: usize) -> u64 {
+            self.rows[i].id
+        }
+
+        /// Row flag.
+        pub fn flag(&self, i: usize) -> bool {
+            self.rows[i].flag
+        }
+    };
+}
+
+/// Borrowed rows of `(u64, &[u8], bool)`.
+pub struct AosU64BytesBoolView<'a> {
+    rows: Vec<AosRow<&'a [u8]>>,
+}
+
+impl<'a> AosU64BytesBoolView<'a> {
+    aos_view_accessors!();
+
+    /// Borrow the byte field from the input.
+    pub fn data(&self, i: usize) -> &'a [u8] {
+        self.rows[i].value
+    }
+}
+
+/// Read the declared rows from an AoS byte body.
+pub fn view_aos_u64_bytes_bool(body: &[u8]) -> Result<AosU64BytesBoolView<'_>, Error> {
+    let rows = aos::view_rows(
+        body,
+        aos::read_len_and_ver(body)?,
+        aos::Cursor::read_bytes,
+        AosRow::new,
+    )?;
+    Ok(AosU64BytesBoolView { rows })
+}
+
+/// Borrowed rows of `(u64, &str, bool)`.
+pub struct AosU64StrBoolView<'a> {
+    rows: Vec<AosRow<&'a [u8]>>,
+}
+
+impl<'a> AosU64StrBoolView<'a> {
+    aos_view_accessors!();
+
+    /// Validate and borrow this row's name.
+    pub fn name(&self, i: usize) -> Result<&'a str, Error> {
+        validated_str(self.rows[i].value)
+    }
+}
+
+/// Read the declared rows from an AoS string body.
+pub fn view_aos_u64_str_bool(body: &[u8]) -> Result<AosU64StrBoolView<'_>, Error> {
+    let rows = view_aos_u64_bytes_bool(body)?.rows;
+    Ok(AosU64StrBoolView { rows })
+}
+
+struct AosBytesU32Row<'a> {
     id: u64,
-    data_off: usize,
-    data_len: usize,
+    data: &'a [u8],
     val: u32,
     flag: bool,
 }
 
-#[inline]
-fn parse_aos_u64_var_u32_bool(body: &[u8]) -> Result<(usize, Vec<AosVarU32Idx>), Error> {
-    let (n, mut offset) = aos_read_len_and_ver(body)?;
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        if offset + 8 > body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let mut id_bytes = [0; 8];
-        id_bytes.copy_from_slice(&body[offset..offset + 8]);
-        let id = u64::from_le_bytes(id_bytes);
-        offset += 8;
-
-        let data_len = read_aos_len(body, &mut offset)?;
-        let data_off = offset;
-        offset = data_off
-            .checked_add(data_len)
-            .filter(|&end| end <= body.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if offset + 4 > body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let mut value_bytes = [0; 4];
-        value_bytes.copy_from_slice(&body[offset..offset + 4]);
-        offset += 4;
-        if offset >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let flag = body[offset] != 0;
-        offset += 1;
-        rows.push(AosVarU32Idx {
-            id,
-            data_off,
-            data_len,
-            val: u32::from_le_bytes(value_bytes),
-            flag,
-        });
-    }
-    Ok((n, rows))
-}
-
-impl<'a> AosU64StrU32BoolView<'a> {
-    /// Number of rows.
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    /// True if there are no rows.
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    /// Access id column.
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
-    /// Access string column as a borrowed `&str`.
-    pub fn name(&self, i: usize) -> Result<&'a str, Error> {
-        let r = &self.rows[i];
-        let s = r.data_off;
-        let e = s + r.data_len;
-        let bytes = &self.body[s..e];
-        validated_str(bytes)
-    }
-    /// Access u32 column.
-    pub fn val(&self, i: usize) -> u32 {
-        self.rows[i].val
-    }
-    /// Access boolean column.
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
-    }
-}
-
-/// Parse an AoS ad-hoc body `[n]{ id:u64, len, name_bytes, val:u32, flag:u8 }*n`
-/// produced by the adaptive `(u64, &str, u32, bool)` encoder.
-pub fn view_aos_u64_str_u32_bool(body: &[u8]) -> Result<AosU64StrU32BoolView<'_>, Error> {
-    let (n, rows) = parse_aos_u64_var_u32_bool(body)?;
-    Ok(AosU64StrU32BoolView { n, body, rows })
-}
-
-/// Borrowed view over an AoS ad-hoc body for rows shaped as `(u64, &[u8], u32, bool)`.
+/// Borrowed rows of `(u64, &[u8], u32, bool)`.
 pub struct AosU64BytesU32BoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosVarU32Idx>,
+    rows: Vec<AosBytesU32Row<'a>>,
 }
 
 impl<'a> AosU64BytesU32BoolView<'a> {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
+    aos_view_accessors!();
+
+    /// Borrow the byte field from the input.
     pub fn data(&self, i: usize) -> &'a [u8] {
-        let r = &self.rows[i];
-        let s = r.data_off;
-        let e = s + r.data_len;
-        &self.body[s..e]
+        self.rows[i].data
     }
+
+    /// Numeric value.
     pub fn val(&self, i: usize) -> u32 {
         self.rows[i].val
     }
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
+}
+
+/// Read the declared rows from a four-column AoS byte body.
+pub fn view_aos_u64_bytes_u32_bool(body: &[u8]) -> Result<AosU64BytesU32BoolView<'_>, Error> {
+    let rows = aos::view_rows(
+        body,
+        aos::read_len_and_ver(body)?,
+        |cursor| Ok((cursor.read_bytes()?, cursor.read_u32()?)),
+        |id, (data, val), flag| AosBytesU32Row {
+            id,
+            data,
+            val,
+            flag,
+        },
+    )?;
+    Ok(AosU64BytesU32BoolView { rows })
+}
+
+/// Borrowed rows of `(u64, &str, u32, bool)`.
+///
+/// A short row yields `Error::LengthMismatch` during construction. UTF-8
+/// validation runs when the caller requests a name.
+pub struct AosU64StrU32BoolView<'a> {
+    rows: Vec<AosBytesU32Row<'a>>,
+}
+
+impl<'a> AosU64StrU32BoolView<'a> {
+    aos_view_accessors!();
+
+    /// Validate and borrow this row's name.
+    pub fn name(&self, i: usize) -> Result<&'a str, Error> {
+        validated_str(self.rows[i].data)
+    }
+
+    /// Numeric value.
+    pub fn val(&self, i: usize) -> u32 {
+        self.rows[i].val
     }
 }
 
-/// Parse an AoS ad-hoc body `[n]{ id:u64, len, bytes, val:u32, flag:u8 }*n`
-/// produced by the adaptive `(u64, &[u8], u32, bool)` encoder.
-pub fn view_aos_u64_bytes_u32_bool(body: &[u8]) -> Result<AosU64BytesU32BoolView<'_>, Error> {
-    let (n, rows) = parse_aos_u64_var_u32_bool(body)?;
-    Ok(AosU64BytesU32BoolView { n, body, rows })
+/// Read the declared rows from a four-column AoS string body.
+pub fn view_aos_u64_str_u32_bool(body: &[u8]) -> Result<AosU64StrU32BoolView<'_>, Error> {
+    let rows = view_aos_u64_bytes_u32_bool(body)?.rows;
+    Ok(AosU64StrU32BoolView { rows })
 }
 
-// ===== AoS borrowed views for (u64, Option<&str>, bool) and (u64, Option<u32>, bool) =====
-
+/// Borrowed rows of `(u64, Option<&str>, bool)`.
 pub struct AosU64OptStrBoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosOptStrIdx>,
-}
-
-struct AosOptStrIdx {
-    id: u64,
-    present: bool,
-    name_off: usize,
-    name_len: usize,
-    flag: bool,
+    rows: Vec<AosRow<Option<&'a [u8]>>>,
 }
 
 impl<'a> AosU64OptStrBoolView<'a> {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
+    aos_view_accessors!();
+
+    /// Validate and borrow this row's name if present.
     pub fn name(&self, i: usize) -> Result<Option<&'a str>, Error> {
-        let r = &self.rows[i];
-        if !r.present {
-            return Ok(None);
-        }
-        let s = r.name_off;
-        let e = s + r.name_len;
-        let bytes = &self.body[s..e];
-        Ok(Some(validated_str(bytes)?))
-    }
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
+        self.rows[i].value.map(validated_str).transpose()
     }
 }
 
+/// Read the declared rows from an AoS optional string body.
 pub fn view_aos_u64_optstr_bool(body: &[u8]) -> Result<AosU64OptStrBoolView<'_>, Error> {
-    let (n, mut off) = aos_read_len_and_ver(body)?;
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        if off + 8 > body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(&body[off..off + 8]);
-        let id = u64::from_le_bytes(idb);
-        off += 8;
-        if off >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let tag = body[off];
-        off += 1;
-        let (present, name_off, name_len) = if tag == 0 {
-            (false, 0, 0)
-        } else {
-            let slen = read_aos_len(body, &mut off)?;
-            let s = off;
-            let e = s.checked_add(slen).ok_or_else(|| Error::LengthMismatch)?;
-            if e > body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            off = e;
-            (true, s, slen)
-        };
-        if off >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let flag = body[off] != 0;
-        off += 1;
-        rows.push(AosOptStrIdx {
-            id,
-            present,
-            name_off,
-            name_len,
-            flag,
-        });
-    }
-    Ok(AosU64OptStrBoolView { n, body, rows })
+    let rows = aos::view_rows(
+        body,
+        aos::read_len_and_ver(body)?,
+        |cursor| cursor.read_option(aos::Cursor::read_bytes),
+        AosRow::new,
+    )?;
+    Ok(AosU64OptStrBoolView { rows })
 }
 
-pub struct AosU64OptU32BoolView {
-    n: usize,
-    rows: Vec<AosOptU32Idx>,
-}
-
-struct AosOptU32Idx {
+// Keep both flags beside the u32 to avoid padding an Option<u32> per row.
+struct AosOptU32Row {
     id: u64,
-    present: bool,
     val: u32,
+    present: bool,
     flag: bool,
 }
 
+/// Indexed rows of `(u64, Option<u32>, bool)`.
+pub struct AosU64OptU32BoolView {
+    rows: Vec<AosOptU32Row>,
+}
+
 impl AosU64OptU32BoolView {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        self.rows[i].id
-    }
+    aos_view_accessors!();
+
+    /// Numeric value if present.
     pub fn val(&self, i: usize) -> Option<u32> {
-        let r = &self.rows[i];
-        if r.present { Some(r.val) } else { None }
-    }
-    pub fn flag(&self, i: usize) -> bool {
-        self.rows[i].flag
+        let row = &self.rows[i];
+        row.present.then_some(row.val)
     }
 }
 
+/// Read the declared rows from an AoS optional integer body.
 pub fn view_aos_u64_optu32_bool(body: &[u8]) -> Result<AosU64OptU32BoolView, Error> {
-    let (n, mut off) = aos_read_len_and_ver(body)?;
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        if off + 8 > body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(&body[off..off + 8]);
-        let id = u64::from_le_bytes(idb);
-        off += 8;
-        if off >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let tag = body[off];
-        off += 1;
-        let (present, val) = if tag == 0 {
-            (false, 0u32)
-        } else {
-            if off + 4 > body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            let mut vb = [0u8; 4];
-            vb.copy_from_slice(&body[off..off + 4]);
-            off += 4;
-            (true, u32::from_le_bytes(vb))
-        };
-        if off >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let flag = body[off] != 0;
-        off += 1;
-        rows.push(AosOptU32Idx {
+    let rows = aos::view_rows(
+        body,
+        aos::read_len_and_ver(body)?,
+        |cursor| cursor.read_option(aos::Cursor::read_u32),
+        |id, value, flag| AosOptU32Row {
             id,
-            present,
-            val,
+            val: value.unwrap_or_default(),
+            present: value.is_some(),
             flag,
-        });
-    }
-    Ok(AosU64OptU32BoolView { n, rows })
+        },
+    )?;
+    Ok(AosU64OptU32BoolView { rows })
 }
 
-// ===== AoS borrowed view for (u64, enum{Name|Code}, bool) =====
-
+/// An enum field borrowed from an AoS body.
 pub enum AosEnumRef<'a> {
+    /// Validated name.
     Name(&'a str),
+    /// Numeric code.
     Code(u32),
 }
 
-pub struct AosU64EnumBoolView<'a> {
-    n: usize,
-    body: &'a [u8],
-    rows: Vec<AosEnumIdx>,
+enum AosEnumValue<'a> {
+    Name(&'a [u8]),
+    Code(u32),
 }
 
-enum AosEnumIdx {
-    Name {
-        id: u64,
-        off: usize,
-        len: usize,
-        flag: bool,
-    },
-    Code {
-        id: u64,
-        val: u32,
-        flag: bool,
-    },
+/// Borrowed rows of `(u64, Name | Code, bool)`.
+pub struct AosU64EnumBoolView<'a> {
+    rows: Vec<AosRow<AosEnumValue<'a>>>,
 }
 
 impl<'a> AosU64EnumBoolView<'a> {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn id(&self, i: usize) -> u64 {
-        match self.rows[i] {
-            AosEnumIdx::Name { id, .. } | AosEnumIdx::Code { id, .. } => id,
-        }
-    }
+    aos_view_accessors!();
+
+    /// Read this row's variant and validate the name if present.
     pub fn payload(&'a self, i: usize) -> Result<AosEnumRef<'a>, Error> {
-        match self.rows[i] {
-            AosEnumIdx::Name { off, len, .. } => {
-                let s = &self.body[off..off + len];
-                Ok(AosEnumRef::Name(validated_str(s)?))
-            }
-            AosEnumIdx::Code { val, .. } => Ok(AosEnumRef::Code(val)),
-        }
-    }
-    pub fn flag(&self, i: usize) -> bool {
-        match self.rows[i] {
-            AosEnumIdx::Name { flag, .. } | AosEnumIdx::Code { flag, .. } => flag,
+        match self.rows[i].value {
+            AosEnumValue::Name(bytes) => validated_str(bytes).map(AosEnumRef::Name),
+            AosEnumValue::Code(code) => Ok(AosEnumRef::Code(code)),
         }
     }
 }
 
+/// Read the declared rows from an AoS enum body with a count-only header.
 pub fn view_aos_u64_enum_bool(body: &[u8]) -> Result<AosU64EnumBoolView<'_>, Error> {
-    // Enum AoS uses a minimal header without the version nibble.
-    let mut off = 0usize;
-
-    let n = read_aos_sequence_len(body, &mut off)?;
-    let prefix_len = crate::core::len_prefix_len(0);
-    let name_min = 8usize + 1 + prefix_len + 1;
-    let code_min = 8usize + 1 + 4 + 1;
-    let min_row = name_min.min(code_min);
-    let remaining = body.len().saturating_sub(off);
-    let max_rows = remaining / min_row;
-    if n > max_rows {
-        return Err(Error::LengthMismatch);
-    }
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        if off + 8 > body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(&body[off..off + 8]);
-        let id = u64::from_le_bytes(idb);
-        off += 8;
-        if off >= body.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let tag = body[off];
-        off += 1;
-        if tag == 0 {
-            let slen = read_aos_len(body, &mut off)?;
-            let s = off;
-            let e = s.checked_add(slen).ok_or_else(|| Error::LengthMismatch)?;
-            if e > body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            off = e;
-            if off >= body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            let flag = body[off] != 0;
-            off += 1;
-            rows.push(AosEnumIdx::Name {
-                id,
-                off: s,
-                len: slen,
-                flag,
-            });
-        } else if tag == 1 {
-            if off + 4 > body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            let mut vb = [0u8; 4];
-            vb.copy_from_slice(&body[off..off + 4]);
-            off += 4;
-            if off >= body.len() {
-                return Err(Error::LengthMismatch);
-            }
-            let flag = body[off] != 0;
-            off += 1;
-            rows.push(AosEnumIdx::Code {
-                id,
-                val: u32::from_le_bytes(vb),
-                flag,
-            });
-        } else {
-            return Err(Error::invalid_tag(
+    let rows = aos::view_rows(
+        body,
+        aos::read_enum_len(body)?,
+        |cursor| match cursor.read_byte()? {
+            0 => cursor.read_bytes().map(AosEnumValue::Name),
+            1 => cursor.read_u32().map(AosEnumValue::Code),
+            tag => Err(Error::invalid_tag(
                 "building AoS enum view discriminant",
                 tag,
-            ));
-        }
-    }
-    Ok(AosU64EnumBoolView { n, body, rows })
+            )),
+        },
+        AosRow::new,
+    )?;
+    Ok(AosU64EnumBoolView { rows })
 }
 
 /// Owned enum used by the enum-shaped adaptive encoder/decoder.
@@ -3339,8 +2912,8 @@ impl<'a> NcbU64StrBoolView<'a> {
     /// Iterate ids column in column order.
     pub fn iter_ids(&self) -> IdsIterator<'_> {
         match &self.ids {
-            IdsRep::Slice(s) => IdsIterator::Slice(s.iter()),
-            IdsRep::Rebuilt(v) => IdsIterator::Vec(v.iter()),
+            Cow::Borrowed(s) => IdsIterator::Slice(s.iter()),
+            Cow::Owned(v) => IdsIterator::Vec(v.iter()),
         }
     }
     /// Iterate names column in row order (zero-copy &str).
@@ -3404,13 +2977,7 @@ impl<'a> NcbU64StrBoolView<'a> {
 
     /// Iterate positions (row indices) with flag==true using byte-level popcount and trailing_zeros.
     pub fn iter_true_positions_popcount(&self) -> TruePosPopIter<'_> {
-        TruePosPopIter {
-            bits: self.bits,
-            n: self.n,
-            byte_idx: 0,
-            cur: 0,
-            base: 0,
-        }
+        TruePosPopIter::new(self.bits)
     }
     /// Iterate names for rows where `flag == true` using popcount-accelerated scanner.
     pub fn iter_names_flag_true_popcount(&'a self) -> NamesFlagPopIter<'a> {
@@ -3422,13 +2989,7 @@ impl<'a> NcbU64StrBoolView<'a> {
 
     /// Iterate positions (row indices) with flag==true using u64 word-level popcount and trailing_zeros.
     pub fn iter_true_positions_popcount64(&self) -> TruePosPop64Iter<'_> {
-        TruePosPop64Iter {
-            bits: self.bits,
-            n: self.n,
-            byte_idx: 0,
-            cur: 0,
-            base: 0,
-        }
+        TruePosPop64Iter::new(self.bits)
     }
     /// Iterate names for rows where `flag == true` using u64 popcount-accelerated scanner.
     pub fn iter_names_flag_true_popcount64(&'a self) -> NamesFlagPop64Iter<'a> {
@@ -3440,26 +3001,7 @@ impl<'a> NcbU64StrBoolView<'a> {
 
     /// Iterate positions (row indices) with flag==true using aligned u64 body with head/tail fallbacks.
     pub fn iter_true_positions_popcount64_aligned(&self) -> TruePosPop64AlignedIter<'_> {
-        let (head, body, tail) = unsafe { self.bits.align_to::<u64>() };
-        TruePosPop64AlignedIter {
-            head,
-            body,
-            tail,
-            n: self.n,
-            // head state
-            head_idx: 0,
-            head_cur: 0,
-            head_base: 0,
-            // body state
-            body_idx: 0,
-            body_cur: 0,
-            body_base: head.len() * 8,
-            // tail state
-            tail_idx: 0,
-            tail_cur: 0,
-            tail_base: head.len() * 8 + body.len() * 64,
-            stage: 0,
-        }
+        TruePosPop64AlignedIter::new(self.bits)
     }
     /// Iterate names for rows where `flag == true` using aligned u64 popcount scanner.
     pub fn iter_names_flag_true_popcount64_aligned(&'a self) -> NamesFlagPop64AlignedIter<'a> {
@@ -3469,25 +3011,9 @@ impl<'a> NcbU64StrBoolView<'a> {
         }
     }
 
-    /// Iterate positions (row indices) with `flag==true` choosing a fast variant based on CPU/arch.
+    /// Select the flag scanner for the target pointer width.
     pub fn iter_true_positions_fast(&self) -> TruePosFastIter<'_> {
-        #[cfg(target_pointer_width = "64")]
-        {
-            // On x86_64, detect POPCNT; otherwise still use aligned 64-bit scanner.
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::is_x86_feature_detected!("popcnt") {
-                    return TruePosFastIter::Aligned64(
-                        self.iter_true_positions_popcount64_aligned(),
-                    );
-                }
-            }
-            TruePosFastIter::Aligned64(self.iter_true_positions_popcount64_aligned())
-        }
-        #[cfg(not(target_pointer_width = "64"))]
-        {
-            TruePosFastIter::Byte(self.iter_true_positions_popcount())
-        }
+        TruePosFastIter::new(self.bits)
     }
     /// Iterate names for rows where `flag==true` using `iter_true_positions_fast()`.
     pub fn iter_names_flag_true_fast(&'a self) -> NamesFlagFastIter<'a> {
@@ -3507,8 +3033,7 @@ impl<'a> Iterator for IdsIterator<'a> {
     type Item = u64;
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            IdsIterator::Slice(it) => it.next().copied(),
-            IdsIterator::Vec(it) => it.next().copied(),
+            Self::Slice(it) | Self::Vec(it) => it.next().copied(),
         }
     }
 }
@@ -3600,123 +3125,99 @@ impl<'a> Iterator for FlagsIterator<'a> {
     }
 }
 
+// View constructors validate the bitset tail. Standalone indexes mask it
+// when built, so all scanners can advance over whole words, including zeros.
+#[derive(Default)]
+struct SetBits {
+    word: u64,
+    base: usize,
+    next_base: usize,
+}
+
+impl SetBits {
+    #[inline]
+    fn next_bit(&mut self, mut load: impl FnMut() -> Option<(u64, usize)>) -> Option<usize> {
+        while self.word == 0 {
+            let (word, width) = load()?;
+            self.word = word;
+            self.base = self.next_base;
+            self.next_base += width;
+        }
+        let position = self.base + self.word.trailing_zeros() as usize;
+        self.word &= self.word - 1;
+        Some(position)
+    }
+}
+
+#[inline]
+fn flag_word(chunk: &[u8]) -> u64 {
+    let mut bytes = [0; 8];
+    bytes[..chunk.len()].copy_from_slice(chunk);
+    u64::from_le_bytes(bytes)
+}
+
 /// Precomputed flags bitset as u64 words for repeated scans.
 pub struct FlagsIndex {
     words: Vec<u64>,
-    n: usize,
 }
 
 impl FlagsIndex {
+    /// Index at most the first `n` bits, ignoring any padding.
     pub fn build(bits: &[u8], n: usize) -> Self {
-        let mut words = Vec::with_capacity(bits.len().div_ceil(8));
-        let mut byte_idx = 0usize;
-        while byte_idx < bits.len() {
-            let take = (bits.len() - byte_idx).min(8);
-            let mut buf = [0u8; 8];
-            buf[..take].copy_from_slice(&bits[byte_idx..byte_idx + take]);
-            let mut w = u64::from_le_bytes(buf);
-            let bits_left = n.saturating_sub(byte_idx * 8);
-            if bits_left < 64 {
-                if bits_left == 0 {
-                    w = 0;
-                } else {
-                    let mask = if bits_left == 64 {
-                        !0u64
-                    } else {
-                        (1u64 << bits_left) - 1
-                    };
-                    w &= mask;
-                }
-            }
-            words.push(w);
-            byte_idx += take;
+        let count = n.div_ceil(64);
+        let mut words: Vec<_> = bits.chunks(8).take(count).map(flag_word).collect();
+        let rem = n % 64;
+        if rem != 0 && words.len() == count {
+            words[count - 1] &= (1 << rem) - 1;
         }
-        Self { words, n }
+        Self { words }
     }
 
+    /// Iterate set positions in ascending order.
     pub fn iter_positions(&self) -> FlagsIndexIter<'_> {
         FlagsIndexIter {
-            words: &self.words,
-            n: self.n,
-            idx: 0,
-            cur: 0,
-            base: 0,
+            words: self.words.iter(),
+            bits: SetBits::default(),
         }
     }
+
+    /// Iterate positions set in both indexes.
     pub fn iter_positions_and<'a>(&'a self, other: &'a FlagsIndex) -> FlagsIndexAndIter<'a> {
         FlagsIndexAndIter {
-            a: &self.words,
-            b: &other.words,
-            n: self.n.min(other.n),
-            idx: 0,
-            cur: 0,
-            base: 0,
+            words: self.words.iter().zip(&other.words),
+            bits: SetBits::default(),
         }
     }
 }
 
+/// Positions set in one index.
 pub struct FlagsIndexIter<'a> {
-    words: &'a [u64],
-    n: usize,
-    idx: usize,
-    cur: u64,
-    base: usize,
+    words: std::slice::Iter<'a, u64>,
+    bits: SetBits,
 }
-impl<'a> Iterator for FlagsIndexIter<'a> {
+
+impl Iterator for FlagsIndexIter<'_> {
     type Item = usize;
+
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.cur == 0 {
-                if self.idx >= self.words.len() {
-                    return None;
-                }
-                self.cur = self.words[self.idx];
-                self.base = self.idx * 64;
-                self.idx += 1;
-                if self.cur == 0 {
-                    continue;
-                }
-            }
-            let tz = self.cur.trailing_zeros() as usize;
-            let pos = self.base + tz;
-            self.cur &= self.cur - 1;
-            if pos < self.n {
-                return Some(pos);
-            }
-        }
+        self.bits.next_bit(|| Some((*self.words.next()?, 64)))
     }
 }
 
+/// Positions set in the intersection of two indexes.
 pub struct FlagsIndexAndIter<'a> {
-    a: &'a [u64],
-    b: &'a [u64],
-    n: usize,
-    idx: usize,
-    cur: u64,
-    base: usize,
+    words: std::iter::Zip<std::slice::Iter<'a, u64>, std::slice::Iter<'a, u64>>,
+    bits: SetBits,
 }
-impl<'a> Iterator for FlagsIndexAndIter<'a> {
+
+impl Iterator for FlagsIndexAndIter<'_> {
     type Item = usize;
+
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.cur == 0 {
-                if self.idx >= self.a.len().min(self.b.len()) {
-                    return None;
-                }
-                self.cur = self.a[self.idx] & self.b[self.idx];
-                self.base = self.idx * 64;
-                self.idx += 1;
-                if self.cur == 0 {
-                    continue;
-                }
-            }
-            let tz = self.cur.trailing_zeros() as usize;
-            let pos = self.base + tz;
-            self.cur &= self.cur - 1;
-            if pos < self.n {
-                return Some(pos);
-            }
-        }
+        self.bits.next_bit(|| {
+            let (a, b) = self.words.next()?;
+            Some((a & b, 64))
+        })
     }
 }
 
@@ -3765,7 +3266,6 @@ impl<'a> Iterator for NamesFlagIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let i = self.pos.next()?;
-            // Safe unwrap: view.name returns Result
             if let Ok(s) = self.view.name(i) {
                 return Some(s);
             }
@@ -3773,53 +3273,27 @@ impl<'a> Iterator for NamesFlagIter<'a> {
     }
 }
 
-/// Popcount-accelerated byte scanner over flag bitset.
+/// Scan the packed flag column one byte at a time.
 pub struct TruePosPopIter<'a> {
-    bits: &'a [u8],
-    n: usize,
-    byte_idx: usize,
-    cur: u8,
-    base: usize,
+    bytes: std::slice::Iter<'a, u8>,
+    bits: SetBits,
 }
+
 impl<'a> TruePosPopIter<'a> {
-    #[inline]
-    fn load_next_byte(&mut self) -> bool {
-        while self.byte_idx < self.bits.len() {
-            let mut b = self.bits[self.byte_idx];
-            // Mask out bits beyond n in the final byte
-            if self.byte_idx == self.bits.len() - 1 {
-                let rem = self.n % 8;
-                if rem != 0 {
-                    let mask = ((1u16 << rem) - 1) as u8;
-                    b &= mask;
-                }
-            }
-            self.cur = b;
-            self.base = self.byte_idx * 8;
-            self.byte_idx += 1;
-            if self.cur != 0 {
-                return true;
-            }
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes: bytes.iter(),
+            bits: SetBits::default(),
         }
-        false
     }
 }
-impl<'a> Iterator for TruePosPopIter<'a> {
+
+impl Iterator for TruePosPopIter<'_> {
     type Item = usize;
+
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.cur == 0 && !self.load_next_byte() {
-                return None;
-            }
-            // take lowest set bit
-            let tz = self.cur.trailing_zeros() as usize;
-            let pos = self.base + tz;
-            self.cur &= self.cur - 1; // clear lowest set bit
-            // guard in case pos >= n due to masking (should not happen after masking)
-            if pos < self.n {
-                return Some(pos);
-            }
-        }
+        self.bits
+            .next_bit(|| Some((u64::from(*self.bytes.next()?), 8)))
     }
 }
 
@@ -3840,59 +3314,27 @@ impl<'a> Iterator for NamesFlagPopIter<'a> {
     }
 }
 
-/// Word-level (u64) popcount scanner over flag bitset working on 8-byte chunks.
+/// Scan packed flags in little-endian words, padding the last word with zeros.
 pub struct TruePosPop64Iter<'a> {
-    bits: &'a [u8],
-    n: usize,
-    byte_idx: usize,
-    cur: u64,
-    base: usize,
+    chunks: std::slice::Chunks<'a, u8>,
+    bits: SetBits,
 }
+
 impl<'a> TruePosPop64Iter<'a> {
-    #[inline]
-    fn load_next_word(&mut self) -> bool {
-        if self.byte_idx >= self.bits.len() {
-            return false;
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            chunks: bytes.chunks(8),
+            bits: SetBits::default(),
         }
-        let remain = self.bits.len() - self.byte_idx;
-        let take = remain.min(8);
-        let mut buf = [0u8; 8];
-        buf[..take].copy_from_slice(&self.bits[self.byte_idx..self.byte_idx + take]);
-        let mut w = u64::from_le_bytes(buf);
-        // Mask out bits beyond n in the final partial byte(s)
-        let bits_left = self.n.saturating_sub(self.byte_idx * 8);
-        if bits_left < 64 {
-            if bits_left == 0 {
-                w = 0;
-            } else {
-                let mask = if bits_left == 64 {
-                    !0u64
-                } else {
-                    (1u64 << bits_left) - 1
-                };
-                w &= mask;
-            }
-        }
-        self.cur = w;
-        self.base = self.byte_idx * 8;
-        self.byte_idx += take;
-        self.cur != 0
     }
 }
-impl<'a> Iterator for TruePosPop64Iter<'a> {
+
+impl Iterator for TruePosPop64Iter<'_> {
     type Item = usize;
+
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.cur == 0 && !self.load_next_word() {
-                return None;
-            }
-            let tz = self.cur.trailing_zeros() as usize;
-            let pos = self.base + tz;
-            self.cur &= self.cur - 1;
-            if pos < self.n {
-                return Some(pos);
-            }
-        }
+        self.bits
+            .next_bit(|| Some((flag_word(self.chunks.next()?), 64)))
     }
 }
 
@@ -3913,160 +3355,45 @@ impl<'a> Iterator for NamesFlagPop64Iter<'a> {
     }
 }
 
-/// Aligned u64 scanner (uses head/body/tail from `align_to::<u64>()`).
+/// Scan aligned words between the unaligned leading and trailing bytes.
 pub struct TruePosPop64AlignedIter<'a> {
-    head: &'a [u8],
-    body: &'a [u64],
-    tail: &'a [u8],
-    n: usize,
-    // head
-    head_idx: usize,
-    head_cur: u8,
-    head_base: usize,
-    // body
-    body_idx: usize,
-    body_cur: u64,
-    body_base: usize,
-    // tail
-    tail_idx: usize,
-    tail_cur: u8,
-    tail_base: usize,
-    // 0=head,1=body,2=tail,3=done
-    stage: u8,
+    head: std::slice::Iter<'a, u8>,
+    body: std::slice::Iter<'a, u64>,
+    tail: std::slice::Iter<'a, u8>,
+    bits: SetBits,
 }
 
 impl<'a> TruePosPop64AlignedIter<'a> {
-    #[inline]
-    fn load_head(&mut self) -> bool {
-        while self.head_idx < self.head.len() {
-            let mut b = self.head[self.head_idx];
-            let bits_left = self.n.saturating_sub(self.head_base);
-            if bits_left < 8 {
-                if bits_left == 0 {
-                    b = 0;
-                } else {
-                    let mask = ((1u16 << bits_left) - 1) as u8;
-                    b &= mask;
-                }
-            }
-            self.head_cur = b;
-            self.head_base += 8;
-            self.head_idx += 1;
-            if self.head_cur != 0 {
-                return true;
-            }
+    fn new(bytes: &'a [u8]) -> Self {
+        // SAFETY: Every bit pattern is valid for u64. align_to supplies the
+        // alignment and we only borrow the words for the input's lifetime.
+        let (head, body, tail) = unsafe { bytes.align_to::<u64>() };
+        Self {
+            head: head.iter(),
+            body: body.iter(),
+            tail: tail.iter(),
+            bits: SetBits::default(),
         }
-        self.stage = 1; // move to body
-        false
-    }
-    #[inline]
-    fn load_body(&mut self) -> bool {
-        while self.body_idx < self.body.len() {
-            let mut w = self.body[self.body_idx];
-            let bits_left = self.n.saturating_sub(self.body_base);
-            if bits_left < 64 {
-                if bits_left == 0 {
-                    w = 0;
-                } else {
-                    let mask = if bits_left == 64 {
-                        !0u64
-                    } else {
-                        (1u64 << bits_left) - 1
-                    };
-                    w &= mask;
-                }
-            }
-            self.body_cur = w;
-            self.body_base += 64;
-            self.body_idx += 1;
-            if self.body_cur != 0 {
-                return true;
-            }
-        }
-        self.stage = 2; // move to tail
-        false
-    }
-    #[inline]
-    fn load_tail(&mut self) -> bool {
-        while self.tail_idx < self.tail.len() {
-            let mut b = self.tail[self.tail_idx];
-            let bits_left = self.n.saturating_sub(self.tail_base);
-            if bits_left < 8 {
-                if bits_left == 0 {
-                    b = 0;
-                } else {
-                    let mask = ((1u16 << bits_left) - 1) as u8;
-                    b &= mask;
-                }
-            }
-            self.tail_cur = b;
-            self.tail_base += 8;
-            self.tail_idx += 1;
-            if self.tail_cur != 0 {
-                return true;
-            }
-        }
-        self.stage = 3; // done
-        false
     }
 }
 
-impl<'a> Iterator for TruePosPop64AlignedIter<'a> {
+impl Iterator for TruePosPop64AlignedIter<'_> {
     type Item = usize;
+
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.stage {
-                0 => {
-                    // head
-                    if self.head_cur == 0 && !self.load_head() {
-                        continue;
-                    }
-                    if self.stage != 0 {
-                        continue;
-                    }
-                    let tz = self.head_cur.trailing_zeros() as usize;
-                    let pos = self.head_base - 8 + tz;
-                    self.head_cur &= self.head_cur - 1;
-                    if pos < self.n {
-                        return Some(pos);
-                    }
-                }
-                1 => {
-                    // body
-                    if self.body_cur == 0 && !self.load_body() {
-                        continue;
-                    }
-                    if self.stage != 1 {
-                        continue;
-                    }
-                    let tz = self.body_cur.trailing_zeros() as usize;
-                    let pos = self.body_base - 64 + tz;
-                    self.body_cur &= self.body_cur - 1;
-                    if pos < self.n {
-                        return Some(pos);
-                    }
-                }
-                2 => {
-                    // tail
-                    if self.tail_cur == 0 && !self.load_tail() {
-                        continue;
-                    }
-                    if self.stage != 2 {
-                        continue;
-                    }
-                    let tz = self.tail_cur.trailing_zeros() as usize;
-                    let pos = self.tail_base - 8 + tz;
-                    self.tail_cur &= self.tail_cur - 1;
-                    if pos < self.n {
-                        return Some(pos);
-                    }
-                }
-                _ => return None,
+        self.bits.next_bit(|| {
+            if let Some(&byte) = self.head.next() {
+                return Some((u64::from(byte), 8));
             }
-        }
+            if let Some(&word) = self.body.next() {
+                return Some((u64::from_le(word), 64));
+            }
+            Some((u64::from(*self.tail.next()?), 8))
+        })
     }
 }
 
+/// Names selected by the aligned flag scanner.
 pub struct NamesFlagPop64AlignedIter<'a> {
     view: &'a NcbU64StrBoolView<'a>,
     pos: TruePosPop64AlignedIter<'a>,
@@ -4082,8 +3409,6 @@ impl<'a> Iterator for NamesFlagPop64AlignedIter<'a> {
         }
     }
 }
-
-// Wrapper that selects best available positions iterator at runtime/compile-time is defined above.
 
 /// Names iterator using fast positions wrapper.
 pub struct NamesFlagFastIter<'a> {
@@ -4347,93 +3672,82 @@ pub const MAX_CACHE_ROWS: usize = 1 << 20; // 1,048,576 rows (~256 MiB worst-cas
 
 /// Rank cache over a packed bitset with 256-row chunks.
 /// Stores the number of set bits before each chunk start to allow O(1) row→dense index.
-#[derive(Debug, Clone)]
-struct Rank256Cache {
-    /// Cumulative counts, one per 256-bit chunk.
+struct Rank256Cache<'a> {
+    n: usize,
+    bits: &'a [u8],
     chunks: Vec<u32>,
 }
 
-impl Rank256Cache {
-    fn build(bits: &[u8], n_rows: usize) -> Result<Self, Error> {
-        if n_rows > MAX_CACHE_ROWS {
-            telemetry::record_cache_reject(n_rows);
+impl<'a> Rank256Cache<'a> {
+    const CHUNK_BYTES: usize = 256 / 8;
+
+    fn build(bits: &'a [u8], n: usize) -> Result<Self, Error> {
+        if n > MAX_CACHE_ROWS {
+            telemetry::record_cache_reject(n);
             return Err(Error::UnsupportedFeature("rank cache rows limit"));
         }
-        let chunk_rows = 256usize;
-        let n_chunks = n_rows.div_ceil(chunk_rows);
-        let mut chunks = Vec::with_capacity(n_chunks);
-        let mut acc = 0u32;
-        for c in 0..n_chunks {
-            chunks.push(acc);
-            // Count ones in this chunk
-            let start_bit = c * chunk_rows;
-            let end_bit = ((c + 1) * chunk_rows).min(n_rows);
-            let start_byte = start_bit / 8;
-            let end_byte = end_bit.div_ceil(8);
-            for b in &bits[start_byte..end_byte] {
-                acc = acc.wrapping_add(b.count_ones());
-            }
+        let mut chunks = Vec::with_capacity(bits.len().div_ceil(Self::CHUNK_BYTES));
+        let mut present = 0;
+        for chunk in bits.chunks(Self::CHUNK_BYTES) {
+            chunks.push(present);
+            present += chunk.iter().map(|b| b.count_ones()).sum::<u32>();
         }
-        let cache = Self { chunks };
-        telemetry::record_cache_build(n_rows);
-        Ok(cache)
+        telemetry::record_cache_build(n);
+        Ok(Self { n, bits, chunks })
     }
-    /// Compute dense index for row `i` if present according to `bits`.
-    /// Returns None when the row is absent in the presence bitset.
-    fn dense_index(&self, bits: &[u8], i: usize) -> Option<usize> {
-        let byte = i / 8;
-        let bit = i % 8;
-        if ((bits[byte] >> bit) & 1) == 0 {
+
+    /// Count earlier set bits in the chunk containing a present row.
+    fn dense_index(&self, i: usize) -> Option<usize> {
+        if i >= self.n || !bit_at(self.bits, i) {
             return None;
         }
-        let chunk = i / 256;
-        let base = self.chunks[chunk] as usize;
-        // Count ones from the beginning of the chunk to i-1 (intra-chunk scan).
-        let chunk_start_bit = chunk * 256;
-        let mut count = 0usize;
-        let mut idx = chunk_start_bit;
-        while idx < i {
-            let b = bits[idx / 8];
-            let off = idx % 8;
-            // Consume remaining bits in this byte or up to i
-            let take = ((i - idx).min(8 - off)) as u8;
-            // Mask lower `take` bits starting at `off`
-            let mask = (((1u16 << take) - 1) as u8) << off;
-            count += ((b & mask).count_ones()) as usize;
-            idx += take as usize;
-        }
-        Some(base + count)
+        let byte = i / 8;
+        let chunk = byte / Self::CHUNK_BYTES;
+        let earlier = &self.bits[chunk * Self::CHUNK_BYTES..byte];
+        let lower = self.bits[byte] & ((1 << (i % 8)) - 1);
+        let count = earlier.iter().map(|b| b.count_ones()).sum::<u32>();
+        Some((self.chunks[chunk] + count + lower.count_ones()) as usize)
     }
 }
 
 /// Borrowed view over an optional `&str` column encoded as presence bitset + dense offsets/data.
 pub struct OptStrColView<'a> {
-    n: usize,
-    /// Presence bitset over n rows.
-    pres_bits: &'a [u8],
-    /// Rank cache for O(1) row→dense index.
-    rank: Rank256Cache,
+    rank: Rank256Cache<'a>,
     /// Offsets (len = present+1) and blob backing string data.
     offs_bytes: &'a [u8],
     blob: &'a str,
 }
 
 impl<'a> OptStrColView<'a> {
+    fn from_parts(
+        n: usize,
+        presence: &'a [u8],
+        offs_bytes: &'a [u8],
+        data: &'a [u8],
+    ) -> Result<Self, Error> {
+        let blob = validated_name_blob(offs_bytes, data)?;
+        let rank = Rank256Cache::build(presence, n)?;
+        Ok(Self {
+            rank,
+            offs_bytes,
+            blob,
+        })
+    }
+
     /// Number of logical rows (including None entries).
     pub fn len(&self) -> usize {
-        self.n
+        self.rank.n
     }
     pub fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
     }
     /// Get the optional string at row `i` as a borrowed `&str`.
     pub fn get(&self, i: usize) -> Result<Option<&'a str>, Error> {
-        if let Some(k) = self.rank.dense_index(self.pres_bits, i) {
-            let s = read_u32_at(self.offs_bytes, k) as usize;
-            let e = read_u32_at(self.offs_bytes, k + 1) as usize;
-            return Ok(Some(&self.blob[s..e]));
-        }
-        Ok(None)
+        Ok(self.rank.dense_index(i).map(|k| {
+            let start = read_u32_at(self.offs_bytes, k) as usize;
+            let end = read_u32_at(self.offs_bytes, k + 1) as usize;
+            &self.blob[start..end]
+        }))
     }
 }
 
@@ -4479,58 +3793,41 @@ pub fn view_opt_str_column(bytes: &[u8], n_rows: usize) -> Result<OptStrColView<
     crate::core::enforce_decode_sequence_length(
         u64::try_from(n_rows).map_err(|_| Error::LengthMismatch)?,
     )?;
-    view_opt_str_column_inner(bytes, n_rows)
-}
-
-fn view_opt_str_column_inner(bytes: &[u8], n_rows: usize) -> Result<OptStrColView<'_>, Error> {
-    let (pres_bits, present, mut off) = optional_column_prefix(bytes, n_rows)?;
-    // Offsets table (present+1) followed by blob
-    let offs_count = present
-        .checked_add(1)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let offs_len_bytes = mul_checked(offs_count, 4)?;
-    let offs_bytes = slice_range(bytes, off, offs_len_bytes)?;
-    off = add_offset(off, offs_len_bytes)?;
-    let last = validate_u32_offsets(offs_bytes, present)?;
-    let blob = slice_range(bytes, off, last)?;
-    off = add_offset(off, last)?;
+    let mut off = 0;
+    let (presence, present) = take_presence(bytes, &mut off, n_rows)?;
+    let (offsets, blob) = take_name_data(bytes, &mut off, present)?;
     ensure_no_trailing(bytes, off)?;
-    let blob_str = validated_str(blob)?;
-    let rank = Rank256Cache::build(pres_bits, n_rows)?;
-    Ok(OptStrColView {
-        n: n_rows,
-        pres_bits,
-        rank,
-        offs_bytes,
-        blob: blob_str,
-    })
+    OptStrColView::from_parts(n_rows, presence, offsets, blob)
 }
 
 /// Borrowed view over an optional `u32` column encoded as presence bitset + dense u32 values.
 pub struct OptU32ColView<'a> {
-    n: usize,
-    pres_bits: &'a [u8],
-    rank: Rank256Cache,
+    rank: Rank256Cache<'a>,
     vals_bytes: &'a [u8],
 }
 
-impl<'a> OptU32ColView<'a> {
+impl OptU32ColView<'_> {
     pub fn len(&self) -> usize {
-        self.n
+        self.rank.n
     }
     pub fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
     }
     pub fn get(&self, i: usize) -> Option<u32> {
-        let k = self.rank.dense_index(self.pres_bits, i)?;
-        let start = k * 4;
-        if self.vals_bytes.len() < start + 4 {
-            return None;
-        }
-        let mut lb = [0u8; 4];
-        lb.copy_from_slice(&self.vals_bytes[start..start + 4]);
-        Some(u32::from_le_bytes(lb))
+        self.rank
+            .dense_index(i)
+            .map(|k| read_u32_at(self.vals_bytes, k))
     }
+}
+
+fn take_optional_values<'a>(
+    bytes: &'a [u8],
+    off: &mut usize,
+    n: usize,
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    let (presence, present) = take_presence(bytes, off, n)?;
+    let values = take_bytes(bytes, off, mul_checked(present, 4)?)?;
+    Ok((presence, values))
 }
 
 /// Encode an optional u32 column: [bitset ceil(n/8)] [pad→4] [u32; present]
@@ -4559,20 +3856,11 @@ pub fn view_opt_u32_column(bytes: &[u8], n_rows: usize) -> Result<OptU32ColView<
     crate::core::enforce_decode_sequence_length(
         u64::try_from(n_rows).map_err(|_| Error::LengthMismatch)?,
     )?;
-    view_opt_u32_column_inner(bytes, n_rows)
-}
-
-fn view_opt_u32_column_inner(bytes: &[u8], n_rows: usize) -> Result<OptU32ColView<'_>, Error> {
-    let (pres_bits, present, mut off) = optional_column_prefix(bytes, n_rows)?;
-    let vals_len = mul_checked(present, 4)?;
-    let vals_bytes = slice_range(bytes, off, vals_len)?;
-    off = add_offset(off, vals_len)?;
+    let mut off = 0;
+    let (presence, vals_bytes) = take_optional_values(bytes, &mut off, n_rows)?;
     ensure_no_trailing(bytes, off)?;
-    let rank = Rank256Cache::build(pres_bits, n_rows)?;
     Ok(OptU32ColView {
-        n: n_rows,
-        pres_bits,
-        rank,
+        rank: Rank256Cache::build(presence, n_rows)?,
         vals_bytes,
     })
 }
@@ -4585,96 +3873,80 @@ pub enum ColEnumRef<'a> {
     Code(u32),
 }
 
-/// Borrowed variant tags view with rank caches per variant for O(1) indexing.
+/// Validated tags and the number of names preceding each chunk.
+/// Every other row is a code, so both variants share one rank cache.
 struct TagsView<'a> {
     tags: &'a [u8],
-    // cumulative counts of NAME and CODE tags at 256-row boundaries
     name_chunks: Vec<u32>,
-    code_chunks: Vec<u32>,
+    name_count: usize,
 }
 
 impl<'a> TagsView<'a> {
-    fn build(tags: &'a [u8], n: usize) -> Result<Self, Error> {
+    const CHUNK_ROWS: usize = 256;
+
+    fn build(tags: &'a [u8]) -> Result<Self, Error> {
+        for &tag in tags {
+            if tag != TAG_NAME && tag != TAG_CODE {
+                return Err(Error::invalid_tag("validating enum tags column", tag));
+            }
+        }
+        let n = tags.len();
         if n > MAX_CACHE_ROWS {
             telemetry::record_cache_reject(n);
             return Err(Error::UnsupportedFeature("enum tag cache rows limit"));
         }
-        let chunk_rows = 256usize;
-        let n_chunks = n.div_ceil(chunk_rows);
-        let mut name_chunks = Vec::with_capacity(n_chunks);
-        let mut code_chunks = Vec::with_capacity(n_chunks);
-        let mut name_acc = 0u32;
-        let mut code_acc = 0u32;
-        for c in 0..n_chunks {
-            name_chunks.push(name_acc);
-            code_chunks.push(code_acc);
-            let start = c * chunk_rows;
-            let end = ((c + 1) * chunk_rows).min(n);
-            for &t in &tags[start..end] {
-                if t == TAG_NAME {
-                    name_acc += 1;
-                } else if t == TAG_CODE {
-                    code_acc += 1;
-                }
+
+        let mut name_chunks = Vec::with_capacity(n.div_ceil(Self::CHUNK_ROWS));
+        let mut names = 0u32;
+        for chunk in tags.chunks(Self::CHUNK_ROWS) {
+            name_chunks.push(names);
+            for &tag in chunk {
+                names += u32::from(tag == TAG_NAME);
             }
         }
-        let view = Self {
+        telemetry::record_cache_build(n);
+        Ok(Self {
             tags,
             name_chunks,
-            code_chunks,
-        };
-        telemetry::record_cache_build(n);
-        Ok(view)
+            name_count: names as usize,
+        })
     }
+
     #[inline]
     fn tag(&self, i: usize) -> u8 {
         self.tags[i]
     }
-    fn dense_index_of(&self, i: usize, variant: u8) -> usize {
-        // assume tags[i] == variant
-        let chunk = i / 256;
-        let base = match variant {
-            TAG_NAME => self.name_chunks[chunk],
-            _ => self.code_chunks[chunk],
-        } as usize;
-        let start = chunk * 256;
-        let mut count = 0usize;
-        for &t in &self.tags[start..i] {
-            if t == variant {
-                count += 1;
-            }
+
+    fn dense_index_of(&self, i: usize) -> usize {
+        let chunk = i / Self::CHUNK_ROWS;
+        let start = chunk * Self::CHUNK_ROWS;
+        let names = self.name_chunks[chunk] as usize
+            + self.tags[start..i]
+                .iter()
+                .filter(|&&tag| tag == TAG_NAME)
+                .count();
+        if self.tag(i) == TAG_NAME {
+            names
+        } else {
+            i - names
         }
-        base + count
     }
 }
 
 /// View over an NCB `(u64, enum(Name(String)|Code(u32)), bool)` block.
 pub struct NcbU64EnumBoolView<'a> {
     n: usize,
-    ids: IdsRep<'a>,
+    ids: Cow<'a, [u64]>,
     tags: TagsView<'a>,
     // Name subcolumn (either offsets-based or dict-coded)
-    names: EnumNamesRep<'a>,
+    names: NamesRep<'a>,
     // Code subcolumn
-    codes: U32Rep<'a>,
+    codes: Cow<'a, [u32]>,
     // Flags
     bits: &'a [u8],
-    // Precomputed indexes for repeated scans
-    flags_index: FlagsIndex,
-    name_tag_index: FlagsIndex,
-    code_tag_index: FlagsIndex,
-}
-
-enum EnumNamesRep<'a> {
-    Offsets {
-        offs_bytes: &'a [u8],
-        blob: &'a str,
-    },
-    Dict {
-        dict_offs_bytes: &'a [u8],
-        dict_blob: &'a str,
-        codes_bytes: &'a [u8],
-    },
+    // Precomputed intersections of flags with each variant for repeated scans.
+    flagged_names: FlagsIndex,
+    flagged_codes: FlagsIndex,
 }
 
 impl<'a> NcbU64EnumBoolView<'a> {
@@ -4684,7 +3956,7 @@ impl<'a> NcbU64EnumBoolView<'a> {
     }
     /// Access id column.
     pub fn id(&self, i: usize) -> u64 {
-        self.ids.get(i)
+        self.ids[i]
     }
     /// Access tag for row `i` (0=Name,1=Code).
     pub fn tag(&self, i: usize) -> u8 {
@@ -4692,43 +3964,10 @@ impl<'a> NcbU64EnumBoolView<'a> {
     }
     /// Access payload variant for row `i` without allocation.
     pub fn payload(&self, i: usize) -> Result<ColEnumRef<'a>, Error> {
+        let k = self.tags.dense_index_of(i);
         match self.tags.tag(i) {
-            TAG_NAME => {
-                let k = self.tags.dense_index_of(i, TAG_NAME);
-                match &self.names {
-                    EnumNamesRep::Offsets { offs_bytes, blob } => {
-                        let s = read_u32_at(offs_bytes, k) as usize;
-                        let e = read_u32_at(offs_bytes, k + 1) as usize;
-                        let len = blob.len();
-                        if s > e || e > len {
-                            return Err(Error::LengthMismatch);
-                        }
-                        Ok(ColEnumRef::Name(&blob[s..e]))
-                    }
-                    EnumNamesRep::Dict {
-                        dict_offs_bytes,
-                        dict_blob,
-                        codes_bytes,
-                    } => {
-                        let code = read_u32_at(codes_bytes, k) as usize;
-                        let dict_len = dict_offs_bytes.len() / 4 - 1;
-                        if code >= dict_len {
-                            return Err(Error::LengthMismatch);
-                        }
-                        let s = read_u32_at(dict_offs_bytes, code) as usize;
-                        let e = read_u32_at(dict_offs_bytes, code + 1) as usize;
-                        let len = dict_blob.len();
-                        if s > e || e > len {
-                            return Err(Error::LengthMismatch);
-                        }
-                        Ok(ColEnumRef::Name(&dict_blob[s..e]))
-                    }
-                }
-            }
-            TAG_CODE => {
-                let k = self.tags.dense_index_of(i, TAG_CODE);
-                Ok(ColEnumRef::Code(self.codes.get(k)))
-            }
+            TAG_NAME => self.names.get(k).map(ColEnumRef::Name),
+            TAG_CODE => Ok(ColEnumRef::Code(self.codes[k])),
             other => Err(Error::invalid_tag("projecting enum payload variant", other)),
         }
     }
@@ -4740,99 +3979,46 @@ impl<'a> NcbU64EnumBoolView<'a> {
     pub fn tags_slice(&self) -> &'a [u8] {
         self.tags.tags
     }
-    /// Project raw ids when available as a slice (None if delta-coded).
+    /// Return IDs when the encoded column can be borrowed directly as native integers.
     pub fn ids_slice(&self) -> Option<&'a [u64]> {
-        self.ids.as_slice()
+        match self.ids {
+            Cow::Borrowed(ids) => Some(ids),
+            Cow::Owned(_) => None,
+        }
     }
     /// Count of `Name` variant rows.
     pub fn names_count(&self) -> usize {
-        match &self.names {
-            EnumNamesRep::Offsets { offs_bytes, .. } => offs_bytes.len() / 4 - 1,
-            EnumNamesRep::Dict { codes_bytes, .. } => codes_bytes.len() / 4,
-        }
+        self.tags.name_count
     }
     /// Count of `Code` variant rows.
     pub fn codes_count(&self) -> usize {
-        match &self.codes {
-            U32Rep::Slice(s) => s.len(),
-            U32Rep::Rebuilt(v) => v.len(),
-        }
+        self.n - self.names_count()
     }
     /// Access the K-th `Name` string in the `Name` subcolumn (zero-copy).
     pub fn name_k(&self, k: usize) -> Result<&'a str, Error> {
-        match &self.names {
-            EnumNamesRep::Offsets { offs_bytes, blob } => {
-                let count = offs_bytes.len() / 4;
-                if k + 1 >= count {
-                    return Err(Error::LengthMismatch);
-                }
-                let s = read_u32_at(offs_bytes, k) as usize;
-                let e = read_u32_at(offs_bytes, k + 1) as usize;
-                Ok(&blob[s..e])
-            }
-            EnumNamesRep::Dict {
-                dict_offs_bytes,
-                dict_blob,
-                codes_bytes,
-            } => {
-                let n = codes_bytes.len() / 4;
-                if k >= n {
-                    return Err(Error::LengthMismatch);
-                }
-                let code = read_u32_at(codes_bytes, k) as usize;
-                let s = read_u32_at(dict_offs_bytes, code) as usize;
-                let e = read_u32_at(dict_offs_bytes, code + 1) as usize;
-                Ok(&dict_blob[s..e])
-            }
+        if k >= self.names_count() {
+            return Err(Error::LengthMismatch);
         }
+        self.names.get(k)
     }
     /// Access the K-th `Code` value in the `Code` subcolumn.
     pub fn code_k(&self, k: usize) -> Result<u32, Error> {
-        match &self.codes {
-            U32Rep::Slice(s) => s.get(k).copied().ok_or_else(|| Error::LengthMismatch),
-            U32Rep::Rebuilt(v) => v.get(k).copied().ok_or_else(|| Error::LengthMismatch),
+        if k >= self.codes_count() {
+            return Err(Error::LengthMismatch);
         }
+        Ok(self.codes[k])
     }
     /// Iterate positions with flag==true using aligned 64-bit scanner.
     pub fn iter_true_positions_popcount64_aligned(&self) -> TruePosPop64AlignedIter<'_> {
-        let (head, body, tail) = unsafe { self.bits.align_to::<u64>() };
-        TruePosPop64AlignedIter {
-            head,
-            body,
-            tail,
-            n: self.n,
-            head_idx: 0,
-            head_cur: 0,
-            head_base: 0,
-            body_idx: 0,
-            body_cur: 0,
-            body_base: head.len() * 8,
-            tail_idx: 0,
-            tail_cur: 0,
-            tail_base: head.len() * 8 + body.len() * 64,
-            stage: 0,
-        }
+        TruePosPop64AlignedIter::new(self.bits)
     }
     /// Iterate positions with flag==true using byte-level scanner (fallback).
     pub fn iter_true_positions_popcount(&self) -> TruePosPopIter<'_> {
-        TruePosPopIter {
-            bits: self.bits,
-            n: self.n,
-            byte_idx: 0,
-            cur: 0,
-            base: 0,
-        }
+        TruePosPopIter::new(self.bits)
     }
-    /// CPU/arch-guided fast positions iterator.
+    /// Select the flag scanner for the target pointer width.
     pub fn iter_true_positions_fast(&self) -> TruePosFastIter<'_> {
-        #[cfg(target_pointer_width = "64")]
-        {
-            TruePosFastIter::Aligned64(self.iter_true_positions_popcount64_aligned())
-        }
-        #[cfg(not(target_pointer_width = "64"))]
-        {
-            TruePosFastIter::Byte(self.iter_true_positions_popcount())
-        }
+        TruePosFastIter::new(self.bits)
     }
     /// Iterate names for rows where flag==true and tag==Name using fast scanner.
     pub fn iter_names_flag_true_fast(&'a self) -> EnumNamesFlagFastIter<'a> {
@@ -4855,7 +4041,7 @@ impl<'a> NcbU64EnumBoolView<'a> {
     pub fn iter_names_flag_true_indexed(&'a self) -> EnumNamesFlagIndexedIter<'a> {
         EnumNamesFlagIndexedIter {
             view: self,
-            it: self.flags_index.iter_positions_and(&self.name_tag_index),
+            it: self.flagged_names.iter_positions(),
         }
     }
     /// Iterate codes for rows where flag==true and tag==Code using fast scanner.
@@ -4875,7 +4061,7 @@ impl<'a> NcbU64EnumBoolView<'a> {
     pub fn iter_codes_flag_true_indexed(&'a self) -> EnumCodesFlagIndexedIter<'a> {
         EnumCodesFlagIndexedIter {
             view: self,
-            it: self.flags_index.iter_positions_and(&self.code_tag_index),
+            it: self.flagged_codes.iter_positions(),
         }
     }
     /// Iterate ids for rows where flag==true using fast scanner.
@@ -4894,12 +4080,15 @@ impl<'a> NcbU64EnumBoolView<'a> {
     /// Iterate names in dense Name-subcolumn order (skips non-Name rows).
     pub fn iter_names_dense(&'a self) -> NamesDenseIter<'a> {
         match &self.names {
-            EnumNamesRep::Offsets { offs_bytes, blob } => NamesDenseIter::Offsets {
+            NamesRep::Offsets {
+                offs_bytes,
+                blob_str: blob,
+            } => NamesDenseIter::Offsets {
                 offs_bytes,
                 blob,
                 i: 0,
             },
-            EnumNamesRep::Dict {
+            NamesRep::Dict {
                 dict_offs_bytes,
                 dict_blob,
                 codes_bytes,
@@ -4914,8 +4103,8 @@ impl<'a> NcbU64EnumBoolView<'a> {
     /// Iterate codes in dense Code-subcolumn order (skips non-Code rows).
     pub fn iter_codes_dense(&'a self) -> CodesDenseIter<'a> {
         match &self.codes {
-            U32Rep::Slice(s) => CodesDenseIter::Slice { slice: s, i: 0 },
-            U32Rep::Rebuilt(v) => CodesDenseIter::Vec { vec: v, i: 0 },
+            Cow::Borrowed(s) => CodesDenseIter::Slice { slice: s, i: 0 },
+            Cow::Owned(v) => CodesDenseIter::Vec { vec: v, i: 0 },
         }
     }
 }
@@ -4961,26 +4150,13 @@ pub enum CodesDenseIter<'a> {
 impl<'a> Iterator for CodesDenseIter<'a> {
     type Item = u32;
     fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            CodesDenseIter::Slice { slice, i } => {
-                if *i >= slice.len() {
-                    None
-                } else {
-                    let v = slice[*i];
-                    *i += 1;
-                    Some(v)
-                }
-            }
-            CodesDenseIter::Vec { vec, i } => {
-                if *i >= vec.len() {
-                    None
-                } else {
-                    let v = vec[*i];
-                    *i += 1;
-                    Some(v)
-                }
-            }
-        }
+        let (values, index) = match self {
+            Self::Slice { slice, i } => (*slice, i),
+            Self::Vec { vec, i } => (vec.as_slice(), i),
+        };
+        let value = *values.get(*index)?;
+        *index += 1;
+        Some(value)
     }
 }
 
@@ -4990,12 +4166,26 @@ pub struct EnumRowRef<'a> {
     idx: usize,
 }
 
-/// Wrapper that selects best available positions iterator at runtime/compile-time.
+/// Flag scanner selected for the target pointer width.
 pub enum TruePosFastIter<'a> {
     Byte(TruePosPopIter<'a>),
     Aligned64(TruePosPop64AlignedIter<'a>),
 }
-impl<'a> Iterator for TruePosFastIter<'a> {
+
+impl<'a> TruePosFastIter<'a> {
+    fn new(bits: &'a [u8]) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self::Aligned64(TruePosPop64AlignedIter::new(bits))
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            Self::Byte(TruePosPopIter::new(bits))
+        }
+    }
+}
+
+impl Iterator for TruePosFastIter<'_> {
     type Item = usize;
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -5013,60 +4203,23 @@ pub struct EnumNamesFlagFastIter<'a> {
 impl<'a> Iterator for EnumNamesFlagFastIter<'a> {
     type Item = &'a str;
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let i = self.pos.next()?;
-            if self.view.tags.tag(i) != TAG_NAME {
-                continue;
-            }
-            let k = self.view.tags.dense_index_of(i, TAG_NAME);
-            match &self.view.names {
-                EnumNamesRep::Offsets { offs_bytes, blob } => {
-                    let s = read_u32_at(offs_bytes, k) as usize;
-                    let e = read_u32_at(offs_bytes, k + 1) as usize;
-                    return Some(&blob[s..e]);
-                }
-                EnumNamesRep::Dict {
-                    dict_offs_bytes,
-                    dict_blob,
-                    codes_bytes,
-                } => {
-                    let code = read_u32_at(codes_bytes, k) as usize;
-                    let s = read_u32_at(dict_offs_bytes, code) as usize;
-                    let e = read_u32_at(dict_offs_bytes, code + 1) as usize;
-                    return Some(&dict_blob[s..e]);
-                }
-            }
-        }
+        let i = self.pos.find(|&i| self.view.tags.tag(i) == TAG_NAME)?;
+        let k = self.view.tags.dense_index_of(i);
+        self.view.name_k(k).ok()
     }
 }
 
 /// Fast names iterator using prebuilt intersection of flags and Name-tag bitsets.
 pub struct EnumNamesFlagIndexedIter<'a> {
     view: &'a NcbU64EnumBoolView<'a>,
-    it: FlagsIndexAndIter<'a>,
+    it: FlagsIndexIter<'a>,
 }
 impl<'a> Iterator for EnumNamesFlagIndexedIter<'a> {
     type Item = &'a str;
     fn next(&mut self) -> Option<Self::Item> {
         let i = self.it.next()?;
-        let k = self.view.tags.dense_index_of(i, TAG_NAME);
-        match &self.view.names {
-            EnumNamesRep::Offsets { offs_bytes, blob } => {
-                let s = read_u32_at(offs_bytes, k) as usize;
-                let e = read_u32_at(offs_bytes, k + 1) as usize;
-                Some(&blob[s..e])
-            }
-            EnumNamesRep::Dict {
-                dict_offs_bytes,
-                dict_blob,
-                codes_bytes,
-            } => {
-                let code = read_u32_at(codes_bytes, k) as usize;
-                let s = read_u32_at(dict_offs_bytes, code) as usize;
-                let e = read_u32_at(dict_offs_bytes, code + 1) as usize;
-                Some(&dict_blob[s..e])
-            }
-        }
+        let k = self.view.tags.dense_index_of(i);
+        self.view.name_k(k).ok()
     }
 }
 
@@ -5078,35 +4231,23 @@ pub struct EnumCodesFlagFastIter<'a> {
 impl<'a> Iterator for EnumCodesFlagFastIter<'a> {
     type Item = u32;
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let i = self.pos.next()?;
-            if self.view.tags.tag(i) != TAG_CODE {
-                continue;
-            }
-            let k = self.view.tags.dense_index_of(i, TAG_CODE);
-            let v = match &self.view.codes {
-                U32Rep::Slice(s) => s.get(k).copied(),
-                U32Rep::Rebuilt(v) => v.get(k).copied(),
-            };
-            return v;
-        }
+        let i = self.pos.find(|&i| self.view.tags.tag(i) == TAG_CODE)?;
+        let k = self.view.tags.dense_index_of(i);
+        self.view.code_k(k).ok()
     }
 }
 
 /// Codes iterator using prebuilt intersection of flags and Code-tag bitsets.
 pub struct EnumCodesFlagIndexedIter<'a> {
     view: &'a NcbU64EnumBoolView<'a>,
-    it: FlagsIndexAndIter<'a>,
+    it: FlagsIndexIter<'a>,
 }
 impl<'a> Iterator for EnumCodesFlagIndexedIter<'a> {
     type Item = u32;
     fn next(&mut self) -> Option<Self::Item> {
         let i = self.it.next()?;
-        let k = self.view.tags.dense_index_of(i, TAG_CODE);
-        match &self.view.codes {
-            U32Rep::Slice(s) => s.get(k).copied(),
-            U32Rep::Rebuilt(v) => v.get(k).copied(),
-        }
+        let k = self.view.tags.dense_index_of(i);
+        self.view.code_k(k).ok()
     }
 }
 
@@ -5362,187 +4503,39 @@ pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Er
 
     let ids = decode_ids_column(bytes, &mut off, n, is_delta)?;
 
-    // tags: [u8; n]
-    let tags = slice_range(bytes, off, n)?;
-    // Validate tag values strictly: only TAG_NAME (0) and TAG_CODE (1) allowed
-    for (i, &t) in tags.iter().enumerate() {
-        if t != TAG_NAME && t != TAG_CODE {
-            let _ = i; // keep index available for future richer diagnostics
-            return Err(Error::invalid_tag("validating enum tags column", t));
-        }
-    }
-    off = add_offset(off, n)?;
-    let tags_view = TagsView::build(tags, n)?;
-    // Test-only: verify dense indexes for NAME/CODE tags are consistent with prefix counts
-    #[cfg(test)]
-    {
-        let mut seen_name = 0usize;
-        let mut seen_code = 0usize;
-        for (i, _t) in tags.iter().enumerate().take(n) {
-            let t = tags[i];
-            if t == TAG_NAME {
-                let k = tags_view.dense_index_of(i, TAG_NAME);
-                debug_assert_eq!(
-                    k, seen_name,
-                    "enum tags NAME dense index mismatch at row {i}: got={k} expected={seen_name}"
-                );
-                seen_name += 1;
-            } else if t == TAG_CODE {
-                let k = tags_view.dense_index_of(i, TAG_CODE);
-                debug_assert_eq!(
-                    k, seen_code,
-                    "enum tags CODE dense index mismatch at row {i}: got={k} expected={seen_code}"
-                );
-                seen_code += 1;
-            } else {
-                debug_assert!(false, "invalid tag value {t} at row {i}");
-            }
-        }
-        debug_assert_eq!(seen_name + seen_code, n, "enum tags total mismatch");
-    }
-
-    // names subcolumn
-    let off_after_tags = off;
-    let mut off_names = off_after_tags;
-    align_offset_checked(bytes, &mut off_names, 4)?;
-    // Count names/code variants from tags
-    let n_name = tags.iter().filter(|&&t| t == TAG_NAME).count();
-    let _n_code_expected = n - n_name;
-    #[cfg(test)]
-    debug_assert_eq!(n_name + _n_code_expected, n, "tags count mismatch");
-
+    let tags = TagsView::build(take_bytes(bytes, &mut off, n)?)?;
     let names = if use_dict {
-        // dict_len, dict_offs, dict_blob, then per-Name codes
-        let dict_len_bytes = slice_range(bytes, off_names, 4)?;
-        off_names = add_offset(off_names, 4)?;
-        let mut lb = [0u8; 4];
-        lb.copy_from_slice(dict_len_bytes);
-        let dict_len_raw = u32::from_le_bytes(lb);
-        crate::core::enforce_decode_sequence_length(u64::from(dict_len_raw))?;
-        let dict_len = dict_len_raw as usize;
-        let dict_count = dict_len
-            .checked_add(1)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let dict_offs_len = mul_checked(dict_count, 4)?;
-        let dict_offs_bytes = slice_range(bytes, off_names, dict_offs_len)?;
-        off_names = add_offset(off_names, dict_offs_len)?;
-        let dict_data_len = validate_u32_offsets(dict_offs_bytes, dict_len)?;
-        let dict_data = slice_range(bytes, off_names, dict_data_len)?;
-        off_names = add_offset(off_names, dict_data_len)?;
-        // Align before reading per-Name codes (u32)
-        align_offset_checked(bytes, &mut off_names, 4)?;
-        let codes_len = mul_checked(n_name, 4)?;
-        let codes_bytes = slice_range(bytes, off_names, codes_len)?;
-        for i in 0..n_name {
-            let code = read_u32_at(codes_bytes, i) as usize;
-            if code >= dict_len {
-                return Err(Error::LengthMismatch);
-            }
-        }
-        let dict_blob = validated_str(dict_data)?;
-        EnumNamesRep::Dict {
-            dict_offs_bytes,
-            dict_blob,
-            codes_bytes,
-        }
+        decode_dict_names(bytes, &mut off, tags.name_count, true)?
     } else {
-        // Offsets-based names: [u32; n_name+1] + blob
-        let offs_count = n_name.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-        let total_offs_len = mul_checked(offs_count, 4)?;
-        let offs_slice = slice_range(bytes, off_names, total_offs_len)?;
-        off_names = add_offset(off_names, total_offs_len)?;
-        let last = validate_u32_offsets(offs_slice, n_name)?;
-        let data = slice_range(bytes, off_names, last)?;
-        let blob_str = validated_str(data)?;
-        EnumNamesRep::Offsets {
-            offs_bytes: offs_slice,
-            blob: blob_str,
-        }
+        decode_offset_names(bytes, &mut off, tags.name_count)?
     };
+    let codes = decode_u32_column(bytes, &mut off, n - tags.name_count, code_delta)?;
 
-    // Recompute expected names end offset from tags and section layout to catch drift
-    let mut expected_off = off_after_tags;
-    let mis4_expected = expected_off & 3;
-    if mis4_expected != 0 {
-        expected_off += 4 - mis4_expected;
-    }
-    if use_dict {
-        // dict_len (4), dict_offs (4*(dict_len+1)), dict_blob (len at last offset), align4, per-Name codes (4*n_name)
-        let dict_len_bytes = slice_range(bytes, expected_off, 4)?;
-        let mut dlb = [0u8; 4];
-        dlb.copy_from_slice(dict_len_bytes);
-        let dict_len_raw = u32::from_le_bytes(dlb);
-        crate::core::check_decode_sequence_length(u64::from(dict_len_raw))?;
-        let dict_len = dict_len_raw as usize;
-        expected_off = add_offset(expected_off, 4)?;
-        let dict_count = dict_len
-            .checked_add(1)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let dict_offs_len = mul_checked(dict_count, 4)?;
-        let dict_offs_bytes = slice_range(bytes, expected_off, dict_offs_len)?;
-        expected_off = add_offset(expected_off, dict_offs_len)?;
-        // blob length is the last offset
-        let last = read_u32_at(dict_offs_bytes, dict_len) as usize;
-        expected_off = add_offset(expected_off, last)?;
-        let mis4_codes = expected_off & 3;
-        if mis4_codes != 0 {
-            expected_off += 4 - mis4_codes;
-        }
-        let codes_len = mul_checked(n_name, 4)?;
-        expected_off = add_offset(expected_off, codes_len)?;
-    } else {
-        // offsets (4*(n_name+1)) + blob (last), no extra align beyond initial
-        let offs_count = n_name.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
-        let total_offs_len = mul_checked(offs_count, 4)?;
-        let offs_slice = slice_range(bytes, expected_off, total_offs_len)?;
-        expected_off = add_offset(expected_off, total_offs_len)?;
-        let last = read_u32_at(offs_slice, n_name) as usize;
-        expected_off = add_offset(expected_off, last)?;
-    }
-    // Now align for codes subcolumn
-    let mis4_codes_start = expected_off & 3;
-    if mis4_codes_start != 0 {
-        expected_off += 4 - mis4_codes_start;
-    }
-    #[cfg(test)]
-    debug_assert_eq!(
-        expected_off, off,
-        "enum NCB names section size/align drift before codes: expected={expected_off} actual={off}"
-    );
-    // Force-correct any drift conservatively
-    off = expected_off;
-
-    let n_code = tags.iter().filter(|&&t| t == TAG_CODE).count();
-    #[cfg(test)]
-    debug_assert_eq!(n_code, _n_code_expected, "code count mismatch with tags");
-    let codes = decode_u32_column(bytes, &mut off, n_code, code_delta)?;
-
-    let bit_bytes = n.div_ceil(8);
     let bits = take_bitset_tail(bytes, &mut off, n)?;
-    // Build indexes: flags bitset, and Name/Code-tag bitsets derived from tags
-    let flags_index = FlagsIndex::build(bits, n);
-    let mut name_bits = vec![0u8; bit_bytes];
-    let mut code_bits = vec![0u8; bit_bytes];
-    for (i, &t) in tags.iter().enumerate() {
-        if t == TAG_NAME {
-            name_bits[i / 8] |= 1u8 << (i % 8);
-        } else if t == TAG_CODE {
-            code_bits[i / 8] |= 1u8 << (i % 8);
-        }
+    let mut flagged_names = FlagsIndex {
+        words: vec![0; n.div_ceil(64)],
+    };
+    let mut flagged_codes = FlagsIndex {
+        words: vec![0; n.div_ceil(64)],
+    };
+    for i in TruePosPop64Iter::new(bits) {
+        let flags = if tags.tag(i) == TAG_NAME {
+            &mut flagged_names
+        } else {
+            &mut flagged_codes
+        };
+        flags.words[i / 64] |= 1 << (i % 64);
     }
-    let name_tag_index = FlagsIndex::build(&name_bits, n);
-    let code_tag_index = FlagsIndex::build(&code_bits, n);
 
     Ok(NcbU64EnumBoolView {
         n,
         ids,
-        tags: tags_view,
+        tags,
         names,
         codes,
         bits,
-        flags_index,
-        name_tag_index,
-        code_tag_index,
+        flagged_names,
+        flagged_codes,
     })
 }
 

@@ -49,7 +49,7 @@ use iroha::{
 use iroha_executor_data_model::permission::sccp::CanProposeSccpRouteGovernance;
 use iroha_model_base::{metadata::Metadata, topology::LaneId};
 use iroha_sccp::{
-    api::{SccpCertificateV1, SccpGenerationV1},
+    api::{SccpCapabilitiesV1, SccpCertificateV1, SccpGenerationV1},
     v1::{
         committee::committee_root,
         evidence::forgery_evidence_id,
@@ -60,6 +60,7 @@ use iroha_sccp::{
 };
 use iroha_test_network::{Network, NetworkBuilder, init_instruction_registry};
 use iroha_test_samples::ALICE_ID;
+use iroha_torii_shared::route_catalog::sccp as routes;
 
 fn builder() -> NetworkBuilder {
     configured_builder(
@@ -210,17 +211,19 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
         let mut exported = None;
         for peer in network.peers() {
             let client = peer.client();
-            let capabilities = client.sccp().capabilities()?;
+            let capabilities = read_capabilities(&client)?;
             ensure!(capabilities.network_id == *epoch.network_id.as_bytes());
             ensure!(capabilities.consensus_instance == instance);
             ensure!(capabilities.parameters == Some(SccpParametersV1::taira_default()));
+            // §9.11 rounds each exposure to 10^-9 XOR. The cheapest f + 1
+            // signers each contribute 1,000 XOR × 1 / 10,000 = 0.1 XOR.
             ensure!(
-                capabilities.coalition_slashable_floor == Some(0_u32.into()),
-                "the captured 1,000-unit stakes at one basis point each round to zero"
+                capabilities.coalition_slashable_floor == Some("0.2".parse()?),
+                "the two original one-basis-point penalties must retain fractional XOR"
             );
             ensure!(!capabilities.parliament_binding_ballot_available);
             ensure!(!capabilities.reconciliation_available);
-            let readiness = native_read::read(&client, "sccp.governance.readiness", |bounded| {
+            let readiness = native_read::read(&client, routes::GOVERNANCE_READINESS, |bounded| {
                 bounded.sccp().governance_readiness()
             })?;
             ensure!(readiness.committed_height >= after);
@@ -228,32 +231,30 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
             ensure!(!readiness.reconciliation_available);
             ensure!(readiness.attempt_latency_ms.is_none());
             ensure!(readiness.active_attempts.is_empty());
-            let holds = native_read::read(&client, "sccp.forgery_hold.read", |bounded| {
+            let holds = native_read::read(&client, routes::FORGERY_HOLD, |bounded| {
                 bounded
                     .sccp()
                     .forgery_hold(iroha_sccp::api::SccpForgeryHoldQuery::default())
             })?;
             ensure!(holds.revisions.is_empty() && holds.next.is_none());
-            let pause = native_read::read(&client, "sccp.fast_pause", |bounded| {
+            let pause = native_read::read(&client, routes::FAST_PAUSE, |bounded| {
                 bounded.sccp().fast_pause()
             })?;
             ensure!(pause.panel.is_none() && pause.seats.is_none() && !pause.eligibility_available);
             ensure!(
                 pause.rounds.is_empty() && pause.active.is_empty() && pause.suspended.is_empty()
             );
-            let anchor = native_read::read(&client, "sccp.evidence.anchor", |bounded| {
+            let anchor = native_read::read(&client, routes::EVIDENCE_ANCHOR, |bounded| {
                 bounded.sccp().anchor_witness(NonZeroU64::new(1).unwrap())
             })?;
             ensure!(anchor.height == 1 && anchor.chunk == 0 && anchor.witness.is_none());
-            let generation = client.sccp().committee(1)?;
+            let generation = read_generation(&client, 1)?;
             ensure!(generation.committee_root == root && generation.keys == keys);
             ensure!(
                 generation.members.len() == 4 && generation.members.iter().all(Option::is_some)
             );
             ensure!(generation.liable && generation.start_height == 1);
-            let certificate = client
-                .sccp()
-                .finality(SccpFinalityAt::Height(NonZeroU64::new(after).unwrap()))?;
+            let certificate = read_certificate(&client, NonZeroU64::new(after).unwrap())?;
             ensure!(certificate.committee == keys);
             let verified = verify_certificate(
                 &instance,
@@ -325,7 +326,11 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
             "unexpected rejection: {rejection:?}"
         );
         for peer in network.peers() {
-            ensure!(peer.client().sccp().governance_proposals()?.is_empty());
+            let proposals =
+                native_read::read(&peer.client(), routes::GOVERNANCE_PROPOSALS, |bounded| {
+                    bounded.sccp().governance_proposals()
+                })?;
+            ensure!(proposals.is_empty());
         }
         // Public original process output feeds the destination checkpoint corridor. It
         // carries no route registration or Parliament authority and no validator secrets.
@@ -374,6 +379,29 @@ fn write_heartbeat_observation(directory: &Path, value: &norito::json::Value) ->
     Ok(())
 }
 
+fn read_capabilities(client: &iroha::blocking::Client) -> Result<SccpCapabilitiesV1> {
+    native_read::read(client, routes::CAPABILITIES, |bounded| {
+        bounded.sccp().capabilities()
+    })
+}
+
+fn read_generation(client: &iroha::blocking::Client, generation: u64) -> Result<SccpGenerationV1> {
+    native_read::read(client, routes::COMMITTEE, |bounded| {
+        bounded.sccp().committee(generation)
+    })
+}
+
+// Only the canonical State-busy refusal can precede the successful read.
+// Keep the peer, original height and one HTTP deadline fixed across retries.
+fn read_certificate(
+    client: &iroha::blocking::Client,
+    height: NonZeroU64,
+) -> Result<SccpCertificateV1> {
+    native_read::read(client, routes::FINALITY, |bounded| {
+        bounded.sccp().finality(SccpFinalityAt::Height(height))
+    })
+}
+
 fn agreed_certificate(
     network: &Network,
     instance: &[u8; 32],
@@ -389,22 +417,13 @@ fn agreed_certificate(
         // A CommitQC and Kura's durable hash journal can precede State publication.
         // Fence the exact peer's applied view before its one original certificate read.
         get_status_with_retry_at_least(&client, height)?;
-        let certificate = client
-            .sccp()
-            .finality(SccpFinalityAt::Height(
-                NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?,
+        let at = NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?;
+        let certificate = read_certificate(&client, at).map_err(|error| {
+            error.wrap_err(format!(
+                "peer {} certificate height {height}",
+                peer.mnemonic()
             ))
-            .map_err(|error| {
-                let context = match &error {
-                    iroha::Error::Http { body, .. } => format!(
-                        "peer {} certificate height {height}; response body prefix: {:?}",
-                        peer.mnemonic(),
-                        String::from_utf8_lossy(&body[..body.len().min(512)]),
-                    ),
-                    _ => format!("peer {} certificate height {height}", peer.mnemonic()),
-                };
-                eyre::Report::from(error).wrap_err(context)
-            })?;
+        })?;
         ensure!(certificate.height == height && certificate.committee == keys);
         let verified = verify_certificate(
             instance,
@@ -521,9 +540,9 @@ fn check_sccp_block_proof(
 }
 
 fn agreed_generation(network: &Network, generation: u64) -> Result<SccpGenerationV1> {
-    let first = network.peers()[0].client().sccp().committee(generation)?;
+    let first = read_generation(&network.peers()[0].client(), generation)?;
     for peer in &network.peers()[1..] {
-        ensure!(peer.client().sccp().committee(generation)? == first);
+        ensure!(read_generation(&peer.client(), generation)? == first);
     }
     Ok(first)
 }
@@ -624,7 +643,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
                 && initial_generation.members.iter().all(Option::is_some)
         );
         for peer in network.peers() {
-            let capabilities = peer.client().sccp().capabilities()?;
+            let capabilities = read_capabilities(&peer.client())?;
             ensure!(capabilities.parameters == Some(parameters));
             ensure!(!capabilities.parliament_binding_ballot_available);
             ensure!(capabilities.coalition_slashable_floor == Some(2_000_u32.into()));
@@ -885,9 +904,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
             .collect::<Vec<_>>();
         runtime.block_on(network.ensure_blocks(anchor_height))?;
         get_status_with_retry_at_least(&client, 4_097)?;
-        let seal = client
-            .sccp()
-            .finality(SccpFinalityAt::Height(NonZeroU64::new(4_097).unwrap()))?;
+        let seal = read_certificate(&client, NonZeroU64::new(4_097).unwrap())?;
         let seal_header = SccpFinalityHeaderV1::parse(&seal.header)?;
         let anchor_seal_certificate = agreed_certificate(
             &network,
@@ -901,7 +918,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         // adversarial evidence submitted through the ordinary native ingress;
         // no consensus process, state record or protocol clock is changed.
         let client = network.peers()[0].client();
-        let anchor = native_read::read(&client, "sccp.evidence.anchor", |bounded| {
+        let anchor = native_read::read(&client, routes::EVIDENCE_ANCHOR, |bounded| {
             bounded
                 .sccp()
                 .anchor_witness(NonZeroU64::new(normal_height).unwrap())
@@ -920,7 +937,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         ensure!(witness.core_hash == authentic.qc.block_hash && witness.result == authentic.result);
         for peer in network.peers() {
             ensure!(
-                native_read::read(&peer.client(), "sccp.evidence.anchor", |bounded| {
+                native_read::read(&peer.client(), routes::EVIDENCE_ANCHOR, |bounded| {
                     bounded
                         .sccp()
                         .anchor_witness(NonZeroU64::new(normal_height).unwrap())
@@ -986,7 +1003,12 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         let evidence_height = client.client().get_sumeragi_status()?.committed_height;
         runtime.block_on(network.ensure_blocks(evidence_height))?;
         get_status_with_retry_at_least(&client, evidence_height)?;
-        let pending = client.sccp().evidence(&evidence_id)?;
+        let read_evidence = |peer_client: &iroha::blocking::Client| {
+            native_read::read(peer_client, routes::EVIDENCE, |bounded| {
+                bounded.sccp().evidence(&evidence_id)
+            })
+        };
+        let pending = read_evidence(&client)?;
         ensure!(
             pending.generation == 1
                 && pending.rule == iroha::data_model::sccp::native::SccpForgeryRuleV1::E4
@@ -1000,8 +1022,8 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         for peer in network.peers() {
             let peer_client = peer.client();
             get_status_with_retry_at_least(&peer_client, evidence_height)?;
-            ensure!(peer_client.sccp().evidence(&evidence_id)? == pending);
-            let holds = native_read::read(&peer_client, "sccp.forgery_hold.read", |bounded| {
+            ensure!(read_evidence(&peer_client)? == pending);
+            let holds = native_read::read(&peer_client, routes::FORGERY_HOLD, |bounded| {
                 bounded
                     .sccp()
                     .forgery_hold(iroha_sccp::api::SccpForgeryHoldQuery::default())
@@ -1015,9 +1037,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         runtime.block_on(network.ensure_blocks(before_due))?;
         ensure!(before_due == evidence_height + 1);
         get_status_with_retry_at_least(&client, before_due)?;
-        ensure!(
-            client.sccp().evidence(&evidence_id)?.penalty_status == EvidencePenaltyStatus::Pending
-        );
+        ensure!(read_evidence(&client)?.penalty_status == EvidencePenaltyStatus::Pending);
         ensure!(
             bonded_stake(
                 &client
@@ -1029,7 +1049,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         runtime.block_on(network.ensure_blocks(penalty_height))?;
         ensure!(penalty_height == evidence_height + 2);
         get_status_with_retry_at_least(&client, penalty_height)?;
-        let applied = client.sccp().evidence(&evidence_id)?;
+        let applied = read_evidence(&client)?;
         ensure!(
             applied.penalty_status
                 == EvidencePenaltyStatus::Applied {
@@ -1046,19 +1066,16 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         for peer in network.peers() {
             let peer_client = peer.client();
             get_status_with_retry_at_least(&peer_client, penalty_height)?;
-            ensure!(peer_client.sccp().evidence(&evidence_id)? == applied);
+            ensure!(read_evidence(&peer_client)? == applied);
             ensure!(
                 peer_client
                     .client()
                     .get_public_lane_stake(LaneId::SINGLE, None)?
                     == stake_after
             );
-            ensure!(
-                !peer_client
-                    .sccp()
-                    .capabilities()?
-                    .parliament_binding_ballot_available
-            );
+            let capabilities = read_capabilities(&peer_client)?;
+            ensure!(!capabilities.parliament_binding_ballot_available);
+            ensure!(!capabilities.reconciliation_available);
         }
         let export = norito::json!({
             "version": 1, "network_id": (epoch.network_id.as_bytes()),

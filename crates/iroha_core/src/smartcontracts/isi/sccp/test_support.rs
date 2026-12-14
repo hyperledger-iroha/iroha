@@ -601,20 +601,100 @@ pub fn populate_every_sccp_map(
     );
 }
 
+/// Execute signed NPoS genesis through the original validator registrations and
+/// `InitializeSccpV1`. Signer and operator inputs must precede genesis construction.
+pub(crate) fn signed_sccp_chain(
+    cadence: NonZeroU64,
+    configure_identity: impl FnOnce(&mut crate::sumeragi::test_chain::TestChainConfig),
+) -> crate::sumeragi::test_chain::CertifiedTestChain {
+    use crate::{
+        state::WorldReadOnly as _,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::parameter::{
+        Parameter, SumeragiParameter, system::SumeragiNposParameters,
+    };
+
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    configure_identity(&mut config);
+    config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
+    config.genesis_block_cadence_ms = cadence;
+    // Preserve SCCP's original one-hour epoch duration in both signed cadence fixtures.
+    let epoch_ms = iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1;
+    let epoch_length_blocks = NonZeroU64::new(epoch_ms / cadence.get()).unwrap();
+    assert_eq!(
+        epoch_length_blocks.get().checked_mul(cadence.get()),
+        Some(epoch_ms)
+    );
+    let npos = SumeragiNposParameters {
+        epoch_length_blocks,
+        max_validators: 4,
+        ..SumeragiNposParameters::default()
+    };
+    config.genesis_parameters.extend([
+        Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
+            npos.epoch_length_blocks,
+        )),
+        Parameter::Custom(npos.into_custom_parameter()),
+    ]);
+    let mut staking = crate::sumeragi::test_chain::staking_fixture_policy(
+        SumeragiNposParameters::default().xor_asset_definition_id,
+    );
+    staking.unbonding_delay_ms = SCCP_UNBONDING_DELAY_MS;
+    staking.max_slash_bps = 1;
+    super::forgery::tests::replace_original_staking_parameter(&mut config, &staking);
+    let keys = super::forgery::tests::keys();
+    config.validator_keys = Some(keys.clone());
+    super::forgery::tests::register_genesis_members(&mut config, &keys, &staking);
+    config.genesis_instructions.push(
+        InitializeSccpV1 {
+            parameters: SccpParametersV1::taira_default(),
+            reset_nonce: [0x5a; 32],
+        }
+        .into(),
+    );
+    let chain = CertifiedTestChain::start(config).expect("original signed SCCP genesis");
+    assert_eq!(
+        chain.state().view().world().parameters().staking_policy(),
+        Some(&staking)
+    );
+    chain
+}
+
+/// Run signed-instruction component checks against an initialized Global parent.
+/// The successor block remains an isolated execution fixture.
+pub(crate) fn with_signed_record_block(
+    test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId),
+) {
+    let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+        config.genesis_key = ed25519(55);
+    });
+    let state = chain.state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1")
+        .expect("selected SCCP recovery module");
+    let header = BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        state.view().latest_block_hash(),
+        None,
+        2_000,
+        0,
+    );
+    let mut block = state.block(header);
+    test(&mut block, chain.genesis_account());
+}
+
 /// EVM contract address of the outbound fixture's Ethereum revision 1.
 pub const OUTBOUND_FIXTURE_CONTRACT: [u8; 20] = [0xc0; 20];
 
-/// Install live SCCP for an outbound record (§4.4): Taira default parameters, the route
-/// escrows, and Ethereum revision 1 in `Bidirectional` with `max_wrapped_supply`.
+/// Add Ethereum revision 1 in `Bidirectional` to the signed SCCP genesis fixture (§4.4).
 pub fn install_outbound_route(
     state_transaction: &mut crate::state::StateTransaction<'_, '_>,
     max_wrapped_supply: u128,
 ) {
-    use super::{escrow, store};
+    use super::store;
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
 
-    store::parameters::set(state_transaction, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(state_transaction).expect("route escrows");
+    assert!(store::parameters::get(&*state_transaction.world).is_some());
     install_exposure_fixture(state_transaction, SccpNetworkV1::EthereumMainnet);
     let mut route = store::routes::get(&*state_transaction.world, &SccpNetworkV1::EthereumMainnet)
         .cloned()
@@ -746,7 +826,8 @@ pub fn funded_xor_state_with_network(
     state
 }
 
-fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
+/// Register the component's protocol escrows inside its initial genesis transaction.
+pub(crate) fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
     super::store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
     super::escrow::create_route_escrows(stx).expect("register SCCP route escrows at genesis");
 }
@@ -761,6 +842,13 @@ pub(super) fn initialize_route_escrows(state: &State) {
     genesis
         .commit_world_overlay_for_testing()
         .expect("publish genesis escrow accounts and empty routes");
+}
+
+/// Fund a component fixture and register its empty routes at genesis before later work.
+pub(crate) fn funded_route_state(holder: &AccountId, balance: u128) -> State {
+    let state = funded_xor_state(holder, balance);
+    initialize_route_escrows(&state);
+    state
 }
 
 /// Add revision `revision` of `network` with `activation` and the cap `max_wrapped_supply`.

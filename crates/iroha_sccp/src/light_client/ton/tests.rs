@@ -4,8 +4,9 @@ use super::*;
 use crate::{
     light_client::{
         SccpLcAdvanceV1, SccpLcEvidenceV1, SccpSourceProofV1, apply_advance_with_profiles,
-        initialize_light_client_with_profiles, profile::SccpChainProfilesV1,
+        initialize_light_client_with_profiles, is_aged_with_profiles, profile::SccpChainProfilesV1,
         state::SccpLcMemoryStateV1, verify_equivocation_with_profiles, verify_proof_with_profiles,
+        weak_subjectivity_deadline_ms_admitted, weak_subjectivity_deadline_ms_with_profiles,
     },
     test_support::ton::{SYNTHETIC_STAKE_HELD_FOR, SyntheticTonChainV1, SyntheticTonEventV1},
 };
@@ -125,6 +126,105 @@ fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
 }
 
 #[test]
+fn freshness_requires_the_exact_current_epoch_in_the_original_pool() {
+    use crate::light_client::prepared::PreparedLcFrameV1;
+    use iroha_allocation::AllocationBudget;
+
+    let chain = SyntheticTonChainV1::new([0x53; 32]);
+    let (view, now) = installed(&chain);
+    let client = view.light_client(NETWORK).unwrap();
+    let maximum = 1024 * 1024;
+    let pool = AllocationBudget::new(8 * maximum);
+    let bootstrap = chain.bootstrap(100, 0, T0, UNTIL0);
+    let frame = PreparedLcFrameV1::bootstrap(&bootstrap.bytes, maximum, &pool).unwrap();
+    let retained = pool.reserved_bytes();
+    let deadline = |view: &SccpLcMemoryStateV1| {
+        weak_subjectivity_deadline_ms_admitted(&profiles(), view, NETWORK, &client, &pool, maximum)
+    };
+    let expected =
+        weak_subjectivity_deadline_ms_with_profiles(&profiles(), &view, NETWORK).unwrap();
+    assert_eq!(deadline(&view).unwrap(), expected);
+    assert_eq!(
+        frame
+            .recovery_deadline_ms(&profiles(), &view, &client)
+            .unwrap(),
+        expected
+    );
+    let mut earlier = profiles();
+    earlier.ton.freshness_margin_ms += 1;
+    assert_eq!(
+        weak_subjectivity_deadline_ms_admitted(&earlier, &view, NETWORK, &client, &pool, maximum)
+            .unwrap(),
+        expected - 1
+    );
+    assert!(matches!(
+        weak_subjectivity_deadline_ms_admitted(
+            &profiles(),
+            &view,
+            SccpNetworkV1::TonTestnet,
+            &client,
+            &pool,
+            maximum
+        ),
+        Err(SccpLcAttemptErrorV1::Protocol(
+            SccpLcError::NetworkMismatch { .. }
+        ))
+    ));
+    let full = pool
+        .try_reserve_bytes(pool.limit_bytes() - retained)
+        .unwrap();
+    assert!(matches!(
+        deadline(&view),
+        Err(SccpLcAttemptErrorV1::Admission(_))
+    ));
+    assert!(matches!(
+        frame.recovery_deadline_ms(&profiles(), &view, &client),
+        Err(SccpLcAttemptErrorV1::Admission(_))
+    ));
+    drop(full);
+    assert_eq!(deadline(&view).unwrap(), expected);
+    assert_eq!(pool.reserved_bytes(), retained);
+
+    let mut missing = SccpLcMemoryStateV1::new();
+    missing.set_light_client(NETWORK, client);
+    let mut superseded = view.clone();
+    superseded.apply(
+        NETWORK,
+        &SccpLcDeltaV1 {
+            superseded_sets: vec![SccpLcSupersessionV1 {
+                set_id: 100,
+                superseded_at_source_ms: now,
+            }],
+            ..Default::default()
+        },
+    );
+    let mut malformed = view.clone();
+    malformed.apply(
+        NETWORK,
+        &SccpLcDeltaV1 {
+            new_sets: vec![iroha_data_model::sccp::light_client::SccpLcConsensusSetV1 {
+                set_id: 100,
+                valid_from_source_height: 101,
+                superseded_at_source_ms: None,
+                set_bytes: vec![0x07],
+            }],
+            ..Default::default()
+        },
+    );
+    for invalid in [missing, superseded, malformed] {
+        assert!(is_aged_with_profiles(&profiles(), &invalid, NETWORK, now).is_err());
+        assert!(
+            weak_subjectivity_deadline_ms_with_profiles(&profiles(), &invalid, NETWORK).is_err()
+        );
+        assert!(matches!(
+            deadline(&invalid),
+            Err(SccpLcAttemptErrorV1::Protocol(_))
+        ));
+        assert_eq!(pool.reserved_bytes(), retained);
+    }
+}
+
+#[test]
 fn bootstrap_installs_the_key_block_epoch_until_its_stake_is_released() {
     let chain = SyntheticTonChainV1::new([1; 32]);
     let (memory, _) = installed(&chain);
@@ -134,13 +234,20 @@ fn bootstrap_installs_the_key_block_epoch_until_its_stake_is_released() {
     let epoch = decode_epoch(&memory.consensus_set(NETWORK, 100).expect("epoch")).expect("decodes");
     assert_eq!(epoch.validators.validators.len(), 5);
     assert_eq!(epoch.stake_held_for, SYNTHETIC_STAKE_HELD_FOR);
-    let deadline = weak_subjectivity_deadline_ms(&profiles().ton, &memory, &light_client);
+    let deadline =
+        weak_subjectivity_deadline_ms_with_profiles(&profiles(), &memory, NETWORK).unwrap();
     assert_eq!(
         deadline,
         (u64::from(UNTIL0) + u64::from(SYNTHETIC_STAKE_HELD_FOR)) * 1_000 - 3_600_000
     );
-    assert!(!is_aged(&profiles().ton, &memory, &light_client, now));
-    assert!(is_aged(&profiles().ton, &memory, &light_client, deadline));
+    assert_eq!(
+        is_aged_with_profiles(&profiles(), &memory, NETWORK, now),
+        Ok(false)
+    );
+    assert_eq!(
+        is_aged_with_profiles(&profiles(), &memory, NETWORK, deadline),
+        Ok(true)
+    );
     assert!(
         aged_supersession_native(&memory, &light_client, &LcMemory::detached())
             .unwrap()
@@ -213,8 +320,7 @@ fn hops_need_a_quorum_and_the_next_key_block() {
 fn burn_payload(network: SccpNetworkV1, nonce: u64, amount: u128) -> Vec<u8> {
     let mut sender = vec![0_u8; 4];
     sender.extend_from_slice(&OWNER);
-    let mut recipient = vec![0x02, 0x01, 0x20];
-    recipient.extend_from_slice(&[0x5a; 32]);
+    let recipient = crate::test_support::taira_account(0x5a);
     SccpTransferPayloadV1::inbound(network, nonce, 1, amount, sender, recipient)
         .and_then(|payload| payload.encode())
         .expect("valid payload")
@@ -664,7 +770,7 @@ fn captured_mainnet_key_block_bootstraps_and_its_epoch_verifies_a_signed_block()
     );
     // Fresh until (utime_until + stake_held_for) · 1000 − 1 h.
     assert_eq!(
-        weak_subjectivity_deadline_ms(&profiles().ton, &memory, &light_client),
+        weak_subjectivity_deadline_ms_with_profiles(&profiles(), &memory, NETWORK).unwrap(),
         (1_790_529_288 + 32_768) * 1_000 - 3_600_000
     );
 
@@ -996,7 +1102,8 @@ fn ton_evidence_and_freshness_refusal_use_original_pool_and_retry_exact_sources(
     let expected =
         verify_equivocation_with_profiles(&profiles(), &view, NETWORK, &first, &second, LATER_MS)
             .unwrap();
-    let deadline = weak_subjectivity_deadline_ms(&profiles().ton, &view, &lc);
+    let deadline =
+        weak_subjectivity_deadline_ms_with_profiles(&profiles(), &view, NETWORK).unwrap();
     let maximum = 1024 * 1024;
     assert!(matches!(
         PreparedLcEvidencePairV1::new(
@@ -1021,7 +1128,12 @@ fn ton_evidence_and_freshness_refusal_use_original_pool_and_retry_exact_sources(
             Err(SccpLcAttemptErrorV1::Buffer(_))
         ));
         assert!(matches!(
-            weak_subjectivity_deadline_ms_native(&profiles().ton, &view, &lc, &memory),
+            weak_subjectivity_deadline_ms_native(
+                &profiles().ton,
+                view.consensus_set(NETWORK, lc.head.latest_set_id),
+                &lc,
+                &memory
+            ),
             Err(SccpLcAttemptErrorV1::Admission(_))
         ));
         assert!(matches!(
@@ -1038,7 +1150,13 @@ fn ton_evidence_and_freshness_refusal_use_original_pool_and_retry_exact_sources(
         expected
     );
     assert_eq!(
-        weak_subjectivity_deadline_ms_native(&profiles().ton, &view, &lc, &memory).unwrap(),
+        weak_subjectivity_deadline_ms_native(
+            &profiles().ton,
+            view.consensus_set(NETWORK, lc.head.latest_set_id),
+            &lc,
+            &memory
+        )
+        .unwrap(),
         deadline
     );
     assert_eq!(

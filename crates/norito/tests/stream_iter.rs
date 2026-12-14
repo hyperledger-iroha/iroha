@@ -1,6 +1,6 @@
 //! Streaming iterator regression coverage.
 use norito::core as norito_core;
-use norito::core::{DecodeFlagsGuard, header_flags};
+use norito::core::{DecodeFlagsGuard, WireLayout, header_flags};
 use norito::{
     Compression, Error, NoritoSerialize, StreamMapIter, serialize_into,
     stream_btreemap_collect_from_reader, stream_hashmap_collect_from_reader, stream_seq_iter,
@@ -252,4 +252,124 @@ fn stream_map_collect_rejects_overflowing_key_len_varint() {
         stream_hashmap_collect_from_reader::<_, u8, u8>(Cursor::new(bytes)).expect_err("collect");
     assert!(matches!(err, Error::LengthMismatch));
     norito_core::reset_decode_state();
+}
+
+fn dense_frame_with_bad_checksum<T: NoritoSerialize>(payload: &[u8]) -> Vec<u8> {
+    let mut frame =
+        norito_core::frame_bare_with_header_flags::<T>(payload, WireLayout::Dense.code())
+            .expect("dense frame");
+    frame[norito_core::Header::SIZE - 9] ^= 1;
+    frame
+}
+
+#[test]
+fn stream_seq_consumes_invalid_values_and_verifies_the_final_checksum() {
+    // The first and last tags are invalid. Decoding can continue after a
+    // complete body, and the final checksum error takes precedence.
+    let frame = dense_frame_with_bad_checksum::<Vec<bool>>(&[3, 1, 2, 1, 1, 1, 2]);
+    let mut iter = stream_seq_iter::<_, bool>(Cursor::new(frame)).unwrap();
+    assert!(matches!(
+        iter.next(),
+        Some(Err(Error::InvalidTag { tag: 2, .. }))
+    ));
+    assert!(matches!(iter.next(), Some(Ok(true))));
+    assert!(matches!(iter.next(), Some(Err(Error::ChecksumMismatch))));
+    assert!(iter.next().is_none());
+    iter.finish().expect("checksum already reported");
+}
+
+#[test]
+fn stream_map_checks_crc_on_last_entry_or_finish_for_empty_map() {
+    let empty = dense_frame_with_bad_checksum::<HashMap<u8, u8>>(&[0]);
+    assert!(matches!(
+        stream_hashmap_collect_from_reader::<_, u8, u8>(empty.as_slice()),
+        Err(Error::ChecksumMismatch)
+    ));
+    let mut iter = StreamMapIter::<u8, u8>::new_hash(Cursor::new(empty)).unwrap();
+    assert!(iter.next().is_none());
+    assert!(matches!(iter.finish(), Err(Error::ChecksumMismatch)));
+
+    let frame = dense_frame_with_bad_checksum::<HashMap<u8, u8>>(&[2, 1, 3, 1, 4, 1, 5, 1, 6]);
+    let mut iter = StreamMapIter::<u8, u8>::new_hash(Cursor::new(frame)).unwrap();
+    assert_eq!(iter.next().unwrap().unwrap(), (3, 4));
+    assert!(matches!(iter.next(), Some(Err(Error::ChecksumMismatch))));
+    assert!(iter.next().is_none());
+    assert!(matches!(iter.finish(), Err(Error::ChecksumMismatch)));
+}
+
+#[test]
+fn stream_map_collect_rejects_duplicate_last_key_before_crc() {
+    let duplicate = [2, 1, 3, 1, 4, 1, 3, 1, 6];
+    let hash = dense_frame_with_bad_checksum::<HashMap<u8, u8>>(&duplicate);
+    let tree = dense_frame_with_bad_checksum::<BTreeMap<u8, u8>>(&duplicate);
+    assert!(matches!(
+        stream_hashmap_collect_from_reader::<_, u8, u8>(hash.as_slice()),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(matches!(
+        stream_btreemap_collect_from_reader::<_, u8, u8>(tree.as_slice()),
+        Err(Error::LengthMismatch)
+    ));
+}
+
+#[test]
+fn stream_seq_truncated_prefix_leaves_next_frame_untouched() {
+    let mut compact = 1_u64.to_le_bytes().to_vec();
+    compact.push(0x80);
+    // Two prefixes would fit, but the first element body leaves only seven
+    // bytes for the second fixed-width prefix.
+    let mut fixed = 2_u64.to_le_bytes().to_vec();
+    fixed.extend_from_slice(&1_u64.to_le_bytes());
+    fixed.extend_from_slice(&[7; 8]);
+    let next = norito::to_bytes(&vec![9_u8]).unwrap();
+    for (layout, payload) in [
+        (WireLayout::Dense, vec![0x80]),
+        (WireLayout::Fixed, vec![0; 7]),
+        (WireLayout::Compact, compact),
+        (WireLayout::Fixed, fixed),
+    ] {
+        let mut frame =
+            norito_core::frame_bare_with_header_flags::<Vec<u8>>(&payload, layout.code()).unwrap();
+        frame.extend_from_slice(&next);
+        let mut reader = frame.as_slice();
+        let result = norito::stream_vec_collect_from_reader::<_, u8>(&mut reader);
+        assert!(
+            reader.ends_with(&next),
+            "{layout:?} consumed the next frame"
+        );
+        assert!(matches!(result, Err(Error::LengthMismatch)), "{result:?}");
+    }
+}
+
+#[test]
+fn stream_map_truncated_value_prefix_leaves_next_frame_untouched() {
+    let mut payload = 1_u64.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[1, 7, 0x80]);
+    let mut frame = norito_core::frame_bare_with_header_flags::<HashMap<u8, u8>>(
+        &payload,
+        header_flags::COMPACT_LEN,
+    )
+    .unwrap();
+    frame.push(0x01);
+    let mut reader = frame.as_slice();
+    assert!(matches!(
+        stream_hashmap_collect_from_reader::<_, u8, u8>(&mut reader),
+        Err(Error::LengthMismatch)
+    ));
+    assert_eq!(reader, &[0x01]);
+}
+
+#[test]
+fn stream_map_finish_skips_value_decoding() {
+    let frame = norito_core::frame_bare_with_header_flags::<HashMap<u8, bool>>(
+        &[1, 1, 7, 1, 2],
+        WireLayout::Dense.code(),
+    )
+    .unwrap();
+    assert!(matches!(
+        stream_hashmap_collect_from_reader::<_, u8, bool>(frame.as_slice()),
+        Err(Error::InvalidTag { tag: 2, .. })
+    ));
+    let iter = StreamMapIter::<u8, bool>::new_hash(Cursor::new(frame)).unwrap();
+    iter.finish().expect("valid framing and checksum");
 }

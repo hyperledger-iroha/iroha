@@ -237,6 +237,14 @@ pub(super) fn permits(
         .is_some_and(|total| total <= limit)
 }
 
+/// Keep the canonical lowercase State key on the stack for all release reads.
+/// Only a write needs to retain an owned key beyond this lookup.
+pub(super) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
+    let mut key = [0; 64];
+    hex::encode_to_slice(id, &mut key).expect("two hexadecimal digits per byte");
+    lookup(std::str::from_utf8(&key).expect("hexadecimal digits are ASCII"))
+}
+
 pub(super) fn release_allowed(
     stx: &StateTransaction<'_, '_>,
     record: &SccpInboundRecordV1,
@@ -252,7 +260,7 @@ pub(super) fn release_allowed(
     Ok(permits(
         get(world, (record.network, record.revision)),
         *store::liability_clock::get(world),
-        world.sccp_release_at().get(&hex::encode(id)).copied(),
+        release_time(&id, |key| world.sccp_release_at().get(key).copied()),
         cap,
         amount,
     ))
@@ -283,10 +291,10 @@ pub(super) fn check_new_exposure(
 ) -> Result<(), Error> {
     let now = stx.block_unix_timestamp_ms();
     let profiles = light_clients::executing_profiles(stx)?;
-    let world = &*stx.world;
-    if !light_clients::is_usable(world, &profiles, network, now) {
+    if !light_clients::usable_in_transaction(stx, &profiles, network)? {
         return Err(refuse("the SCCP light client is not usable"));
     }
+    let world = &*stx.world;
     let params = store::parameters::get(world)
         .as_ref()
         .ok_or_else(|| refuse("missing SCCP parameters"))?;

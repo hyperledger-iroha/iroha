@@ -249,6 +249,42 @@ class TransactionSubmissionCompatibilityTest {
     }
 
     @Test
+    fun `failure observers preserve entrypoint dispatch errors and staged transactions`() {
+        val staged = SignedTransaction(
+            byteArrayOf(34), ByteArray(64) { 2 }, TestEd25519Keys.witness(3), "staged",
+        )
+        for (status in listOf(null, 422)) {
+            val cause = IOException("reset")
+            val executor = SubmissionFailureExecutor(cause, synchronous = false, dispatchPost = true)
+            val queue = MemoryPendingQueue().apply { enqueue(staged) }
+            val observerError = IOException("telemetry unavailable")
+            val config = ClientConfig.builder()
+                .setBaseUri(URI.create("https://torii.example"))
+                .setPendingQueue(queue)
+                .addObserver(object : ClientObserver {
+                    override fun onFailure(request: TransportRequest, error: Throwable) {
+                        throw observerError
+                    }
+                })
+                .build()
+            HttpClientTransport(executor, config).use { client ->
+                val future = client.submitTransactionEntrypoint(byteArrayOf(1, 2, 3))
+                if (status == null) {
+                    executor.postResult.completeExceptionally(cause)
+                } else {
+                    executor.postResult.complete(TransportResponse.builder().setStatusCode(status).build())
+                }
+                val error = checkNotNull(assertFailsWith<CompletionException> { future.join() }.cause)
+                if (status == null) assertSame(cause, error)
+                else assertEquals(status, assertIs<ToriiApiException>(error).status)
+                assertSame(observerError, error.suppressed.single())
+                assertOnePostAttempt(executor, "/v1/pipeline/transaction-entrypoints", dispatched = true)
+                assertSame(staged, queue.drain().single())
+            }
+        }
+    }
+
+    @Test
     fun `cancelled transport future remains ambiguous after one signed dispatch`() {
         val transaction = sampleTransaction(33)
         val executor = SubmissionFailureExecutor(

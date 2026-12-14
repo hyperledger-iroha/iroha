@@ -11,10 +11,7 @@ use iroha::data_model::{
     isi::sccp::SubmitSccpForgeryEvidenceV1,
     sccp::{
         deployment::{SccpCommitteePinV1, SccpDeploymentV1},
-        governance::{
-            SccpAttestDeploymentProgressActionV1, SccpDeploymentProgressV1, SccpGovernanceActionV1,
-            SccpRouteRevisionActionV1,
-        },
+        governance::{SccpGovernanceActionV1, SccpRouteRevisionActionV1},
         registry::SccpRouteRevisionV1,
     },
 };
@@ -86,7 +83,9 @@ struct Report {
     suggested_action: Option<SccpGovernanceActionV1>,
     next_evm: Option<EvmCursor>,
     next_ton: Option<TonCursor>,
-    ton_history_complete: bool,
+    // Reaching the oldest transaction from a supplied cursor says nothing about
+    // omitted newer history or the completeness of Parliament's review.
+    ton_history_end_reached: bool,
 }
 #[derive(norito::json::JsonSerialize)]
 struct Observed {
@@ -120,10 +119,9 @@ fn ton_cursor(text: &str) -> Result<TonCursor> {
         .ok_or_else(|| eyre!("TON cursor is LT:HASH"))?;
     let lt = decimal(lt)?;
     ensure!(lt != 0, "TON transaction logical time must be positive");
-    Ok(TonCursor {
-        lt,
-        hash: super::parse_word(hash)?,
-    })
+    let hash = super::parse_word(hash)?;
+    ensure!(hash != [0; 32], "TON transaction hash must be present");
+    Ok(TonCursor { lt, hash })
 }
 fn decimal(text: &str) -> Result<u64> {
     ensure!(
@@ -162,66 +160,58 @@ fn observes_installation(revision: &SccpRouteRevisionV1, observed: &Observation)
         && observed.checkpoints.contains_key(&(start_height - 1))
 }
 
+// A bounded discovery page cannot establish a clean history, even if its last
+// event and every observed checkpoint agree with the authenticated native cut.
+// Only Parliament can review all earlier effects and attest release.
 fn recommendation(
     network: SccpNetworkV1,
     revision: &SccpRouteRevisionV1,
     maximum: Option<u64>,
-    observed: &Observation,
     matches_original: bool,
-    progress: Option<origin::VerifiedProgress>,
 ) -> Option<SccpGovernanceActionV1> {
-    if !revision.forgery_held(maximum) || revision.quarantine.is_some() {
+    if matches_original || !revision.forgery_held(maximum) || revision.quarantine.is_some() {
         return None;
     }
-    if !matches_original {
-        return Some(SccpGovernanceActionV1::QuarantineSccpRevision(
-            SccpRouteRevisionActionV1 {
-                network,
-                revision: revision.revision,
-            },
-        ));
-    }
+    Some(SccpGovernanceActionV1::QuarantineSccpRevision(
+        SccpRouteRevisionActionV1 {
+            network,
+            revision: revision.revision,
+        },
+    ))
+}
+
+fn progress_matches(
+    revision: &SccpRouteRevisionV1,
+    maximum: Option<u64>,
+    observed: &Observation,
+    progress: Option<origin::VerifiedProgress>,
+) -> bool {
+    let Some(progress) = progress else {
+        return false;
+    };
     if !observes_installation(revision, observed) {
-        return None;
+        return false;
     }
-    // Discovery cannot establish a rotation or freeze. Both need an original
-    // authenticated record. A live pin must also clear the retained forgery.
-    let progress = progress?;
     let current = observed.committee;
-    let at = match (
+    match (
         revision.destination_frozen,
         current.is_live(observed.now_ms),
     ) {
-        (true, false) if progress.frozen_void => SccpDeploymentProgressV1::Frozen,
-        (false, true) => {
-            let pin = progress.rotation?;
-            let observed_pin = SccpCommitteePinV1 {
-                generation: current.generation,
-                committee_root: current.root,
-                start_height: current.start,
-                until_ms: current.until_ms,
-            };
-            if !pin.is_well_formed()
-                || pin.generation <= maximum?
-                || pin.generation <= revision.initial_committee.generation
-                || pin != observed_pin
-            {
-                return None;
-            }
-            SccpDeploymentProgressV1::Generation {
-                generation: pin.generation,
-                committee_root: pin.committee_root,
-            }
-        }
-        _ => return None,
-    };
-    Some(SccpGovernanceActionV1::AttestSccpDeploymentProgress(
-        SccpAttestDeploymentProgressActionV1 {
-            network,
-            revision: revision.revision,
-            at,
-        },
-    ))
+        (true, false) => progress.frozen_void,
+        (false, true) => progress.rotation.is_some_and(|pin| {
+            pin.is_well_formed()
+                && maximum.is_some_and(|held| pin.generation > held)
+                && pin.generation > revision.initial_committee.generation
+                && pin
+                    == SccpCommitteePinV1 {
+                        generation: current.generation,
+                        committee_root: current.root,
+                        start_height: current.start,
+                        until_ms: current.until_ms,
+                    }
+        }),
+        _ => false,
+    }
 }
 
 fn checkpoint_matches(
@@ -316,9 +306,11 @@ impl Run for Args {
                 warnings: Vec::new(),
                 candidates: Vec::new(),
                 suggested_action: None,
-                next_evm: None,
-                next_ton: None,
-                ton_history_complete: false,
+                // Transport and parsing errors can precede certificate inspection.
+                // Keep the exact starting position until the whole page verifies.
+                next_evm: after_evm,
+                next_ton: after_ton,
+                ton_history_end_reached: false,
             };
             let result = (|| -> Result<()> {
                 let (observed, discovery) = match pinned {
@@ -455,7 +447,7 @@ impl Run for Args {
                 {
                     report.warnings.push("Destination pause differs from the selected latest control; inspect and apply that control".into());
                 }
-                let mut discovery_complete = true;
+                let mut page_verified = true;
                 for certificate in discovery.certificates {
                     match evidence::inspect(context, &client, &self.origin, certificate) {
                         Ok(Some(candidate)) => {
@@ -464,7 +456,7 @@ impl Run for Args {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            discovery_complete = false;
+                            page_verified = false;
                             report.warnings.push(format!(
                                 "Published certificate refused before evidence authority; retain discovery cursor for retry: {error}"
                             ));
@@ -476,7 +468,7 @@ impl Run for Args {
                     && matches_original;
                 let live = observed.committee.is_live(observed.now_ms);
                 let mut progress = None;
-                if held && discovery_complete && live != revision.destination_frozen {
+                if held && page_verified && live != revision.destination_frozen {
                     match super::reconcile::hold_row(&client, network, number)
                         .and_then(|row| original.verified_progress(
                             network, number, row.risk,
@@ -490,18 +482,10 @@ impl Run for Args {
                         )),
                     }
                 }
-                if discovery_complete || !matches_original {
-                    report.suggested_action = recommendation(
-                        network,
-                        revision,
-                        maximum,
-                        &observed,
-                        matches_original,
-                        progress,
-                    );
-                }
+                report.suggested_action =
+                    recommendation(network, revision, maximum, matches_original);
                 if held {
-                    let warning = if !discovery_complete {
+                    let warning = if !page_verified {
                         "Finish verifying the published certificates before seeking release."
                     } else if live && revision.destination_frozen {
                         "The destination appears live despite a proven frozen void. Investigate before seeking release."
@@ -517,30 +501,24 @@ impl Run for Args {
                             .is_none_or(|pin| pin.generation < observed.committee.generation)
                     {
                         "Use iroha sccp reconcile prove-rotation with a finalized installation proof and the original native handoff. The hold remains until Parliament reviews history."
-                    } else if live && report.suggested_action.is_none() {
+                    } else if live && !progress_matches(revision, maximum, &observed, progress) {
                         "The proven rotation does not match the observed installation and checkpoint. Investigate before seeking release."
                     } else if live {
                         "Parliament must review all certificates, handoffs, mints and pending obligations since the last clean review. The proven rotation establishes installation only."
                     } else if !progress.is_some_and(|p| p.frozen_void) {
                         "Re-prove a voidFrozen event from this deployment under the current light client before requesting a release."
-                    } else if !observes_installation(revision, &observed) {
+                    } else if !progress_matches(revision, maximum, &observed, progress) {
                         "Missing the original pin or installing handoff. Check the historical rotation certificate and checkpoint events before seeking release."
                     } else {
                         "Review all certificates, installing handoffs and pending mints since the last clean review before attesting. A proven freeze alone cannot establish a clean history."
                     };
                     report.warnings.push(warning.into());
                 }
-                report.next_evm = if discovery_complete {
-                    discovery.next_evm
-                } else {
-                    after_evm
-                };
-                report.next_ton = if discovery_complete {
-                    discovery.next_ton
-                } else {
-                    after_ton
-                };
-                report.ton_history_complete = discovery_complete && discovery.ton_history_complete;
+                if page_verified {
+                    report.next_evm = discovery.next_evm;
+                    report.next_ton = discovery.next_ton;
+                    report.ton_history_end_reached = discovery.ton_history_complete;
+                }
                 report.observation = Some(Observed {
                     generation: observed.committee.generation,
                     committee_root: observed.committee.root,
@@ -615,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn held_revision_suggestions_never_attest_divergence_or_unobserved_progress() {
+    fn matching_rotation_or_freeze_does_not_prove_clean_history_or_suggest_release() {
         use iroha::data_model::sccp::deployment::SccpEvmDeploymentV1;
         let network = SccpNetworkV1::EthereumMainnet;
         let mut revision = SccpRouteRevisionV1::staged(
@@ -653,13 +631,12 @@ mod tests {
                 effective: false,
             },
         };
-        assert!(recommendation(network, &revision, None, &observed, true, None).is_none());
-        assert!(recommendation(network, &revision, Some(2), &observed, true, None).is_none());
+        assert!(recommendation(network, &revision, None, false).is_none());
+        assert!(recommendation(network, &revision, Some(2), true).is_none());
         assert!(matches!(
-            recommendation(network, &revision, Some(2), &observed, false, None),
+            recommendation(network, &revision, Some(2), false),
             Some(SccpGovernanceActionV1::QuarantineSccpRevision(_))
         ));
-        assert!(recommendation(network, &revision, Some(3), &observed, true, None).is_none());
         let pin = SccpCommitteePinV1 {
             generation: 3,
             committee_root: [6; 32],
@@ -673,28 +650,14 @@ mod tests {
             })
         };
         let live = |observed: &Observation, maximum, pin| {
-            recommendation(
-                network,
-                &revision,
-                Some(maximum),
-                observed,
-                true,
-                rotation(pin),
-            )
+            progress_matches(&revision, Some(maximum), observed, rotation(pin))
         };
-        assert!(live(&observed, 2, pin).is_none());
+        assert!(!live(&observed, 2, pin));
         observed.checkpoints.insert(19, [8; 32]);
-        assert!(recommendation(network, &revision, Some(2), &observed, true, None).is_none());
-        assert!(matches!(
-            live(&observed, 2, pin),
-            Some(SccpGovernanceActionV1::AttestSccpDeploymentProgress(
-                SccpAttestDeploymentProgressActionV1 {
-                    at: SccpDeploymentProgressV1::Generation { generation: 3, committee_root },
-                    ..
-                }
-            )) if committee_root == pin.committee_root
-        ));
-        assert!(live(&observed, 3, pin).is_none());
+        assert!(!progress_matches(&revision, Some(2), &observed, None));
+        assert!(live(&observed, 2, pin));
+        assert!(recommendation(network, &revision, Some(2), true).is_none());
+        assert!(!live(&observed, 3, pin));
         for field in 0..4 {
             let mut changed = pin;
             match field {
@@ -703,54 +666,34 @@ mod tests {
                 2 => changed.committee_root[0] ^= 1,
                 _ => changed.until_ms += 1,
             }
-            assert!(live(&observed, 2, changed).is_none());
+            assert!(!live(&observed, 2, changed));
         }
-        assert!(matches!(
-            recommendation(network, &revision, Some(2), &observed, false, rotation(pin)),
-            Some(SccpGovernanceActionV1::QuarantineSccpRevision(_))
-        ));
         observed.now_ms = 101;
-        assert!(live(&observed, 2, pin).is_none());
+        assert!(!live(&observed, 2, pin));
         let frozen = Some(origin::VerifiedProgress {
             rotation: None,
             frozen_void: true,
         });
-        assert!(recommendation(network, &revision, Some(3), &observed, true, frozen).is_none());
+        assert!(!progress_matches(&revision, Some(3), &observed, frozen));
         observed.checkpoints.clear();
-        assert!(recommendation(network, &revision, Some(3), &observed, true, frozen).is_none());
+        assert!(!progress_matches(&revision, Some(3), &observed, frozen));
         revision.destination_frozen = true;
-        assert!(recommendation(network, &revision, Some(3), &observed, true, frozen).is_none());
+        assert!(!progress_matches(&revision, Some(3), &observed, frozen));
         observed.checkpoints.insert(19, [8; 32]);
         for missing in [
             None,
             Some(origin::VerifiedProgress::default()),
             rotation(pin),
         ] {
-            assert!(
-                recommendation(network, &revision, Some(3), &observed, true, missing).is_none()
-            );
+            assert!(!progress_matches(&revision, Some(3), &observed, missing));
         }
-        assert!(matches!(
-            recommendation(network, &revision, Some(3), &observed, true, frozen),
-            Some(SccpGovernanceActionV1::AttestSccpDeploymentProgress(
-                SccpAttestDeploymentProgressActionV1 {
-                    at: SccpDeploymentProgressV1::Frozen,
-                    ..
-                }
-            ))
-        ));
+        assert!(progress_matches(&revision, Some(3), &observed, frozen));
+        assert!(recommendation(network, &revision, Some(3), true).is_none());
         observed.now_ms = 100;
-        assert!(recommendation(network, &revision, Some(3), &observed, true, frozen).is_none());
+        assert!(!progress_matches(&revision, Some(3), &observed, frozen));
         observed.committee.equivocated = true;
-        assert!(matches!(
-            recommendation(network, &revision, Some(3), &observed, true, frozen),
-            Some(SccpGovernanceActionV1::AttestSccpDeploymentProgress(
-                SccpAttestDeploymentProgressActionV1 {
-                    at: SccpDeploymentProgressV1::Frozen,
-                    ..
-                }
-            ))
-        ));
+        assert!(progress_matches(&revision, Some(3), &observed, frozen));
+        assert!(recommendation(network, &revision, Some(3), true).is_none());
         revision.initial_committee.start_height = observed.committee.start;
         assert!(!observes_installation(&revision, &observed));
         revision.initial_committee.start_height = 1;
@@ -789,6 +732,7 @@ mod tests {
         }
         assert!(ton_cursor(&format!("1:{}", "ab".repeat(32))).is_ok());
         assert!(ton_cursor(&format!("0:{}", "ab".repeat(32))).is_err());
+        assert!(ton_cursor(&format!("1:{}", "00".repeat(32))).is_err());
         assert!(expiry_warning(WARNING_MS + 10, 10));
         assert!(!expiry_warning(WARNING_MS + 10, 9));
         assert!(expiry_warning(0, 0));

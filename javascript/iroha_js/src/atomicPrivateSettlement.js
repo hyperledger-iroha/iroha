@@ -877,7 +877,8 @@ async function boundedResponseBytes(response, maximumBytes) {
       if (value.byteLength > maximumBytes - total) {
         throw new RangeError("settlement response exceeds its byte bound");
       }
-      chunks.push(value);
+      // The transport may reuse this byte buffer on the next read.
+      chunks.push(new Uint8Array(value));
       total += value.byteLength;
     }
   } catch (error) {

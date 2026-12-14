@@ -60,8 +60,9 @@ def State.crypto (s : State) : Option (List Nat) := do
 
 def bindingWorld (w : World State) : World Bindings := ⟨w.ledger,w.authz,w.fam.dir.bindings⟩
 
-/-- `ensure_revealed_controller_admitted`: `MultisigPolicy::from_serialized` for a policy, every
-key decoded, then every algorithm admitted by the committed `policy`. The check that this build
+/-- `ensure_revealed_controller_admitted`: `MultisigPolicy::validate_canonical` checks the retained
+members in place, then every compact key tag is checked before every algorithm is admitted by
+the committed `policy`. The check that this build
 implements each algorithm, whose absence defers the transaction and never rejects it, is not
 modelled. -/
 def revealedAdmitted (s : State) (policy : List Nat) (c : Rekey.Admission.Controller) :

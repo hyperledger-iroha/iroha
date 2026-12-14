@@ -950,7 +950,8 @@ pub(crate) use registration::reference_pin_rows;
 mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
-        blank_state, header, sample_generation_at, sample_pin, sample_proposal,
+        blank_state, header, initialize_route_escrows, sample_generation_at, sample_pin,
+        sample_proposal,
     };
     use iroha_data_model::sccp::{
         deployment::{SccpEvmDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1},
@@ -1025,7 +1026,6 @@ mod tests {
     /// Initialize SCCP with generation 1 current.
     fn setup(stx: &mut StateTransaction<'_, '_>) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
         crate::smartcontracts::isi::sccp::test_support::install_generation(
             stx,
             1,
@@ -1060,6 +1060,7 @@ mod tests {
     #[test]
     fn register_route_refuses_without_authenticated_native_committee_pin() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1155,6 +1156,7 @@ mod tests {
     #[test]
     fn stale_base_revisions_and_taken_words_refuse_attempts() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1188,6 +1190,7 @@ mod tests {
     #[test]
     fn existing_revision_activation_pause_and_subject_counts_follow_their_rules() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
@@ -1272,6 +1275,7 @@ mod tests {
     fn retirement_removal_and_switching_follow_their_rules() {
         let state = blank_state();
         crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1401,6 +1405,7 @@ mod tests {
             native::SccpQuarantineV1, reconciliation::SccpReconciliationStateV1,
         };
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1465,6 +1470,7 @@ mod tests {
     #[test]
     fn register_route_never_reuses_a_removed_revision_number() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1522,6 +1528,7 @@ mod tests {
     fn profile_activation_is_enacted_under_the_light_client_subject() {
         use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
         let activate = |version: u32| {
@@ -1576,10 +1583,12 @@ mod tests {
     #[test]
     fn enactment_checks_the_network_id_and_sccp() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         let id = stx.network_id;
         let proposal = sample_proposal(id);
+        store::parameters::set(&mut stx, None);
         enact(&mut stx, [0x43; 32], [0x45; 32], S0, &proposal).expect_err("no SCCP");
         let mut foreign = proposal;
         foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
@@ -1625,6 +1634,7 @@ mod tests {
     fn set_parameters_validates_the_full_pinned_policy_before_writing() {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         let state = monetary_state(delay);
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);
@@ -1676,6 +1686,7 @@ mod tests {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         for original in [None, Some(delay - 1)] {
             let state = original.map_or_else(blank_state, monetary_state);
+            initialize_route_escrows(&state);
             let mut block = state.block(header(5));
             let mut stx = block.transaction();
             setup(&mut stx);
@@ -1711,6 +1722,7 @@ mod tests {
         let delay = super::super::test_support::SCCP_UNBONDING_DELAY_MS;
         for staking_first in [true, false] {
             let state = monetary_state(delay + DAY);
+            initialize_route_escrows(&state);
             let mut block = state.block(header(5));
             let mut stx = block.transaction();
             setup(&mut stx);
@@ -1780,6 +1792,7 @@ mod tests {
     #[test]
     fn enactment_rejects_empty_parliament_bindings_before_effects() {
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
         setup(&mut stx);

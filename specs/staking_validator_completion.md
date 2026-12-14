@@ -353,6 +353,11 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   expired plan must fail before the fresh plan pays the same retained request.
   A newly signed replay of the consumed nomination cannot pay it again. The
   final post-restart history must contain exactly one offence and one penalty.
+  Before pruning, the restarted ingress must return the identical applied
+  record to its own operator. After withdrawal, all eight processes must report
+  the same slash sink, escrow, reserves and supply at the certified restart tip
+  before any further transaction. Each later liability-period boundary must
+  also have a paid first successor in the final authenticated prefix.
   Each finalized monetary interval checks the signed fee limit, actual burn,
   balances, reserves and supply.
   The history reader joins each disposition to its preceding selection. It checks

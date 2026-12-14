@@ -176,10 +176,9 @@ fn immediate_operator_effect_still_checks_actual_ton_bootstrap_freshness() {
     let network = SccpNetworkV1::TonTestnet;
     for time in [STALE_FROM - 1, STALE_FROM] {
         let state = blank_state();
+        crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
         let mut block = state.block(header(time));
         let mut tx = block.transaction();
-        store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(&mut tx).unwrap();
         let proposal = initialization(&tx, network);
         preflight_parliament(&mut tx, &proposal, None)
             .expect_err("no qualified Parliament latency");

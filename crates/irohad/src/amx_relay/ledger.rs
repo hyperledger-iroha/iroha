@@ -41,6 +41,13 @@ enum Location {
     Absent,
     Observed(Option<u64>),
 }
+// The target is only a saved locator. The inspected prefix belongs to this exact
+// signed input and starts at genesis, independently of other pending carriers.
+enum CarrierSelection {
+    Pending { inspected: u64, target: u64 },
+    Terminal(CommittedOutcome),
+}
+
 enum ProofInput {
     Response(Box<iroha::client::SumeragiFinalityProofResponse>),
     #[cfg(test)]
@@ -944,7 +951,7 @@ impl RelayLedger {
     async fn select_carrier_identity(
         &self,
         identity: &TransactionIdentityV1,
-    ) -> Result<Option<CommittedOutcome>> {
+    ) -> Result<CarrierSelection> {
         let identity = *identity;
         self.native(move |ledger| ledger.select_carrier_identity_native(&identity))
             .await?
@@ -953,7 +960,7 @@ impl RelayLedger {
     fn select_carrier_identity_native(
         &self,
         identity: &TransactionIdentityV1,
-    ) -> Result<Option<CommittedOutcome>> {
+    ) -> Result<CarrierSelection> {
         // External transaction V1 uses the same intent hash in both domains.
         if identity.signed_transaction_hash != identity.entrypoint_hash {
             return Err(eyre!("AMX carrier identity differs from its entrypoint"));
@@ -977,13 +984,22 @@ impl RelayLedger {
                 // durable outcome. Recover that exact execution before an untrusted
                 // locator can rewind it or prompt another dispatch. A completed walk to
                 // a wrong height is still eligible for a corrected locator.
+                let tip = saved
+                    .tip
+                    .as_ref()
+                    .ok_or_else(|| eyre!("AMX original carrier prefix is missing"))?;
                 if !cfg!(all(test, sumeragi_daemon_mutation = "HC867"))
-                    && let Some(tip) = saved.tip.as_ref()
                     && tip.height() == *target_height
                     && Self::carrier_index(tip.block(), identity)?.is_some()
                 {
-                    return self.verified_outcome(tip, identity).map(Some);
+                    return self
+                        .verified_outcome(tip, identity)
+                        .map(CarrierSelection::Terminal);
                 }
+                return Ok(CarrierSelection::Pending {
+                    inspected: tip.height(),
+                    target: *target_height,
+                });
             }
             Progress::Carrier {
                 identity: original,
@@ -1006,7 +1022,10 @@ impl RelayLedger {
             }
             _ => return Err(eyre!("AMX unknown signed identity cannot be replaced")),
         }
-        Ok(None)
+        Ok(CarrierSelection::Pending {
+            inspected: 0,
+            target: 0,
+        })
     }
 
     /// A decoded journal reset cannot mint another identity while original signed
@@ -1194,24 +1213,48 @@ impl RelayLedger {
     }
 
     async fn outcome(&self, identity: &TransactionIdentityV1) -> Result<CommittedOutcome> {
-        if let Some(outcome) = self.select_carrier_identity(identity).await? {
-            return Ok(outcome);
-        }
+        let (inspected, target) = match self.select_carrier_identity(identity).await? {
+            CarrierSelection::Terminal(outcome) => return Ok(outcome),
+            CarrierSelection::Pending { inspected, target } => (inspected, target),
+        };
         let hash =
             HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash));
-        let height = match self.source.locate(hash).await? {
-            // Exact canonical HTTP absence permits only identical-byte retransmission. It
-            // cannot close this identity or authorize a fresh signature.
-            Location::Absent => return Ok(CommittedOutcome::ExactAbsence),
-            Location::Observed(None) => return Ok(CommittedOutcome::ObservedNotFinal),
-            Location::Observed(Some(height)) => height,
+        let (height, absent) = match self.source.locate(hash).await {
+            Ok(Location::Observed(Some(height))) if height > inspected => (height, false),
+            Ok(Location::Absent) if cfg!(all(test, sumeragi_daemon_mutation = "HC880")) => {
+                return Ok(CommittedOutcome::ExactAbsence);
+            }
+            // A status index can be pruned before even the first checkpoint. Search
+            // the uninspected prefix before permitting an identical retransmission.
+            // A bogus old target above the real tip must not require a successor.
+            Ok(Location::Absent) => match self.source.applied_height().await {
+                Ok(tip) if tip > inspected && tip >= 2 => (tip, true),
+                Ok(_) => return Ok(CommittedOutcome::ExactAbsence),
+                Err(_) if target > inspected => (target, false),
+                Err(error) => return Err(error),
+            },
+            // A missing, stale or failed locator cannot rewind an unfinished walk.
+            // Without canonical absence a miss cannot authorize retransmission.
+            _ if target > inspected => (target, false),
+            Ok(Location::Observed(None)) => return Ok(CommittedOutcome::ObservedNotFinal),
+            Ok(Location::Observed(Some(_))) => {
+                return Err(eyre!(
+                    "AMX locator points into the inspected prefix without this carrier"
+                ));
+            }
+            Err(error) => return Err(error),
         };
         // Box the verified block so the native closure, and every future awaiting it,
         // carries a pointer instead of the complete block.
         let verified = Box::new(self.carrier_block(identity, height).await?);
         let identity = *identity;
-        self.native(move |ledger| ledger.verified_outcome(&verified, &identity))
-            .await?
+        self.native(move |ledger| {
+            if absent && Self::carrier_index(verified.block(), &identity)?.is_none() {
+                return Ok(CommittedOutcome::ExactAbsence);
+            }
+            ledger.verified_outcome(&verified, &identity)
+        })
+        .await?
     }
 }
 
@@ -1292,30 +1335,38 @@ impl WorkflowLedger for RelayLedger {
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
             let transaction = self.check_signed(bytes, identity)?;
-            if self
-                .select_carrier_identity(identity)
-                .await
-                .map_err(approval_evidence_failure)?
-                .is_some()
-            {
+            if matches!(
+                self.select_carrier_identity(identity)
+                    .await
+                    .map_err(approval_evidence_failure)?,
+                CarrierSelection::Terminal(_)
+            ) {
                 let known: WorkflowFuture<'a, DispatchOutcome> =
                     Box::pin(async { DispatchOutcome::AlreadyKnown });
                 return Ok(known);
             }
-            self.authorize_debit(transaction.payload()).await?;
-            let send: WorkflowFuture<'a, DispatchOutcome> =
-                match self.dispatch.prepare_dispatch(bytes, identity).await {
-                    Ok(request) => Box::pin(async move { conservative_dispatch(request.await) }),
-                    Err(failure) if failure.code == WorkflowErrorCode::LocalResourceUnavailable => {
-                        return Err(failure);
+            // SDK preflight may await a compatibility probe. It cannot send the
+            // transaction until its returned future is polled. Select the current
+            // grant after that await, then let the journal release the request.
+            if cfg!(all(test, sumeragi_daemon_mutation = "HC881")) {
+                self.authorize_debit(transaction.payload()).await?;
+            }
+            let prepared = self.dispatch.prepare_dispatch(bytes, identity).await;
+            if !cfg!(all(test, sumeragi_daemon_mutation = "HC881")) {
+                self.authorize_debit(transaction.payload()).await?;
+            }
+            let send: WorkflowFuture<'a, DispatchOutcome> = match prepared {
+                Ok(request) => Box::pin(async move { conservative_dispatch(request.await) }),
+                Err(failure) if failure.code == WorkflowErrorCode::LocalResourceUnavailable => {
+                    return Err(failure);
+                }
+                // A completed transport refusal still cannot close the carrier.
+                Err(failure) => Box::pin(async move {
+                    DispatchOutcome::Ambiguous {
+                        detail: failure.detail,
                     }
-                    // A completed transport refusal still cannot close the carrier.
-                    Err(failure) => Box::pin(async move {
-                        DispatchOutcome::Ambiguous {
-                            detail: failure.detail,
-                        }
-                    }),
-                };
+                }),
+            };
             Ok(send)
         })
     }

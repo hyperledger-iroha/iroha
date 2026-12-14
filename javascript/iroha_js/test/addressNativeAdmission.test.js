@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { bls12_381 } from "@noble/curves/bls12-381.js";
 import { AccountAddress, AccountAddressErrorCode, validatePublicKeyForCurve } from "../src/address.js";
 import { AccountAddress as DistAccountAddress } from "../dist/address.js";
 import { AccountAddress as PublicAccountAddress } from "@iroha/iroha-js/address";
@@ -17,6 +18,14 @@ const OTHER_KEY_HEX = "7ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4
 import { BAD_KEYS } from "./fixtures/malformedAccountKeys.js";
 const nativeTest = makeNativeTest(test, {
   require: ["accountAddressParseEncoded", "accountAddressRender", "accountPublicKeyAdmit"],
+});
+
+nativeTest("native receipt key admission agrees with the browser for both BLS groups", () => {
+  for (const [curve, group] of [[3, bls12_381.G1], [5, bls12_381.G2]]) {
+    assert.equal(nativeBinding.accountPublicKeyAdmit(curve, group.Point.BASE.toBytes(true)), undefined);
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, group.Point.ZERO.toBytes(true)),
+      /ERR_INVALID_PUBLIC_KEY/u);
+  }
 });
 
 // An account ID carries no key (specs/account_id_commitment.md section 2), so

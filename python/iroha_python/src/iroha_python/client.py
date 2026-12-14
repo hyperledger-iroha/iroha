@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
 from enum import Enum
@@ -11221,6 +11222,8 @@ def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[
     )
     if resolved_from not in {"cache", "queue", "state"}:
         raise ValueError(f"{context}.resolved_from is unsupported")
+    if kind == "Applied" and resolved_from == "state" and "block_height" not in status:
+        raise ValueError(f"{context}.status.block_height is required for state-resolved Applied")
     return {
         "hash": observed_hash,
         "status": status,
@@ -11574,6 +11577,13 @@ _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES = 4096
 _PIPELINE_STATUS_MAX_BYTES = 64 * 1024
 _DEFAULT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 _DEFAULT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# A custom status reader can delegate to get_transaction_status. Keep the original
+# wait budget scoped to its synchronous call without changing the reader API or
+# sharing a mutable deadline between concurrent waits on one client.
+_STATUS_WAIT_BUDGET: ContextVar[tuple[object, Optional[Callable[[], Optional[float]]]]] = (
+    ContextVar("_STATUS_WAIT_BUDGET", default=(None, None))
+)
 _HTTP_METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
 _ZK_X509_PRIVACY_PROTOCOL_ID_V1 = "iroha-zk-x509-stark-p256-v1"
 _CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 = b"iroha:contract-call-batch-binding:v1\0"
@@ -12713,6 +12723,10 @@ class ToriiClient(
     ) -> Any:
         """Sign a draft, submit it, and wait for the transaction to reach a terminal status."""
 
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts,
+            on_status=on_status, submitting=True,
+        )
         envelope = self._sign_transaction_draft(
             draft,
             private_key=private_key,
@@ -12778,7 +12792,8 @@ class ToriiClient(
 
         hash_hex = self._envelope_hash_hex(envelope)
         _validate_transaction_wait_options(
-            interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
+            interval=interval, timeout=timeout, max_attempts=max_attempts,
+            on_status=on_status, submitting=True,
         )
         self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
 
@@ -15836,6 +15851,7 @@ class ToriiClient(
         _operation_deadline_ns: Optional[int] = None,
         _maximum_body_bytes: Optional[int] = None,
         _response_media_type: Optional[str] = None,
+        _retry_remaining: Optional[Callable[[], Optional[float]]] = None,
     ) -> requests.Response:
         bounded = any(value is not None for value in (
             _operation_deadline_ns, _maximum_body_bytes, _response_media_type,
@@ -15955,6 +15971,12 @@ class ToriiClient(
 
         delay = self._backoff_initial
         for attempt in range(max_attempts):
+            remaining = _retry_remaining() if _retry_remaining else None
+            attempt_timeout = request_timeout
+            if remaining is not None:
+                attempt_timeout = (
+                    min(request_timeout, remaining) if request_timeout is not None else remaining
+                )
             try:
                 response = self._session.request(
                     method_upper,
@@ -15962,14 +15984,15 @@ class ToriiClient(
                     params=params,
                     headers=signed_headers or None,
                     data=payload,
-                    timeout=request_timeout,
+                    timeout=attempt_timeout,
                     allow_redirects=allow_redirects,
                     stream=stream,
                 )
             except requests.RequestException:
+                remaining = _retry_remaining() if _retry_remaining else None
                 if attempt == max_attempts - 1:
                     raise
-                delay = self._apply_backoff(delay)
+                delay = self._apply_backoff(delay, remaining)
                 continue
 
             if (
@@ -15978,9 +16001,15 @@ class ToriiClient(
                 and attempt < max_attempts - 1
             ):
                 response.close()
-                delay = self._apply_backoff(delay)
+                delay = self._apply_backoff(delay, _retry_remaining() if _retry_remaining else None)
                 continue
 
+            if _retry_remaining is not None:
+                try:
+                    _retry_remaining()
+                except TimeoutError:
+                    response.close()
+                    raise
             self._enforce_sorafs_alias_policy(response)
             return response
 
@@ -16042,12 +16071,12 @@ class ToriiClient(
         finally:
             response.close()
 
-    def _apply_backoff(self, current_delay: float) -> float:
+    def _apply_backoff(self, current_delay: float, remaining: Optional[float] = None) -> float:
         delay = current_delay
         if delay <= 0.0 and self._backoff_initial > 0.0:
             delay = self._backoff_initial
         if delay > 0.0:
-            time.sleep(delay)
+            time.sleep(delay if remaining is None else min(delay, remaining))
         if delay <= 0.0:
             return 0.0
         next_delay = delay * self._backoff_multiplier
@@ -16081,6 +16110,11 @@ class ToriiClient(
         domain; labels and bare hash bytes are rejected.
         """
 
+        if wait:
+            _validate_transaction_wait_options(
+                interval=interval, timeout=timeout, max_attempts=max_attempts,
+                on_status=on_status, submitting=True,
+            )
         crypto = _require_crypto()
         envelope = crypto.build_signed_transaction(
             network_id,
@@ -16134,6 +16168,7 @@ class ToriiClient(
         endpoint, params = _pipeline_request_target(
             self._session, "GET", self._base_url + path, {"hash": normalized_hash, "scope": scope}
         )
+        owner, remaining = _STATUS_WAIT_BUDGET.get()
         response = self._request(
             "GET",
             path,
@@ -16141,6 +16176,7 @@ class ToriiClient(
             headers={"Accept": "application/json"},
             timeout=timeout,
             stream=True,
+            _retry_remaining=remaining if owner is self else None,
         )
         _require_pipeline_response_endpoint(response, endpoint, "transaction status")
         self._expect_status(response, {200, 404})
@@ -16274,7 +16310,8 @@ class ToriiClient(
 
         State-resolved ``Rejected`` and ``Expired`` are the only failures.
         Queue/cache observations and every other status remain progress only.
-        Both status reads and observer callbacks must finish before the deadline.
+        The wait deadline covers status reads, their transport retries and backoff,
+        and observer callbacks. A zero timeout prevents the first read.
         """
 
         normalized_hash = _require_exact_pipeline_transaction_hash(
@@ -16308,11 +16345,18 @@ class ToriiClient(
             if request_timeout is not None and self._timeout is not None:
                 request_timeout = min(self._timeout, request_timeout)
             attempts += 1
-            observation = self.get_transaction_status(
-                normalized_hash,
-                scope="global",
-                timeout=request_timeout,
-            )
+            token = _STATUS_WAIT_BUDGET.set((self, remaining_seconds))
+            try:
+                observation = self.get_transaction_status(
+                    normalized_hash,
+                    scope="global",
+                    timeout=request_timeout,
+                )
+            except Exception:
+                remaining_seconds()
+                raise
+            finally:
+                _STATUS_WAIT_BUDGET.reset(token)
             remaining_seconds()
             # A custom reader can reuse its mappings. Bind this observation to
             # the requested hash and snapshot it before notifying the observer.
@@ -16324,10 +16368,15 @@ class ToriiClient(
                         "transaction status response.scope must be exactly global while waiting"
                     )
             status = _extract_pipeline_status_kind(payload)
+            remaining_seconds()
 
             if on_status is not None:
                 # Keep observer edits separate from the evidence used for finality.
-                on_status(status, copy.deepcopy(payload), attempts)
+                try:
+                    on_status(status, copy.deepcopy(payload), attempts)
+                except Exception:
+                    remaining_seconds()
+                    raise
                 remaining_seconds()
 
             if payload is not None:
@@ -16452,7 +16501,8 @@ class ToriiClient(
     ) -> Mapping[str, Any]:
         if wait:
             _validate_transaction_wait_options(
-                interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
+                interval=interval, timeout=timeout, max_attempts=max_attempts,
+                on_status=on_status, submitting=True,
             )
         envelope = self._sign_transaction_draft(
             draft,

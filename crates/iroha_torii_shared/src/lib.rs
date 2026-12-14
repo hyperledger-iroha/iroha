@@ -713,7 +713,7 @@ pub const NETWORK_PROFILE_TAIRA: &str = "taira";
 /// Minamoto public network profile name.
 pub const NETWORK_PROFILE_MINAMOTO: &str = "minamoto";
 /// Public Taira chain UUID. Requests also bind the exact network genesis.
-pub const TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
+pub use iroha_primitives::chain_id::TAIRA_CHAIN_ID;
 /// Taira public testnet I105 chain discriminant.
 pub const TAIRA_CHAIN_DISCRIMINANT: u16 = 369;
 /// Minamoto public network I105 chain discriminant.

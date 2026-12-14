@@ -103,3 +103,8 @@ def test_native_reservation_matches_lean(monkeypatch):
 def test_native_decision_history_matches_lean(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
     importlib.import_module("amx_decision_replay").main()
+
+
+def test_native_relay_search_matches_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    importlib.import_module("amx_relay_replay").main()

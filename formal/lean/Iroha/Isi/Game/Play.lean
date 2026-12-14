@@ -1,8 +1,7 @@
 import Iroha.Isi.Game.JoinSession
 
-/-! `StartGameSessionV1`, `CommitGameCheckpointV1` and `ChallengeGameSessionV1`. All three are
-submitted by anybody: the retained wallets and gameplay keys, not the transaction authority, carry
-the required signatures. -/
+/-! `StartGameSessionV1`, `CommitGameCheckpointV1` and `ChallengeGameSessionV1`. Any eligible account can
+relay these operations. The retained input keys authorize the gameplay evidence. -/
 
 namespace Iroha.Isi.Game
 variable {A : Type}
@@ -13,13 +12,14 @@ def startGuards (ctx : Ctx A) (s : Session) : Guards :=
   [ (s.phase == .lobby && decide (s.manifest.minPlayers ≤ s.players.length) &&
       !(decide (s.players.length < s.manifest.maxPlayers) && decide (ctx.height ≤ s.deadline)),
       .policy),
-    (s.admission.valid ctx.crypto.sizes, .policy),
-    (decide (s.players.length ≤ 255), .arithmetic) ]
+    (ctx.crypto.admitted s, .policy),
+    (decide (s.players.length ≤ 255), .arithmetic),
+    (ctx.mayRelay s, .policy) ]
 
 def started (ctx : Ctx A) (s : Session) (root deadline : Nat) : Session :=
   { s with
     rosterHash := ctx.crypto.rosterHash s.network s.id s.admission
-    checkpoint := some ⟨⟨s.id, s.epoch, 0, ctx.crypto.initialTranscript s.network, root, false⟩, []⟩
+    checkpoint := some ⟨⟨s.id, s.epoch, 0, ctx.crypto.initialTranscript s.network, root, false⟩, [], []⟩
     phase := .playing
     deadline := deadline
     commitments := s.players.map fun _ => none
@@ -93,17 +93,28 @@ def resumes (s : Session) (tick : Nat) : Bool :=
   s.checkpoint.all (fun old => decide (old.body.tick < tick)) &&
   s.commitments.all (·.isNone)
 
+def checkpointMessage (c : Crypto) (s : Session) (signed : SignedCheckpoint) : Nat :=
+  if s.profile = c.stockProfile then
+    c.stockCheckpointHash s.network s.manifest s.admission signed.body signed.replay
+  else c.checkpointHash s.network signed.body
+
+def checkpointReplay (c : Crypto) (s : Session) (signed : SignedCheckpoint) : Bool :=
+  if s.profile = c.stockProfile then
+    s.pending.isNone && !signed.replay.isEmpty && decide (signed.replay.length ≤ 524288) &&
+    c.validStockPrefix s signed.body signed.replay
+  else signed.replay.isEmpty
+
 def checkpointValid (ctx : Ctx A) (s : Session) (c : SignedCheckpoint) : Bool :=
   c.body.session == s.id && c.body.epoch == s.epoch &&
   decide (s.nextTick ≤ c.body.tick ∧ c.body.tick ≤ s.manifest.maxTicks) &&
   (c.body.terminal || c.body.tick % s.manifest.batchTicks == 0) &&
   s.checkpoint.all (fun old => old.body.tick != c.body.tick || old.body == c.body) &&
-  ctx.crypto.joint s.players c.sigs (ctx.crypto.checkpointHash s.network c.body)
+  ctx.crypto.joint s.profile s.players c.sigs (checkpointMessage ctx.crypto s c)
 
 def frontierValid (ctx : Ctx A) (s : Session) (c : Checkpoint) (x : Frontier) : Bool :=
   x.session == s.id && x.epoch == s.epoch && x.start == c.tick && x.parent == c.transcript &&
   x.commitments.length == s.players.length && !c.terminal &&
-  ctx.crypto.joint s.players x.sigs
+  ctx.crypto.joint s.profile s.players x.sigs
     (ctx.crypto.frontierHash s.network x.session x.epoch x.start x.parent x.commitments)
 
 def checkpointGuards (ctx : Ctx A) (s : Session) (a : CheckpointArgs) : Guards :=
@@ -113,7 +124,9 @@ def checkpointGuards (ctx : Ctx A) (s : Session) (a : CheckpointArgs) : Guards :
     (checkpointValid ctx s a.checkpoint, .verification),
     (a.frontier.all (frontierValid ctx s a.checkpoint.body), .verification),
     (s.pending.all (fun old => a.checkpoint.body.tick != old.start || a.frontier == some old),
-      .policy) ]
+      .policy),
+    (ctx.mayRelay s, .policy),
+    (checkpointReplay ctx.crypto s a.checkpoint, .verification) ]
 
 def checkpointDeadline (ctx : Ctx A) (s : Session) : Option Nat :=
   if s.phase = .commit then ctx.deadline 300 else some s.deadline
@@ -159,8 +172,8 @@ theorem commitCheckpoint_authority {ctx : Ctx A} {a : CheckpointArgs} {w w' : Wo
     (h : (commitCheckpoint ctx a).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions a.id = some s ∧ a.checkpoint.body.epoch = s.epoch ∧
       s.nextTick ≤ a.checkpoint.body.tick ∧
-      ctx.crypto.joint s.players a.checkpoint.sigs
-        (ctx.crypto.checkpointHash s.network a.checkpoint.body) = true := by
+      ctx.crypto.joint s.profile s.players a.checkpoint.sigs
+        (checkpointMessage ctx.crypto s a.checkpoint) = true := by
   obtain ⟨s, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
   simp only [checkpointGuards, passed_cons, checkpointValid, Bool.and_eq_true, beq_iff_eq,
     decide_eq_true_eq] at hg
@@ -178,15 +191,31 @@ theorem commitCheckpoint_pending {ctx : Ctx A} {a : CheckpointArgs} {w w' : Worl
     beq_iff_eq] at hg
   exact hg.2.2.2.2.1.resolve_left (fun hne => hne ht)
 
+/-- A Stock certificate cannot overwrite a pending frontier or omit the replay. -/
+theorem commitCheckpoint_stock {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
+    (h : (commitCheckpoint ctx a).run w = .ok ((), w')) {s : Session}
+    (hs : w.fam.sessions a.id = some s) (hp : s.profile = ctx.crypto.stockProfile) :
+    s.pending = none ∧ a.checkpoint.replay.isEmpty = false ∧
+      a.checkpoint.replay.length ≤ 524288 ∧
+      ctx.crypto.validStockPrefix s a.checkpoint.body a.checkpoint.replay = true := by
+  obtain ⟨t, d, ht, hg, _⟩ := commitCheckpoint_ok.1 h
+  have he := Option.some.inj (ht.symm.trans hs)
+  subst t
+  simp only [checkpointGuards, passed_cons] at hg
+  simpa [checkpointReplay, hp, Bool.and_eq_true, and_assoc] using hg.2.2.2.2.2.2.1
+
 isi "iroha.instruction.v1::game::CommitGameCheckpointV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for CommitGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_checkpoint",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_frontier",
-    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint"]
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_signature",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_checkpoint_message_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn validate_stock_checkpoint_v1"]
   model := commitCheckpoint
   characterization := [commitCheckpoint_ok]
   effects := [commitCheckpoint_within]
   authority := [commitCheckpoint_authority]
-  invariant := [commitCheckpoint_pending]
+  invariant := [commitCheckpoint_pending, commitCheckpoint_stock]
 
 end Iroha.Isi.Game

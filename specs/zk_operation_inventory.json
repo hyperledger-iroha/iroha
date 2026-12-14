@@ -309,14 +309,14 @@
    "title": "RAM-LFE programs, identifier claims and openings",
    "requirements": ["REQ-023", "REQ-032", "REQ-111"],
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "summary": "Signed HKDF policies, owner-opening receipts and identifier claims have current consumers. Proof mode and both diagnostic BFV backends are refused; no encrypted execution or opening relation is compiled. Phone claims still require a pinned canonicality attestor, which does not prove phone control."
+   "summary": "Signed HKDF policies support owner receipts and identifier claims. Taira also accepts signed BFV programs for public test inputs on the generic execute route. Their exact-lift profile lacks confidentiality. Execution and opening proofs remain unavailable. Phone claims still require an independent canonicality attestor."
   },
   {
    "id": "soracloud_fhe",
    "title": "SoraCloud FHE jobs and decryption requests",
    "requirements": ["REQ-024", "REQ-101", "REQ-102", "REQ-103"],
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "summary": "Policy, job and decryption-request instructions exist. FHE state is refused as unavailable, so no job executes."
+   "summary": "Production refuses FHE state. Taira admits governed test policies and FHE state with the existing provenance, material, permission and proof checks. Verification statuses below describe production. Test-chain availability provides no confidentiality or production qualification."
   },
   {
    "id": "ironwood",
@@ -685,7 +685,7 @@
    "id": "soracloud.input_admission",
    "family": "native STARK (typed SoraCloud role)",
    "status": "unavailable",
-   "guarantee": "FHE input admission. FHE state is refused before the proof is consulted.",
+   "guarantee": "Production refuses FHE state before proof checks. Taira jobs require admission evidence for ciphertext inputs.",
    "refusal": {"path": "crates/iroha_data_model/src/soracloud/schema.rs", "symbol": "Self::FheCiphertext => Err(SoracloudManifestError::FheUnavailable),"},
    "references": [
     {"inventory": "fastpq", "key": "consumers/soracloud-vk-bfv"}
@@ -764,10 +764,15 @@
    },
    "tests": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "validate_execution_receipt_rejects_expired_receipts"},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
+     "test": "native_hkdf_execution_signature_metadata_and_original_lease_validate"
+    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
    ],
    "test_evidence": "default",
-   "test_note": "The cited tests reach the current stateless validator and establish refusal of expired receipts and insecure BFV policies. Signed HKDF receipts are supported by its source path; these tests do not establish successful end-to-end admission or encrypted execution.",
+   "test_note": "Core tests cover current HKDF receipts and both signed Taira BFV backends. They check expiry, the serving chain, the BFV genesis and policy commitments, and resolver signatures. These are component tests of signature validation.",
    "references": [
     {"inventory": "fhe", "key": "current_state/signed_mode_and_receipt_attestations_exist"}
    ],
@@ -1378,9 +1383,15 @@
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Plaintext and client-ciphertext state mutations execute. An FHE ciphertext mutation needs the input-admission proof and is refused as FHE-unavailable.",
+   "note": "Plaintext and client-ciphertext state mutations execute. FHE ciphertexts are unavailable in production. Taira checks the binding, envelope and mutation provenance. Jobs still require proof of input admission.",
    "native_bridges": [],
-   "torii": ["crates/iroha_torii/src/soracloud.rs"]
+   "torii": ["crates/iroha_torii/src/soracloud.rs"],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_upserts_validate_ciphertexts_and_jobs_require_admission_proofs"
+    }
+   ]
   },
   {
    "id": "soracloud::RegisterSoracloudFhePolicy",
@@ -1419,12 +1430,19 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_policy_registration_and_rotation_enforce_governance"
+    }
+   ],
+   "note": "Taira accepts authorized, signed material for testing. Production refuses the unqualified FHE profile."
   },
   {
    "id": "soracloud::RotateSoracloudFhePolicy",
@@ -1463,12 +1481,19 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_policy_registration_and_rotation_enforce_governance"
+    }
+   ],
+   "note": "Taira accepts authorized, signed material for testing. Production refuses the unqualified FHE profile."
   },
   {
    "id": "soracloud::RevokeSoracloudFhePolicy",
@@ -1503,12 +1528,12 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "No FHE policy can be registered, so there is nothing to revoke.",
+   "note": "Taira permits governance to revoke an admitted policy. Production cannot register one.",
    "native_bridges": []
   },
   {
@@ -1524,7 +1549,7 @@
    "relations": ["soracloud.public_key", "soracloud.bootstrap_key", "soracloud.full_bootstrap_execution", "soracloud.bfv_full_bootstrap_arithmetic"],
    "refusal": {
     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-    "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+    "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
    },
    "authority": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "require_soracloud_permission"},
@@ -1549,14 +1574,24 @@
    "status": {
     "presence": "registered",
     "verification": "refused",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Refused as FHE-unavailable after the permission and provenance checks and before any policy is resolved.",
+   "note": "Production refuses FHE after permission and provenance checks. Taira additionally reaches governed active material, ciphertext and proof checks. Missing mandatory input-admission proofs still cause rejection.",
    "native_bridges": [],
-   "torii": ["crates/iroha_torii/src/soracloud.rs"]
+   "torii": ["crates/iroha_torii/src/soracloud.rs"],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_upserts_validate_ciphertexts_and_jobs_require_admission_proofs"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_add_verifies_public_openings_and_persists_the_encrypted_sum"
+    }
+   ]
   },
   {
    "id": "soracloud::RecordSoracloudDecryptionRequest",
@@ -1593,12 +1628,12 @@
    "status": {
     "presence": "registered",
     "verification": "refused",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Records a decryption request for audit; no share is proven or verified. Refused with FHE state.",
+   "note": "Taira can record an authorized decryption request for audit. Production refuses FHE state. No decryption share is proven or verified.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/soracloud.rs"]
   },
@@ -1755,10 +1790,7 @@
     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
     "symbol": "impl Execute for iroha_data_model::isi::ram_lfe::RegisterRamLfeProgramPolicy"
    },
-   "refusal": {
-    "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
-    "symbol": "return Err(Error::InvariantViolation(PROOF_RELATION_UNAVAILABLE.into()));"
-   },
+   "refusal": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "return Err(PROOF_RELATION_UNAVAILABLE.to_owned());"},
    "authority": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "authority != &"}
    ],
@@ -1779,7 +1811,8 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
      "test": "unavailable_proof_policy_and_receipt_reject_before_parameter_or_proof_work"
     },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_registration_and_activation_require_the_policy_owner"}
    ],
    "status": {
     "presence": "registered",
@@ -1789,7 +1822,7 @@
     "missing": "Canonical class-bound V1 policy replacing the backend tags (R.6, R.12); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "note": "Stores only a Signed HKDF policy, consumed by current signed owner-receipt and identifier-claim paths. Proof mode and both diagnostic BFV backends are refused. HKDF is a plaintext keyed PRF and supplies no encrypted evaluation guarantee.",
+   "note": "The owner can register signed HKDF policies. Taira additionally admits signed affine and programmed BFV with canonical registered parameters. Proof mode remains unavailable on all chains.",
    "native_bridges": []
   },
   {
@@ -1828,7 +1861,11 @@
     "missing": "Canonical class-bound V1 policy replacing the backend tags (R.6, R.12); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_registration_and_activation_require_the_policy_owner"}
+   ],
+   "note": "Only the owner can activate the registered policy after its parameters and authority keys pass the serving chain's checks."
   },
   {
    "id": "ram_lfe::DeactivateRamLfeProgramPolicy",
@@ -6133,13 +6170,13 @@
     "missing": "Genuine class-bound encrypted execution replacing the plaintext HKDF owner PRF (R.6), and a native execution/result instruction with the affine, bounded and refresh relations (R.12, R.7, R.9); complete SDK delivery, Kotodama binding, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.3", "R.7", "R.9", "R.6"],
-   "note": "The execute route authenticates the current owner and returns a signed HKDF owner-PRF receipt; the receipt-verification route calls the pinned-policy Core signature validator. Neither moves ledger state or proves hidden execution. Encrypted execution remains unavailable and proof mode still hits the recorded refusal.",
+   "note": "The owner-authenticated route returns a signed HKDF receipt or, on Taira only, a signed receipt for BFV test ciphertexts. Verification checks the active policy and resolver signature. The BFV digest also binds the genesis identity. These routes neither mutate ledger state nor prove hidden execution.",
    "verifier": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_execution_receipt_at("},
    "verifier_path": [
     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_receipt_verify("}
    ],
    "test_evidence": "none",
-   "test_note": "The authenticated owner-PRF route and stateless receipt-verification path are source-mapped here; no Torii/Core execution of this carrier was run in this inventory reconciliation. Signature verification is not proof of encrypted execution."
+   "test_note": "The Core receipt checks are listed under ram_lfe.signed_receipt. This entry makes no claim of deployed route validation."
   },
   {
    "id": "ram_lfe.opening",
@@ -7722,7 +7759,7 @@
      "effect": "Signed owner receipts and identifier claims consume HKDF policies with pinned metadata, signatures and the original bounded lease. This is a plaintext keyed PRF, not encrypted evaluation.",
      "evidence": [
       {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "Self::HkdfSha3_512PrfV1 => Ok(()),"},
-      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "RamLfeBackend::HkdfSha3_512PrfV1 => {}"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "if policy.backend != RamLfeBackend::HkdfSha3_512PrfV1 {"},
       {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "execution.backend != RamLfeBackend::HkdfSha3_512PrfV1"},
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
@@ -7741,15 +7778,18 @@
      "variant": "BfvAffineV1",
      "tag": "bfv-affine-v1",
      "production_support": "refused",
-     "effect": "none: refused as an insecure exact-lift profile.",
+     "effect": "Production refuses the insecure exact-lift profile. Taira allows signed test programs through the generic execution route. Identifier claims still require HKDF.",
      "evidence": [
       {
        "path": "crates/iroha_crypto/src/ram_lfe.rs",
        "symbol": "Self::BfvAffineV1 | Self::BfvProgrammedV1 => Err(RamLfeError::InsecureBfvProfile),"
-      }
+      },
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_program_policy_for_chain("},
+      {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "symbol": "pub fn evaluate_taira_bfv_with_hidden_program("}
      ],
      "tests": [
-      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"}
+      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
      ],
      "references": [
       {"inventory": "fhe", "key": "current_state/bfv_backends_refused"}
@@ -7759,15 +7799,18 @@
      "variant": "BfvProgrammedV1",
      "tag": "bfv-programmed-v1",
      "production_support": "refused",
-     "effect": "none: refused as an insecure exact-lift profile.",
+     "effect": "Production refuses the insecure exact-lift profile. Taira allows signed test programs through the generic execution route. Identifier claims still require HKDF.",
      "evidence": [
       {
        "path": "crates/iroha_crypto/src/ram_lfe.rs",
        "symbol": "Self::BfvAffineV1 | Self::BfvProgrammedV1 => Err(RamLfeError::InsecureBfvProfile),"
-      }
+      },
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_program_policy_for_chain("},
+      {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "symbol": "pub fn evaluate_taira_bfv_with_hidden_program("}
      ],
      "tests": [
-      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"}
+      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
      ],
      "references": [
       {"inventory": "fhe", "key": "current_state/bfv_backends_refused"}
@@ -7855,7 +7898,13 @@
     {"inventory": "fhe", "key": "current_state/sdk_input_encryption_unavailable"}
    ],
    "families": {
-    "rust": {"state": "no helper", "note": "The Rust client has no RAM-LFE input-encryption helper."},
+    "rust": {
+     "state": "Taira test inputs only",
+     "note": "Client::execute_taira_bfv_program prepares a public test ciphertext for the registered program and verifies the signed response locally. Production encryption remains unavailable.",
+     "evidence": [
+      {"path": "crates/iroha/src/client/taira_bfv.rs", "symbol": "pub fn execute_taira_bfv_program("}
+     ]
+    },
     "kotlin_java_android": {
      "state": "fails explicitly",
      "evidence": [
@@ -7889,7 +7938,7 @@
   }
  },
  "soracloud": {
-  "what": "SoraCloud FHE job kinds, decryption authority modes and the typed native STARK roles. One instruction carries all four job kinds.",
+  "what": "One instruction carries four FHE job kinds. Verification and refusal entries cover production. Taira admits the test profile through require_fhe_support while retaining material, authority and proof checks.",
   "job_kinds": {
    "source": {"path": "crates/iroha_data_model/src/soracloud/fhe.rs", "enum": "FheJobOperationV1"},
    "evaluator": {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "FheJobOperationV1::Add => {"},
@@ -7900,12 +7949,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine add relation (C.9)."
      },
@@ -7918,12 +7967,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine multiply relation (C.9)."
      },
@@ -7936,12 +7985,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine rotate relation (C.9)."
      },
@@ -7954,12 +8003,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Shared bootstrap arithmetic and its complete proof (C.8), full-bootstrap delivery (C.6)."
      },
@@ -7996,6 +8045,26 @@
     {"constant": "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1", "relation": "soracloud.full_bootstrap_execution"}
    ],
    "registration_check": {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "fn validate_soracloud_fhe_stark_verifying_key_record("}
+  },
+  "taira_public_test": {
+   "what": "On Taira a registered STARK key binds the input, public-key or encrypted-zero refresh statement. Core separately checks openings under a publicly known BFV key. This profile provides no confidentiality or hidden execution proof.",
+   "evidence": [
+    {"path": "crates/iroha_data_model/src/soracloud.rs", "symbol": "pub fn require_fhe_support("},
+    {"path": "crates/iroha_core_zk/src/stark/taira_fhe.rs", "symbol": "pub fn verify_statement("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "fn verify_taira_fhe_statement("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "fn verify_taira_fhe_input_openings("}
+   ],
+   "tests": [
+    {"path": "crates/iroha_core_zk/src/stark/taira_fhe.rs", "test": "taira_fhe_statement_binds_chain_key_hash_and_openings"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_add_verifies_public_openings_and_persists_the_encrypted_sum"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_refresh_replays_the_governed_transcript_and_preserves_plaintext"
+    }
+   ]
   }
  },
  "executables": {
@@ -8743,7 +8812,9 @@
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_execute("},
     "sdk_literal": "/v1/ram-lfe/programs/",
     "sdk_files": {
-     "rust": [],
+     "rust": [
+      {"path": "crates/iroha/src/client/taira_bfv.rs", "via": ["route_path"]}
+     ],
      "kotlin_java_android": [
       {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
@@ -11114,11 +11185,16 @@
    "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
+    {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),"},
     {
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
-     "symbol": "crate::smartcontracts::isi::ram_lfe::validate_program_policy(policy).map_err(|err| {"
+     "symbol": "None => ram_lfe::validate_program_policy(policy),",
+     "what": "Restore without a trusted chain identity enforces production support."
     },
-    {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "validate_ram_lfe_program_policies(&ram_lfe_program_policies)?;"},
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "validate_ram_lfe_program_policies(&ram_lfe_program_policies, chain_id)?;"
+    },
     {
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
      "symbol": "crate::privacy_state::validate_privacy_protocol_policies_at_committed_height_v1(",
@@ -12003,6 +12079,13 @@
     },
     {
      "token": "restore_validator",
+     "name": "validate_program_policy_for_chain",
+     "path": "crates/iroha_core/src/state/deserialize_core.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
      "name": "validate_ram_lfe_program_policies",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
@@ -12240,7 +12323,7 @@
      "crates/iroha_plonk/src/transcript/pipa_r.rs",
      "crates/iroha_pasta/src/poseidon"
     ],
-    "census": {"blake2b": 1, "iroha_hash": 1, "poseidon": 46, "sha2_256": 3},
+    "census": {"blake2b": 1, "iroha_hash": 2, "poseidon": 46, "sha2_256": 3},
     "native": [
      {
       "role": "proof id and verifying-key commitment",
@@ -13012,7 +13095,8 @@
     "what": "The proof-mode schema can carry verifier metadata, but actual policy registration and stateless receipt validation refuse proof mode before reading it. Adversarial proof bytes and uploaded metadata exercise those production entry points; metadata cannot select a relation.",
     "site": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_execution_receipt_at("},
     "guards": [
-     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub(crate) fn validate_program_policy("}
+     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub(crate) fn validate_program_policy("},
+     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "fn validate_policy_header("}
     ],
     "operations": ["ram_lfe::RegisterRamLfeProgramPolicy", "identifier::ClaimIdentifier"],
     "rejection_tests": [

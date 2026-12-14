@@ -381,6 +381,110 @@ test("ToriiBrowserClient keeps its timeout when a caller signal is supplied", as
   );
 });
 
+test("ToriiBrowserClient stops before signing and abandons pending signers on abort", {
+  timeout: 10_000,
+}, async () => {
+  const reads = [
+    (client, options) => client.getExplorerMetrics({ signal: options.signal }),
+    (client, options) => client.streamContractEvents({ signal: options.signal }).next(),
+    (client, options) => client.getSumeragiStatus({ signal: options.signal }),
+    (client, options) => client.contractEvents.list({}, { signal: options.signal }),
+    (client, options) => client.resolveContractAlias("demo::universal", options),
+    (client, options) => client.getContractDeploymentState(
+      { authority: FIXTURE_ALICE_ID, contract_alias: "demo::universal" },
+      options,
+    ),
+  ];
+  for (const read of reads) {
+    const reason = new Error("cancelled by caller");
+    const controller = new AbortController();
+    let enterSigner;
+    const signing = new Promise((resolve) => { enterSigner = resolve; });
+    let release;
+    const signature = new Promise((resolve) => { release = resolve; });
+    let signed = 0;
+    let fetched = 0;
+    const sign = () => {
+      signed += 1;
+      enterSigner();
+      return signature;
+    };
+    const client = new ToriiBrowserClient(BASE_URL, {
+      networkId: QUERY_NETWORK_ID,
+      canonicalRequestAuth: { accountId: FIXTURE_ALICE_ID, publicKey: FIXTURE_ALICE_PUBLIC_KEY, sign },
+      operatorSigningContext: new browserSdk.OperatorSigningContext(QUERY_NETWORK_ID, {
+        publicKey: "ed012066BE7E332C7A453332BD9D0A7F7DB055F5C5EF1A06ADA66D98B39FB6810C473A",
+        sign,
+      }),
+      fetchImpl: async () => { fetched += 1; return jsonResponse({}); },
+    });
+    const options = { ...canonicalReadOptions(), sign };
+    const cancelled = new AbortController();
+    cancelled.abort(reason);
+    await assert.rejects(read(client, { ...options, signal: cancelled.signal }), (e) => e === reason);
+    assert.equal(signed, 0);
+    const pending = read(client, { ...options, signal: controller.signal });
+    await Promise.race([signing, pending]);
+    controller.abort(reason);
+    await assert.rejects(pending, (e) => e === reason);
+    release(Buffer.alloc(64, 0x11));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signed, 1);
+    assert.equal(fetched, 0);
+  }
+});
+
+test("ToriiBrowserClient deadlines include pending signatures", { timeout: 5_000 }, async () => {
+  let fetched = 0;
+  const sign = () => new Promise(() => {});
+  const client = new ToriiBrowserClient(BASE_URL, {
+    timeoutMs: 10,
+    networkId: QUERY_NETWORK_ID,
+    canonicalRequestAuth: { accountId: FIXTURE_ALICE_ID, publicKey: FIXTURE_ALICE_PUBLIC_KEY, sign },
+    fetchImpl: async () => { fetched += 1; return jsonResponse({}); },
+  });
+  await assert.rejects(client.getExplorerMetrics(), /timed out/u);
+  await assert.rejects(
+    client.resolveContractAlias("demo::universal", { ...canonicalReadOptions(), sign }),
+    /timed out/u,
+  );
+  assert.equal(fetched, 0);
+});
+
+test("ToriiBrowserClient bounds error streams and cancels stalled JSON and Norito errors", {
+  timeout: 5_000,
+}, async () => {
+  for (const read of [
+    (client, signal) => client.getExplorerMetrics({ signal }),
+    (client, signal) => client.getLedgerExecutedBlockWire(7, { signal }),
+  ]) {
+    let cancelled = 0;
+    let started;
+    const reading = new Promise((resolve) => { started = resolve; });
+    const client = new ToriiBrowserClient(BASE_URL, {
+      fetchImpl: async () => new Response(new ReadableStream({
+        pull() { started(); return new Promise(() => {}); },
+        cancel() { cancelled += 1; },
+      }, { highWaterMark: 0 }), { status: 500 }),
+    });
+    const controller = new AbortController();
+    const request = read(client, controller.signal);
+    await Promise.race([reading, request]);
+    const reason = new Error("cancel during error read");
+    controller.abort(reason);
+    await assert.rejects(request, (e) => e === reason);
+    assert.equal(cancelled, 1);
+
+    const oversized = new ToriiBrowserClient(BASE_URL, {
+      fetchImpl: async () => new Response("error", {
+        status: 500,
+        headers: { "Content-Length": "9999999999" },
+      }),
+    });
+    await assert.rejects(read(oversized), /exceeds its .*byte response limit/u);
+  }
+});
+
 test("ToriiBrowserClient applies a default bound to JSON response bodies", async () => {
   const client = new ToriiBrowserClient("https://torii.example", {
     fetchImpl: async () =>
@@ -485,8 +589,6 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
     },
   });
 
-  const aborted = new AbortController();
-  aborted.abort();
   const invocations = [
     () => client.explorerAccounts.list({ limit: 1, filter: 'domain = "wonderland"' }),
     () => client.getExplorerAccount(FIXTURE_ALICE_ID, { addressFormat: "i105" }),
@@ -517,12 +619,9 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
     () => client.contractActivity.list({ limit: 1, filter: 'contract_alias = "demo::module"' }),
     () => client.contractEvents.list({ limit: 1, filter: 'event_kind = "filled"' }),
     async () => {
-      for await (const _event of client.streamContractEvents({
-        eventKind: "filled",
-        signal: aborted.signal,
-      })) {
-        // Consume the one test frame; the pre-aborted signal makes EOF graceful.
-      }
+      const stream = client.streamContractEvents({ eventKind: "filled" });
+      assert.equal((await stream.next()).value.event, "contract_event");
+      await stream.return();
     },
   ];
   for (const invoke of invocations) await invoke();
@@ -581,11 +680,10 @@ test("ToriiBrowserClient leaves optional dataspace reads anonymous without a sig
   await client.accountPermissions(FIXTURE_ALICE_ID).list();
   await client.accountHistory(FIXTURE_ALICE_ID).list();
   await client.contractEvents.list();
-  const aborted = new AbortController();
-  aborted.abort();
-  for await (const _event of client.streamContractEvents({ signal: aborted.signal })) {
-    // No frames are expected.
-  }
+  await assert.rejects(
+    client.streamContractEvents().next(),
+    (error) => error instanceof ToriiStreamGapError && error.code === "stream_unexpected_eof",
+  );
   assert.equal(calls.length, 8);
   for (const { init } of calls) {
     assert.equal(init.credentials, "omit");
@@ -1564,16 +1662,17 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
     "x-iroha-entrypoint-hash": entrypointHash,
     "x-iroha-signed-transaction-hash": entrypointHash,
   };
-  // Rust TransactionSubmissionReceipt::sign for compactHashSignedTransactionFixture.
+  // Rust TransactionSubmissionReceipt::sign using Ed25519 seed [0x42; 32] for
+  // compactHashSignedTransactionFixture.
   const receipt = {
     payload: {
-      entrypoint_hash: "hash:C949F85CD4394B32606F3BFFBD149D0980820DE979F92220A1B51407957D9093#1921",
-      signed_transaction_hash: "hash:C949F85CD4394B32606F3BFFBD149D0980820DE979F92220A1B51407957D9093#1921",
+      entrypoint_hash: "hash:359DFE0AB70B7740E9E640A3F61675ABE7F5579CFB8B7491523A4BBF8152162B#3E04",
+      signed_transaction_hash: "hash:359DFE0AB70B7740E9E640A3F61675ABE7F5579CFB8B7491523A4BBF8152162B#3E04",
       submitted_at_ms: 1234567890,
       submitted_at_height: 7,
-      signer: "ed01200D7550754E0800A5D237EEF5826035766B9B3E5A15868A940AB289958788E3B0",
+      signer: "ed01202152F8D19B791D24453242E15F2EAB6CB7CFFA7B6A5ED30097960E069881DB12",
     },
-    signature: "30EBC8F81D42537FE4CB6EA5428D0F27BDC1AC7D9B2D952E0C9AFC33921BACC799097FB143586E4F2938D0C0CB1914A9848D99C0DCB1B9ECF4DA734D079B0A06",
+    signature: "BCA41339F025D62E1000410747C439A406AB7211010ECCA7D90182073F3C73224973B55F21DE536A1E179C99D3CA101708527EA907AE810E7E7F61F301C39C05",
   };
   let acceptedInit;
   const acceptedClient = new ToriiBrowserClient("https://torii.example", {

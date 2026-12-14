@@ -187,74 +187,16 @@ object NoritoColumnar {
     @JvmStatic
     fun decodeNcbU64StrBool(data: ByteArray): List<StrBoolRow> {
         require(data.size >= 5) { "NCB payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
+        val n = readU32(data, 0)
+        val desc = data[4].toInt() and 0xFF
         require(desc == DESC_U64_STR_BOOL || desc == DESC_U64_DELTA_STR_BOOL || desc == DESC_U64_DICT_STR_BOOL) {
             "Unsupported descriptor 0x${"%02x".format(desc)}"
         }
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        if (desc == DESC_U64_DELTA_STR_BOOL) {
-            val base = readU64(data, offset)
-            offset += 8
-            ids.add(base)
-            while (ids.size < n) {
-                val res = Varint.decode(data, offset)
-                offset = res.nextOffset
-                val delta = zigzagDecode(res.value)
-                ids.add(ids[ids.size - 1] + delta)
-            }
-        } else {
-            for (i in 0 until n) {
-                ids.add(readU64(data, offset))
-                offset += 8
-            }
-        }
-        offset = align(offset, 4)
-        val names = ArrayList<String>(n)
-        if (desc == DESC_U64_DICT_STR_BOOL) {
-            val dictLen = readU32(data, offset)
-            offset += 4
-            val offs = IntArray(dictLen + 1)
-            for (i in 0..dictLen) {
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[dictLen]
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            val dictionary = Array(dictLen) {
-                String(blob, offs[it], offs[it + 1] - offs[it], StandardCharsets.UTF_8)
-            }
-            offset = align(offset, 4)
-            for (i in 0 until n) {
-                val code = readU32(data, offset)
-                offset += 4
-                names.add(dictionary[code])
-            }
-        } else {
-            val offs = IntArray(n + 1)
-            for (i in 0..n) {
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[n]
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            for (i in 0 until n) {
-                names.add(String(blob, offs[i], offs[i + 1] - offs[i], StandardCharsets.UTF_8))
-            }
-        }
-        val bitBytes = (n + 7) / 8
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        val rows = ArrayList<StrBoolRow>(n)
-        for (i in 0 until n) {
-            val flag = ((flags[i / 8].toInt() shr (i % 8)) and 1) != 0
-            rows.add(StrBoolRow(ids[i], names[i], flag))
-        }
-        return rows
+        val (ids, idEnd) = decodeIds(data, 5, n, desc == DESC_U64_DELTA_STR_BOOL, "string")
+        val nameStart = checkedAlign(data, idEnd, 4)
+        val (names, nameEnd) = decodeNames(data, nameStart, n, desc == DESC_U64_DICT_STR_BOOL)
+        val flags = readFlags(data, nameEnd, n)
+        return List(n) { i -> StrBoolRow(ids[i], names[i], bitIsSet(flags, i)) }
     }
 
     @JvmStatic
@@ -291,34 +233,11 @@ object NoritoColumnar {
     @JvmStatic
     fun decodeNcbU64EnumBool(data: ByteArray): List<EnumBoolRow> {
         require(data.size >= 5) { "NCB enum payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        val descriptor = parseEnumDescriptor(desc)
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        if (descriptor.deltaIds) {
-            if (n > 0) {
-                val base = readU64(data, offset)
-                offset += 8
-                ids.add(base)
-                while (ids.size < n) {
-                    val res = Varint.decode(data, offset)
-                    offset = res.nextOffset
-                    val delta = zigzagDecode(res.value)
-                    ids.add(ids[ids.size - 1] + delta)
-                }
-            }
-        } else {
-            for (i in 0 until n) {
-                ids.add(readU64(data, offset))
-                offset += 8
-            }
-        }
-        require(offset + n <= data.size) { "NCB enum payload truncated (tags)" }
-        val tags = data.copyOfRange(offset, offset + n)
-        offset += n
+        val n = readU32(data, 0)
+        val descriptor = parseEnumDescriptor(data[4].toInt() and 0xFF)
+        val (ids, idEnd) = decodeIds(data, 5, n, descriptor.deltaIds, "enum")
+        require(n <= data.size - idEnd) { "NCB enum payload truncated (tags)" }
+        val tags = data.copyOfRange(idEnd, idEnd + n)
         var nameCount = 0
         for (tag in tags) {
             val value = tag.toInt() and 0xFF
@@ -329,50 +248,10 @@ object NoritoColumnar {
             }
         }
         val codeCount = n - nameCount
-        val names = ArrayList<String>(nameCount)
-        if (descriptor.nameDict) {
-            offset = align(offset, 4)
-            require(offset + 4 <= data.size) { "NCB enum payload truncated (dict len)" }
-            val dictLen = readU32(data, offset)
-            offset += 4
-            val offs = IntArray(dictLen + 1)
-            for (i in 0..dictLen) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (dict offsets)" }
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[dictLen]
-            require(offset + blobLen <= data.size) { "NCB enum payload truncated (dict blob)" }
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            val dictionary = Array(dictLen) {
-                String(blob, offs[it], offs[it + 1] - offs[it], StandardCharsets.UTF_8)
-            }
-            offset = align(offset, 4)
-            for (i in 0 until nameCount) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (dict codes)" }
-                val code = readU32(data, offset)
-                offset += 4
-                require(code in 0 until dictLen) { "NCB enum payload invalid dict index" }
-                names.add(dictionary[code])
-            }
-        } else {
-            offset = align(offset, 4)
-            val offs = IntArray(nameCount + 1)
-            for (i in 0..nameCount) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (name offsets)" }
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[nameCount]
-            require(offset + blobLen <= data.size) { "NCB enum payload truncated (name blob)" }
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            for (i in 0 until nameCount) {
-                names.add(String(blob, offs[i], offs[i + 1] - offs[i], StandardCharsets.UTF_8))
-            }
-        }
-        offset = align(offset, 4)
+        val nameStart = checkedAlign(data, idEnd + n, 4)
+        val (names, nameEnd) = decodeNames(data, nameStart, nameCount, descriptor.nameDict)
+        // The code column is aligned even when there are no Code rows.
+        var offset = checkedAlign(data, nameEnd, 4)
         val codes = ArrayList<Long>(codeCount)
         if (codeCount > 0) {
             if (descriptor.codeDelta) {
@@ -397,29 +276,17 @@ object NoritoColumnar {
                 }
             }
         }
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB enum payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after enum decode" }
-        val rows = ArrayList<EnumBoolRow>(n)
+        val flags = readFlags(data, offset, n)
         var nameIndex = 0
         var codeIndex = 0
-        for (i in 0 until n) {
-            val tag = tags[i].toInt() and 0xFF
-            val value: EnumValue = if (tag == TAG_ENUM_NAME) {
-                require(nameIndex < names.size) { "Enum name column underflow" }
+        return List(n) { i ->
+            val value = if (tags[i].toInt() == TAG_ENUM_NAME) {
                 EnumName(names[nameIndex++])
-            } else if (tag == TAG_ENUM_CODE) {
-                require(codeIndex < codes.size) { "Enum code column underflow" }
-                EnumCode(codes[codeIndex++])
             } else {
-                throw IllegalArgumentException("Invalid enum tag: $tag")
+                EnumCode(codes[codeIndex++])
             }
-            val flag = ((flags[i / 8].toInt() shr (i % 8)) and 1) != 0
-            rows.add(EnumBoolRow(ids[i], value, flag))
+            EnumBoolRow(ids[i], value, bitIsSet(flags, i))
         }
-        return rows
     }
 
     @JvmStatic
@@ -597,51 +464,20 @@ object NoritoColumnar {
     @JvmStatic
     fun decodeNcbU64OptionalStringBool(data: ByteArray): List<OptionalStringBoolRow> {
         require(data.size >= 5) { "NCB optional string payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
+        val n = readU32(data, 0)
+        val desc = data[4].toInt() and 0xFF
         require(desc == DESC_U64_OPTSTR_BOOL || desc == DESC_U64_DELTA_OPTSTR_BOOL) {
             "Unsupported descriptor 0x${"%02x".format(desc)}"
         }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_OPTSTR_BOOL, "optional string")
-        val ids = decodedIds.ids
-        offset = decodedIds.offset
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB optional string payload missing presence bitmap" }
-        val presence = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(presence, n, "optional string presence")
-        val present = countSetBits(presence)
-        offset += bitBytes + localPadding(bitBytes, 4)
-
-        val offs = readOffsetTable(data, offset, present + 1, "optional string offsets")
-        offset += (present + 1) * 4
-        val blobLen = offs[present]
-        require(offset + blobLen <= data.size) { "NCB optional string payload truncated (blob)" }
-        validateOffsets(offs, blobLen, "optional string")
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-
-        require(offset + bitBytes <= data.size) { "NCB optional string payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "optional string flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after optional string columnar decode" }
-
-        val rows = ArrayList<OptionalStringBoolRow>(n)
+        val (ids, idEnd) = decodeIds(data, 5, n, desc == DESC_U64_DELTA_OPTSTR_BOOL, "optional string")
+        val (presence, nameStart) = readPresence(data, idEnd, n)
+        val (names, nameEnd) = decodeNames(data, nameStart, countSetBits(presence))
+        val flags = readFlags(data, nameEnd, n)
         var presentIndex = 0
-        for (i in 0 until n) {
-            var value: String? = null
-            if (bitIsSet(presence, i)) {
-                val start = offs[presentIndex]
-                val end = offs[presentIndex + 1]
-                value = decodeUtf8Strict(blob, start, end)
-                presentIndex += 1
-            }
-            rows.add(OptionalStringBoolRow(ids[i], value, bitIsSet(flags, i)))
+        return List(n) { i ->
+            val value = if (bitIsSet(presence, i)) names[presentIndex++] else null
+            OptionalStringBoolRow(ids[i], value, bitIsSet(flags, i))
         }
-        return rows
     }
 
     @JvmStatic
@@ -682,48 +518,25 @@ object NoritoColumnar {
     @JvmStatic
     fun decodeNcbU64OptionalU32Bool(data: ByteArray): List<OptionalU32BoolRow> {
         require(data.size >= 5) { "NCB optional u32 payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
+        val n = readU32(data, 0)
+        val desc = data[4].toInt() and 0xFF
         require(desc == DESC_U64_OPTU32_BOOL || desc == DESC_U64_DELTA_OPTU32_BOOL) {
             "Unsupported descriptor 0x${"%02x".format(desc)}"
         }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_OPTU32_BOOL, "optional u32")
-        val ids = decodedIds.ids
-        offset = decodedIds.offset
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB optional u32 payload missing presence bitmap" }
-        val presence = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(presence, n, "optional u32 presence")
+        val (ids, idEnd) = decodeIds(data, 5, n, desc == DESC_U64_DELTA_OPTU32_BOOL, "optional u32")
+        val (presence, valueStart) = readPresence(data, idEnd, n)
         val present = countSetBits(presence)
-        offset += bitBytes + localPadding(bitBytes, 4)
-
-        val valuesLen = present * 4
-        require(offset + valuesLen <= data.size) { "NCB optional u32 payload truncated (values)" }
-        val values = LongArray(present)
-        for (i in 0 until present) {
-            values[i] = Integer.toUnsignedLong(readU32(data, offset))
-            offset += 4
-        }
-
-        require(offset + bitBytes <= data.size) { "NCB optional u32 payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "optional u32 flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after optional u32 columnar decode" }
-
-        val rows = ArrayList<OptionalU32BoolRow>(n)
+        require(present <= (data.size - valueStart) / 4) { "NCB optional u32 payload truncated (values)" }
+        val flags = readFlags(data, valueStart + present * 4, n)
         var presentIndex = 0
-        for (i in 0 until n) {
-            var value: Long? = null
-            if (bitIsSet(presence, i)) {
-                value = values[presentIndex++]
+        return List(n) { i ->
+            val value = if (bitIsSet(presence, i)) {
+                Integer.toUnsignedLong(readU32(data, valueStart + presentIndex++ * 4))
+            } else {
+                null
             }
-            rows.add(OptionalU32BoolRow(ids[i], value, bitIsSet(flags, i)))
+            OptionalU32BoolRow(ids[i], value, bitIsSet(flags, i))
         }
-        return rows
     }
 
     @JvmStatic
@@ -778,39 +591,23 @@ object NoritoColumnar {
     @JvmStatic
     fun decodeNcbU64BytesBool(data: ByteArray): List<BytesBoolRow> {
         require(data.size >= 5) { "NCB bytes bool payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
+        val n = readU32(data, 0)
+        val desc = data[4].toInt() and 0xFF
         require(desc == DESC_U64_BYTES_BOOL || desc == DESC_U64_DELTA_BYTES_BOOL) {
             "Unsupported descriptor 0x${"%02x".format(desc)}"
         }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_BYTES_BOOL, "bytes bool")
-        val ids = decodedIds.ids
-        offset = align(decodedIds.offset, 4)
-
-        val offs = readOffsetTable(data, offset, n + 1, "bytes bool offsets")
-        offset += (n + 1) * 4
-        val blobLen = offs[n]
-        require(offset + blobLen <= data.size) { "NCB bytes bool payload truncated (blob)" }
-        validateOffsets(offs, blobLen, "bytes bool")
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB bytes bool payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "bytes bool flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after bytes bool columnar decode" }
-
-        val rows = ArrayList<BytesBoolRow>(n)
-        for (i in 0 until n) {
-            val start = offs[i]
-            val end = offs[i + 1]
-            rows.add(BytesBoolRow(ids[i], blob.copyOfRange(start, end), bitIsSet(flags, i)))
+        val (ids, idEnd) = decodeIds(data, 5, n, desc == DESC_U64_DELTA_BYTES_BOOL, "bytes bool")
+        val offsetStart = checkedAlign(data, idEnd, 4)
+        val offsets = readOffsetTable(data, offsetStart, n + 1, "bytes bool offsets")
+        val blobStart = offsetStart + offsets.size * 4
+        val blobLen = offsets.last()
+        require(blobLen <= data.size - blobStart) { "NCB bytes bool payload truncated (blob)" }
+        validateOffsets(offsets, blobLen, "bytes bool")
+        val flags = readFlags(data, blobStart + blobLen, n)
+        return List(n) { i ->
+            val bytes = data.copyOfRange(blobStart + offsets[i], blobStart + offsets[i + 1])
+            BytesBoolRow(ids[i], bytes, bitIsSet(flags, i))
         }
-        return rows
     }
 
     @JvmStatic
@@ -1323,7 +1120,9 @@ object NoritoColumnar {
         useDelta: Boolean,
         context: String,
     ): DecodeIdsResult {
-        var offset = align(initialOffset, 8)
+        var offset = checkedAlign(data, initialOffset, 8)
+        // Even delta IDs require at least one byte per row.
+        require(n in 0..(data.size - offset)) { "Invalid NCB $context row count" }
         val ids = ArrayList<Long>(n)
         if (useDelta) {
             if (n > 0) {
@@ -1348,9 +1147,74 @@ object NoritoColumnar {
         return DecodeIdsResult(ids, offset)
     }
 
+    private fun checkedAlign(data: ByteArray, offset: Int, alignment: Int, relativeTo: Int = 0): Int {
+        val padding = localPadding(offset - relativeTo, alignment)
+        require(padding <= data.size - offset) { "Truncated NCB alignment padding" }
+        repeat(padding) {
+            require(data[offset + it].toInt() == 0) { "Non-zero NCB alignment padding" }
+        }
+        return offset + padding
+    }
+
+    // Read a name column at its aligned start and return the first byte after it.
+    private fun decodeNames(
+        data: ByteArray,
+        initialOffset: Int,
+        count: Int,
+        useDict: Boolean = false,
+    ): Pair<List<String>, Int> {
+        var offset = initialOffset
+        val entries = if (useDict) {
+            require(data.size - offset >= 4) { "NCB payload truncated (dictionary length)" }
+            val size = readU32(data, offset)
+            offset += 4
+            size
+        } else {
+            count
+        }
+        val offsets = readOffsetTable(data, offset, entries + 1, "name offsets")
+        val blobStart = offset + offsets.size * 4
+        val blobLen = offsets.last()
+        require(blobLen <= data.size - blobStart) { "NCB payload truncated (name blob)" }
+        validateOffsets(offsets, blobLen, "name")
+        // A valid UTF-8 blob can still have an offset inside a multibyte character.
+        val names = List(entries) { i ->
+            decodeUtf8Strict(data, blobStart + offsets[i], blobStart + offsets[i + 1])
+        }
+        offset = blobStart + blobLen
+        if (!useDict) return names to offset
+
+        offset = checkedAlign(data, offset, 4)
+        require(count <= (data.size - offset) / 4) { "NCB payload truncated (dictionary codes)" }
+        val decoded = List(count) {
+            val code = readU32(data, offset)
+            offset += 4
+            require(code in names.indices) { "Invalid NCB dictionary index" }
+            names[code]
+        }
+        return decoded to offset
+    }
+
+    private fun readPresence(data: ByteArray, offset: Int, n: Int): Pair<ByteArray, Int> {
+        val bitBytes = (n + 7) / 8
+        require(bitBytes <= data.size - offset) { "NCB payload missing presence bitmap" }
+        val presence = data.copyOfRange(offset, offset + bitBytes)
+        validateBitsetPadding(presence, n, "presence")
+        // Presence padding is local to the optional column, including after delta IDs.
+        val valueStart = checkedAlign(data, offset + bitBytes, 4, relativeTo = offset)
+        return presence to valueStart
+    }
+
+    private fun readFlags(data: ByteArray, offset: Int, n: Int): ByteArray {
+        require(data.size - offset == (n + 7) / 8) { "Invalid NCB flags length" }
+        val flags = data.copyOfRange(offset, data.size)
+        validateBitsetPadding(flags, n, "flags")
+        return flags
+    }
+
     private fun readOffsetTable(data: ByteArray, offset: Int, count: Int, context: String): IntArray {
         require(count >= 1) { "Offset table must include a sentinel" }
-        require(offset + count * 4 <= data.size) { "NCB payload truncated ($context)" }
+        require(count <= (data.size - offset) / 4) { "NCB payload truncated ($context)" }
         val offs = IntArray(count)
         var cursor = offset
         for (i in 0 until count) {

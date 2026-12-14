@@ -11,11 +11,71 @@ execution relation and opening proofs are not implemented. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
 remain unfinished.
-The [Taira evaluation](#taira-affine-evaluation) runs the canonical affine
-evaluator on public input. Encrypted policy registration, activation,
-restored-state validation and receipts still reject in both signed and proof
-modes. This contract tracks the remaining [ZK03 work](zk_first_release_goals.md)
+Taira supports [registered signed BFV programs](#registered-programs-on-taira)
+and the separate [public RNS-BGV evaluation](#taira-affine-evaluation).
+Proof mode remains unavailable. This contract tracks the remaining [ZK03 work](zk_first_release_goals.md)
 under the [delivery plan](zk_delivery_plan.md).
+
+## Registered programs on Taira
+
+Use only public, synthetic inputs and disposable test keys. The exact BFV
+profile leaks information and has no qualified security level. The exception
+uses the [Taira chain ID](../crates/iroha_primitives/src/chain_id.rs)
+`fc56984b-2be7-431d-840e-21514d1883f0` from State, including during snapshot
+restoration. The account address prefix, request body and local configuration
+cannot enable this on another chain.
+
+1. Derive test material with [`taira_bfv_key_material`](../crates/iroha_crypto/src/ram_lfe/taira_bfv.rs),
+   capacity 63, a fresh resolver secret of at least 32 bytes and
+   `norito::encode_canonical(&program_id)` as associated data. Keep the secret,
+   hidden program and resolver signing key in the runtime. For
+   `bfv-affine-v1` use `bfv_affine_policy_commitment`. For
+   `bfv-programmed-v1` bind the exact tape and relinearization key with
+   `try_bfv_programmed_public_parameters_with_program` and
+   `bfv_programmed_policy_commitment_with_program`. Both authorities use ML-DSA-87.
+2. The owner registers the signed policy and activates it. The
+   [Core handlers](../crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs)
+   validate the backend, parameter frame and verification mode. Configure
+   the matching resolver with an explicit positive receipt lifetime of at
+   most 120000 ms.
+3. The owner signs `POST /v1/ram-lfe/programs/{program_id}/execute` with the
+   sole JSON field `input_ciphertext_hex`. Its uppercase hex encodes the
+   canonical 64-slot Norito frame from `encrypt_taira_bfv_input`. The Rust
+   client exposes `Client::execute_taira_bfv_program`. The
+   [resolver](../crates/iroha_torii/src/identifier_resolution/taira_bfv.rs)
+   returns a canonical ciphertext frame as `opaque_output` in uppercase hex.
+   The signed receipt binds the genesis-derived network identity, published
+   commitment, program ID, ciphertexts, parameters, evaluation key and lease.
+   To verify the result, send the returned `receipt` object and the value of
+   `opaque_output` as `output_hex` to `POST /v1/ram-lfe/receipts/verify`.
+   The receipt cannot authorize an identifier claim.
+
+### SoraCloud FHE on Taira
+
+The [job test](../crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs)
+constructs a governed exact-lift policy, writes two ciphertexts, executes
+`RunSoracloudFheJob` and checks the stored sum. Use
+[`taira_public_test_keypair_v1` and `taira_public_test_ciphertext_v1`](../crates/iroha_crypto/src/fhe_bfv/taira.rs)
+for these jobs. Every participant knows the opening key. Registered verifier
+keys and [Taira STARK attachments](../crates/iroha_core_zk/src/stark/taira_fhe.rs)
+bind the public statements. Validators also reconstruct the BFV relations
+with that public key material. The same permissions, provenance, version,
+resource, replay and audit checks apply. One-round encrypted-zero refresh
+requires `taira_public_test_refresh_key_v1`, `TAIRA_PUBLIC_TEST_REFRESH_SEED_V1`
+and a matching bootstrap-key statement. Validators replay the transcript and
+check its zero opening. Full bootstrap still requires its independent refresh
+and execution evidence. This path supplies no private witness proof,
+production qualification or application privacy.
+
+The Taira STARK transcript `iroha:taira:soracloud:bfv:public-opening:shared-paths:v1`
+uses one canonical encoding for shared binary FRI paths. Each fold carries
+the full left path, the right direction bits and only the first right sibling.
+The right path shares the remaining siblings with the left path. The output
+path is empty on the wire. At index `j` it is the next fold's left path for
+even `j` and right path for odd `j`. The last output is the root. The verifier
+bounds the geometry, reconstructs the paths from the last fold back to the
+first and checks every opening. A refresh charges both key proofs to the
+block byte budget and counts both verifications.
 
 ## Taira affine evaluation
 
@@ -61,9 +121,9 @@ initializer choices are specified by the compiled protocol and profile descripto
 
 The exact-lift profile is insecure: reducing its public-key equation modulo 257
 removes its plaintext-multiple noise. Signatures and execution proofs cannot
-repair this encryption defect. Public evaluators and Core/Torii boundaries now
-reject both BFV tags before private work; the HKDF PRF remains available.
-Arithmetic regression tests use private diagnostic dispatch. Remaining exported
+repair this encryption defect. Production evaluators and identifier paths
+reject both BFV tags before private work. Signed Taira programs use separate
+entry points. The HKDF PRF remains available. Remaining exported
 low-level BFV utilities still require retirement or a secure replacement.
 
 The separate authenticated-owner HKDF path evaluates the owner's normalized
@@ -115,13 +175,15 @@ when an SDK row no longer matches its file.
 <!-- ram-lfe-current-paths -->
 | Symbols | File | Current behaviour |
 | --- | --- | --- |
+| `taira_bfv_key_material`, `encrypt_taira_bfv_input`, `evaluate_taira_bfv_with_hidden_program` | `crates/iroha_crypto/src/ram_lfe/taira_bfv.rs` | Taira-only BFV inputs and encrypted outputs. |
+| `taira_bfv_execution_metadata` | `crates/iroha_data_model/src/ram_lfe.rs` | Bind the registered BFV commitment to the serving genesis. |
 | `RamLfeBackend::require_production_support` | `crates/iroha_crypto/src/ram_lfe.rs` | Refuses the two BFV backends with the insecure-profile error. Accepts the HKDF backend. |
 | `require_supported_program_policy`, `issue_execution_receipt`, `issue_receipt` | `crates/iroha_torii/src/identifier_resolution.rs` | Refuses both BFV backend fields before private runtime lookup or receipt signing. |
 | `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input. Clears the evaluator input and echoed output, and returns only opaque PRF material. This is cleartext owner evaluation, not encrypted execution. |
 | `derive_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Re-evaluates the exact owner input, checks the original bounded opening lease and signature, and authenticates an independent pinned phone attestor before deriving the identifier. |
 | `owner_prf_opening` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Checks the opening key and original lease before signing, then rechecks that same lease before delivery. |
 | `PROOF_RELATION_UNAVAILABLE`, `validate_program_policy`, `validate_execution_receipt_at` | `crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs` | Proof-mode policies and receipts are refused before any proof or key is parsed. |
-| `RamLfeVerificationMode::Signed` | `crates/iroha_crypto/src/ram_lfe.rs` | The signed execution mode still exists. It does not make a BFV policy admissible. |
+| `RamLfeVerificationMode::Signed` | `crates/iroha_crypto/src/ram_lfe.rs` | Signed BFV execution is confined to registered Taira test programs. |
 | `RamLfeReceiptAttestation::Signed`, `RamLfeOutputOpening::verify_signature` | `crates/iroha_data_model/src/ram_lfe.rs` | Signed receipt types still exist. An opening is a signature by the policy's opening key. |
 | `sign_attestation_payload`, `validate_output_opening` | `crates/iroha_torii/src/identifier_resolution.rs` | The Torii runtime signer and the signature check of an opening. |
 | `PhoneRetailCanonicalityAttestationV1`, `phone_retail_attestor_public_key` | `crates/iroha_data_model/src/identifier.rs` | Phone canonicality is a signature by a pinned attestor. |
@@ -132,8 +194,8 @@ when an SDK row no longer matches its file.
 | `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python carries receipt encoding and signature verification only. It has no input-encryption helper. |
 | `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | C# carries request and opening models only. It has no input-encryption helper. |
 
-Deleting a refusal in this table would expose an insecure and proof-less
-product. Each row is replaced by its genuine successor, never by removal alone.
+Production qualification still requires secure encryption and a complete
+execution relation. The public Taira tests cannot establish either property.
 The table lists the paths this contract replaces. The complete machine-readable
 consumer inventory, with every importer and every SDK file, is the
 [ownership inventory](fhe_ownership_inventory.json) of the delivery plan's task

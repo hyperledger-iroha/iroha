@@ -713,6 +713,7 @@ class NexusAppClientTest {
             mismatchClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("transaction_hash_mismatch", mismatchError.code)
+        assertEquals(localHash, mismatchError.transactionHashHex)
 
         val submitFailureClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -727,6 +728,7 @@ class NexusAppClientTest {
             submitFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("submit_failed", submitError.code)
+        assertEquals(localHash, submitError.transactionHashHex)
 
         val statusFailureClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -741,6 +743,7 @@ class NexusAppClientTest {
             statusFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("status_wait_failed", statusError.code)
+        assertEquals(localHash, statusError.transactionHashHex)
 
         val committedOnlyClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -758,6 +761,7 @@ class NexusAppClientTest {
             )
         }
         assertEquals("status_wait_non_applied", committedOnlyError.code)
+        assertEquals(localHash, committedOnlyError.transactionHashHex)
     }
 
     @Test

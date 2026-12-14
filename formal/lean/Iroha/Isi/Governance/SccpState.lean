@@ -135,6 +135,16 @@ theorem ProgressClient.current {c : ProgressClient} {height revision : Nat}
     exact ⟨ready.1, ready.2.1, ready.2.2, (Option.some.inj h).symm⟩
   · contradiction
 
+/-- Authenticated source block. TON uses the registering masterchain block. -/
+structure SourcePoint where
+  height : Nat
+  hash : Nat
+  time : Nat
+  deriving DecidableEq
+
+def SourcePoint.atOrBefore (a b : SourcePoint) : Bool :=
+  decide (a = b ∨ (a.height < b.height ∧ a.time ≤ b.time))
+
 structure State (P : Type) where
   height : Nat
   now : Nat
@@ -154,9 +164,15 @@ structure State (P : Type) where
   refundShortfall : Nat × Nat → Option (Nat × Nat)
   /-- Admissible source height from the finalized cut or the two-clock catch-up check. -/
   cutoff : Nat × Nat → Option Nat
-  proofHeight : (network proof : Nat) → Nat
-  /-- `risk::check_new_exposure` projects executable completion paths, verifier support
-  through the horizon and self-bond net of prior pending penalties. -/
+  finality : (network proof : Nat) → SourcePoint
+  pinned : Nat × Nat → Option SourcePoint
+  /-- Project the verified overlay, including bundled advances. -/
+  sourceHead : (network proof : Nat) → Option SourcePoint
+  checkpoint : (network proof height : Nat) → Option SourcePoint
+  /-- `risk::check_new_exposure` projects executable completion paths, a fresh client
+  with verifier support through the horizon and self-bond net of prior pending penalties.
+  TON freshness requires the selected profile and current signing epoch. Original
+  resource refusal defers execution outside this committed-state projection. -/
   exposure : Nat × Nat → Bool
   latestDeadline : Nat × Nat → Nat
   /-- Liability clock, grace, enrollment and total released over this day and the last. -/
@@ -227,11 +243,15 @@ def Rev.heldByForgery (r : Rev) : Bool := r.forged || r.quarantine
 
 def reconciled (s : State P) (n r : Nat) : Bool := (s.recon (n, r)).any (·.rate.isSome)
 
-/-- Claims close on retirement or a fixed rate. Until closure the source height
-determines admissibility, even after the earliest local closing time. -/
+/-- Claims close on retirement or a fixed rate. The catch-up bound and any
+pinned prefix remain binding even after the earliest local closing time. -/
 def admitsProof (s : State P) (n r proof : Nat) : Bool :=
   !reconciled s n r && (rev s n r).any (fun x => x.activation != .retired) &&
-  (s.cutoff (n, r)).all (fun h => decide (s.proofHeight n proof ≤ h))
+  (s.cutoff (n, r)).all (fun h => decide ((s.finality n proof).height ≤ h)) &&
+  (s.pinned (n, r)).all (fun cut =>
+    (s.finality n proof).atOrBefore cut &&
+    (s.sourceHead n proof).all (fun tip => cut.atOrBefore tip || tip.atOrBefore cut) &&
+    (s.checkpoint n proof cut.height).all (· == cut))
 
 /-- `hold::taira`. -/
 def tairaHold (s : State P) (n r : Nat) : Bool :=

@@ -8,6 +8,7 @@
 use std::{fs, path::PathBuf};
 
 use iroha_data_model::{bridge::SccpNetworkV1, prelude::Numeric};
+use iroha_sccp::test_support::taira_account;
 use iroha_sccp::v1::{
     amount::taira_units,
     constants::{CODEC_CANONICAL_TEXT, CODEC_TAIRA_ACCOUNT, TON_AMOUNT_BOUND},
@@ -109,12 +110,6 @@ fn profile(network: SccpNetworkV1) -> Value {
 // Shared deterministic inputs
 // ---------------------------------------------------------------------------------------------
 
-fn taira_account(seed: u8) -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
-    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[seed]]));
-    bytes
-}
-
 fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[seed]]);
     match network {
@@ -152,6 +147,7 @@ fn eth_outbound(nonce: u64) -> SccpTransferPayloadV1 {
         1,
         DEADLINE,
         1_000_000_000 + u128::from(nonce),
+        // The independent EVM model takes this account from the BSC → Taira payload.
         taira_account(1),
         external_account(SccpNetworkV1::EthereumMainnet, 2),
     )
@@ -204,13 +200,7 @@ fn direction_payload(
     if source == SccpNetworkV1::SoraTaira {
         // Core records this exact testnet vector from an account that can hold XOR.
         let sender = if target == SccpNetworkV1::TonTestnet {
-            let key =
-                iroha_crypto::KeyPair::try_from_seed(vec![1; 32], iroha_crypto::Algorithm::Ed25519)
-                    .expect("fixed sender key");
-            let account = iroha_data_model::account::AccountId::new(key.public_key().clone());
-            iroha_data_model::account::AccountAddress::from_account_id(&account)
-                .and_then(|address| address.canonical_bytes())
-                .expect("canonical fixture sender")
+            taira_account(1)
         } else {
             taira_account(u8::try_from(index).expect("small index"))
         };

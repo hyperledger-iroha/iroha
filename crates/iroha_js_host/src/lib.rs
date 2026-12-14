@@ -49,9 +49,11 @@ mod secure_private_fs;
 mod settlement_lifecycle;
 pub use settlement_lifecycle::{
     JsAccountFaucetPreparedVerification, JsRepoIntentHashes, account_faucet_binding_json,
-    canonical_settle_atomic_instruction_json, decode_transaction_payload_json,
-    instruction_json_from_wire_pair, repo_intent_hashes_json, settle_atomic_intent_hash_json,
-    transaction_payload_signing_hash, verify_account_faucet_prepared_transaction_json,
+    canonical_settle_atomic_instruction_json, canonical_stock_session_v1,
+    decode_transaction_payload_json, derive_stock_settlement_v1, instruction_json_from_wire_pair,
+    repo_intent_hashes_json, settle_atomic_intent_hash_json, transaction_payload_signing_hash,
+    verify_account_faucet_prepared_transaction_json, verify_stock_claim_v1,
+    verify_stock_finality_v1, verify_stock_receipt_v1, verify_stock_settlement_v1,
 };
 mod sorafs_orderbook_submission;
 macro_rules! norito_json {

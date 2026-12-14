@@ -51,7 +51,12 @@ function requireFields(value, fields, context) {
   }
 }
 
-function requireReceiptSigner(value) {
+function admitBrowserBlsKey(curveId, payload) {
+  const group = curveId === CurveId.BLS_NORMAL ? bls12_381.G1 : bls12_381.G2;
+  if (group.Point.fromBytes(payload).is0()) throw new TypeError("identity BLS key");
+}
+
+function requireReceiptSigner(value, admitBlsKey) {
   const name = `${CONTEXT}.payload.signer`;
   if (typeof value !== "string") throw new TypeError(`${name} must be a canonical public key`);
   try {
@@ -62,8 +67,7 @@ function requireReceiptSigner(value) {
     if (curve.id === CurveId.SECP256K1) {
       secp256k1.Point.fromBytes(payload);
     } else if (curve.id === CurveId.BLS_NORMAL || curve.id === CurveId.BLS_SMALL) {
-      const group = curve.id === CurveId.BLS_NORMAL ? bls12_381.G1 : bls12_381.G2;
-      if (group.Point.fromBytes(payload).is0()) throw new TypeError("identity BLS key");
+      admitBlsKey(curve.id, payload);
     } else if (curve.id === CurveId.SM2) {
       // The multihash always includes the length-prefixed UTF-8 distinguished ID.
       const length = payload.readUInt16BE(0);
@@ -79,7 +83,7 @@ function requireReceiptSigner(value) {
 }
 
 /** Check the wire shape and transaction identity. Authenticating the signer requires a trusted key. */
-export function validateSubmissionReceipt(receipt, expectedHash) {
+function validateReceipt(receipt, expectedHash, admitBlsKey) {
   requireFields(receipt, ["payload", "signature"], CONTEXT);
   const { payload, signature } = receipt;
   requireFields(payload, [
@@ -98,7 +102,7 @@ export function validateSubmissionReceipt(receipt, expectedHash) {
       throw new TypeError(`${CONTEXT}.payload.${field} must be an unsigned 64-bit integer`);
     }
   }
-  requireReceiptSigner(payload.signer);
+  requireReceiptSigner(payload.signer, admitBlsKey);
   if (
     typeof signature !== "string" ||
     signature.length > 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 ||
@@ -110,11 +114,35 @@ export function validateSubmissionReceipt(receipt, expectedHash) {
 }
 
 /** An empty 202 may acknowledge admission with just the two validated headers. */
-export function parseSubmissionReceiptJson(text, contentType, expectedHash) {
+function parseReceiptJson(text, contentType, expectedHash, admitBlsKey) {
   if (text === "") return null;
   if (!isExactJsonMediaType(contentType)) {
     throw new TypeError(`${CONTEXT} must use application/json`);
   }
-  const receipt = validateSubmissionReceipt(parseStrictLosslessIntegerJson(text, CONTEXT), expectedHash);
+  const receipt = validateReceipt(parseStrictLosslessIntegerJson(text, CONTEXT), expectedHash, admitBlsKey);
   return { payload: { ...receipt.payload }, signature: receipt.signature };
+}
+
+/** Validate an object receipt in the browser and the portable Nexus facade. */
+export function validateSubmissionReceipt(receipt, hash) {
+  return validateReceipt(receipt, hash, admitBrowserBlsKey);
+}
+
+/** Parse a browser JSON acknowledgement using the same identity checks. */
+export function parseSubmissionReceiptJson(text, contentType, hash) {
+  return parseReceiptJson(text, contentType, hash, admitBrowserBlsKey);
+}
+
+/** Node already needs the authenticated codec to hash the signed transaction.
+ * Use its canonical, subgroup and nonidentity checks for both BLS groups. */
+export function nativeSubmissionReceiptReader(native) {
+  const admitBlsKey = (curveId, payload) => {
+    if (native.accountPublicKeyAdmit(curveId, new Uint8Array(payload)) !== undefined) {
+      throw new TypeError("unexpected native public-key admission result");
+    }
+  };
+  return {
+    validate: (receipt, hash) => validateReceipt(receipt, hash, admitBlsKey),
+    parseJson: (text, contentType, hash) => parseReceiptJson(text, contentType, hash, admitBlsKey),
+  };
 }

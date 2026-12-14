@@ -794,6 +794,11 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let gas = crate::gas::meter_instructions(&body, &state.zk_snapshot().gas)
         .expect("gas quote must complete for this fixture");
     assert!(gas > 0);
+    // The payer has no controller record in the parent. The first attempt
+    // and a fresh retry each reserve the same first-use write exactly once.
+    let record_gas = crate::gas::account_controller_record_gas(
+        &iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone()),
+    );
     let charge = if sccp { 2_u32 } else { 3 };
     let source = carrier(
         &state,
@@ -831,7 +836,7 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
         // Direct work is retained exactly once in this poisoned, disposable block.
         // Neither fixture has governance ballot penalties or confidential operations.
         work_after_refusal = fee_tail_work(&block);
-        assert_eq!(work_after_refusal, (gas, 0, 0, 0, 0));
+        assert_eq!(work_after_refusal, (gas + record_gas, 0, 0, 0, 0));
         assert!(
             execute(&mut block, &source).is_err(),
             "a poisoned block cannot retry in place"

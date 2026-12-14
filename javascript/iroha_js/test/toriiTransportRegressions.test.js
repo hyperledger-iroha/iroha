@@ -150,6 +150,155 @@ test("the transaction preflight reads public capabilities without credentials an
   assert.equal(requests.length, 4, "a successful probe is cached");
 });
 
+test("a duplicate-shaped capability conflict cannot start polling for an unsent transaction", async () => {
+  const calls = [];
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      return jsonResponse({ code: "already_committed", message: "conflict" }, 409);
+    },
+  });
+  client.waitForTransactionStatus = async () => { calls.push("wait"); };
+  await assert.rejects(client.submitTransactionAndWait(SIGNED_TRANSACTION),
+    (error) => error instanceof ToriiHttpError && error.status === 409);
+  assert.deepEqual(calls, ["/v1/node/capabilities"]);
+});
+
+test("only duplicate responses for the submitted identity start polling", async () => {
+  const other = "cd".repeat(32);
+  for (const key of ["tx_hash", "entrypoint_hash"]) {
+    let posts = 0;
+    let waits = 0;
+    const client = new ToriiClient("https://node.example", {
+      [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/capabilities")) return jsonResponse(capabilities());
+        return jsonResponse({
+          code: "already_committed", message: "duplicate",
+          details: { [key]: ++posts === 1 ? other : TRANSACTION_HASH },
+        }, 409);
+      },
+    });
+    client.waitForTransactionStatus = async (hash) => { waits += 1; return hash; };
+    await assert.rejects(client.submitTransactionAndWait(SIGNED_TRANSACTION),
+      (error) => error instanceof ToriiHttpError && error.status === 409);
+    assert.equal(waits, 0);
+    assert.equal(await client.submitTransactionAndWait(SIGNED_TRANSACTION), TRANSACTION_HASH);
+    assert.equal(posts, 2);
+    assert.equal(waits, 1);
+  }
+});
+
+test("an ignored capability timeout does not pin the shared submission preflight", { timeout: 5000 }, async () => {
+  const pending = Promise.withResolvers();
+  const expired = Promise.withResolvers();
+  let probes = 0;
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    timeoutMs: 100,
+    maxRetries: 0,
+    fetchImpl: async (url, { signal }) => {
+      if (String(url).endsWith("/capabilities")) {
+        if (++probes > 1) return jsonResponse(capabilities());
+        signal.addEventListener("abort", () => expired.resolve(), { once: true });
+        return pending.promise;
+      }
+      posts += 1;
+      return minimalSubmissionResponse();
+    },
+  });
+  const first = client.submitTransaction(SIGNED_TRANSACTION);
+  const outcome = first.then(() => "submitted", () => "timed out");
+  await expired.promise;
+  try {
+    assert.equal(await Promise.race([outcome, new Promise((resolve) => setImmediate(resolve, "stuck"))]), "timed out");
+    assert.equal(posts, 0);
+    await client.submitTransaction(SIGNED_TRANSACTION);
+    assert.equal(probes, 2);
+    assert.equal(posts, 1);
+  } finally {
+    pending.resolve(jsonResponse(capabilities()));
+    await outcome;
+  }
+  assert.equal(posts, 1, "a late capability response must not dispatch the expired transaction");
+});
+
+const AMBIGUOUS_NODE_VERSIONS = [
+  '{"abi_version":1,"data_model_version":9,"data_\\u006dodel_version":5}',
+  '{"abi_version":1,"data_model_version":5.0000000000000001}',
+  '{"abi_version":1,"data_model_version":"005"}',
+  '{"abi_version":65536,"data_model_version":5}',
+  '{"abi_version":1,"data_model_version":4294967296}',
+].map((versions) => `${versions.slice(0, -1)},"crypto":${JSON.stringify(capabilities().crypto)}}`);
+
+test("submission preflight never caches a rounded or ambiguous version", async () => {
+  let probes = 0;
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: async (_url, init) => {
+      if (init.method === "POST") {
+        posts += 1;
+        return minimalSubmissionResponse();
+      }
+      const body = AMBIGUOUS_NODE_VERSIONS[probes++];
+      return body === undefined ? jsonResponse(capabilities())
+        : new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  for (const body of AMBIGUOUS_NODE_VERSIONS) {
+    await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION), undefined, body);
+    assert.equal(posts, 0);
+  }
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.equal(probes, AMBIGUOUS_NODE_VERSIONS.length + 1);
+  assert.equal(posts, 1);
+});
+
+test("browser node discovery rejects ambiguous versions and non-JSON media types", async () => {
+  for (const [body, mediaType] of [
+    ...AMBIGUOUS_NODE_VERSIONS.map((text) => [text, "application/json"]),
+    [JSON.stringify(capabilities()), "text/plain"],
+  ]) {
+    const client = new ToriiBrowserClient("https://node.example", {
+      fetchImpl: async () => new Response(body, {
+        headers: { "content-type": mediaType },
+      }),
+    });
+    await assert.rejects(client.getNodeCapabilities(), undefined, body);
+  }
+});
+
+test("submission preflight never caches capabilities returned by a different endpoint", async () => {
+  const probes = [];
+  let posts = 0;
+  const client = new ToriiClient("https://node.example/prefix", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: async (url, init) => {
+      if (init.method === "POST") {
+        posts += 1;
+        return minimalSubmissionResponse();
+      }
+      probes.push(init.redirect);
+      const response = jsonResponse(capabilities());
+      const expected = "https://node.example/prefix/v1/node/capabilities";
+      assert.equal(String(url), expected);
+      return {
+        body: response.body, status: 200, headers: response.headers,
+        redirected: probes.length === 1, url: probes.length === 2 ? "https://other.example/" : expected,
+      };
+    },
+  });
+  await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION), /redirect/u);
+  await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION), /URL/u);
+  assert.equal(posts, 0);
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.equal(posts, 1);
+  assert.deepEqual(probes, ["error", "error", "error"]);
+});
+
 test("a data-model mismatch is reported and probed again on the next submission", async () => {
   let version = 9;
   let probes = 0;
@@ -405,8 +554,10 @@ test("a rejected event filter surfaces the server error envelope on both clients
 test("ToriiBrowserClient.getNodeCapabilities is an unsigned public read", async () => {
   const requests = [];
   const client = new ToriiBrowserClient("https://node.example", {
+    defaultHeaders: { Authorization: "Bearer testing", "X-API-Token": "test-token" },
     fetchImpl: async (url, init) => {
       requests.push({ url: new URL(String(url)), init });
+      if (requests.length > 1) return jsonResponse({ message: "bad status request" }, 400);
       return jsonResponse(capabilities());
     },
   });
@@ -416,12 +567,43 @@ test("ToriiBrowserClient.getNodeCapabilities is an unsigned public read", async 
   assert.equal(requests[0].url.pathname, "/v1/node/capabilities");
   assert.equal(requests[0].init.method, "GET");
   assert.equal(requests[0].init.credentials, "omit");
+  assert.equal(new Headers(requests[0].init.headers).get("authorization"), null);
+  assert.equal(new Headers(requests[0].init.headers).get("x-api-token"), null);
+  assert.equal(requests[0].init.redirect, "error");
   assert.equal(new Headers(requests[0].init.headers).get("accept"), "application/json");
   assert.equal(new Headers(requests[0].init.headers).get("x-iroha-signature"), null);
   await assert.rejects(
     () => client.getNodeCapabilities({ sign: () => ({}) }),
     /unsupported/u,
   );
+  await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), ToriiHttpError);
+  const headers = new Headers(requests[1].init.headers);
+  assert.equal(headers.get("authorization"), "Bearer testing");
+  assert.equal(headers.get("x-api-token"), "test-token");
+});
+
+test("browser node capabilities must come from the configured endpoint", async () => {
+  const expected = "https://node.example/prefix/v1/node/capabilities";
+  const client = new ToriiBrowserClient("https://node.example/prefix", {
+    fetchImpl: async (url) => {
+      assert.equal(String(url), expected);
+      const response = jsonResponse(capabilities());
+      return {
+        status: response.status, body: response.body, headers: response.headers,
+        url: "https://node.example/v1/node/capabilities", redirected: false,
+      };
+    },
+  });
+  await assert.rejects(client.getNodeCapabilities(), /URL/u);
+});
+
+test("browser node capabilities reject empty, non-object and oversized replies", async () => {
+  for (const body of ["", "null", "[]", JSON.stringify({ padding: " ".repeat(1024 * 1024) })]) {
+    const client = new ToriiBrowserClient("https://node.example", {
+      fetchImpl: async () => new Response(body, { headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(client.getNodeCapabilities(), /object|JSON|exceeds/u);
+  }
 });
 
 const EVENT_FRAMES = [
@@ -667,15 +849,73 @@ test("rejection capture submits the signed bytes used to start the observer", as
 
 const statusBaseUrl = "https://node.example";
 const unexpectedFetch = async () => assert.fail("unexpected network request");
-const nexusStatusClient = () => new NexusAppClient({
-  toriiBaseUrl: statusBaseUrl, chainDiscriminant: 369, fetchImpl: unexpectedFetch,
+const nexusStatusClient = (fetchImpl = unexpectedFetch) => new NexusAppClient({
+  toriiBaseUrl: statusBaseUrl, chainDiscriminant: 369, fetchImpl,
 }).toriiClient;
 
 for (const [name, makeClient, timeoutName] of [
-  ["ToriiClient", () => new ToriiClient(statusBaseUrl, { fetchImpl: unexpectedFetch }), "TransactionTimeoutError"],
-  ["ToriiBrowserClient", () => new ToriiBrowserClient(statusBaseUrl, { fetchImpl: unexpectedFetch }), "ToriiBrowserTransactionTimeoutError"],
+  ["ToriiClient", (fetchImpl = unexpectedFetch) => new ToriiClient(statusBaseUrl, { fetchImpl }), "TransactionTimeoutError"],
+  ["ToriiBrowserClient", (fetchImpl = unexpectedFetch) => new ToriiBrowserClient(statusBaseUrl, { fetchImpl }), "ToriiBrowserTransactionTimeoutError"],
   ["NexusAppClient", nexusStatusClient, "BrowserTransactionStatusTimeoutError"],
 ]) {
+  test(`${name} requires a height for state Applied and keeps heightless hints pending`, async () => {
+    const status = (source, height) => ({
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: source,
+      status: { kind: "Applied", ...(height === undefined ? {} : { block_height: height }) },
+    });
+    const applied = status("state", 8);
+    const reads = [
+      status("state"), status("cache", 0), status("cache"), status("queue"), applied,
+    ];
+    const client = makeClient(async () => jsonResponse(reads.shift()));
+    await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /height/u);
+    await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /height/u);
+    const result = await client.waitForTransactionStatus(TRANSACTION_HASH, {
+      intervalMs: 0, maxAttempts: 3,
+    });
+    assert.deepEqual(result, applied);
+    assert.equal(reads.length, 0);
+  });
+
+  test(`${name} does not settle from a cache hint when no height is available`, async () => {
+    const client = makeClient();
+    client.getTransactionStatus = async () => ({
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: "cache",
+      status: { kind: "Applied" },
+    });
+    await assert.rejects(
+      client.waitForTransactionStatus(TRANSACTION_HASH, { maxAttempts: 1 }),
+      { name: timeoutName, attempts: 1 },
+    );
+  });
+
+  test(`${name} counts elapsed time independently of wall-clock adjustments`, async (t) => {
+    const client = makeClient();
+    let wall = 10_000;
+    let elapsed = 0;
+    t.mock.method(Date, "now", () => wall);
+    t.mock.method(performance, "now", () => elapsed);
+    const applied = {
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+      status: { kind: "Applied", block_height: 7 },
+    };
+    client.getTransactionStatus = async () => {
+      wall -= 5_000;
+      elapsed += 100;
+      return applied;
+    };
+    await assert.rejects(
+      client.waitForTransactionStatus(TRANSACTION_HASH, { timeoutMs: 100 }),
+      { name: timeoutName },
+    );
+    client.getTransactionStatus = async () => {
+      wall += 5_000;
+      elapsed += 10;
+      return applied;
+    };
+    assert.deepEqual(await client.waitForTransactionStatus(TRANSACTION_HASH, { timeoutMs: 100 }), applied);
+  });
+
   test(`${name} lets cancellation run between immediate zero-interval reads`, async () => {
     const controller = new AbortController();
     const reason = new Error("stop polling before the next read");
@@ -700,9 +940,54 @@ for (const [name, makeClient, timeoutName] of [
     }
   });
 
+  // ToriiBrowserClient offers polling without an onStatus callback.
+  const supportsObserver = name !== "ToriiBrowserClient";
+  if (supportsObserver) {
+    test(`${name} keeps observer edits out of the transaction result`, async () => {
+      const applied = {
+        hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+        status: { kind: "Applied", block_height: 7 },
+      };
+      const client = makeClient(async () => jsonResponse(applied));
+      const result = await client.waitForTransactionStatus(TRANSACTION_HASH, {
+        onStatus(kind, observation) {
+          assert.equal(kind, "Applied");
+          observation.status.kind = "Rejected";
+          observation.hash = "changed";
+        },
+      });
+      assert.deepEqual(result, applied);
+    });
+  }
+
+  for (const stage of supportsObserver ? ["read", "observer"] : ["read"]) {
+    test(`${name} preserves the deadline when a late ${stage} throws`, async (t) => {
+      let now = 0;
+      t.mock.method(performance, "now", () => now);
+      let readSignal;
+      const client = makeClient();
+      const failLate = () => {
+        now += 100;
+        throw new Error("late error");
+      };
+      client.getTransactionStatus = async (_hash, { signal }) => {
+        readSignal = signal;
+        if (stage === "read") failLate();
+        return null;
+      };
+      await assert.rejects(
+        client.waitForTransactionStatus(TRANSACTION_HASH, {
+          timeoutMs: 100, ...(stage === "observer" ? { onStatus: failLate } : {}),
+        }),
+        { name: timeoutName, attempts: 1 },
+      );
+      assert.equal(readSignal.aborted, true);
+    });
+  }
+
   test(`${name} rejects a late Applied result and starts no post-deadline reads`, async (t) => {
     let now = 0;
-    t.mock.method(Date, "now", () => now);
+    t.mock.method(performance, "now", () => now);
     const client = makeClient();
     let calls = 0;
     client.getTransactionStatus = async () => {
@@ -759,7 +1044,7 @@ test("NexusAppClient splits long polling intervals at the platform timer limit",
   const timerLimit = 2_147_483_647;
   let now = 0;
   const delays = [];
-  t.mock.method(Date, "now", () => now);
+  t.mock.method(performance, "now", () => now);
   t.mock.method(globalThis, "setTimeout", (callback, delay) => {
     delays.push(delay);
     now += delay;
@@ -800,4 +1085,54 @@ test("ToriiClient bounds asynchronous status observers and preserves the last ob
     (error) => error.name === "TransactionTimeoutError" &&
       error.attempts === 1 && error.payload === pending,
   );
+});
+
+for (const Client of [ToriiClient, ToriiBrowserClient, NoritoRpcClient]) {
+  test(`${Client.name} accepts request deadlines beyond the signed timer range`, async () => {
+    const applied = {
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+      status: { kind: "Applied", block_height: 7 },
+    };
+    const client = new Client(statusBaseUrl, {
+      timeoutMs: 2 ** 31,
+      async fetchImpl(_url, { signal }) {
+        // Overflowing a signed 32-bit platform timer would abort in 1 ms.
+        await new Promise((resolve) => setTimeout(resolve, 12));
+        signal.throwIfAborted();
+        return Client === NoritoRpcClient ? new Response(Uint8Array.of(7)) : jsonResponse(applied);
+      },
+    });
+    if (Client === NoritoRpcClient) {
+      assert.deepEqual(await client.call("/read", Uint8Array.of(1)), Uint8Array.of(7));
+    } else {
+      assert.deepEqual(await client.getTransactionStatus(TRANSACTION_HASH), applied);
+    }
+  });
+}
+
+test("an asynchronous telemetry failure cannot interrupt a retry or escape unhandled", async () => {
+  let calls = 0;
+  const telemetry = [];
+  const client = new ToriiClient("http://node.example", {
+    allowInsecure: true,
+    authToken: "test-only",
+    maxRetries: 1,
+    backoffInitialMs: 0,
+    async fetchImpl() {
+      calls += 1;
+      return calls === 1 ? new Response(null, { status: 503 }) : new Response("OK\n");
+    },
+    async retryTelemetryHook(event) {
+      telemetry.push(event.status);
+      throw new Error("telemetry unavailable");
+    },
+    async insecureTransportTelemetryHook(event) {
+      telemetry.push(event.method);
+      throw new Error("telemetry unavailable");
+    },
+  });
+  assert.equal((await client.getHealth()).status, "OK");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(telemetry, ["GET", 503]);
 });

@@ -1,5 +1,5 @@
-//! Prepare unsigned instructions only. Treat every file and Torii response as a candidate
-//! preimage until it is verified against the independently selected original native cut.
+//! Verify native handoffs for wallet maintenance and prepare unsigned recovery instructions.
+//! Bind every file and Torii response to the independently selected original native cut.
 
 use super::*;
 use eyre::ensure;
@@ -18,7 +18,10 @@ use iroha_sccp::{
     },
     v1::{
         amount::taira_units,
-        finality::{QcFixedV1, SccpFinalityHeaderV1, outer_result, verify_certificate},
+        finality::{
+            QcFixedV1, SccpFinalityHeaderV1, outer_result, rotation_advances, rotation_cause,
+            verify_certificate,
+        },
     },
 };
 
@@ -236,6 +239,72 @@ fn check_handoff(
     Ok((x, qc.result_body))
 }
 
+// Older signing keys remain able to sign an alternative decision. Bind each
+// handoff to the independently authenticated Global prefix before the wallet
+// verifies destination-specific expiry, keys, latch and checkpoint state.
+pub(in crate::sccp) fn rotation_page(
+    client: &BlockingClient,
+    original: &origin::AuthenticatedOrigin,
+    from: u64,
+    target: u64,
+) -> Result<Vec<SccpRotationV1>> {
+    ensure!(
+        target > from && sync_target(from, target)? == target,
+        "invalid rotation page interval"
+    );
+    let count = usize::try_from(target - from)?;
+    let rows = client.sccp().rotations(from, count)?;
+    verify_page(
+        &rows,
+        from..target,
+        &original.network,
+        &original.instance,
+        |height| {
+            ensure!(
+                height <= original.height(),
+                "rotation is newer than the selected cut"
+            );
+            let proof = client.client().get_sumeragi_finality_proof(
+                std::num::NonZeroU64::new(height).ok_or_else(|| eyre!("zero rotation height"))?,
+                iroha::data_model::block::consensus::SumeragiRootScope::Global,
+            )?;
+            let block = original.verify_retained_block(&proof)?;
+            ensure!(block.height() == height, "wrong original rotation height");
+            Ok(SccpAnchorV1 {
+                core_hash: block.core_hash().0,
+                result: block.result().0,
+            })
+        },
+    )?;
+    Ok(rows)
+}
+
+fn verify_page(
+    rows: &[SccpRotationV1],
+    generations: std::ops::Range<u64>,
+    network: &[u8; 32],
+    instance: &[u8; 32],
+    mut original: impl FnMut(u64) -> Result<SccpAnchorV1>,
+) -> Result<()> {
+    ensure!(
+        !generations.is_empty()
+            && rows.len() == usize::try_from(generations.end - generations.start)?,
+        "incomplete or oversized original rotation page"
+    );
+    let mut previous = 0;
+    for (row, generation) in rows.iter().zip(generations) {
+        let height = row.certificate.height;
+        ensure!(height > previous, "non-increasing rotation heights");
+        let (header, _) = check_handoff(row, network, instance, &original(height)?)?;
+        ensure!(
+            header.generation() == generation,
+            "rotation page skips or repeats a generation"
+        );
+        previous = height;
+    }
+    Ok(())
+}
+
 // A staged deployment can rotate before activation, including during a forgery hold.
 fn check_progress(
     revision: &SccpRouteRevisionV1,
@@ -246,9 +315,7 @@ fn check_progress(
     ensure!(
         !revision.destination_frozen
             && revision.activation != SccpRouteActivationV1::Retired
-            && x.generation() >= previous.generation
-            && x.height() >= previous.start_height
-            && x.generation() >= revision.forgery_floor,
+            && rotation_advances(x, &previous, revision.forgery_floor),
         "handoff does not advance a registered, unfrozen deployment"
     );
     Ok(())
@@ -292,7 +359,8 @@ impl Run for ProveRotationArgs {
                 && successor.committee_root == x.next_committee_root()
                 && Some(successor.start_height) == x.height().checked_add(1)
                 && successor.start_timestamp_ms == x.timestamp_ms()
-                && successor.validity_ms == x.validity_ms(),
+                && successor.validity_ms == x.validity_ms()
+                && successor.cause == rotation_cause(x.committee_root(), x.next_committee_root()),
             "handoff differs from the retained native successor"
         );
         let anchor = original.completed_witness(x.height(), anchor, |height| {

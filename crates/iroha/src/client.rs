@@ -68,6 +68,8 @@ pub mod status;
 mod status_http_tests;
 pub(crate) mod subscriptions;
 mod taira_affine;
+mod taira_bfv;
+pub use taira_bfv::TairaBfvExecution;
 mod transaction_dispatch_error;
 mod transaction_wait;
 mod validator_committee;

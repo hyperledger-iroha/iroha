@@ -3237,10 +3237,13 @@ def test_pipeline_status_finality_helpers_require_exact_authoritative_state(
     applied: bool,
     failure: bool,
 ) -> None:
+    status: dict[str, object] = {"kind": kind}
+    if kind == "Applied" and resolved_from == "state":
+        status["block_height"] = 7
     parsed = ToriiClient._parse_pipeline_status_response(
         {
             "hash": "cd" * 32,
-            "status": {"kind": kind},
+            "status": status,
             "scope": scope,
             "resolved_from": resolved_from,
         },
@@ -3277,6 +3280,24 @@ def test_pipeline_status_parser_rejects_retired_detail_fields(
             payload,
             context="pipeline status",
         )
+
+
+@pytest.mark.parametrize("scope", ["global", "local"])
+def test_pipeline_status_state_applied_needs_block_height(scope: str) -> None:
+    from iroha_torii_client.client import PipelineTransactionStatus, PipelineTransactionStatusResponse
+
+    payload = {
+        "hash": "cd" * 32,
+        "status": {"kind": "Applied"},
+        "scope": scope,
+        "resolved_from": "state",
+    }
+    with pytest.raises(RuntimeError, match="block_height"):
+        ToriiClient._parse_pipeline_status_response(payload, context="pipeline status")
+    response = PipelineTransactionStatusResponse(
+        "cd" * 32, PipelineTransactionStatus("Applied", None), scope, "state"
+    )
+    assert not response.is_authoritatively_applied
 
 
 @pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5, 1 << 64])

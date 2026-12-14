@@ -1203,8 +1203,12 @@ pub(crate) fn execute_borrowed_instruction(
         } else {
             crate::runtime::resolve_executing(state_transaction, instruction)?
         };
-    crate::executor::root_scope::ensure_instruction_scope(instruction, state_transaction)
-        .map_err(|error| Error::from(error.to_string()))?;
+    crate::executor::root_scope::ensure_instruction_scope(
+        instruction,
+        authority,
+        state_transaction,
+    )
+    .map_err(|error| Error::from(error.to_string()))?;
     iroha_logger::debug!(isi=%instruction, "Executing");
     if let Some(result) = native_handler(implementation, instruction)
         .and_then(|handler| handler(instruction, authority, state_transaction))

@@ -241,3 +241,99 @@ test("waitForIsoMessageStatus forwards retry profile and signal to status polls"
   assert.ok(calls.every((entry) => entry.options?.signal === controller.signal));
   assert.ok(calls.every((entry) => entry.options?.retryProfile === "iso-custom"));
 });
+
+for (const stage of ["read", "observer"]) {
+  test(`an abort releases a stalled ISO ${stage} and suppresses late effects`, { timeout: 2_000 }, async () => {
+    const { client } = createClientWithStatusSequence([]);
+    const controller = new AbortController();
+    const reason = new Error("stop the status wait");
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    const terminal = isoStatus("Accepted", "tx", "ACSC");
+    let reads = 0;
+    let observations = 0;
+    const stall = () => {
+      started.resolve();
+      return held.promise;
+    };
+    client.getIsoMessageStatus = async () => {
+      reads += 1;
+      return stage === "read" ? stall() : terminal;
+    };
+    const wait = client.waitForIsoMessageStatus("iso-cancel", {
+      signal: controller.signal,
+      pollIntervalMs: 0,
+      maxAttempts: 2,
+      onPoll: () => {
+        observations += 1;
+        return stage === "observer" ? stall() : undefined;
+      },
+    });
+    await started.promise;
+    controller.abort(reason);
+    // Yield one turn before releasing the original promise. A late success
+    // cannot win the race or trigger another observer or poll.
+    try {
+      const released = await Promise.race([
+        assert.rejects(wait, (error) => error === reason).then(() => true),
+        new Promise((resolve) => setImmediate(resolve, false)),
+      ]);
+      assert.equal(released, true, "cancellation must not wait for the stalled operation");
+    } finally {
+      held.resolve(terminal);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(observations, stage === "read" ? 0 : 1);
+    assert.equal(reads, 1);
+  });
+}
+
+test("ISO cancellation wins even in the final callback and observes late rejections", async () => {
+  for (const outcome of ["resolve", "reject"]) {
+    const controller = new AbortController();
+    const reason = new Error("cancel observation");
+    const { client } = createClientWithStatusSequence([isoStatus("Accepted", "tx", "ACSC")]);
+    await assert.rejects(client.waitForIsoMessageStatus("iso-cancel", {
+      signal: controller.signal,
+      maxAttempts: 1,
+      async onPoll() {
+        controller.abort(reason);
+        if (outcome === "reject") throw new Error("late observer failure");
+      },
+    }), (error) => error === reason);
+  }
+});
+
+test("synchronous ISO errors cannot mask a caller abort in the same operation", async () => {
+  for (const phase of ["read", "observer"]) {
+    for (const cancel of [true, false]) {
+      const controller = new AbortController();
+      const reason = new Error("cancel status check");
+      const failure = new Error("status check failed");
+      const { client } = createClientWithStatusSequence([isoStatus("Rejected")]);
+      const fail = () => {
+        if (cancel) controller.abort(reason);
+        throw failure;
+      };
+      if (phase === "read") client.getIsoMessageStatus = fail;
+      await assert.rejects(client.waitForIsoMessageStatus("iso-error", {
+        signal: controller.signal,
+        maxAttempts: 1,
+        onPoll: fail,
+      }), (error) => error === (cancel ? reason : failure));
+    }
+  }
+});
+
+test("an ISO poll interval longer than the timer limit cannot turn into an immediate retry", async (t) => {
+  const { client, pollLog } = createClientWithStatusSequence([null, isoStatus("Rejected")]);
+  const limit = 2_147_483_647;
+  const scheduled = [];
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => {
+    scheduled.push(ms);
+    queueMicrotask(callback);
+  });
+  await client.waitForIsoMessageStatus("iso-long-delay", { pollIntervalMs: limit + 20, maxAttempts: 2 });
+  assert.deepEqual(scheduled, [limit, 20]);
+  assert.equal(pollLog.length, 2);
+});

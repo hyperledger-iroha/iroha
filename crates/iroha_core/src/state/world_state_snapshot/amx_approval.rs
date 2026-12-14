@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(request.reserved_bytes(), 0);
     }
     #[test]
-    fn checked_permission_comparator_retains_its_own_original_decoder_refusal() {
+    fn exact_permission_comparison_streams_under_zero_decoder_allocation() {
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
         let relay = AccountId::new(signer.public_key().clone());
@@ -285,23 +285,23 @@ mod tests {
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
         let permissions = world.account_permissions().get(&relay).unwrap();
-        let outer = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
-            usize::MAX,
-            usize::MAX,
-            usize::MAX,
-            0,
-            64,
-        ));
-        let error = outer
-            .with(|| require_exact_amx_permission(&approval, permissions, &request))
-            .unwrap_err();
-        let WorldStateSnapshotError::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(cause)) =
-            error
-        else {
-            panic!("checked comparator refused without its original cause: {error}");
-        };
-        assert!(cause.local_refusal().is_some());
-        assert_eq!(request.reserved_bytes(), 0);
+        // The request pool still owns the decoder counters. The borrowed
+        // comparison itself streams even the account ID without scratch.
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let mut changed = approval.clone();
+        changed.transaction_id[0] ^= 1;
+        for (candidate, exact) in [(&approval, true), (&changed, false)] {
+            let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
+                require_exact_amx_permission(candidate, permissions, &request)
+            });
+            if exact {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(WorldStateSnapshotError::Invalid(_))));
+            }
+            assert_eq!(usage.total_allocated_bytes(), 0);
+            assert_eq!(request.reserved_bytes(), 0);
+        }
         require_exact_amx_permission(&approval, permissions, &request).unwrap();
         assert_eq!(request.reserved_bytes(), 0);
     }

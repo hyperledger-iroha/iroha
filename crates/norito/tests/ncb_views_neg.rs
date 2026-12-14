@@ -1020,3 +1020,103 @@ fn u64_u32_bool_delta_underflow_rejected() {
     let res = norito::columnar::view_ncb_u64_u32_bool(&body);
     assert!(res.is_err());
 }
+
+#[test]
+fn name_offsets_must_land_on_utf8_boundaries() {
+    use norito::columnar::*;
+
+    // The blob remains valid UTF-8. Only the boundary between its names is bad.
+    fn split_first_char(mut body: Vec<u8>) -> Vec<u8> {
+        let names = "éx".as_bytes();
+        let start = body.windows(names.len()).position(|w| w == names).unwrap();
+        assert_eq!(&body[start - 8..start - 4], &2u32.to_le_bytes());
+        body[start - 8] = 1;
+        body
+    }
+
+    let rows = [(1, "é", true), (2, "x", false)];
+    for body in [
+        encode_ncb_u64_str_bool_no_dict(&rows),
+        encode_ncb_u64_str_bool_force_dict(&rows),
+    ] {
+        let view = view_ncb_u64_str_bool(&body).unwrap();
+        assert_eq!(view.iter_names().collect::<Vec<_>>(), ["é", "x"]);
+        assert!(matches!(
+            view_ncb_u64_str_bool(&split_first_char(body)),
+            Err(Error::InvalidUtf8)
+        ));
+    }
+
+    let combo = encode_ncb_u64_str_u32_bool(&[(1, "é", 9, true), (2, "x", 7, false)]);
+    assert!(matches!(
+        view_ncb_u64_str_u32_bool(&split_first_char(combo)),
+        Err(Error::InvalidUtf8)
+    ));
+
+    let variants = [
+        (1, EnumBorrow::Name("é"), true),
+        (2, EnumBorrow::Code(9), false),
+        (3, EnumBorrow::Name("x"), true),
+    ];
+    for dict in [false, true] {
+        let body = encode_ncb_u64_enum_bool(&variants, false, dict, false);
+        assert!(matches!(
+            view_ncb_u64_enum_bool(&split_first_char(body)),
+            Err(Error::InvalidUtf8)
+        ));
+    }
+
+    let opt = encode_opt_str_column(&[Some("é"), None, Some("x")]).0;
+    assert!(matches!(
+        view_opt_str_column(&split_first_char(opt), 3),
+        Err(Error::InvalidUtf8)
+    ));
+    let block = encode_ncb_u64_optstr_bool(&[(1, Some("é"), true), (2, Some("x"), false)]);
+    assert!(matches!(
+        view_ncb_u64_optstr_bool(&split_first_char(block)),
+        Err(Error::InvalidUtf8)
+    ));
+}
+
+#[test]
+fn embedded_optional_names_check_extent_before_charging_the_field() {
+    use norito::{
+        DecodeLimits,
+        columnar::{encode_ncb_u64_optstr_bool, view_ncb_u64_optstr_bool},
+        with_decode_limits,
+    };
+
+    let mut block = encode_ncb_u64_optstr_bool(&[(1, Some("x"), true)]);
+    // The last offset precedes a one-byte blob and one byte of flags.
+    let last = block.len() - 6;
+    block[last..last + 4].copy_from_slice(&100u32.to_le_bytes());
+    let result = with_decode_limits(DecodeLimits::new(1, 8, 1, 4096, 8), || {
+        view_ncb_u64_optstr_bool(&block)
+    });
+    assert!(matches!(result, Err(Error::LengthMismatch)));
+}
+
+#[test]
+fn optional_dense_indexes_span_partial_and_empty_chunks() {
+    use norito::columnar::*;
+
+    let values: Vec<_> = (0..521u32)
+        .map(|i| (i % 3 == 0 && !(256..512).contains(&i)).then_some(i))
+        .collect();
+    let names: Vec<_> = values
+        .iter()
+        .map(|v| v.map(|i| if i == 0 { "" } else { "雪" }))
+        .collect();
+    let (numbers, _) = encode_opt_u32_column(&values);
+    let (texts, _) = encode_opt_str_column(&names);
+    let numbers = view_opt_u32_column(&numbers, values.len()).unwrap();
+    let texts = view_opt_str_column(&texts, names.len()).unwrap();
+    for i in 0..values.len() {
+        assert_eq!(numbers.get(i), values[i]);
+        assert_eq!(texts.get(i).unwrap(), names[i]);
+    }
+    for i in [values.len(), usize::MAX] {
+        assert_eq!(numbers.get(i), None);
+        assert_eq!(texts.get(i).unwrap(), None);
+    }
+}

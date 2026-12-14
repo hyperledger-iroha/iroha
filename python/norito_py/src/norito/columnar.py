@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from . import aos
 from .heuristics import (
@@ -155,22 +155,14 @@ def decode_ncb_u64_optstr_bool(
 ) -> List[Tuple[int, Optional[str], bool]]:
     if len(data) < 5:
         raise ValueError("NCB optstr payload too short")
-    offset = 0
-    n = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-    offset += 4
-    desc = data[offset]
-    offset += 1
+    n = int.from_bytes(data[:4], "little")
+    desc = data[4]
     if desc not in (DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL):
         raise ValueError(f"Unsupported optstr descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, offset, n, desc == DESC_U64_DELTA_OPTSTR_BOOL)
+    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_OPTSTR_BOOL)
     values, offset = _decode_opt_str_column(data, offset, n)
-    flags, offset = _decode_flags(data, offset, n)
-    if offset != len(data):
-        raise ValueError("Trailing bytes after optstr decode")
-    rows: List[Tuple[int, Optional[str], bool]] = []
-    for idx in range(n):
-        rows.append((ids[idx], values[idx], flags[idx]))
-    return rows
+    flags = _decode_flags(data, offset, n)
+    return list(zip(ids, values, flags, strict=True))
 
 
 def encode_ncb_u64_optu32_bool(
@@ -232,22 +224,14 @@ def decode_ncb_u64_optu32_bool(
 ) -> List[Tuple[int, Optional[int], bool]]:
     if len(data) < 5:
         raise ValueError("NCB optu32 payload too short")
-    offset = 0
-    n = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-    offset += 4
-    desc = data[offset]
-    offset += 1
+    n = int.from_bytes(data[:4], "little")
+    desc = data[4]
     if desc not in (DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL):
         raise ValueError(f"Unsupported optu32 descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, offset, n, desc == DESC_U64_DELTA_OPTU32_BOOL)
+    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_OPTU32_BOOL)
     values, offset = _decode_opt_u32_column(data, offset, n)
-    flags, offset = _decode_flags(data, offset, n)
-    if offset != len(data):
-        raise ValueError("Trailing bytes after optu32 decode")
-    rows: List[Tuple[int, Optional[int], bool]] = []
-    for idx in range(n):
-        rows.append((ids[idx], values[idx], flags[idx]))
-    return rows
+    flags = _decode_flags(data, offset, n)
+    return list(zip(ids, values, flags, strict=True))
 
 
 def encode_ncb_u64_bytes_bool(rows: Sequence[Tuple[int, bytes, bool]]) -> bytes:
@@ -313,33 +297,15 @@ def decode_rows_u64_bytes_bool_adaptive(
 def decode_ncb_u64_bytes_bool(data: bytes) -> List[Tuple[int, bytes, bool]]:
     if len(data) < 5:
         raise ValueError("NCB bytes payload too short")
-    offset = 0
-    n = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-    offset += 4
-    desc = data[offset]
-    offset += 1
+    n = int.from_bytes(data[:4], "little")
+    desc = data[4]
     if desc not in (DESC_U64_BYTES_BOOL, DESC_U64_DELTA_BYTES_BOOL):
         raise ValueError(f"Unsupported bytes descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, offset, n, desc == DESC_U64_DELTA_BYTES_BOOL)
-    offset = _align(offset, 4)
-    offsets = []
-    for _ in range(n + 1):
-        offsets.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-        offset += 4
-    total_blob = offsets[-1] if offsets else 0
-    blob = data[offset : offset + total_blob]
-    if len(blob) != total_blob:
-        raise ValueError("NCB bytes payload truncated (blob)")
-    offset += total_blob
-    flags, offset = _decode_flags(data, offset, n)
-    if offset != len(data):
-        raise ValueError("Trailing bytes after bytes decode")
-    rows: List[Tuple[int, bytes, bool]] = []
-    for idx in range(n):
-        start = offsets[idx]
-        end = offsets[idx + 1]
-        rows.append((ids[idx], bytes(blob[start:end]), flags[idx]))
-    return rows
+    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_BYTES_BOOL)
+    offset = _align_column(data, offset, 4)
+    fields, offset = _decode_offset_fields(data, offset, n, bytes)
+    flags = _decode_flags(data, offset, n)
+    return list(zip(ids, fields, flags, strict=True))
 
 
 def encode_ncb_u64_enum_bool(
@@ -407,69 +373,19 @@ def decode_ncb_u64_enum_bool(
 ) -> List[Tuple[int, Union[EnumName, EnumCode], bool]]:
     if len(data) < 5:
         raise ValueError("NCB enum payload too short")
-    offset = 0
-    n = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-    offset += 4
-    desc = data[offset]
-    offset += 1
+    n = int.from_bytes(data[:4], "little")
+    desc = data[4]
     use_delta_ids, use_name_dict, use_code_delta = _parse_enum_descriptor(desc)
-    ids, offset = _decode_ids(data, offset, n, use_delta_ids)
+    ids, offset = _decode_ids(data, n, use_delta_ids)
     tags = data[offset : offset + n]
     if len(tags) != n:
         raise ValueError("NCB enum payload truncated (tags)")
     offset += n
     name_count = sum(1 for tag in tags if tag == TAG_ENUM_NAME)
     code_count = n - name_count
-    names: List[str]
-    if use_name_dict:
-        offset = _align(offset, 4)
-        if offset + 4 > len(data):
-            raise ValueError("NCB enum payload truncated (dict len)")
-        dict_len = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-        offset += 4
-        dict_offsets = []
-        for _ in range(dict_len + 1):
-            if offset + 4 > len(data):
-                raise ValueError("NCB enum payload truncated (dict offsets)")
-            dict_offsets.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        total = dict_offsets[-1] if dict_offsets else 0
-        blob = data[offset : offset + total]
-        if len(blob) != total:
-            raise ValueError("NCB enum payload truncated (dict blob)")
-        offset += total
-        dictionary = []
-        for idx in range(dict_len):
-            start = dict_offsets[idx]
-            end = dict_offsets[idx + 1]
-            dictionary.append(blob[start:end].decode("utf-8"))
-        offset = _align(offset, 4)
-        indices = []
-        for _ in range(name_count):
-            if offset + 4 > len(data):
-                raise ValueError("NCB enum payload truncated (dict codes)")
-            indices.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        names = [dictionary[idx] for idx in indices]
-    else:
-        offset = _align(offset, 4)
-        offsets = []
-        for _ in range(name_count + 1):
-            if offset + 4 > len(data):
-                raise ValueError("NCB enum payload truncated (name offsets)")
-            offsets.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        total = offsets[-1] if offsets else 0
-        blob = data[offset : offset + total]
-        if len(blob) != total:
-            raise ValueError("NCB enum payload truncated (name blob)")
-        offset += total
-        names = []
-        for idx in range(name_count):
-            start = offsets[idx]
-            end = offsets[idx + 1]
-            names.append(blob[start:end].decode("utf-8"))
-    offset = _align(offset, 4)
+    names, offset = _decode_names(data, offset, name_count, use_name_dict)
+    # The code column is aligned even when every row contains a name.
+    offset = _align_column(data, offset, 4)
     codes: List[int] = []
     if code_count:
         if use_code_delta:
@@ -490,9 +406,7 @@ def decode_ncb_u64_enum_bool(
                     raise ValueError("NCB enum payload truncated (codes)")
                 codes.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
                 offset += 4
-    flags, offset = _decode_flags(data, offset, n)
-    if offset != len(data):
-        raise ValueError("Trailing bytes after enum decode")
+    flags = _decode_flags(data, offset, n)
     rows: List[Tuple[int, Union[EnumName, EnumCode], bool]] = []
     name_idx = 0
     code_idx = 0
@@ -521,74 +435,77 @@ def _should_use_columnar(row_count: int) -> bool:
 
 
 def decode_ncb_u64_str_bool(data: bytes) -> List[Tuple[int, str, bool]]:
-    offset = 0
     if len(data) < 5:
         raise ValueError("NCB payload too short")
-    n = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-    offset += 4
-    desc = data[offset]
-    offset += 1
+    n = int.from_bytes(data[:4], "little")
+    desc = data[4]
     if desc not in (DESC_U64_STR_BOOL, DESC_U64_DELTA_STR_BOOL, DESC_U64_DICT_STR_BOOL):
         raise ValueError(f"Unsupported str/bool descriptor 0x{desc:02x}")
-    ids: List[int]
-    if desc == DESC_U64_DELTA_STR_BOOL:
-        offset = _align(offset, 8)
-        base = int.from_bytes(data[offset : offset + 8], "little", signed=False)
-        offset += 8
-        ids = [base]
-        while len(ids) < n:
-            value, offset = decode_varint(data, offset)
-            delta = _zigzag_decode(value)
-            ids.append((ids[-1] + delta) & 0xFFFFFFFFFFFFFFFF)
-    else:
-        offset = _align(offset, 8)
-        ids = []
-        for _ in range(n):
-            ids.append(int.from_bytes(data[offset : offset + 8], "little", signed=False))
-            offset += 8
-    offset = _align(offset, 4)
-    if desc == DESC_U64_DICT_STR_BOOL:
-        dict_len = int.from_bytes(data[offset : offset + 4], "little", signed=False)
-        offset += 4
-        dict_offsets: List[int] = []
-        for _ in range(dict_len + 1):
-            dict_offsets.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        dict_blob = data[offset : offset + dict_offsets[-1]]
-        offset += dict_offsets[-1]
-        dictionary = []
-        for i in range(dict_len):
-            start = dict_offsets[i]
-            end = dict_offsets[i + 1]
-            dictionary.append(dict_blob[start:end].decode("utf-8"))
-        offset = _align(offset, 4)
-        codes: List[int] = []
-        for _ in range(n):
-            codes.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        names = [dictionary[code] for code in codes]
-    else:
-        offsets: List[int] = []
-        for _ in range(n + 1):
-            offsets.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-            offset += 4
-        blob = data[offset : offset + offsets[-1]]
-        offset += offsets[-1]
-        names = []
-        for i in range(n):
-            start = offsets[i]
-            end = offsets[i + 1]
-            names.append(blob[start:end].decode("utf-8"))
-    bit_bytes = (n + 7) // 8
-    flags = data[offset : offset + bit_bytes]
-    if len(flags) != bit_bytes:
-        raise ValueError("NCB payload truncated (flags)")
-    out: List[Tuple[int, str, bool]] = []
-    for idx in range(n):
-        byte = flags[idx // 8]
-        bit = (byte >> (idx % 8)) & 1
-        out.append((ids[idx], names[idx], bool(bit)))
-    return out
+    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_STR_BOOL)
+    names, offset = _decode_names(data, offset, n, desc == DESC_U64_DICT_STR_BOOL)
+    flags = _decode_flags(data, offset, n)
+    return list(zip(ids, names, flags, strict=True))
+
+
+def _align_column(data: bytes, offset: int, align: int, *, base: int = 0) -> int:
+    """Consume only zero padding up to the next column boundary."""
+    aligned = base + _align(offset - base, align)
+    if aligned > len(data) or any(data[offset:aligned]):
+        raise ValueError("Invalid NCB column padding")
+    return aligned
+
+
+_Field = TypeVar("_Field", str, bytes)
+
+
+def _decode_offset_fields(
+    data: bytes, offset: int, count: int, decode: Callable[[bytes], _Field]
+) -> Tuple[List[_Field], int]:
+    """Read each field between adjacent offsets without copying the whole blob."""
+    blob_start = offset + 4 * (count + 1)
+    if blob_start > len(data):
+        raise ValueError("NCB payload truncated (offsets)")
+    if int.from_bytes(data[offset : offset + 4], "little") != 0:
+        raise ValueError("NCB offsets must start at zero")
+
+    fields = []
+    start = blob_start
+    for pos in range(offset + 4, blob_start, 4):
+        end = blob_start + int.from_bytes(data[pos : pos + 4], "little")
+        if end < start or end > len(data):
+            raise ValueError("Invalid NCB field offset")
+        # Decoding names individually rejects splits inside a UTF-8 character.
+        fields.append(decode(data[start:end]))
+        start = end
+    return fields, start
+
+
+def _utf8(field: bytes) -> str:
+    return field.decode("utf-8")
+
+
+def _decode_names(
+    data: bytes, offset: int, count: int, use_dict: bool
+) -> Tuple[List[str], int]:
+    offset = _align_column(data, offset, 4)
+    if not use_dict:
+        return _decode_offset_fields(data, offset, count, _utf8)
+
+    if offset + 4 > len(data):
+        raise ValueError("NCB payload truncated (dictionary length)")
+    size = int.from_bytes(data[offset : offset + 4], "little")
+    dictionary, offset = _decode_offset_fields(data, offset + 4, size, _utf8)
+    offset = _align_column(data, offset, 4)
+    end = offset + 4 * count
+    if end > len(data):
+        raise ValueError("NCB payload truncated (dictionary codes)")
+    names = []
+    for pos in range(offset, end, 4):
+        code = int.from_bytes(data[pos : pos + 4], "little")
+        if code >= size:
+            raise ValueError("Invalid NCB name dictionary code")
+        names.append(dictionary[code])
+    return names, end
 
 
 def _encode_ncb_u64_str_bool_offsets(rows: Sequence[Tuple[int, str, bool]]) -> bytes:
@@ -861,40 +778,20 @@ def _encode_opt_str_column(values: Sequence[Optional[str]]) -> Tuple[bytes, int]
     return bytes(buf), present
 
 
+def _decode_presence(data: bytes, offset: int, n: int) -> Tuple[bytes, int, int]:
+    bits = _read_bitmap(data, offset, n, "presence")
+    # Optional columns align values relative to their own presence bitset.
+    start = _align_column(data, offset + len(bits), 4, base=offset)
+    return bits, sum(byte.bit_count() for byte in bits), start
+
+
 def _decode_opt_str_column(
     data: bytes, offset: int, n: int
 ) -> Tuple[List[Optional[str]], int]:
-    bit_bytes = (n + 7) // 8
-    start = offset
-    bits = data[offset : offset + bit_bytes]
-    if len(bits) != bit_bytes:
-        raise ValueError("NCB optstr payload truncated (presence bits)")
-    offset += bit_bytes
-    present = _count_bits(bits, n)
-    mis = (offset - start) % 4
-    if mis:
-        offset += 4 - mis
-    offsets_bytes = data[offset : offset + 4 * (present + 1)]
-    if len(offsets_bytes) != 4 * (present + 1):
-        raise ValueError("NCB optstr payload truncated (offsets)")
-    offset += 4 * (present + 1)
-    last = int.from_bytes(offsets_bytes[-4:], "little", signed=False) if present else 0
-    blob = data[offset : offset + last]
-    if len(blob) != last:
-        raise ValueError("NCB optstr payload truncated (blob)")
-    offset += last
-    present_values: List[str] = []
-    for idx in range(present):
-        start = int.from_bytes(offsets_bytes[idx * 4 : idx * 4 + 4], "little", signed=False)
-        end = int.from_bytes(
-            offsets_bytes[(idx + 1) * 4 : (idx + 1) * 4 + 4], "little", signed=False
-        )
-        present_values.append(blob[start:end].decode("utf-8"))
-    expanded: List[Optional[str]] = []
-    name_iter = iter(present_values)
-    for bit in _iter_bits(bits, n):
-        expanded.append(next(name_iter) if bit else None)
-    return expanded, offset
+    bits, present, offset = _decode_presence(data, offset, n)
+    names, offset = _decode_offset_fields(data, offset, present, _utf8)
+    values = iter(names)
+    return [next(values) if bit else None for bit in _iter_bits(bits, n)], offset
 
 
 def _encode_opt_u32_column(values: Sequence[Optional[int]]) -> bytes:
@@ -913,33 +810,21 @@ def _encode_opt_u32_column(values: Sequence[Optional[int]]) -> bytes:
 
 
 def _decode_opt_u32_column(data: bytes, offset: int, n: int) -> Tuple[List[Optional[int]], int]:
-    bit_bytes = (n + 7) // 8
-    start = offset
-    bits = data[offset : offset + bit_bytes]
-    if len(bits) != bit_bytes:
-        raise ValueError("NCB optu32 payload truncated (presence bits)")
-    offset += bit_bytes
-    present = _count_bits(bits, n)
-    mis = (offset - start) % 4
-    if mis:
-        offset += 4 - mis
-    values: List[int] = []
-    for _ in range(present):
-        if offset + 4 > len(data):
-            raise ValueError("NCB optu32 payload truncated (values)")
-        values.append(int.from_bytes(data[offset : offset + 4], "little", signed=False))
-        offset += 4
-    expanded: List[Optional[int]] = []
-    val_iter = iter(values)
-    for bit in _iter_bits(bits, n):
-        expanded.append(next(val_iter) if bit else None)
-    return expanded, offset
+    bits, present, offset = _decode_presence(data, offset, n)
+    end = offset + 4 * present
+    if end > len(data):
+        raise ValueError("NCB optu32 payload truncated (values)")
+    values = (int.from_bytes(data[i : i + 4], "little") for i in range(offset, end, 4))
+    return [next(values) if bit else None for bit in _iter_bits(bits, n)], end
 
 
-def _decode_ids(
-    data: bytes, offset: int, n: int, use_delta: bool
-) -> Tuple[List[int], int]:
-    offset = _align(offset, 8)
+def _decode_ids(data: bytes, n: int, use_delta: bool) -> Tuple[List[int], int]:
+    # The ID column always follows the four-byte count and one-byte descriptor.
+    offset = _align_column(data, 5, 8)
+    # A delta column needs the full base ID and at least one byte per subsequent ID.
+    minimum = 8 + (n - 1) if use_delta and n else 8 * n
+    if minimum > len(data) - offset:
+        raise ValueError("NCB payload truncated (IDs)")
     ids: List[int] = []
     if use_delta and n:
         base = int.from_bytes(data[offset : offset + 8], "little", signed=False)
@@ -958,26 +843,22 @@ def _decode_ids(
     return ids, offset
 
 
-def _decode_flags(data: bytes, offset: int, n: int) -> Tuple[List[bool], int]:
-    bit_bytes = (n + 7) // 8
-    bits = data[offset : offset + bit_bytes]
-    if len(bits) != bit_bytes:
-        raise ValueError("NCB payload truncated (flags)")
-    offset += bit_bytes
-    flags = [bit for bit in _iter_bits(bits, n)]
-    return flags, offset
+def _read_bitmap(data: bytes, offset: int, n: int, field: str) -> bytes:
+    size = (n + 7) // 8
+    bits = data[offset : offset + size]
+    if len(bits) != size:
+        raise ValueError(f"NCB payload truncated ({field} bits)")
+    used = n % 8
+    if used and bits[-1] >> used:
+        raise ValueError(f"Invalid NCB {field} padding")
+    return bits
 
 
-def _count_bits(bits: bytes, total: int) -> int:
-    full_bytes = total // 8
-    count = 0
-    for idx in range(full_bytes):
-        count += bin(bits[idx]).count("1")
-    remaining = total % 8
-    if remaining:
-        mask = (1 << remaining) - 1
-        count += bin(bits[full_bytes] & mask).count("1")
-    return count
+def _decode_flags(data: bytes, offset: int, n: int) -> List[bool]:
+    bits = _read_bitmap(data, offset, n, "flag")
+    if offset + len(bits) != len(data):
+        raise ValueError("Trailing bytes after NCB flags")
+    return list(_iter_bits(bits, n))
 
 
 def _iter_bits(bits: bytes, total: int) -> Iterable[bool]:

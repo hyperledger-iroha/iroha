@@ -877,7 +877,7 @@ fn ram_lfe_execute_dto_contains_opaque_output_without_a_fabricated_opening() {
         evaluation_key_digest: p.evaluation_key_digest,
         verification_mode: p.verification_mode,
     };
-    let dto = ram_lfe_execute_response(&receipt, &draft);
+    let dto = ram_lfe_execute_response(&receipt, &draft).unwrap();
     assert_eq!(dto.program_id, program.program_id.to_string());
     let native_program_frame = norito::encode_canonical(&program.program_id).unwrap();
     assert!(!native_program_frame.is_empty() && native_program_frame.len() <= 4096);
@@ -894,11 +894,33 @@ fn ram_lfe_execute_dto_contains_opaque_output_without_a_fabricated_opening() {
     );
     assert_eq!(dto.receipt.attestation.kind, "signed");
     assert!(dto.receipt.attestation.signature.is_some());
+    assert_eq!(dto.receipt.clone().into_signed_receipt().unwrap(), receipt);
+    let mut ambiguous = dto.receipt.clone();
+    ambiguous.attestation.proof_backend = Some("other".to_owned());
+    assert!(ambiguous.into_signed_receipt().is_err());
+    let mut invalid = dto.receipt.clone();
+    invalid.attestation.signature = Some("00".to_owned());
+    assert!(invalid.into_signed_receipt().is_err());
     let bytes = norito::json::to_vec(&dto).unwrap();
     let raw: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
     let object = raw.as_object().unwrap();
     assert!(!object.contains_key("output_hex"));
     assert!(!object.contains_key("output_opening"));
+    let request = routing::RamLfeReceiptVerifyRequestDto {
+        receipt: receipt.clone(),
+        output_hex: Some(dto.opaque_output),
+    };
+    let json = norito::json::to_vec(&request).unwrap();
+    let verify: norito::json::Value = norito::json::from_slice(&json).unwrap();
+    assert_eq!(
+        verify.as_object().unwrap().get("receipt"),
+        object.get("receipt")
+    );
+    let parsed: routing::RamLfeReceiptVerifyRequestDto = norito::json::from_slice(&json).unwrap();
+    assert_eq!(parsed.receipt, receipt);
+    let frame = norito::encode_canonical(&request).unwrap();
+    let native: routing::RamLfeReceiptVerifyRequestDto = norito::decode_canonical(&frame).unwrap();
+    assert_eq!(native.receipt, receipt);
 }
 #[cfg(feature = "app_api")]
 #[tokio::test]

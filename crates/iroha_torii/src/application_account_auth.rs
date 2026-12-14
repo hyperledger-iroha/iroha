@@ -7,6 +7,16 @@ macro_rules! authenticated_application_query {
 }
 #[cfg(feature = "app_api")]
 const OWNER_EXECUTE_MAX_BODY_BYTES: usize = 16 * 1024;
+// The registered Taira BFV profiles carry up to 64 ciphertext slots as
+// hexadecimal Norito bytes. The HKDF parser retains its own smaller bound.
+#[cfg(feature = "app_api")]
+fn ram_lfe_execution_body_limit(app: &SharedAppState) -> usize {
+    if iroha_data_model::is_taira_testnet(app.state.chain_id_ref()) {
+        iroha_torii_shared::ram_lfe::TAIRA_BFV_MAX_BODY_BYTES
+    } else {
+        OWNER_EXECUTE_MAX_BODY_BYTES
+    }
+}
 // A phone claim or resolution carries two 4,627-byte ML-DSA-87 signatures as
 // hex (18,508 bytes) plus the two statements and the owner's request fields.
 #[cfg(feature = "app_api")]
@@ -161,7 +171,7 @@ fn add_authenticated_application_compute_routes(
         identifier_owner_query!(
             handler_ram_lfe_execute,
             max_body_bytes,
-            OWNER_EXECUTE_MAX_BODY_BYTES
+            ram_lfe_execution_body_limit(app_state)
         ),
     );
     builder.route(

@@ -7,6 +7,7 @@ advanced callers.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Union
 
@@ -289,11 +290,18 @@ def _strict_nexus_lane_config(
 
 
 class NexusAppError(RuntimeError):
-    """Typed error raised by :class:`NexusAppClient`."""
+    """A facade error with the local hash on submission, receipt and wait failures.
 
-    def __init__(self, code: str, message: str):
+    The hash identifies what to reconcile. It does not prove that Torii received
+    or accepted the transaction.
+    """
+
+    def __init__(
+        self, code: str, message: str, *, signed_transaction_hash_hex: Optional[str] = None
+    ):
         super().__init__(message)
         self.code = code
+        self.signed_transaction_hash_hex = signed_transaction_hash_hex
 
 
 @dataclass(frozen=True)
@@ -540,19 +548,27 @@ _TRANSACTION_WAIT_OPTION_FIELDS = frozenset(
 )
 
 
-def _transaction_wait_options(value: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _transaction_wait_options(
+    value: Optional[Mapping[str, Any]], *, wait: bool,
+) -> dict[str, Any]:
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise NexusAppError("invalid_wait_options", "wait_options must be a mapping")
-    unsupported = [key for key in value if key not in _TRANSACTION_WAIT_OPTION_FIELDS]
+    options = dict(value)
+    unsupported = [key for key in options if key not in _TRANSACTION_WAIT_OPTION_FIELDS]
     if unsupported:
         raise NexusAppError(
             "invalid_wait_options",
             "wait_options contains unsupported fields: "
             + ", ".join(sorted(repr(key) for key in unsupported)),
         )
-    return dict(value)
+    if wait:
+        try:
+            _validate_transaction_wait_options(**options, submitting=True)
+        except (TypeError, ValueError) as exc:
+            raise NexusAppError("invalid_wait_options", str(exc)) from exc
+    return options
 
 
 def _exact_account_id_for_chain(
@@ -711,13 +727,29 @@ def _require_account_algorithm(algorithm: Any, expected: str) -> str:
     return algorithm
 
 
-def _submission_hash_hex(submission: Any) -> Optional[str]:
+def _snapshot_submission(submission: Any, hash_hex: str) -> Optional[dict[str, Any]]:
+    """Bind the returned receipt to the local hash before a waiter can reuse it."""
     if submission is None:
         return None
     try:
-        return _transaction_receipt_hash_hex(submission)
-    except (TypeError, ValueError, RuntimeError) as exc:
-        raise NexusAppError("invalid_transaction_hash", str(exc)) from exc
+        if not isinstance(submission, Mapping):
+            raise ValueError("transaction receipt must be a mapping")
+        receipt = dict(submission)
+        payload = receipt.get("payload")
+        if isinstance(payload, Mapping):
+            receipt["payload"] = dict(payload)
+        submitted_hash_hex = _transaction_receipt_hash_hex(receipt)
+    except Exception as exc:
+        raise NexusAppError(
+            "invalid_transaction_hash", str(exc), signed_transaction_hash_hex=hash_hex
+        ) from exc
+    if submitted_hash_hex != hash_hex:
+        raise NexusAppError(
+            "transaction_hash_mismatch",
+            f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
+            signed_transaction_hash_hex=hash_hex,
+        )
+    return receipt
 
 
 def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike], expected: str) -> NexusWalletSignature:
@@ -1359,15 +1391,10 @@ class NexusAppClient:
         nibble is the Iroha ``HashOf`` marker. ToriiClient binds that assertion to the
         authenticated wire before dispatch, even for an empty acknowledgment.
         With ``wait=True``, a custom Torii waiter must return the matching global,
-        state-resolved ``Applied`` pipeline response.
+        state-resolved ``Applied`` pipeline response at a positive block height.
         """
 
-        options = _transaction_wait_options(wait_options)
-        if wait:
-            try:
-                _validate_transaction_wait_options(**options)
-            except (TypeError, ValueError) as exc:
-                raise NexusAppError("invalid_wait_options", str(exc)) from exc
+        options = _transaction_wait_options(wait_options, wait=wait)
         expected, _ = _single_key_account(signable.authority, self.config.account_chain_discriminant)
         _require_account_algorithm(signable.signature_algorithm, expected)
         normalized = _normalize_signature(signature, expected)
@@ -1438,30 +1465,43 @@ class NexusAppClient:
             else:
                 submission = torii.submit_transaction(signed_transaction)
         except Exception as exc:
-            raise NexusAppError("submit_failed", str(exc)) from exc
-        submitted_hash_hex = _submission_hash_hex(submission)
-        if submitted_hash_hex and submitted_hash_hex != hash_hex:
             raise NexusAppError(
-                "transaction_hash_mismatch",
-                f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
-            )
+                "submit_failed", str(exc), signed_transaction_hash_hex=hash_hex
+            ) from exc
+        submission = _snapshot_submission(submission, hash_hex)
 
         status = None
         if waiter is not None:
+            timeout = options.get("timeout")
+            deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+            def wait_error(code: str, message: str) -> NexusAppError:
+                return NexusAppError(code, message, signed_transaction_hash_hex=hash_hex)
+
+            def check_deadline() -> None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    message = f"status wait for submitted transaction {hash_hex} timed out"
+                    raise wait_error("status_wait_failed", message) from TimeoutError(message)
+
             try:
                 observation = waiter(hash_hex, **options)
             except Exception as exc:
-                raise NexusAppError("status_wait_failed", str(exc)) from exc
+                check_deadline()
+                raise wait_error("status_wait_failed", str(exc)) from exc
+            check_deadline()
             try:
                 status = _normalize_public_pipeline_status(observation, hash_hex)
-            except (TypeError, ValueError) as exc:
-                raise NexusAppError("status_wait_non_applied", str(exc)) from exc
+            except Exception as exc:
+                # A delegated mapping can fail while yielding fields.
+                check_deadline()
+                raise wait_error("status_wait_non_applied", str(exc)) from exc
+            check_deadline()
             if (
                 status["scope"] != "global"
                 or status["resolved_from"] != "state"
                 or status["status"]["kind"] != "Applied"
             ):
-                raise NexusAppError(
+                raise wait_error(
                     "status_wait_non_applied",
                     "Torii status waiter returned before global state-resolved Applied finality",
                 )
@@ -1483,6 +1523,7 @@ class NexusAppClient:
     ) -> NexusTransferReceipt:
         """One-call transfer wrapper over draft, signature, finalization, submit, and wait."""
 
+        options = _transaction_wait_options(wait_options, wait=wait)
         for context, account in (
             ("Connect session approved account", session.approved_account),
             ("transfer authority", input.authority),
@@ -1512,7 +1553,7 @@ class NexusAppClient:
             signable,
             signature,
             wait=wait,
-            wait_options=wait_options,
+            wait_options=options,
         )
 
 __all__ = [

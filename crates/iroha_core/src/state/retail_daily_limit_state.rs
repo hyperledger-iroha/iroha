@@ -10,11 +10,16 @@ use iroha_data_model::asset::{
     RetailIdentityAttestationV1, RetailMonetaryPurposeV1,
     retail_daily_limit::{
         RETAIL_ACTIVATION_STATE_PREFIX_V1, RETAIL_POLICY_STATE_PREFIX_V1,
-        retail_activation_state_path_v1, retail_policy_state_path_v1,
+        retail_activation_state_path_v1, retail_policy_state_path_v1, retail_state_lookup_v1,
     },
 };
 use iroha_data_model::isi::error::InstructionExecutionError;
 use iroha_data_model::isi::retail_daily_limit::RetailMonetaryMovementV1;
+
+#[path = "retail_daily_limit_state/admitted.rs"]
+mod admitted;
+pub(crate) use admitted::{AdmittedPolicy, AdmittedUsage};
+use iroha_primitives::numeric::QuantityAccumulator;
 
 pub const POLICY_ROOT: &str = RETAIL_POLICY_STATE_PREFIX_V1;
 pub const ACTIVATION_ROOT: &str = RETAIL_ACTIVATION_STATE_PREFIX_V1;
@@ -23,12 +28,24 @@ pub const USAGE_ROOT: &str = "retail_day_usage_v1/";
 pub const MONETARY_OPERATION_ROOT: &str = "retail_day_monetary_operation_v1/";
 const DAY_MS: u64 = 86_400_000;
 
-fn definition_digest(definition: &AssetDefinitionId) -> String {
-    hex::encode(super::canonical_text_digest::definition(definition).as_ref())
+// The longest key (usage) has a fixed root, two 64-digit digests,
+// two decimal u64s and three separators. Only a write needs an owned path.
+type RetailLookup = arrayvec::ArrayString<208>;
+
+fn append_digest(path: &mut RetailLookup, digest: &[u8]) {
+    let mut text = [0; 64];
+    hex::encode_to_slice(digest, &mut text).expect("exact 32-byte retail digest");
+    path.push_str(std::str::from_utf8(&text).expect("hex digits are ASCII"));
 }
 
-fn account_digest(account: &AccountId) -> String {
-    hex::encode(super::canonical_text_digest::account(account).as_ref())
+fn definition_prefix(root: &str, definition: &AssetDefinitionId) -> RetailLookup {
+    let mut path = RetailLookup::new();
+    path.push_str(root);
+    append_digest(
+        &mut path,
+        super::canonical_text_digest::definition(definition).as_ref(),
+    );
+    path
 }
 
 fn fixed_path(value: &str) -> StatePath {
@@ -51,9 +68,11 @@ pub fn activation_key(definition: &AssetDefinitionId) -> StatePath {
 }
 
 fn policy_digest(policy: &RetailDailyLimitPolicyV1) -> Result<[u8; 32], String> {
-    let bytes = norito::encode_canonical(policy)
-        .map_err(|error| format!("cannot encode retail DAY policy digest: {error}"))?;
-    Ok(*Hash::new(bytes).as_ref())
+    let digest = Hash::new_from_writer(|output| {
+        norito::core::write_canonical_to_writer(policy, output).map_err(std::io::Error::other)
+    })
+    .map_err(|error| format!("cannot encode retail DAY policy digest: {error}"))?;
+    Ok(*digest.as_ref())
 }
 
 pub fn activation_for_policy(
@@ -84,44 +103,57 @@ fn validate_activation(
     Ok(())
 }
 
+fn identity_lookup(
+    definition: &AssetDefinitionId,
+    dataspace: DataSpaceId,
+    account: &AccountId,
+) -> RetailLookup {
+    use std::fmt::Write as _;
+    let mut path = definition_prefix(IDENTITY_ROOT, definition);
+    write!(path, "/{}/", dataspace.as_u64()).expect("bounded data space identifier");
+    append_digest(
+        &mut path,
+        super::canonical_text_digest::account(account).as_ref(),
+    );
+    path
+}
+
 pub fn identity_key(
     definition: &AssetDefinitionId,
     dataspace: DataSpaceId,
     account: &AccountId,
 ) -> StatePath {
-    fixed_path(
-        &(format!(
-            "{IDENTITY_ROOT}{}/{}/{}",
-            definition_digest(definition),
-            dataspace.as_u64(),
-            account_digest(account)
-        )),
-    )
+    fixed_path(identity_lookup(definition, dataspace, account).as_str())
+}
+
+fn usage_lookup(key: &RetailDailyUsageKeyV1) -> RetailLookup {
+    use std::fmt::Write as _;
+    let mut path = definition_prefix(USAGE_ROOT, &key.asset_definition_id);
+    write!(path, "/{}/", key.physical_dataspace.as_u64()).expect("bounded data space identifier");
+    append_digest(&mut path, &key.identity.digest);
+    write!(path, "/{}", key.utc_day_start_ms).expect("bounded UTC day");
+    path
 }
 
 pub fn usage_key(key: &RetailDailyUsageKeyV1) -> StatePath {
-    fixed_path(
-        &(format!(
-            "{USAGE_ROOT}{}/{}/{}/{}",
-            definition_digest(&key.asset_definition_id),
-            key.physical_dataspace.as_u64(),
-            hex::encode(key.identity.digest),
-            key.utc_day_start_ms
-        )),
-    )
+    fixed_path(usage_lookup(key).as_str())
+}
+
+fn monetary_operation_lookup(
+    definition: &AssetDefinitionId,
+    operation_digest: &[u8; 32],
+) -> RetailLookup {
+    let mut path = definition_prefix(MONETARY_OPERATION_ROOT, definition);
+    path.push('/');
+    append_digest(&mut path, operation_digest);
+    path
 }
 
 pub fn monetary_operation_key(
     definition: &AssetDefinitionId,
     operation_digest: &[u8; 32],
 ) -> StatePath {
-    fixed_path(
-        &(format!(
-            "{MONETARY_OPERATION_ROOT}{}/{}",
-            definition_digest(definition),
-            hex::encode(operation_digest)
-        )),
-    )
+    fixed_path(monetary_operation_lookup(definition, operation_digest).as_str())
 }
 
 pub fn monetary_operation_exists(
@@ -131,7 +163,7 @@ pub fn monetary_operation_exists(
 ) -> bool {
     world
         .smart_contract_state()
-        .get(&monetary_operation_key(definition, operation_digest))
+        .get(monetary_operation_lookup(definition, operation_digest).as_str())
         .is_some()
 }
 
@@ -208,44 +240,55 @@ fn validate_first_release_policy(policy: &RetailDailyLimitPolicyV1) -> Result<()
     Ok(())
 }
 
+fn policy_for_exact_with<T: std::borrow::Borrow<RetailDailyLimitPolicyV1>, E>(
+    world: &impl WorldReadOnly,
+    definition: &AssetDefinitionId,
+    dataspace: DataSpaceId,
+    decode_policy: impl FnOnce(&[u8]) -> Result<T, E>,
+    reject: impl FnOnce(String) -> E,
+) -> Result<Option<T>, E> {
+    let path = retail_state_lookup_v1(definition, Some(dataspace));
+    let Some(bytes) = world.smart_contract_state().get(path.as_ref()) else {
+        return Ok(None);
+    };
+    let owned = decode_policy(bytes)?;
+    let policy = owned.borrow();
+    if &policy.asset_definition_id != definition || policy.physical_dataspace != dataspace {
+        return Err(reject(
+            "retail DAY policy payload differs from its exact native key".to_owned(),
+        ));
+    }
+    validate_first_release_policy(policy).map_err(reject)?;
+    Ok(Some(owned))
+}
+
 pub fn policy_for_exact(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
     dataspace: DataSpaceId,
 ) -> Result<Option<RetailDailyLimitPolicyV1>, String> {
-    policy_for_exact_attempt(world, None, definition, dataspace).map_err(ReadError::into_string)
+    policy_for_exact_with(
+        world,
+        definition,
+        dataspace,
+        |bytes| decode(bytes, "policy"),
+        std::convert::identity,
+    )
 }
 
-/// Read the exact policy without losing the transaction's original decoder refusal.
+/// Keep the cap and verification key with their exact original charges through use.
 pub fn policy_for_exact_in_transaction(
     world: &WorldTransaction<'_, '_>,
     definition: &AssetDefinitionId,
     dataspace: DataSpaceId,
-) -> Result<Option<RetailDailyLimitPolicyV1>, InstructionExecutionError> {
-    policy_for_exact_attempt(world, Some(world), definition, dataspace)
-        .map_err(|error| error.into_instruction(world))
-}
-
-fn policy_for_exact_attempt(
-    world: &impl WorldReadOnly,
-    owner: Option<&WorldTransaction<'_, '_>>,
-    definition: &AssetDefinitionId,
-    dataspace: DataSpaceId,
-) -> Result<Option<RetailDailyLimitPolicyV1>, ReadError> {
-    let path = policy_key(definition, dataspace);
-    let Some(bytes) = world.smart_contract_state().get(&path) else {
-        return Ok(None);
-    };
-    let policy: RetailDailyLimitPolicyV1 = decode_attempt(owner, bytes, "policy")?;
-    if &policy.asset_definition_id != definition || policy.physical_dataspace != dataspace {
-        return Err(
-            "retail DAY policy payload differs from its exact native key"
-                .to_owned()
-                .into(),
-        );
-    }
-    validate_first_release_policy(&policy)?;
-    Ok(Some(policy))
+) -> Result<Option<AdmittedPolicy>, InstructionExecutionError> {
+    policy_for_exact_with(
+        world,
+        definition,
+        dataspace,
+        |bytes| admitted::read(world, bytes),
+        |message| InstructionExecutionError::InvariantViolation(message.into()),
+    )
 }
 
 pub fn activation_for_exact(
@@ -269,10 +312,10 @@ fn activation_for_exact_attempt(
     owner: Option<&WorldTransaction<'_, '_>>,
     policy: &RetailDailyLimitPolicyV1,
 ) -> Result<RetailDailyActivationV1, ReadError> {
-    let path = activation_key(&policy.asset_definition_id);
+    let path = retail_state_lookup_v1(&policy.asset_definition_id, None);
     let bytes = world
         .smart_contract_state()
-        .get(&path)
+        .get(path.as_ref())
         .ok_or_else(|| "retail DAY policy has no exact activation marker".to_owned())?;
     let activation: RetailDailyActivationV1 = decode_attempt(owner, bytes, "activation")?;
     validate_activation(&activation, policy)?;
@@ -283,7 +326,15 @@ pub fn has_policy_for_definition(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
 ) -> Result<bool, String> {
-    has_policy_for_definition_attempt(world, None, definition).map_err(ReadError::into_string)
+    let Some(activation) =
+        activation_for_definition(world, None, definition).map_err(ReadError::into_string)?
+    else {
+        return Ok(false);
+    };
+    let policy = policy_for_exact(world, definition, activation.physical_dataspace)?
+        .ok_or_else(|| "retail DAY activation has no exact policy".to_owned())?;
+    validate_activation(&activation, &policy)?;
+    Ok(true)
 }
 
 /// Discover the governed definition without converting an unfinished decode to absence or rejection.
@@ -291,23 +342,31 @@ pub fn has_policy_for_definition_in_transaction(
     world: &WorldTransaction<'_, '_>,
     definition: &AssetDefinitionId,
 ) -> Result<bool, InstructionExecutionError> {
-    has_policy_for_definition_attempt(world, Some(world), definition)
-        .map_err(|error| error.into_instruction(world))
+    let Some(activation) = activation_for_definition(world, Some(world), definition)
+        .map_err(|error| error.into_instruction(world))?
+    else {
+        return Ok(false);
+    };
+    let policy = policy_for_exact_in_transaction(world, definition, activation.physical_dataspace)?
+        .ok_or_else(|| {
+            InstructionExecutionError::InvariantViolation(
+                "retail DAY activation has no exact policy".into(),
+            )
+        })?;
+    validate_activation(&activation, &policy)
+        .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
+    Ok(true)
 }
 
-fn has_policy_for_definition_attempt(
+fn activation_for_definition(
     world: &impl WorldReadOnly,
     owner: Option<&WorldTransaction<'_, '_>>,
     definition: &AssetDefinitionId,
-) -> Result<bool, ReadError> {
-    let Some(bytes) = world
-        .smart_contract_state()
-        .get(&activation_key(definition))
-    else {
-        // An orphan policy is rejected by snapshot validation. Native activation
-        // writes marker and policy atomically, and generic state calls cannot
-        // mutate either reserved root.
-        return Ok(false);
+) -> Result<Option<RetailDailyActivationV1>, ReadError> {
+    let path = retail_state_lookup_v1(definition, None);
+    let Some(bytes) = world.smart_contract_state().get(path.as_ref()) else {
+        // The native write is atomic, and snapshot validation rejects an orphan policy.
+        return Ok(None);
     };
     let activation: RetailDailyActivationV1 = decode_attempt(owner, bytes, "activation")?;
     if &activation.asset_definition_id != definition {
@@ -317,10 +376,7 @@ fn has_policy_for_definition_attempt(
                 .into(),
         );
     }
-    let policy = policy_for_exact_attempt(world, owner, definition, activation.physical_dataspace)?
-        .ok_or_else(|| "retail DAY activation has no exact policy".to_owned())?;
-    validate_activation(&activation, &policy)?;
-    Ok(true)
+    Ok(Some(activation))
 }
 
 /// Read an identity attestation while preserving original transaction-local decode failures.
@@ -341,8 +397,8 @@ fn identity_for_exact_attempt(
     dataspace: DataSpaceId,
     account: &AccountId,
 ) -> Result<Option<RetailIdentityAttestationV1>, ReadError> {
-    let path = identity_key(definition, dataspace, account);
-    let Some(bytes) = world.smart_contract_state().get(&path) else {
+    let path = identity_lookup(definition, dataspace, account);
+    let Some(bytes) = world.smart_contract_state().get(path.as_str()) else {
         return Ok(None);
     };
     let attestation: RetailIdentityAttestationV1 =
@@ -360,55 +416,48 @@ fn identity_for_exact_attempt(
     Ok(Some(attestation))
 }
 
+#[cfg(test)]
 pub fn usage_for_exact(
     world: &impl WorldReadOnly,
     key: &RetailDailyUsageKeyV1,
 ) -> Result<Option<Quantity>, String> {
-    usage_for_exact_attempt(world, None, key).map_err(ReadError::into_string)
-}
-
-/// Read a usage row with decoder refusals bound to the original transaction.
-pub fn usage_for_exact_in_transaction(
-    world: &WorldTransaction<'_, '_>,
-    key: &RetailDailyUsageKeyV1,
-) -> Result<Option<Quantity>, InstructionExecutionError> {
-    usage_for_exact_attempt(world, Some(world), key).map_err(|error| error.into_instruction(world))
-}
-
-fn usage_for_exact_attempt(
-    world: &impl WorldReadOnly,
-    owner: Option<&WorldTransaction<'_, '_>>,
-    key: &RetailDailyUsageKeyV1,
-) -> Result<Option<Quantity>, ReadError> {
-    let path = usage_key(key);
-    let Some(bytes) = world.smart_contract_state().get(&path) else {
+    let path = usage_lookup(key);
+    let Some(bytes) = world.smart_contract_state().get(path.as_str()) else {
         return Ok(None);
     };
-    let (stored_key, amount): (RetailDailyUsageKeyV1, Quantity) =
-        decode_attempt(owner, bytes, "usage")?;
+    let (stored_key, amount): (RetailDailyUsageKeyV1, Quantity) = decode(bytes, "usage")?;
     if &stored_key != key || amount.is_zero() {
-        return Err("retail DAY usage payload differs from its exact native key"
-            .to_owned()
-            .into());
+        return Err("retail DAY usage payload differs from its exact native key".to_owned());
     }
     Ok(Some(amount))
 }
 
-pub fn encode_usage(key: &RetailDailyUsageKeyV1, amount: &Quantity) -> Result<Vec<u8>, String> {
-    if amount.is_zero() {
-        return Err("retail DAY usage must be positive".to_owned());
+/// Read a usage row with decoder refusals bound to the original transaction.
+pub(crate) fn usage_for_exact_in_transaction(
+    world: &WorldTransaction<'_, '_>,
+    key: &RetailDailyUsageKeyV1,
+) -> Result<Option<QuantityAccumulator>, InstructionExecutionError> {
+    let path = usage_lookup(key);
+    let Some(bytes) = world.smart_contract_state().get(path.as_str()) else {
+        return Ok(None);
+    };
+    let (stored_key, amount) = admitted::read_usage(world, bytes)?;
+    if &stored_key != key || amount.is_zero() {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "retail DAY usage payload differs from its exact native key".into(),
+        ));
     }
-    norito::encode_canonical(&(key.clone(), amount.clone()))
-        .map_err(|error| format!("cannot encode retail DAY usage: {error}"))
+    Ok(Some(amount))
 }
 
-pub fn put_usage(
+pub(crate) fn put_usage(
     world: &mut WorldTransaction<'_, '_>,
-    key: &RetailDailyUsageKeyV1,
-    amount: &Quantity,
+    update: &AdmittedUsage,
 ) -> Result<(), String> {
-    let bytes = encode_usage(key, amount)?;
-    world.smart_contract_state.insert(usage_key(key), bytes);
+    let bytes = update.encode()?;
+    world
+        .smart_contract_state
+        .insert(usage_key(update.key()), bytes);
     Ok(())
 }
 
@@ -841,30 +890,118 @@ mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
 
     #[test]
-    fn retail_day_keys_keep_the_original_identifier_text_digests() {
+    fn sccp_retail_day_keys_keep_the_original_identifier_text_digests() {
         let definition = AssetDefinitionId::derive_from_components(
             iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
             "kina".parse().expect("asset name"),
         );
         let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());
-        for _repeat in 0..2 {
+        let definition_text = text_digest(definition.to_string());
+        let account_text = text_digest(ALICE_ID.to_string());
+        let digest = [0xCE; 32];
+        let encoded = hex::encode(digest);
+        for value in [0, 7, u64::MAX] {
+            let scope = DataSpaceId::new(value);
+            let usage = RetailDailyUsageKeyV1 {
+                asset_definition_id: definition.clone(),
+                physical_dataspace: scope,
+                identity: iroha_data_model::asset::RetailIdentityCommitmentV1 { digest },
+                utc_day_start_ms: value,
+            };
             assert_eq!(
-                definition_digest(&definition),
-                text_digest(definition.to_string())
+                identity_key(&definition, scope, &ALICE_ID),
+                fixed_path(&format!(
+                    "{IDENTITY_ROOT}{definition_text}/{value}/{account_text}"
+                ))
             );
-            assert_eq!(account_digest(&ALICE_ID), text_digest(ALICE_ID.to_string()));
+            assert_eq!(
+                usage_key(&usage),
+                fixed_path(&format!(
+                    "{USAGE_ROOT}{definition_text}/{value}/{encoded}/{value}"
+                ))
+            );
+            assert_eq!(
+                monetary_operation_key(&definition, &digest),
+                fixed_path(&format!(
+                    "{MONETARY_OPERATION_ROOT}{definition_text}/{encoded}"
+                ))
+            );
             assert_eq!(
                 activation_key(&definition),
                 retail_activation_state_path_v1(&definition)
             );
         }
     }
+
+    #[test]
+    fn sccp_retail_identity_usage_and_replay_lookups_need_no_owned_paths() {
+        use crate::smartcontracts::isi::sccp::test_support::header;
+        let (world, policy, _) = snapshot_fixture();
+        let state = State::new_for_testing(
+            world,
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(header(2));
+        let mut tx = block.transaction();
+        let definition = &policy.asset_definition_id;
+        let usage = RetailDailyUsageKeyV1 {
+            asset_definition_id: definition.clone(),
+            physical_dataspace: policy.physical_dataspace,
+            identity: iroha_data_model::asset::RetailIdentityCommitmentV1 { digest: [1; 32] },
+            utc_day_start_ms: 86_400_000,
+        };
+        let operation = [0xab; 32];
+        assert_eq!(
+            crate::test_allocations::allocations_during(|| {
+                assert!(
+                    identity_for_exact_in_transaction(
+                        tx.world(),
+                        definition,
+                        policy.physical_dataspace,
+                        &policy.identity_issuer
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    usage_for_exact_in_transaction(tx.world(), &usage)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!monetary_operation_exists(
+                    tx.world(),
+                    definition,
+                    &operation
+                ));
+            }),
+            0
+        );
+        tx.world
+            .smart_contract_state
+            .insert(monetary_operation_key(definition, &operation), vec![1]);
+        assert_eq!(
+            crate::test_allocations::allocations_during(|| {
+                assert!(monetary_operation_exists(
+                    tx.world(),
+                    definition,
+                    &operation
+                ));
+                assert!(!monetary_operation_exists(
+                    tx.world(),
+                    definition,
+                    &[0xac; 32]
+                ));
+            }),
+            0
+        );
+    }
     use iroha_data_model::{account::Account, asset::AssetDefinition, domain::Domain};
     use iroha_model_base::domain::DomainId;
     use iroha_primitives::numeric::NumericSpec;
     use iroha_test_samples::{ALICE_ID, BOB_ID};
 
-    fn snapshot_fixture() -> (World, RetailDailyLimitPolicyV1, KeyPair) {
+    pub(super) fn snapshot_fixture() -> (World, RetailDailyLimitPolicyV1, KeyPair) {
         let domain_id = DomainId::try_new("retail", "bpng").expect("test domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
@@ -946,7 +1083,7 @@ mod tests {
                     norito::encode_canonical(&policy).unwrap(),
                     norito::encode_canonical(&activation).unwrap(),
                     norito::encode_canonical(&identity).unwrap(),
-                    encode_usage(&usage, &Quantity::one()).unwrap(),
+                    norito::encode_canonical(&(usage.clone(), Quantity::one())).unwrap(),
                 ];
                 for (path, bytes) in paths.iter().cloned().zip(bytes) {
                     world.smart_contract_state.insert(path, bytes);

@@ -23,16 +23,17 @@ const receiptHeaders = {
   "x-iroha-entrypoint-hash": fixtureTransactionHash,
   "x-iroha-signed-transaction-hash": fixtureTransactionHash,
 };
-// Rust TransactionSubmissionReceipt::sign for nexus_connect_transfer_v1.
+// Rust TransactionSubmissionReceipt::sign using Ed25519 seed [0x42; 32] for
+// nexus_connect_transfer_v1.
 const signedReceipt = {
   payload: {
-    entrypoint_hash: "hash:EF1E1042FB07356FA96D6D51898837F5D2030B8E6286ACB1C31076501360AAD5#3A25",
-    signed_transaction_hash: "hash:EF1E1042FB07356FA96D6D51898837F5D2030B8E6286ACB1C31076501360AAD5#3A25",
+    entrypoint_hash: "hash:0BD7C63CCD1F14AF0C7F7AA808601D59BDC1449B3F15207D6E346DD8F8F766CB#4A38",
+    signed_transaction_hash: "hash:0BD7C63CCD1F14AF0C7F7AA808601D59BDC1449B3F15207D6E346DD8F8F766CB#4A38",
     submitted_at_ms: 1234567890,
     submitted_at_height: 7,
-    signer: "ed01200D7550754E0800A5D237EEF5826035766B9B3E5A15868A940AB289958788E3B0",
+    signer: "ed01202152F8D19B791D24453242E15F2EAB6CB7CFFA7B6A5ED30097960E069881DB12",
   },
-  signature: "1DF5779782D33C52220EEB64FBF194C41D95083A18CA43AD4A6E08A0C7BD7E8BFB092E07D968FCFEA4F30682D5A166365D642E1AA2AEADA3A10BB2EB00420800",
+  signature: "A96305DF5E442DB6EA7D825EA57AF5A349E9E27A4CEBB1CAD9DDE9CF61167C34E96B5F87C90D1E95E06128285CCD02A829B42818E9D8FF6A3100001EB1A24D0C",
 };
 
 function hexBytes(value) {
@@ -693,6 +694,53 @@ test("browser Nexus cancels rejected Torii response streams", async () => {
   assert.equal(statusCancelled, 1);
 });
 
+test("browser Nexus validates wait options before requesting a wallet signature", async () => {
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  const controller = new AbortController();
+  const reason = new Error("no signature requested");
+  controller.abort(reason);
+  let signatures = 0;
+  client.buildTransferDraft = () => ({ signable: {} });
+  client.requestSignature = async () => {
+    signatures += 1;
+    throw new Error("unexpected wallet request");
+  };
+  for (const options of [
+    { intervalMs: -1 }, { maxAttempts: 0 }, { wait: false, timeoutMs: 500 },
+    { signal: controller.signal }, { get timeoutMs() { throw new Error("unexpected getter"); } },
+  ]) {
+    await assert.rejects(client.transferWithWallet(null, {}, options), (error) => {
+      assert.equal(error.code, options.signal ? "operation_aborted" : "invalid_finalize_options");
+      assert.equal(error.submissionState, "not_submitted");
+      if (options.signal) assert.equal(error.cause, reason);
+      return true;
+    });
+  }
+  const duringDraft = new AbortController();
+  client.buildTransferDraft = () => {
+    duringDraft.abort(reason);
+    return { signable: {} };
+  };
+  await assert.rejects(
+    client.transferWithWallet(null, {}, { signal: duringDraft.signal }),
+    { code: "operation_aborted", cause: reason, submissionState: "not_submitted" },
+  );
+  assert.equal(signatures, 0);
+});
+
+test("browser Nexus snapshots wait options before the wallet can change them", async () => {
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  const options = { intervalMs: 5, maxAttempts: 2 };
+  client.buildTransferDraft = () => ({ signable: {} });
+  client.requestSignature = async () => {
+    options.maxAttempts = 0;
+    options.wait = false;
+    return {};
+  };
+  client.finalizeAndSubmit = async (_signable, _signature, received) => ({ ...received });
+  assert.deepEqual(await client.transferWithWallet(null, {}, options), { intervalMs: 5, maxAttempts: 2 });
+});
+
 test("browser Nexus raw status reads allow only explicit diagnostic scopes", async () => {
   const urls = [];
   const client = new NexusAppClient({
@@ -1148,6 +1196,7 @@ test("browser Nexus aborts an uncooperative Fetch implementation via intrinsics"
 
 test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", { timeout: 5_000 }, async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  t.mock.method(performance, "now", () => Date.now());
   for (const scenario of ["body", "cancel"]) {
     let stalledOperations = 0;
     const started = Promise.withResolvers();

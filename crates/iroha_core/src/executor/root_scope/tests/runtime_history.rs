@@ -16,7 +16,7 @@ fn scope(state: &State, ds: DataSpaceId, instruction: &InstructionBox) -> Result
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
     bind_scope(&mut tx, ds);
-    ensure_instruction_scope(instruction, &mut tx).map_err(|error| error.to_string())
+    ensure_instruction_scope(instruction, &ALICE_ID, &mut tx).map_err(|error| error.to_string())
 }
 
 fn unowned(result: Result<(), String>) -> bool {
@@ -105,6 +105,6 @@ fn private_root_owns_its_floor_and_receipts_once_its_selection_installs_their_st
     }
     tx.current_dataspace_id = Some(DataSpaceId::new(ds.as_u64() + 1));
     for instruction in [&floor, &receipt] {
-        assert!(ensure_instruction_scope(instruction, &mut tx).is_err());
+        assert!(ensure_instruction_scope(instruction, &ALICE_ID, &mut tx).is_err());
     }
 }

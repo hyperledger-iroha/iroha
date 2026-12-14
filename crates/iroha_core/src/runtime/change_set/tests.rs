@@ -782,7 +782,7 @@ fn block_start_stops_a_release_that_cannot_install_the_successor_storage() {
 #[test]
 fn live_sccp_distinguishes_a_missing_release_from_a_blocked_settlement() {
     use crate::smartcontracts::isi::sccp::test_support::{
-        ONE_XOR, authority, funded_xor_state, install_value_route,
+        ONE_XOR, authority, funded_route_state, install_value_route,
     };
     use iroha_data_model::{
         bridge::SccpNetworkV1,
@@ -793,7 +793,7 @@ fn live_sccp_distinguishes_a_missing_release_from_a_blocked_settlement() {
     let keys = validators();
     let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
     for missing in [true, false] {
-        let state = funded_xor_state(&authority(1), ONE_XOR);
+        let state = funded_route_state(&authority(1), ONE_XOR);
         let mut block = state.block(header_at(149));
         let mut tx = block.transaction();
         install_value_route(

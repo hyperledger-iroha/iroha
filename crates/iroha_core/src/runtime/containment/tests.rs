@@ -219,7 +219,7 @@ fn sccp_containment_preserves_executing_and_pending_verifier_hooks() {
 #[test]
 fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
     use crate::smartcontracts::isi::sccp::test_support::{
-        ONE_XOR, authority, funded_xor_state, install_value_route,
+        ONE_XOR, authority, funded_route_state, install_value_route,
     };
     use iroha_data_model::{
         bridge::SccpNetworkV1,
@@ -232,7 +232,7 @@ fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
 
     let primary = members(1..8);
     // Route escrow creation requires the original crypto policy and XOR definition.
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     commit_panel(&state, Some(&panel(&primary, &members(21..28))));
     let mut block = state.block(header(2, NOW_MS));
     let mut tx = block.transaction();

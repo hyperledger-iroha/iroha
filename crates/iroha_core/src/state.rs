@@ -21619,7 +21619,7 @@ impl World {
                 return Err("native game roster is impossible for its manifest and phase".into());
             }
             let admission = GameAdmissionBodyV1::from_session(session);
-            admission.validate()?;
+            admission.validate_for_manifest(&session.manifest)?;
             if session.phase != GamePhaseV1::Lobby
                 && session.roster_hash != game_roster_hash_v1(&session.network_id, id, &admission)
             {
@@ -21627,6 +21627,7 @@ impl World {
                     "native game admission commitment differs from its immutable records".into(),
                 );
             }
+            crate::smartcontracts::isi::game::validate_restored_game_history(session)?;
             crate::smartcontracts::isi::game::items::validate_restored_items(self, session)?;
             crate::smartcontracts::isi::game::resources::validate_restored_resources(
                 self, session,

@@ -419,6 +419,10 @@ def test_payloads_and_message_ids_match_rust_payload_fixture():
         decoded = decode_payload(payload)
         assert payload_hash(payload) == unhex(direction["payload_hash"])
         source, dest = BY_DOMAIN[decoded.source_domain], BY_DOMAIN[decoded.dest_domain]
+        # Positive directions use real Ed25519 commitments. The envelope alone
+        # also accepts opaque codec-3 bytes, including retired account layouts.
+        account = decoded.sender if source is TAIRA else decoded.recipient
+        assert len(account) == 50 and account[:2] == b"\x04\x01", direction["label"]
         assert direction["label"] == f"{source.name}->{dest.name}"
         assert lane_bytes(source, dest, network_id) == unhex(direction["lane_bytes"])
         assert message_id(source, dest, network_id, payload) == unhex(direction["message_id"])

@@ -7501,8 +7501,16 @@
    "reason": "administrative",
    "note": "A governed record of a key, policy, profile, issuer, parameter set or lifecycle state. It creates, moves and locks no unit."
   },
-  "soracloud::RunSoracloudFheJob": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
-  "soracloud::RecordSoracloudDecryptionRequest": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
+  "soracloud::RunSoracloudFheJob": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "A Taira test job can update a ciphertext and its audit record without creating, moving or locking units."
+  },
+  "soracloud::RecordSoracloudDecryptionRequest": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "An authorized Taira request records an audit event without creating, moving or locking units."
+  },
   "verifying_keys::RegisterVerifyingKey": {
    "value_bearing": false,
    "reason": "administrative",

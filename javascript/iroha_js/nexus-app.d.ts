@@ -254,6 +254,7 @@ export interface NexusTransactionCodec {
 }
 
 export interface NexusToriiClient {
+  /** Resolve with an acknowledgement or receipt. An optional accepted field must be true. */
   submitTransaction(payload: Buffer): Promise<unknown>;
   /** Required when finalize options omit `wait` or set it to `true`. */
   waitForTransactionStatus?(

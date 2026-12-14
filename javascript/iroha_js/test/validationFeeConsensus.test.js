@@ -700,7 +700,7 @@ test("Torii validation-fee proof pages reject malformed and noncanonical Content
     const malformed = proofResponse({ contentLength });
     await assert.rejects(
       () => fetchProofPage(proofPageClient(malformed)),
-      /validation-fee proof response Content-Length must be a canonical unsigned decimal integer/u,
+      /validation-fee proof response has an invalid Content-Length header/u,
       JSON.stringify(contentLength),
     );
     assert.equal(malformed.streamState.cancelled, true, JSON.stringify(contentLength));
@@ -726,7 +726,7 @@ test("Torii validation-fee proof pages reject declared, missing-length, and unde
   for (const entry of cases) {
     await assert.rejects(
       () => fetchProofPage(proofPageClient(entry.response)),
-      /validation-fee proof response exceeds its 4194304-byte size bound/u,
+      /validation-fee proof response exceeds the 4194304-byte response limit/u,
       entry.name,
     );
     assert.equal(entry.response.streamState.cancelled, true, entry.name);
@@ -737,7 +737,7 @@ test("Torii validation-fee proof pages reject a body that is not a byte stream",
   const unreadable = proofResponse({ readable: false });
   await assert.rejects(
     () => fetchProofPage(proofPageClient(unreadable)),
-    /validation-fee proof response body is not readable as a byte stream/u,
+    /validation-fee proof response requires a byte-stream response body/u,
   );
   assert.equal(unreadable.streamState.cancelled, true);
 });

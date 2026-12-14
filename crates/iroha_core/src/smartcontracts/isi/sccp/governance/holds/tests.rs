@@ -273,8 +273,21 @@ fn attestation_authenticates_generation_root_and_refuses_unknown_revision() {
     row.proven_rotation = Some(pin);
     risk::put(&mut stx, (NETWORK, 1), row).unwrap();
     attest(&mut stx, &action).expect_err("wrong handoff height");
+    pin = sample_pin(&later);
+    pin.until_ms += 1;
+    row.proven_rotation = Some(pin);
+    risk::put(&mut stx, (NETWORK, 1), row).unwrap();
+    attest(&mut stx, &action).expect_err("a destination cannot extend the original deadline");
     row.proven_rotation = Some(sample_pin(&later));
     risk::put(&mut stx, (NETWORK, 1), row).unwrap();
+    let mut resync = later.clone();
+    resync.cause = iroha_data_model::sccp::generation::SccpGenerationCauseV1::Resync;
+    install_generation(&mut stx, 2, &resync).unwrap();
+    attest(&mut stx, &action).expect_err("resync has no certified installing handoff");
+    resync.cause = iroha_data_model::sccp::generation::SccpGenerationCauseV1::KeyChange;
+    install_generation(&mut stx, 2, &resync).unwrap();
+    attest(&mut stx, &action).expect_err("same-root handoff cannot be a key change");
+    install_generation(&mut stx, 2, &later).unwrap();
     assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
     client.frozen = Some(
         iroha_data_model::sccp::light_client::SccpLcFreezeReasonV1::Parliament(

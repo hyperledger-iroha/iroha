@@ -2251,8 +2251,10 @@ class HttpClientTransport private constructor(
                     config.defaultHeaders(),
                     config.allowLocalDevelopmentHttp(),
                 ).also(::notifyRequest)
-            } catch (error: RuntimeException) {
-                future.completeExceptionally(error)
+            } catch (error: Throwable) {
+                // A scheduled request observer can throw a checked exception. Settle
+                // the public wait even when the caller has disabled its deadline.
+                if (!poll.ended()) future.completeExceptionally(error)
                 return
             }
             if (poll.ended()) return
@@ -2295,7 +2297,11 @@ class HttpClientTransport private constructor(
         val options = poll.options
         try {
             if (poll.ended()) return false
-            if (throwable != null) { val cause = unwrapCompletion(throwable); notifyFailure(request, cause); future.completeExceptionally(cause); return false }
+            if (throwable != null) {
+                val cause = unwrapCompletion(throwable)
+                notifyFailure(request, cause)
+                throw cause
+            }
             response!!
             val configuredMaxAttempts = options.maxAttempts
             val statusCode = response.statusCode
@@ -2313,7 +2319,8 @@ class HttpClientTransport private constructor(
             }
             val clientResponse = ClientResponse(statusCode, body, response.message, null, extractRejectCode(response))
             notifyResponse(request, clientResponse)
-            if (statusCode != 200 && statusCode != 404) { future.completeExceptionally(buildPipelineStatusHttpException(hashHex, response)); return false }
+            if (poll.ended()) return false
+            if (statusCode != 200 && statusCode != 404) throw buildPipelineStatusHttpException(hashHex, response)
             val payload =
                 if (statusCode == 404) null
                 else parsePipelineStatusPayload(clientResponse.body)
@@ -2334,8 +2341,10 @@ class HttpClientTransport private constructor(
             if (isFailure) { future.completeExceptionally(TransactionStatusException(hashHex, statusLiteral, payload)); return false }
             if (configuredMaxAttempts != null && nextAttempts >= configuredMaxAttempts) { future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status after $nextAttempts attempts", hashHex, nextAttempts, payload)); return false }
             return true
-        } catch (e: Exception) {
-            if (!future.isDone) future.completeExceptionally(e)
+        } catch (e: Throwable) {
+            // Scheduled callbacks share the deadline thread. Check the clock
+            // before publishing their errors even if the timer has yet to run.
+            if (!poll.ended()) future.completeExceptionally(e)
             return false
         }
     }
@@ -2379,7 +2388,16 @@ class HttpClientTransport private constructor(
 
     private fun notifyRequest(request: TransportRequest) { emitDeviceProfileTelemetry(); emitNetworkContextTelemetry(); for (o in config.observers()) o.onRequest(request) }
     private fun notifyResponse(request: TransportRequest, response: ClientResponse) { for (o in config.observers()) o.onResponse(request, response) }
-    private fun notifyFailure(request: TransportRequest, error: Throwable) { for (o in config.observers()) o.onFailure(request, error) }
+    private fun notifyFailure(request: TransportRequest, error: Throwable) {
+        // A callback must never replace a dispatch failure or its reconciliation hash.
+        for (observer in config.observers()) {
+            try {
+                observer.onFailure(request, error)
+            } catch (observerError: Throwable) {
+                if (observerError !== error) error.addSuppressed(observerError)
+            }
+        }
+    }
 
     private fun buildJsonGetRequest(
         path: String,
@@ -2692,11 +2710,7 @@ class HttpClientTransport private constructor(
             }
             consume(response)
         } catch (error: Throwable) {
-            try {
-                notifyFailure(request, error)
-            } catch (observerError: Throwable) {
-                if (observerError !== error) error.addSuppressed(observerError)
-            }
+            notifyFailure(request, error)
             throw CompletionException(error)
         }
     }

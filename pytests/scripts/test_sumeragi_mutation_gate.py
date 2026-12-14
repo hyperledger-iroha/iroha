@@ -666,6 +666,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC991": {"sumeragi/evidence.rs"},
         "HC992": {"sumeragi/evidence/record.rs"},
         "HC993": {"sumeragi/penalties.rs"},
+        "HC994": {"sumeragi/evidence.rs"},
+        "HC995": {"sumeragi/evidence.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1077,7 +1079,7 @@ def test_core_decode_gate_requires_original_source_and_sccp_policy_controls():
     )),
     ("HC973", (
         ("smartcontracts::isi::sccp::escrow::preflight::tests::bounded_inputs_keep_exact_original_charges_until_drop_and_unwind",
-         "HC973 preflight account backing must retain the original allocation pool",
+         "HC973 preflight quantity backing must retain the original allocation pool",
          "crates/iroha_core/src/smartcontracts/isi/sccp/escrow/preflight.rs"),
     )),
     ("HC974", (
@@ -4594,6 +4596,8 @@ def test_world_evidence_edits_preserve_the_original_storage_refusal():
     for identifier, name in (
         ("HC992", "sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map"),
         ("HC993", "sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once"),
+        ("HC994", "sumeragi::evidence::lifecycle_tests::applied_native_evidence_requires_the_exact_pending_preimage"),
+        ("HC995", "sumeragi::evidence::tests::pending_evidence_refunds_wait_for_prune_and_capture_unlock"),
     ):
         assert rules[identifier].tests == (name,)
         assert not rules[identifier].scenarios and gate.has_switch(identifier, core=True)

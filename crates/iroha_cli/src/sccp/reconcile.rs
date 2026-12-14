@@ -1,6 +1,7 @@
 //! Reconciliation status, forged-mint proof submission and unsigned recovery instructions.
 
 mod prepare;
+pub(super) use prepare::rotation_page;
 pub use prepare::{FundArgs, ProveRotationArgs};
 
 use super::*;

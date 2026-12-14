@@ -35,7 +35,8 @@ export async function pollPipelineTransactionStatus({
 }) {
   let attempts = 0;
   let payload = null;
-  const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
+  // Wall-clock corrections must never extend a wait or invalidate an on-time result.
+  const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
   const controller = timeoutMs === null ? null : new AbortController();
   const readSignal = controller?.signal ?? signal;
   let deadlineTimer;
@@ -44,13 +45,14 @@ export async function pollPipelineTransactionStatus({
   const interrupted = new Promise((_, reject) => { rejectWait = reject; });
   let interruption;
   const interrupt = (reason) => {
+    if (interruption !== undefined) return;
     interruption = reason;
     rejectWait(reason);
     controller?.abort(reason);
   };
   const expire = () => timeoutError(attempts, payload, false);
   const armDeadline = () => {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) {
       interrupt(expire());
     } else {
@@ -61,7 +63,10 @@ export async function pollPipelineTransactionStatus({
   const checkDeadline = () => {
     if (interruption !== undefined) throw interruption;
     // Decoding and user callbacks can finish before the timer task runs.
-    if (Date.now() >= deadline) throw expire();
+    if (performance.now() >= deadline) {
+      interrupt(expire());
+      throw interruption;
+    }
   };
   const poll = async () => {
     for (;;) {
@@ -71,7 +76,10 @@ export async function pollPipelineTransactionStatus({
       checkDeadline();
       const resolution = payload === null ? null : classify(payload);
       const kind = resolution?.kind ?? null;
-      if (onStatus) await onStatus(kind, payload, attempts);
+      checkDeadline();
+      // An observer can annotate its own copy without changing a later
+      // return value, rejection or timeout diagnostic.
+      if (onStatus) await onStatus(kind, structuredClone(payload), attempts);
       checkDeadline();
       if (resolution?.resolvedFrom === "state") {
         if (kind === "Applied") return payload;
@@ -82,13 +90,13 @@ export async function pollPipelineTransactionStatus({
       }
       // Even zero-delay polling must let cancellation and I/O run when a
       // transport resolves every read in the current microtask queue.
-      const nextRead = Math.min(Date.now() + intervalMs, deadline);
-      let remaining = Math.max(0, nextRead - Date.now());
+      const nextRead = Math.min(performance.now() + intervalMs, deadline);
+      let remaining = Math.max(0, nextRead - performance.now());
       do {
         await new Promise((resolve) => {
           intervalTimer = setTimeout(resolve, Math.min(remaining, 0x7fff_ffff));
         });
-        remaining = nextRead - Date.now();
+        remaining = nextRead - performance.now();
       } while (remaining > 0);
     }
   };
@@ -98,6 +106,11 @@ export async function pollPipelineTransactionStatus({
     if (controller) armDeadline();
     // An injected transport or observer may ignore cancellation entirely.
     return await Promise.race([interrupted, poll()]);
+  } catch (error) {
+    // A read or observer can throw after consuming the remaining budget
+    // without yielding to the deadline timer.
+    checkDeadline();
+    throw error;
   } finally {
     clearTimeout(deadlineTimer);
     clearTimeout(intervalTimer);

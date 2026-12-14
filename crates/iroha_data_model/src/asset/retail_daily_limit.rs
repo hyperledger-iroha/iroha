@@ -20,39 +20,64 @@ pub const RETAIL_POLICY_STATE_PREFIX_V1: &str = "retail_day_policy_v1/";
 /// Physical consensus-state namespace for the immutable activation marker.
 pub const RETAIL_ACTIVATION_STATE_PREFIX_V1: &str = "retail_day_activation_v1/";
 
-fn retail_definition_state_digest_v1(definition: &AssetDefinitionId) -> String {
-    hex::encode(Hash::new(definition.to_string().as_bytes()).as_ref())
+/// Fixed-size lookup spelling shared by transaction readers and State proof keys.
+/// `None` denotes the definition's activation marker. A data space selects its policy.
+/// Neither branch allocates a State path or intermediate text.
+#[must_use]
+pub fn retail_state_lookup_v1(
+    definition: &AssetDefinitionId,
+    dataspace: Option<DataSpaceId>,
+) -> impl AsRef<str> + use<> {
+    use std::io::Write as _;
+    // One fixed root, 64 hex digits, one separator and at most 20 decimal digits.
+    struct Lookup(std::io::Cursor<[u8; 128]>);
+    impl AsRef<str> for Lookup {
+        fn as_ref(&self) -> &str {
+            let len = usize::try_from(self.0.position()).expect("fixed cursor position");
+            core::str::from_utf8(&self.0.get_ref()[..len]).expect("ASCII retail lookup")
+        }
+    }
+    let digest = Hash::new_from_writer(|writer| write!(writer, "{definition}"))
+        .expect("the hash writer accepts the fixed definition address");
+    let mut hex = [0; 64];
+    hex::encode_to_slice(digest.as_ref(), &mut hex).expect("exact digest width");
+    let mut text = std::io::Cursor::new([0; 128]);
+    let root = if dataspace.is_some() {
+        RETAIL_POLICY_STATE_PREFIX_V1
+    } else {
+        RETAIL_ACTIVATION_STATE_PREFIX_V1
+    };
+    text.write_all(root.as_bytes())
+        .expect("bounded retail root");
+    text.write_all(&hex).expect("bounded definition digest");
+    if let Some(id) = dataspace {
+        write!(text, "/{}", id.as_u64()).expect("bounded data space identifier");
+    }
+    Lookup(text)
 }
 
 /// The exact physical path that native execution uses for one retail policy.
 ///
 /// Sharing this constructor with a proof verifier prevents an application from
-/// authenticating a similarly named logical or other-dataspace key.
+/// authenticating a similarly named logical or other data space key.
 #[must_use]
 pub fn retail_policy_state_path_v1(
     definition: &AssetDefinitionId,
     dataspace: DataSpaceId,
 ) -> StatePath {
-    format!(
-        "{}{}/{dataspace}",
-        RETAIL_POLICY_STATE_PREFIX_V1,
-        retail_definition_state_digest_v1(definition),
-        dataspace = dataspace.as_u64()
-    )
-    .parse()
-    .expect("fixed-size native retail policy path must be canonical")
+    retail_state_lookup_v1(definition, Some(dataspace))
+        .as_ref()
+        .parse()
+        .expect("fixed-size native retail policy path must be canonical")
 }
 
 /// The exact physical path that native execution uses for the activation marker.
 #[must_use]
 pub fn retail_activation_state_path_v1(definition: &AssetDefinitionId) -> StatePath {
-    format!(
-        "{}{}",
-        RETAIL_ACTIVATION_STATE_PREFIX_V1,
-        retail_definition_state_digest_v1(definition)
-    )
-    .parse()
-    .expect("fixed-size native retail activation path must be canonical")
+    retail_state_lookup_v1(definition, None)
+        .as_ref()
+        .parse()
+        .expect("fixed-size native retail activation path must be canonical")
 }
 
 /// An opaque issuer-assigned identity shared by every enrolled account of one person.
@@ -188,6 +213,7 @@ pub struct RetailInstitutionalExceptionV1 {
     DeriveJsonDeserialize,
     norito::NoritoSchema,
 )]
+#[norito(decode_fields)]
 #[norito(deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::asset::retail_daily_limit::RetailDailyLimitPolicyV1")]
 pub struct RetailDailyLimitPolicyV1 {
@@ -415,6 +441,31 @@ mod tests {
             institutional_exceptions: BTreeSet::new(),
         };
         (issuer, account, policy)
+    }
+
+    #[test]
+    fn sccp_retail_lookup_spells_the_original_physical_keys() {
+        let (_, _, policy) = fixture();
+        let id = &policy.asset_definition_id;
+        let digest = hex::encode(Hash::new(id.to_string()).as_ref());
+        assert_eq!(
+            retail_state_lookup_v1(id, None).as_ref(),
+            format!("{RETAIL_ACTIVATION_STATE_PREFIX_V1}{digest}")
+        );
+        for n in [0, 7, u64::MAX] {
+            let expected = format!("{RETAIL_POLICY_STATE_PREFIX_V1}{digest}/{n}");
+            let space = DataSpaceId::new(n);
+            assert_eq!(retail_state_lookup_v1(id, Some(space)).as_ref(), expected);
+            assert_eq!(
+                retail_policy_state_path_v1(id, space),
+                expected.parse::<StatePath>().unwrap()
+            );
+        }
+        let encoded = norito::encode_canonical(&policy).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<RetailDailyLimitPolicyV1>(&encoded).unwrap(),
+            policy
+        );
     }
 
     #[test]

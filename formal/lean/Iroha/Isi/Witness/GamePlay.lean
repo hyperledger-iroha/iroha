@@ -13,7 +13,7 @@ witness "iroha.instruction.v1::game::StartGameSessionV1" := start_succeeds
 def started : World (State Unit) := after (start ctx 3) joinedAB
 
 /-- A terminal checkpoint at tick 2, signed by both seats. -/
-def terminal : CheckpointArgs := ⟨3, ⟨⟨3, 0, 2, 11, 21, true⟩, [⟨0, sig⟩, ⟨1, sig⟩]⟩, none⟩
+def terminal : CheckpointArgs := ⟨3, ⟨⟨3, 0, 2, 11, 21, true⟩, [⟨0, sig⟩, ⟨1, sig⟩], []⟩, none⟩
 
 theorem checkpoint_succeeds : (commitCheckpoint ctx terminal).succeeds started = true := by
   decide +kernel
@@ -60,5 +60,44 @@ def deferred : World (State Unit) :=
 theorem claim_succeeds : (claim ctx alice ⟨3, 0, 200, alice⟩).succeeds deferred = true := by
   decide +kernel
 witness "iroha.instruction.v1::game::ClaimGamePayoutV1" := claim_succeeds
+
+/-! Stock checks use the same abstract cryptographic functions as the generic witnesses.
+The adapter predicate below recognizes one fixed six-tick prefix. It tests the handler's
+authorization boundary independently of the concrete replay implementation. -/
+
+def stockCtx : Ctx Unit :=
+  { ctx with crypto := { crypto with
+      compiled := fun i => some ⟨i, false⟩
+      validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1 } }
+
+def stockLobby : World (State Unit) :=
+  let m := { manifest with profile := 1, maxTicks := 8100, batchTicks := 6, maxInput := 12 }
+  let args := { openArgs with manifest := m, stake := 0 }
+  let s := sealed stockCtx (newSession stockCtx 0 args)
+  { opened with fam := stored (withProfile stockCtx fam0 1) s }
+
+def stockStarted : World (State Unit) :=
+  let a := after (joinSession stockCtx alice { joinArgs ⟨1, .mlDsa65⟩ with stake := 0 }) stockLobby
+  let b := after (joinSession stockCtx bob { joinArgs ⟨2, .mlDsa65⟩ with stake := 0 }) a
+  after (start stockCtx 3) b
+
+def stockPrefix (signature : Sig) : CheckpointArgs :=
+  ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
+
+/-- A nonparticipant can submit the Stock prefix with both ML-DSA-65 signatures. -/
+theorem stock_checkpoint_succeeds :
+    (commitCheckpoint stockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by
+  decide +kernel
+
+/-- Even when the abstract verifier accepts all inputs, an Ed25519 signature length fails. -/
+theorem stock_checkpoint_rejects_short_signatures :
+    (commitCheckpoint stockCtx (stockPrefix sig)).succeeds stockStarted = false := by
+  decide +kernel
+
+/-- The same certificate cannot be submitted under a non-ML-DSA spending authority. -/
+theorem stock_checkpoint_rejects_wrong_submitter :
+    (commitCheckpoint { stockCtx with relayer := ⟨77⟩ } (stockPrefix ⟨3309, 0⟩)).succeeds
+      stockStarted = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.Game

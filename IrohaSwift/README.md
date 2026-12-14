@@ -1807,6 +1807,21 @@ if #available(iOS 15, macOS 12, *) {
 }
 ```
 
+### Recovering a Nexus transfer
+
+After a failed `NexusAppClient.transferWithWallet` or `finalizeAndSubmit` call,
+inspect `NexusAppError.submissionState`. A `.notSubmitted` failure precedes
+the call to Torii. Both `.unknown(transactionHashHex:)` and
+`.submitted(transactionHashHex:)` carry the local transaction hash. Use it
+to check pipeline status before deciding whether to submit again.
+
+A submitter error or a receipt with a missing or conflicting hash leaves the
+outcome unknown. An ordinary receipt must bind both its entrypoint and signed
+transaction hashes to the local envelope. A successful minimal acknowledgement
+may omit the receipt. Once acknowledged, a cancelled status wait reports
+`status_wait_aborted` with `.submitted`. Task cancellation detected before
+dispatch still throws `CancellationError`.
+
 ### Caller-managed transaction archive
 
 A single-key signed transaction carries the signature, payload, empty

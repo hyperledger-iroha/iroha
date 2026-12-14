@@ -65,6 +65,15 @@ pub struct AppliedPenalty {
 }
 
 impl AppliedPenalty {
+    /// The seven-seat restart precedes retirement of the original offence.
+    pub(super) fn verify_restored_record(&self, restored: Option<&EvidenceRecord>) -> Result<()> {
+        ensure!(
+            restored == Some(&self.record),
+            "restart lost or changed the original applied evidence record"
+        );
+        Ok(())
+    }
+
     /// Authenticate the read-only evidence report against the original stake and every
     /// certified carrier. This disposable network has exactly one deliberate offence.
     pub(super) fn verify_history(
@@ -606,20 +615,24 @@ pub async fn double_sign(
 ///
 /// The evidence list is a node-local operator read that only the node's own key may sign, so it
 /// goes through `reader`'s own client, never an account client re-pointed at another node.
-async fn committed_record(
+pub(super) async fn committed_record(
     reader: &NetworkPeer,
     sign: &DoubleSign,
+    deadline: Instant,
 ) -> Result<Option<EvidenceRecord>> {
-    let client = reader.client().client().clone();
+    let client = reader.client().client().with_request_deadline(deadline);
     // One explicit maximal page: a qualification network retains far fewer records, and a
     // truncated page must never be read as absence.
-    let page = read_on_dedicated_thread(move || {
-        client.get_sumeragi_evidence_list_wire(SumeragiEvidenceListFilter {
-            limit: Some(SUMERAGI_EVIDENCE_LIST_MAX_LIMIT),
-            ..SumeragiEvidenceListFilter::default()
-        })
-    })
-    .await
+    let page = committee_observation_until(
+        deadline,
+        read_on_dedicated_thread(move || {
+            client.get_sumeragi_evidence_list_wire(SumeragiEvidenceListFilter {
+                limit: Some(SUMERAGI_EVIDENCE_LIST_MAX_LIMIT),
+                ..SumeragiEvidenceListFilter::default()
+            })
+        }),
+    )
+    .await?
     .wrap_err("committed evidence worker failed")?;
     ensure!(
         page.total == u64::try_from(page.items.len())?,
@@ -682,7 +695,7 @@ pub async fn await_applied_penalty(
         .and_then(|last| last.checked_add(slashing_delay_blocks))
         .ok_or_else(|| eyre!("penalty observation bound overflow"))?;
     loop {
-        if let Some(record) = committed_record(reader, sign).await? {
+        if let Some(record) = committed_record(reader, sign, Instant::now() + WAIT).await? {
             ensure!(
                 record.recorded_at_height > sign.height && record.recorded_at_height <= height,
                 "evidence was recorded outside the paid heights after its offence"
@@ -795,6 +808,18 @@ mod tests {
                 penalty_status: EvidencePenaltyStatus::Applied { height: 5 },
             },
         };
+        penalty.verify_restored_record(Some(&penalty.record))?;
+        assert!(penalty.verify_restored_record(None).is_err());
+        for mutation in 0..4 {
+            let mut restored = penalty.record.clone();
+            match mutation {
+                0 => restored.penalty_status = EvidencePenaltyStatus::Pending,
+                1 => restored.penalty_status = EvidencePenaltyStatus::Applied { height: 6 },
+                2 => restored.attribution.authority_generation = [6; 32],
+                _ => restored.recorded_at_height = 3,
+            }
+            assert!(penalty.verify_restored_record(Some(&restored)).is_err());
+        }
         let owner = ALICE_ID.clone();
         let amount = Quantity::from(100_u64);
         let check = |height, admissions, actions| {

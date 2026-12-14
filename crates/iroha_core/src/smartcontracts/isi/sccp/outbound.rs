@@ -419,18 +419,19 @@ mod tests {
         .expect("install fixture crypto policy");
         parameters.commit();
         crate::runtime::activate_additions_for_testing(&world, "iroha.sccp.risk.v1").unwrap();
-        State::new_for_testing(
+        let state = State::new_for_testing(
             world,
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
-        )
+        );
+        crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
+        state
     }
 
     /// Inject existing state with a native generation and Bidirectional Ethereum revision.
     /// This does not establish the currently blocked `RegisterRoute` or launch requirements.
     fn setup(stx: &mut StateTransaction<'_, '_>, max_wrapped_supply: u128) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
         crate::smartcontracts::isi::sccp::test_support::install_exposure_fixture(
             stx,
             SccpNetworkV1::EthereumMainnet,
@@ -589,6 +590,7 @@ mod tests {
         let mut stx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(
             b"recording_enforces_the_route_amount_recipient_and_cap_rules",
         ));
+        store::parameters::set(&mut stx, None);
         let error = refusal(execute_record(
             record(2, [0x22; 20]),
             &authority(1),
@@ -819,6 +821,9 @@ mod tests {
         ] {
             let state = funded_state();
             let mut block = state.block(header(5));
+            let genesis_routes = store::routes::iter(&block.world)
+                .map(|(key, route)| (*key, route.clone()))
+                .collect::<Vec<_>>();
             {
                 let mut stx = block
                     .transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"fast-pause-record"));
@@ -869,8 +874,9 @@ mod tests {
                 assert_escrow_invariant(&*stx.world, "fast-pause record");
             }
             assert!(
-                store::routes::is_empty(&block.world),
-                "dropping the transaction rolls all effects back"
+                store::routes::iter(&block.world)
+                    .eq(genesis_routes.iter().map(|(key, route)| (key, route))),
+                "dropping the transaction restores every empty genesis route"
             );
             assert!(
                 store::fast_pauses::is_empty(&block.world),

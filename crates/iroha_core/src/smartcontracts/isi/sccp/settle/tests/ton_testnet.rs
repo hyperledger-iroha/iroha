@@ -66,7 +66,9 @@ fn fixture_state(fixture: &norito::json::Value, units: u128) -> State {
     let network = iroha_data_model::NetworkId::from_genesis_hash(
         iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(genesis_hash)),
     );
-    funded_xor_state_with_network(&holder(), units, Some(network))
+    let state = funded_xor_state_with_network(&holder(), units, Some(network));
+    crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
+    state
 }
 
 #[test]

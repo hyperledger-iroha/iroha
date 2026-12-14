@@ -846,7 +846,11 @@ mod block {
         /// mutations and applied child transactions. An undo entry containing
         /// `None` means the key was absent before the block; an untouched key is
         /// read from the current map.
-        pub fn get_before_block(&self, key: &K) -> Option<&V> {
+        pub fn get_before_block<Q>(&self, key: &Q) -> Option<&V>
+        where
+            K: Borrow<Q>,
+            Q: Ord + ?Sized,
+        {
             self.assert_operable();
             match self.writers.as_ref().revert.get(key) {
                 Some(previous) => previous.as_ref(),
@@ -1207,7 +1211,11 @@ mod block {
         }
 
         /// Borrow the original block-start value, including applied siblings.
-        pub fn get_before_block(&self, key: &K) -> Option<&V> {
+        pub fn get_before_block<Q>(&self, key: &Q) -> Option<&V>
+        where
+            K: Borrow<Q>,
+            Q: Ord + ?Sized,
+        {
             self.assert_operable();
             match self
                 .revert
@@ -1859,6 +1867,25 @@ mod tests {
         assert_eq!(current.get_before_block(&1), None);
         assert_eq!(current.get(&2), None);
     }
+    #[test]
+    fn original_block_reads_borrow_text_before_and_after_detachment() {
+        let storage = Storage::from_iter([("kept".to_owned(), 1_u64), ("removed".to_owned(), 2)]);
+        let mut block = storage.block();
+        block.remove("removed".to_owned());
+        block.insert("added".to_owned(), 3);
+        assert_eq!(block.get_before_block("removed"), Some(&2));
+        {
+            let tx = block.transaction();
+            assert_eq!(tx.get_before_block("kept"), Some(&1));
+            assert_eq!(tx.get_before_block("removed"), Some(&2));
+            assert_eq!(tx.get_before_block("added"), None);
+        }
+        let original = block.try_detach(|_| Ok::<_, ()>(())).unwrap();
+        assert_eq!(original.get_before_block("kept"), Some(&1));
+        assert_eq!(original.get_before_block("removed"), Some(&2));
+        assert_eq!(original.get_before_block("added"), None);
+    }
+
     #[test]
     fn get_before_block_tracks_first_value_across_direct_mutations() {
         let storage = Storage::from_iter([(1_u64, 10_u64), (2, 20), (4, 40)]);

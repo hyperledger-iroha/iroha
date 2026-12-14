@@ -36,7 +36,7 @@ use iroha_sccp::{
     v1::{
         control::{ControlLeafV1, control_leaf},
         finality::{
-            CertificateError, QcFixedV1, check_signers, signers_from_bitmap,
+            CertificateError, QcFixedV1, check_signers, rotation_cause, signers_from_bitmap,
             verify_certificate_with_scratch,
         },
         hashes::{history_leaf, message_id, node, payload_hash, transfer_leaf},
@@ -677,6 +677,9 @@ pub fn committee_rotations(
             || x.next_committee_root() != next.committee_root
             || x.validity_ms() != end.successor_validity_ms
             || x.timestamp_ms() != end.end_timestamp_ms
+            || next.start_timestamp_ms != x.timestamp_ms()
+            || next.validity_ms != x.validity_ms()
+            || next.cause != rotation_cause(x.committee_root(), x.next_committee_root())
         {
             return Err(SccpNativeReadError::Invalid(
                 "generation end has no matching original rotation",

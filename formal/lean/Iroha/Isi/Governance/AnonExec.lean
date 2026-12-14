@@ -59,6 +59,7 @@ structure Request where
   content : Nat
   operator : Option AccountId
   isRuntime : Bool
+  isSccp : Bool
   jsonSafe : Bool
   risk : Nat
   pipeline : List Body
@@ -85,7 +86,8 @@ def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool 
   let id := env.attemptId r.content seq
   let p := previous env s r.content seq
   let f := s.freeze r.pipeline
-  [(r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
+  -- The qualified binding ballot is unavailable, including for retries.
+  [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
@@ -123,6 +125,13 @@ theorem within (env : Env) (who : AccountId) (r : Request) (seq : Nat) :
 theorem create_permissionless {env : Env} {a b : AccountId} {r seq} {w w' : World State}
     (h : (exec env a r seq).run w = .ok ((), w')) : (exec env b r seq).run w = .ok ((), w') := h
 
+/-- No candidate-testing request or retry can occupy a slot for SCCP content. -/
+theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
+    r.isSccp = false := by
+  have hc := ((ok_iff ..).1 h).1
+  have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
+  simpa using guard
+
 /-- The attempt is fresh, retries a terminal non-enacted predecessor, and respects the cap. -/
 theorem fresh {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
     w.fam.attempts (env.attemptId r.content seq) = none ∧
@@ -155,11 +164,13 @@ theorem operator_unbound_counterexample {env : Env} {a b : AccountId} {r seq} {w
   exact ⟨_, by simp only [created, store, put_same]; rfl, _hop⟩
 
 isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(", "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(", "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available()", "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(", "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [create_permissionless]
+  authority := [create_permissionless, no_sccp_attempt]
   invariant := [fresh]
   property := [starved_counterexample, operator_unbound_counterexample]
 

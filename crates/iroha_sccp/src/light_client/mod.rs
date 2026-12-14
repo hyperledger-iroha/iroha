@@ -814,7 +814,7 @@ pub fn verify_equivocation_with_profiles<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn is_aged<V: SccpLcStateView + ?Sized>(
     view: &V,
     network: SccpNetworkV1,
@@ -829,43 +829,15 @@ pub fn is_aged<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn is_aged_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
     network: SccpNetworkV1,
     taira_now_ms: u64,
 ) -> Result<bool, SccpLcError> {
-    let light_client = view
-        .light_client(network)
-        .ok_or(SccpLcError::NotInstalled(network))?;
-    is_installed_aged(profiles, view, &light_client, network, taira_now_ms)
-}
-
-fn is_installed_aged<V: SccpLcStateView + ?Sized>(
-    profiles: &SccpChainProfilesV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-    network: SccpNetworkV1,
-    taira_now_ms: u64,
-) -> Result<bool, SccpLcError> {
-    match network {
-        SccpNetworkV1::EthereumMainnet => Ok(ethereum::is_aged(
-            &profiles.ethereum,
-            light_client,
-            taira_now_ms,
-        )),
-        SccpNetworkV1::BscMainnet => Ok(bsc::is_aged(light_client, taira_now_ms)),
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Ok(ton::is_aged(
-            profiles
-                .ton_for(network)
-                .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-            view,
-            light_client,
-            taira_now_ms,
-        )),
-        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network)),
-    }
+    weak_subjectivity_deadline_ms_with_profiles(profiles, view, network)
+        .map(|deadline| taira_now_ms >= deadline)
 }
 
 /// Weak-subjectivity deadline of the installed light client with the newest compiled profiles.
@@ -874,7 +846,7 @@ fn is_installed_aged<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
     view: &V,
     network: SccpNetworkV1,
@@ -887,29 +859,114 @@ pub fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn weak_subjectivity_deadline_ms_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
     network: SccpNetworkV1,
 ) -> Result<u64, SccpLcError> {
-    let light_client = view
+    let client = view
         .light_client(network)
         .ok_or(SccpLcError::NotInstalled(network))?;
-    ensure_supported(network)?;
-    Ok(match network {
-        SccpNetworkV1::BscMainnet => bsc::weak_subjectivity_deadline_ms(&light_client),
+    signing_deadline(
+        profiles,
+        || view.consensus_set(network, client.head.latest_set_id),
+        network,
+        &client,
+        &prepared::LcMemory::detached(),
+    )
+    .map_err(|error| detached_attempt(&error))
+}
+
+/// Compute the signing deadline of an installed or staged client using the executing
+/// profile and the original allocation pool for its stored TON epoch (§4.13.2).
+/// The profile support horizon is a separate upper bound.
+///
+/// # Errors
+/// Rejects the wrong network, a missing or invalid TON epoch, or the original
+/// resource refusal. Local refusal cannot establish either freshness or expiry.
+pub fn weak_subjectivity_deadline_ms_admitted<V: SccpLcStateView + ?Sized>(
+    profiles: &SccpChainProfilesV1,
+    view: &V,
+    network: SccpNetworkV1,
+    client: &SccpLightClientV1,
+    budget: &iroha_allocation::AllocationBudget,
+    maximum: usize,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    signing_deadline(
+        profiles,
+        || view.consensus_set(network, client.head.latest_set_id),
+        network,
+        client,
+        &prepared::LcMemory::admitted(budget, maximum),
+    )
+}
+
+/// Exact exclusive deadline of a staged replacement (§4.13.1). Both the
+/// original installation and a snapshot recheck use the selected profile
+/// and the same borrowed, unsuperseded signing set.
+///
+/// # Errors
+/// Rejects a missing or inconsistent bootstrap set, unsupported profile,
+/// malformed epoch or refusal by the enclosing allocation pool.
+pub fn recovery_deadline_ms_admitted(
+    profiles: &SccpChainProfilesV1,
+    client: &SccpLightClientV1,
+    set: state::SccpLcConsensusSetRefV1<'_>,
+    budget: &iroha_allocation::AllocationBudget,
+    maximum: usize,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    let network = client.params.network;
+    let support = profiles
+        .supported_until_ms(network)
+        .ok_or(SccpLcError::UnsupportedNetwork(network))?;
+    if set.set_id != client.head.latest_set_id || !set.is_current() {
+        return Err(prepared::SccpLcAttemptErrorV1::Invariant(
+            "invalid bootstrap set",
+        ));
+    }
+    let deadline = signing_deadline(
+        profiles,
+        || Some(set),
+        network,
+        client,
+        &prepared::LcMemory::admitted(budget, maximum),
+    )?;
+    Ok(support.min(deadline))
+}
+
+fn signing_deadline<'a>(
+    profiles: &SccpChainProfilesV1,
+    set: impl FnOnce() -> Option<state::SccpLcConsensusSetRefV1<'a>>,
+    network: SccpNetworkV1,
+    client: &SccpLightClientV1,
+    memory: &prepared::LcMemory<'_>,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    if client.params.network != network {
+        return Err(SccpLcError::NetworkMismatch {
+            expected: network,
+            found: client.params.network,
+        }
+        .into());
+    }
+    match network {
+        SccpNetworkV1::EthereumMainnet => Ok(ethereum::weak_subjectivity_deadline_ms(
+            &profiles.ethereum,
+            client,
+        )),
+        SccpNetworkV1::BscMainnet => Ok(bsc::weak_subjectivity_deadline_ms(client)),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
-            ton::weak_subjectivity_deadline_ms(
+            ton::weak_subjectivity_deadline_ms_native(
                 profiles
                     .ton_for(network)
                     .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-                view,
-                &light_client,
+                set(),
+                client,
+                memory,
             )
         }
-        _ => ethereum::weak_subjectivity_deadline_ms(&profiles.ethereum, &light_client),
-    })
+        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network).into()),
+    }
 }
 
 /// Pin a previously authenticated historical ETH or BSC checkpoint for recovery (§4.14.3).

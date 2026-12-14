@@ -3,12 +3,25 @@ import Foundation
 public let NexusSignatureAlgorithmEd25519 = "ed25519"
 
 public struct NexusAppError: Error, LocalizedError, Equatable {
+    /// What the facade knows about this transfer when it returns an error.
+    public enum SubmissionState: Equatable, Sendable {
+        /// The facade did not call the submitter.
+        case notSubmitted
+        /// The submitter was called but a matching acknowledgement was not established.
+        case unknown(transactionHashHex: String)
+        /// The submitter acknowledged the transaction before the status wait failed.
+        case submitted(transactionHashHex: String)
+    }
+
     public let code: String
     public let message: String
+    /// Reconcile the local hash through pipeline status before retrying a dispatched transfer.
+    public let submissionState: SubmissionState
 
-    public init(code: String, message: String) {
+    public init(code: String, message: String, submissionState: SubmissionState = .notSubmitted) {
         self.code = code
         self.message = message
+        self.submissionState = submissionState
     }
 
     public var errorDescription: String? { message }
@@ -208,12 +221,23 @@ public struct NexusWalletSignature: Sendable {
 
 public struct NexusFinalizeOptions: Sendable {
     public let waitForFinalStatus: Bool
+    /// Checked before requesting a signature or submitting when a final status is requested.
+    /// The wait starts after submission. Zero leaves it without a time limit.
     public let pipelineStatusPollOptions: PipelineStatusPollOptions
 
     public init(waitForFinalStatus: Bool = true,
                 pipelineStatusPollOptions: PipelineStatusPollOptions = .default) {
         self.waitForFinalStatus = waitForFinalStatus
         self.pipelineStatusPollOptions = pipelineStatusPollOptions
+    }
+
+    fileprivate func validateForSubmission() throws {
+        guard waitForFinalStatus else { return }
+        do {
+            try pipelineStatusPollOptions.validate()
+        } catch ToriiClientError.invalidPayload(let reason) {
+            throw NexusAppError(code: "status_wait_failed", message: reason)
+        }
     }
 }
 
@@ -251,6 +275,8 @@ public protocol NexusTransactionCodec: Sendable {
 }
 
 public protocol NexusToriiSubmitting: AnyObject {
+    /// Return nil for a successful minimal acknowledgement. An ordinary receipt
+    /// must bind both the entrypoint and signed transaction to the local hash.
     func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse?
     func waitForNexusTransactionStatus(hashHex: String,
                                        options: PipelineStatusPollOptions) async throws -> String
@@ -540,6 +566,7 @@ public final class NexusAppClient {
     public func finalizeAndSubmit(signable: NexusSignableTransaction,
                                   signature: NexusWalletSignature,
                                   options: NexusFinalizeOptions = NexusFinalizeOptions()) async throws -> NexusTransferReceipt {
+        try options.validateForSubmission()
         let controller = try requireAccountSigningKey(
             signable.authority,
             context: "Signable authority",
@@ -556,40 +583,61 @@ public final class NexusAppClient {
             throw NexusAppError(code: "torii_client_unavailable",
                                 message: "Torii submitter is required to submit a signed Nexus transfer.")
         }
+        try Task.checkCancellation()
+        let hash = envelope.hashHex
         let submission: ToriiSubmitTransactionResponse?
         do {
             submission = try await toriiSubmitter.submitNexusTransaction(envelope)
         } catch {
             throw NexusAppError(code: "submit_failed",
-                                message: "Failed to submit signed transfer to Torii: \(error.localizedDescription)")
+                                message: "Torii submission outcome is unknown: \(error.localizedDescription)",
+                                submissionState: .unknown(transactionHashHex: hash))
         }
-        if let submittedHash = submission?.hash, submittedHash != envelope.hashHex {
+        if let submission, submission.hash != hash || submission.payload.signedTransactionHash != hash {
             throw NexusAppError(code: "transaction_hash_mismatch",
-                                message: "Torii returned transaction hash \(submittedHash) but local hash is \(envelope.hashHex).")
+                                message: "Torii receipt hashes must both match the submitted transaction \(hash).",
+                                submissionState: .unknown(transactionHashHex: hash))
         }
         let status: String?
         if options.waitForFinalStatus {
+            let submitted = NexusAppError.SubmissionState.submitted(transactionHashHex: hash)
+            let cancelled = NexusAppError(code: "status_wait_aborted",
+                                          message: "Status wait cancelled after submitting transaction \(hash).",
+                                          submissionState: submitted)
+            if Task.isCancelled { throw cancelled }
+            // A custom submitter can return a status even after cancellation or timeout.
+            let timeout = options.pipelineStatusPollOptions.timeout
+            let deadline = timeout > 0 ? DispatchTime.now() + timeout : .distantFuture
             let observedStatus: String
             do {
                 observedStatus = try await toriiSubmitter.waitForNexusTransactionStatus(
-                    hashHex: envelope.hashHex,
+                    hashHex: hash,
                     options: options.pipelineStatusPollOptions
                 )
             } catch {
+                if Task.isCancelled || error is CancellationError { throw cancelled }
                 throw NexusAppError(code: "status_wait_failed",
-                                    message: "Failed while waiting for Torii pipeline status: \(error.localizedDescription)")
+                                    message: "Failed while waiting for Torii pipeline status: \(error.localizedDescription)",
+                                    submissionState: submitted)
+            }
+            if Task.isCancelled { throw cancelled }
+            guard DispatchTime.now() < deadline else {
+                throw NexusAppError(code: "status_wait_failed",
+                                    message: "Timed out waiting for Torii pipeline status for transaction \(hash).",
+                                    submissionState: submitted)
             }
             guard observedStatus == PipelineTransactionState.applied.kind else {
                 throw NexusAppError(
                     code: "status_wait_non_applied",
-                    message: "Torii status waiter returned \(observedStatus); canonical Applied status is required."
+                    message: "Torii status waiter returned \(observedStatus). Canonical Applied status is required.",
+                    submissionState: submitted
                 )
             }
             status = observedStatus
         } else {
             status = nil
         }
-        return NexusTransferReceipt(transactionHashHex: envelope.hashHex,
+        return NexusTransferReceipt(transactionHashHex: hash,
                                     signedTransaction: envelope,
                                     submission: submission,
                                     finalStatus: status)
@@ -598,6 +646,7 @@ public final class NexusAppClient {
     public func transferWithWallet(session: NexusConnectSession,
                                    input: NexusTransferInput,
                                    options: NexusFinalizeOptions = NexusFinalizeOptions()) async throws -> NexusTransferReceipt {
+        try options.validateForSubmission()
         for (context, account) in [
             ("Connect session approved account", session.approvedAccount),
             ("Transfer authority", input.authority),
@@ -628,6 +677,7 @@ public final class NexusAppClient {
         )
         let draft = try buildTransferDraft(input: input.with(authority: authority,
                                                             signingPublicKey: controller.publicKey))
+        try Task.checkCancellation()
         let walletSignature = try await requestSignature(session: session, signable: draft.signable)
         return try await finalizeAndSubmit(signable: draft.signable,
                                            signature: walletSignature,

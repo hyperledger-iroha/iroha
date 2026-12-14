@@ -6297,22 +6297,6 @@ mod guarded_tests {
         assert!(!decode_panic_suppressed());
     }
 }
-#[allow(dead_code)]
-fn stream_seq_fold_core<R, T, Acc, Init, F>(
-    reader: R,
-    init: Init,
-    f: F,
-    expected_schema: [u8; 16],
-    padding: usize,
-) -> Result<Acc, Error>
-where
-    R: Read,
-    T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-    Init: FnOnce(usize) -> Result<Acc, Error>,
-    F: FnMut(Acc, T) -> Acc,
-{
-    core::stream::fold_sequence_from_reader(reader, init, f, expected_schema, padding)
-}
 /// Streaming fold over a top-level `Vec<T>` payload without materializing the full payload.
 pub fn stream_vec_fold_from_reader<R, T, Acc, F>(reader: R, acc: Acc, f: F) -> Result<Acc, Error>
 where
@@ -6321,7 +6305,7 @@ where
     F: FnMut(Acc, T) -> Acc,
 {
     type Top<U> = Vec<U>;
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
         move |_| Ok(acc),
         f,
@@ -6362,21 +6346,9 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
-        |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
-            let mut values = Vec::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
+        core::try_decode_vec_with_capacity,
         |mut acc: Vec<T>, item| {
             acc.push(item);
             acc
@@ -6394,13 +6366,10 @@ where
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
     use std::collections::VecDeque;
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
         |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
+            let bytes = core::reserve_decode_sequence_storage::<T>(len)?;
             let mut values = VecDeque::new();
             values
                 .try_reserve(len)
@@ -6426,7 +6395,7 @@ where
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
     use std::collections::LinkedList;
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
         |_| Ok(LinkedList::new()),
         |mut acc: LinkedList<T>, item| {
@@ -6446,13 +6415,10 @@ where
     T: for<'de> NoritoDeserialize<'de> + std::hash::Hash + Eq + Ord + core::NoritoSerialize,
 {
     use std::collections::HashSet;
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
         |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
+            let bytes = core::reserve_decode_sequence_storage::<T>(len)?;
             let mut values = HashSet::new();
             values
                 .try_reserve(len)
@@ -6478,7 +6444,7 @@ where
     T: for<'de> NoritoDeserialize<'de> + Ord + core::NoritoSerialize,
 {
     use std::collections::BTreeSet;
-    stream_seq_fold_core(
+    core::stream::fold_sequence_from_reader(
         reader,
         |_| Ok(BTreeSet::new()),
         |mut acc: BTreeSet<T>, item| {
@@ -6501,164 +6467,20 @@ where
     K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
     Init: FnOnce(usize) -> Result<M, Error>,
-    Insert: FnMut(&mut M, K, V) -> Result<(), Error>,
+    Insert: FnMut(&mut M, K, V) -> Option<V>,
 {
-    use core::{Header, header_flags};
-    let mut reader = reader;
-    let header = Header::read(&mut reader)?;
-    core::prepare_header_decode(header.layout_code(), false)?;
-    if header.schema != expected_schema {
-        return Err(Error::SchemaMismatch);
-    }
-    let flags = header.layout_code();
-    let payload_len = core::payload_len_to_usize(header.length)?;
-    let padding = match (header.compression, header.layout()) {
-        (Compression::None, core::WireLayout::Fixed | core::WireLayout::Compact) => padding,
-        (Compression::None, core::WireLayout::Dense) | (Compression::Zstd, _) => 0,
-    };
-    if padding != 0 {
-        core::stream::skip_padding(&mut reader, padding)?;
-    }
-    let _fg = core::DecodeFlagsGuard::enter(flags);
-    let boxed: Box<dyn Read> = match header.compression {
-        Compression::None => Box::new(reader),
-        Compression::Zstd => {
-            #[cfg(feature = "compression")]
-            {
-                Box::new(zstd::Decoder::new(reader)?)
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
-        }
-    };
-    let mut digesting = core::stream::DigestingReader::new(boxed);
-    let mut remaining = payload_len;
-    #[inline]
-    fn read_exact_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-        buf: &mut [u8],
-    ) -> Result<(), Error> {
-        let new_remaining = remaining
-            .checked_sub(buf.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        reader.read_exact(buf)?;
-        *remaining = new_remaining;
-        Ok(())
-    }
-    #[inline]
-    fn read_u64_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-    ) -> Result<u64, Error> {
-        let mut b = [0u8; 8];
-        read_exact_update(reader, remaining, &mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-    #[inline]
-    fn read_varint_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-    ) -> Result<u64, Error> {
-        let mut result = 0u64;
-        let mut shift = 0u32;
-        let mut used = 0usize;
-        let mut buf = [0u8; 1];
-        for _ in 0..STREAM_MAX_VARINT_BYTES {
-            read_exact_update(reader, remaining, &mut buf)?;
-            used += 1;
-            let byte = buf[0];
-            let payload = (byte & 0x7f) as u64;
-            if shift == 63 && payload > 1 {
+    let mut stream = MapStream::new(reader, expected_schema, padding)?;
+    let mut map = init(stream.remaining)?;
+    let mut buffers = MapBuffers::default();
+    while stream.remaining != 0 {
+        stream.read_entry(&mut buffers, |key, value| {
+            if insert(&mut map, key, value).is_some() {
                 return Err(Error::LengthMismatch);
             }
-            result |= payload << shift;
-            if byte & 0x80 == 0 {
-                if used != core::varint_encoded_len_u64(result) {
-                    return Err(Error::LengthMismatch);
-                }
-                return Ok(result);
-            }
-            shift += 7;
-            if shift >= 64 {
-                break;
-            }
-        }
-        Err(Error::LengthMismatch)
+            Ok(())
+        })?;
     }
-    let entries = {
-        let v = if core::is_dense_layout_code(flags) {
-            read_varint_update(&mut digesting, &mut remaining)?
-        } else {
-            read_u64_update(&mut digesting, &mut remaining)?
-        };
-        core::enforce_decode_sequence_length(v)?;
-        core::stream::u64_to_usize(v)?
-    };
-    let len_bytes = if (flags & header_flags::COMPACT_LEN) != 0 {
-        1usize
-    } else {
-        8usize
-    };
-    let per_entry = len_bytes
-        .checked_mul(2)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let min_headers = entries
-        .checked_mul(per_entry)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    if min_headers > remaining {
-        return Err(Error::LengthMismatch);
-    }
-    let mut map = init(entries)?;
-    let mut key_buf = Vec::new();
-    let mut val_buf = Vec::new();
-    for _ in 0..entries {
-        let key_len = if (flags & header_flags::COMPACT_LEN) != 0 {
-            let v = read_varint_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        } else {
-            let v = read_u64_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        if key_len > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        try_resize_decode_buffer(&mut key_buf, key_len)?;
-        read_exact_update(&mut digesting, &mut remaining, &mut key_buf)?;
-        let _gk = core::PayloadCtxGuard::enter(&key_buf);
-        let _key_depth = core::DecodeDepthGuard::enter()?;
-        let ak = core::borrowed_archived_marker::<K>(&key_buf);
-        let key = guarded_try_deserialize(|| K::try_deserialize(ak))?;
-        drop(_key_depth);
-        drop(_gk);
-        let val_len = if (flags & header_flags::COMPACT_LEN) != 0 {
-            let v = read_varint_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        } else {
-            let v = read_u64_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        if val_len > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        try_resize_decode_buffer(&mut val_buf, val_len)?;
-        read_exact_update(&mut digesting, &mut remaining, &mut val_buf)?;
-        let _gv = core::PayloadCtxGuard::enter(&val_buf);
-        let _value_depth = core::DecodeDepthGuard::enter()?;
-        let av = core::borrowed_archived_marker::<V>(&val_buf);
-        let value = guarded_try_deserialize(|| V::try_deserialize(av))?;
-        insert(&mut map, key, value)?;
-    }
-    if remaining != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    let _ = digesting.finalize(payload_len, header.checksum)?;
+    stream.verify()?;
     Ok(map)
 }
 /// Collect a top-level `HashMap<K,V>` by streaming with minimal buffering.
@@ -6675,10 +6497,7 @@ where
         crate::schema::identity::frame_hash::<HashMap<K, V>>(),
         core::payload_alignment_padding_for::<HashMap<K, V>>(),
         |entries| {
-            let bytes = entries
-                .checked_mul(std::mem::size_of::<(K, V)>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
+            let bytes = core::reserve_decode_sequence_storage::<(K, V)>(entries)?;
             let mut map = HashMap::new();
             map.try_reserve(entries)
                 .map_err(|_| Error::AllocationFailed {
@@ -6686,13 +6505,7 @@ where
                 })?;
             Ok(map)
         },
-        |map, key, value| {
-            if map.insert(key, value).is_some() {
-                Err(Error::LengthMismatch)
-            } else {
-                Ok(())
-            }
-        },
+        HashMap::insert,
     )
 }
 /// Collect a top-level `BTreeMap<K,V>` by streaming with minimal buffering.
@@ -6707,13 +6520,7 @@ where
         crate::schema::identity::frame_hash::<BTreeMap<K, V>>(),
         core::payload_alignment_padding_for::<BTreeMap<K, V>>(),
         |_| Ok(BTreeMap::new()),
-        |map, key, value| {
-            if map.insert(key, value).is_some() {
-                Err(Error::LengthMismatch)
-            } else {
-                Ok(())
-            }
-        },
+        BTreeMap::insert,
     )
 }
 /// Types that can be finalized via `finish()` to verify integrity
@@ -6821,9 +6628,7 @@ pub struct StreamSeqIter<T> {
     reader: Option<core::stream::DigestingReader<Box<dyn Read>>>,
     len_decoder: core::stream::SeqLenDecoder,
     remaining: usize,
-    payload_len: usize,
-    checksum: u64,
-    flags_guard: core::DecodeFlagsGuard,
+    _flags_guard: core::DecodeFlagsGuard,
     scratch: core::stream::AlignedScratch,
     archived_align: usize,
     decode_budget: Option<core::DecodeBudgetContext>,
@@ -6839,47 +6644,21 @@ where
     ///
     /// Returns an error when the archive header or sequence metadata is invalid.
     pub fn new<R: Read + 'static>(mut reader: R) -> Result<Self, Error> {
-        use core::Header;
-        let header = Header::read(&mut reader)?;
-        core::prepare_header_decode(header.layout_code(), true)?;
-        type Top<U> = Vec<U>;
-        if header.schema != norito::schema::identity::frame_hash::<Top<T>>() {
-            return Err(Error::SchemaMismatch);
-        }
-        let payload_len = core::payload_len_to_usize(header.length)?;
-        let flags = header.layout_code();
-        let padding = match header.compression {
-            Compression::None => core::payload_padding_for::<Top<T>>(header.layout_code()),
-            Compression::Zstd => 0,
-        };
-        if padding != 0 {
-            core::stream::skip_padding(&mut reader, padding)?;
-        }
-        let flags_guard = core::DecodeFlagsGuard::enter(flags);
-        let boxed: Box<dyn Read> = match header.compression {
-            Compression::None => Box::new(reader),
-            Compression::Zstd => {
-                #[cfg(feature = "compression")]
-                {
-                    Box::new(zstd::Decoder::new(reader)?)
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    return Err(std::io::Error::other("compression support disabled").into());
-                }
-            }
-        };
-        let mut digesting = core::stream::DigestingReader::new(boxed);
-        let len_decoder = core::stream::SeqLenDecoder::new(&mut digesting, flags, payload_len)?;
+        let (header, payload_len, flags_guard) = core::stream::read_header(
+            &mut reader,
+            crate::schema::identity::frame_hash::<Vec<T>>,
+            core::payload_alignment_padding_for::<Vec<T>>(),
+            true,
+        )?;
+        let mut digesting = core::stream::DigestingReader::boxed(reader, &header, payload_len)?;
+        let len_decoder = core::stream::SeqLenDecoder::new(&mut digesting, header.layout_code())?;
         let remaining = len_decoder.total_len();
         Ok(Self {
             reader: Some(digesting),
             len_decoder,
             remaining,
-            payload_len,
-            checksum: header.checksum,
-            flags_guard,
-            scratch: core::stream::AlignedScratch::new(),
+            _flags_guard: flags_guard,
+            scratch: core::stream::AlignedScratch::default(),
             archived_align: core::archived_payload_align::<T>(),
             decode_budget: None,
             _marker: std::marker::PhantomData,
@@ -6900,13 +6679,37 @@ where
         iterator.decode_budget = Some(context);
         Ok(iterator)
     }
-    fn finalize(
-        reader: core::stream::DigestingReader<Box<dyn Read>>,
-        payload_len: usize,
-        checksum: u64,
-    ) -> Result<(), Error> {
-        let _ = reader.finalize(payload_len, checksum)?;
+    fn verify_tail(&mut self) -> Result<(), Error> {
+        if let Some(reader) = self.reader.take() {
+            self.len_decoder.verify(reader)?;
+        }
         Ok(())
+    }
+
+    /// Consume every unread element body and verify the payload checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when unread sequence metadata or bodies are malformed,
+    /// checksum verification fails, or the iterator's decode budget is exceeded.
+    pub fn finish(mut self) -> Result<(), Error> {
+        let decode_budget = self.decode_budget.clone();
+        core::with_optional_decode_budget(decode_budget.as_ref(), || {
+            if let Some(reader) = self.reader.as_mut() {
+                while self.remaining != 0 {
+                    let len = self
+                        .len_decoder
+                        .next_len(reader)?
+                        .ok_or_else(|| Error::LengthMismatch)?;
+                    if len > reader.available() {
+                        return Err(Error::LengthMismatch);
+                    }
+                    self.scratch.read_exact(reader, len, self.archived_align)?;
+                    self.remaining -= 1;
+                }
+            }
+            self.verify_tail()
+        })
     }
 }
 impl<T> Iterator for StreamSeqIter<T>
@@ -6917,265 +6720,40 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let decode_budget = self.decode_budget.clone();
         core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            let reader = self.reader.as_mut()?;
+            let Some(reader) = self.reader.as_mut() else {
+                return Ok(None);
+            };
             if self.remaining == 0 {
-                let mut reader = self.reader.take().unwrap();
-                let tail = match self
-                    .payload_len
-                    .checked_sub(reader.consumed())
-                    .ok_or_else(|| Error::LengthMismatch)
-                    .and_then(|remaining| self.len_decoder.finish(&mut reader, remaining))
-                {
-                    Ok(()) => reader,
-                    Err(err) => return Some(Err(err)),
-                };
-                if let Err(e) = Self::finalize(tail, self.payload_len, self.checksum) {
-                    return Some(Err(e));
-                }
-                return None;
+                self.verify_tail()?;
+                return Ok(None);
             }
-            match self.len_decoder.next_len(reader) {
-                Ok(Some(len)) => {
-                    match self.payload_len.checked_sub(reader.consumed()) {
-                        Some(available) if len <= available => {}
-                        _ => return Some(Err(Error::LengthMismatch)),
-                    }
-                    let _depth = match core::DecodeDepthGuard::enter() {
-                        Ok(guard) => guard,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    let value = if len == 0 {
-                        if core::archived_payload_size::<T>() != 0 {
-                            Err(Error::LengthMismatch)
-                        } else {
-                            let _pg = core::PayloadCtxGuard::enter(&[]);
-                            let archived = core::empty_archived_marker::<T>();
-                            guarded_try_deserialize(|| T::try_deserialize(archived))
-                        }
-                    } else {
-                        unsafe {
-                            let ptr = match self.scratch.ensure(len, self.archived_align) {
-                                Ok(ptr) => ptr,
-                                Err(e) => return Some(Err(e)),
-                            };
-                            let tmp_slice_mut = std::slice::from_raw_parts_mut(ptr, len);
-                            if let Err(e) = reader.read_exact_into(tmp_slice_mut) {
-                                return Some(Err(e.into()));
-                            }
-                            let tmp_slice = std::slice::from_raw_parts(ptr as *const u8, len);
-                            let _pg = core::PayloadCtxGuard::enter(tmp_slice);
-                            let archived = core::borrowed_archived_marker::<T>(tmp_slice);
-                            guarded_try_deserialize(|| T::try_deserialize(archived))
-                        }
-                    };
-                    self.remaining -= 1;
-                    if self.remaining == 0 {
-                        let mut reader = self.reader.take().unwrap();
-                        match self
-                            .payload_len
-                            .checked_sub(reader.consumed())
-                            .ok_or_else(|| Error::LengthMismatch)
-                            .and_then(|remaining| self.len_decoder.finish(&mut reader, remaining))
-                        {
-                            Ok(()) => {
-                                if let Err(e) =
-                                    Self::finalize(reader, self.payload_len, self.checksum)
-                                {
-                                    return Some(Err(e));
-                                }
-                            }
-                            Err(err) => return Some(Err(err)),
-                        }
-                    }
-                    Some(value)
-                }
-                Ok(None) => {
-                    let reader = self.reader.take().unwrap();
-                    if let Err(e) = Self::finalize(reader, self.payload_len, self.checksum) {
-                        return Some(Err(e));
-                    }
-                    Some(Err(Error::LengthMismatch))
-                }
-                Err(e) => Some(Err(e)),
+            let Some(len) = self.len_decoder.next_len(reader)? else {
+                self.verify_tail()?;
+                return Err(Error::LengthMismatch);
+            };
+            if len > reader.available() {
+                return Err(Error::LengthMismatch);
             }
+            let _depth = core::DecodeDepthGuard::enter()?;
+            let bytes = self.scratch.read_exact(reader, len, self.archived_align)?;
+            // Once the body is read, even an invalid value consumes its entry.
+            // On the last entry a framing or checksum error takes precedence.
+            let value = core::stream::decode_element(bytes, std::convert::identity);
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.verify_tail()?;
+            }
+            value.map(Some)
         })
-    }
-}
-impl<T> StreamSeqIter<T>
-where
-    T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-{
-    /// Consume every unread element body and verify the payload checksum.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when unread sequence metadata or bodies are malformed,
-    /// checksum verification fails, or the iterator's decode budget is exceeded.
-    pub fn finish(mut self) -> Result<(), Error> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            if let Some(mut reader) = self.reader.take() {
-                while self.remaining > 0 {
-                    let len = match self.len_decoder.next_len(&mut reader)? {
-                        Some(len) => len,
-                        None => return Err(Error::LengthMismatch),
-                    };
-                    if len > 0 {
-                        let available = self
-                            .payload_len
-                            .checked_sub(reader.consumed())
-                            .ok_or_else(|| Error::LengthMismatch)?;
-                        if len > available {
-                            return Err(Error::LengthMismatch);
-                        }
-                        unsafe {
-                            let ptr = self.scratch.ensure(len, self.archived_align)?;
-                            let tmp = std::slice::from_raw_parts_mut(ptr, len);
-                            reader.read_exact_into(tmp)?;
-                        }
-                    }
-                    self.remaining -= 1;
-                }
-                let remaining = self
-                    .payload_len
-                    .checked_sub(reader.consumed())
-                    .ok_or_else(|| Error::LengthMismatch)?;
-                self.len_decoder.finish(&mut reader, remaining)?;
-                Self::finalize(reader, self.payload_len, self.checksum)?;
-            }
-            Ok(())
-        })
+        .transpose()
     }
 }
 /// Streaming iterator over a top-level `HashMap<K,V>`/`BTreeMap<K,V>` payload.
 pub struct StreamMapIter<K, V> {
-    reader: Box<dyn Read>,
-    flags: u8,
-    entries: usize,
-    idx: usize,
-    // Entry prefixes are read in tiny pieces; batch them for the digest.
-    digest: core::PayloadChecksum,
-    payload_remaining: usize,
-    checksum: u64,
-    flags_guard: core::DecodeFlagsGuard,
+    stream: MapStream<'static>,
+    buffers: MapBuffers,
     decode_budget: Option<core::DecodeBudgetContext>,
     _marker: std::marker::PhantomData<(K, V)>,
-    // Reusable buffers for key/value bodies
-    kbuf: Vec<u8>,
-    vbuf: Vec<u8>,
-}
-const STREAM_MAX_VARINT_BYTES: usize = 10;
-fn try_resize_decode_buffer(buffer: &mut Vec<u8>, length: usize) -> Result<(), Error> {
-    if length > buffer.capacity() {
-        let additional = length
-            .checked_sub(buffer.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        core::reserve_decode_allocation(additional)?;
-        buffer
-            .try_reserve(additional)
-            .map_err(|_| Error::AllocationFailed {
-                bytes: u64::try_from(length).unwrap_or(u64::MAX),
-            })?;
-    }
-    buffer.resize(length, 0);
-    Ok(())
-}
-impl<K, V> StreamMapIter<K, V>
-where
-    K: for<'de> NoritoDeserialize<'de>,
-    V: for<'de> NoritoDeserialize<'de>,
-{
-    #[inline]
-    fn read_exact_update_buf(
-        reader: &mut dyn Read,
-        digest: &mut core::PayloadChecksum,
-        remaining: &mut usize,
-        buf: &mut [u8],
-    ) -> Result<(), Error> {
-        let new_remaining = remaining
-            .checked_sub(buf.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        reader.read_exact(buf)?;
-        digest.update(buf);
-        *remaining = new_remaining;
-        Ok(())
-    }
-    #[inline]
-    fn read_exact_update_kbuf(&mut self) -> Result<(), Error> {
-        let buf = &mut self.kbuf;
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            buf,
-        )
-    }
-    #[inline]
-    fn read_exact_update_vbuf(&mut self) -> Result<(), Error> {
-        let buf = &mut self.vbuf;
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            buf,
-        )
-    }
-    #[inline]
-    fn read_u64_update(&mut self) -> Result<u64, Error> {
-        let mut b = [0u8; 8];
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            &mut b,
-        )?;
-        Ok(u64::from_le_bytes(b))
-    }
-    #[inline]
-    fn read_len(&mut self) -> Result<usize, Error> {
-        let raw = if (self.flags & core::header_flags::COMPACT_LEN) != 0 {
-            self.read_varint_update()?
-        } else {
-            self.read_u64_update()?
-        };
-        core::enforce_decode_field_length(raw)?;
-        core::stream::u64_to_usize(raw)
-    }
-    #[inline]
-    fn read_varint_update(&mut self) -> Result<u64, Error> {
-        let mut result = 0u64;
-        let mut shift = 0u32;
-        let mut used = 0usize;
-        let mut buf = [0u8; 1];
-        for _ in 0..STREAM_MAX_VARINT_BYTES {
-            Self::read_exact_update_buf(
-                &mut *self.reader,
-                &mut self.digest,
-                &mut self.payload_remaining,
-                &mut buf,
-            )?;
-            used += 1;
-            let byte = buf[0];
-            let payload = (byte & 0x7f) as u64;
-            if shift == 63 && payload > 1 {
-                return Err(Error::LengthMismatch);
-            }
-            result |= payload << shift;
-            if byte & 0x80 == 0 {
-                if used != core::varint_encoded_len_u64(result) {
-                    return Err(Error::LengthMismatch);
-                }
-                return Ok(result);
-            }
-            shift += 7;
-            if shift >= 64 {
-                break;
-            }
-        }
-        Err(Error::LengthMismatch)
-    }
 }
 impl<K, V> StreamMapIter<K, V>
 where
@@ -7183,134 +6761,15 @@ where
     V: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
     fn new_with_schema<R: Read + 'static>(
-        mut reader: R,
+        reader: R,
         expected_schema: [u8; 16],
-        uncompressed_padding: usize,
+        padding: usize,
     ) -> Result<Self, Error> {
-        use core::{Header, header_flags};
-        let header = Header::read(&mut reader)?;
-        core::prepare_header_decode(header.layout_code(), false)?;
-        if header.schema != expected_schema {
-            return Err(Error::SchemaMismatch);
-        }
-        let payload_len = core::payload_len_to_usize(header.length)?;
-        let flags = header.layout_code();
-        let padding = match (header.compression, header.layout()) {
-            (Compression::None, core::WireLayout::Fixed | core::WireLayout::Compact) => {
-                uncompressed_padding
-            }
-            (Compression::None, core::WireLayout::Dense) | (Compression::Zstd, _) => 0,
-        };
-        if padding != 0 {
-            core::stream::skip_padding(&mut reader, padding)?;
-        }
-        let flags_guard = core::DecodeFlagsGuard::enter(flags);
-        let mut r: Box<dyn Read> = match header.compression {
-            Compression::None => Box::new(reader),
-            Compression::Zstd => {
-                #[cfg(feature = "compression")]
-                {
-                    Box::new(zstd::Decoder::new(reader)?)
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    return Err(std::io::Error::other("compression support disabled").into());
-                }
-            }
-        };
-        let mut digest = core::PayloadChecksum::new();
-        let mut remaining = payload_len;
-        #[inline]
-        fn read_exact_update<Rd: Read>(
-            src: &mut Rd,
-            dst: &mut [u8],
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<(), Error> {
-            let new_remaining = remaining
-                .checked_sub(dst.len())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            src.read_exact(dst)?;
-            d.update(dst);
-            *remaining = new_remaining;
-            Ok(())
-        }
-        #[inline]
-        fn read_u64_update<Rd: Read>(
-            src: &mut Rd,
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<u64, Error> {
-            let mut b = [0u8; 8];
-            read_exact_update(src, &mut b, d, remaining)?;
-            Ok(u64::from_le_bytes(b))
-        }
-        #[inline]
-        fn read_varint_update<Rd: Read>(
-            src: &mut Rd,
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<u64, Error> {
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            let mut buf = [0u8; 1];
-            for used in 1..=STREAM_MAX_VARINT_BYTES {
-                read_exact_update(src, &mut buf, d, remaining)?;
-                let byte = buf[0];
-                let payload = u64::from(byte & 0x7f);
-                if shift == 63 && payload > 1 {
-                    return Err(Error::LengthMismatch);
-                }
-                result |= payload << shift;
-                if byte & 0x80 == 0 {
-                    if used != core::varint_encoded_len_u64(result) {
-                        return Err(Error::LengthMismatch);
-                    }
-                    return Ok(result);
-                }
-                shift += 7;
-                if shift >= 64 {
-                    break;
-                }
-            }
-            Err(Error::LengthMismatch)
-        }
-        let entries = {
-            let v = if core::is_dense_layout_code(flags) {
-                read_varint_update(&mut r, &mut digest, &mut remaining)?
-            } else {
-                read_u64_update(&mut r, &mut digest, &mut remaining)?
-            };
-            core::enforce_decode_sequence_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        let len_bytes = if (flags & header_flags::COMPACT_LEN) != 0 {
-            1usize
-        } else {
-            8usize
-        };
-        let per_entry = len_bytes
-            .checked_mul(2)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let min_headers = entries
-            .checked_mul(per_entry)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if min_headers > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        Ok(StreamMapIter {
-            reader: r,
-            flags,
-            entries,
-            idx: 0,
-            digest,
-            payload_remaining: remaining,
-            checksum: header.checksum,
-            flags_guard,
+        Ok(Self {
+            stream: MapStream::new(reader, expected_schema, padding)?,
+            buffers: MapBuffers::default(),
             decode_budget: None,
             _marker: std::marker::PhantomData,
-            kbuf: Vec::new(),
-            vbuf: Vec::new(),
         })
     }
     pub fn new_hash<R: Read + 'static>(reader: R) -> Result<Self, Error>
@@ -7376,33 +6835,13 @@ where
     /// Returns an error when unread map metadata or bodies are malformed,
     /// checksum verification fails, or the iterator's decode budget is exceeded.
     pub fn finish(mut self) -> Result<(), Error> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            while self.idx < self.entries {
-                // read and skip key
-                let klen = self.read_len()?;
-                if klen > self.payload_remaining {
-                    return Err(Error::LengthMismatch);
-                }
-                try_resize_decode_buffer(&mut self.kbuf, klen)?;
-                self.read_exact_update_kbuf()?;
-                // read and skip value
-                let vlen = self.read_len()?;
-                if vlen > self.payload_remaining {
-                    return Err(Error::LengthMismatch);
-                }
-                try_resize_decode_buffer(&mut self.vbuf, vlen)?;
-                self.read_exact_update_vbuf()?;
-                self.idx += 1;
+        core::with_optional_decode_budget(self.decode_budget.as_ref(), || {
+            while self.stream.remaining != 0 {
+                self.stream.read_field(&mut self.buffers.key)?;
+                self.stream.read_field(&mut self.buffers.value)?;
+                self.stream.remaining -= 1;
             }
-            if self.payload_remaining != 0 {
-                return Err(Error::LengthMismatch);
-            }
-            if self.digest.sum64() != self.checksum {
-                return Err(Error::ChecksumMismatch);
-            }
-            Ok(())
+            self.stream.verify()
         })
     }
 }

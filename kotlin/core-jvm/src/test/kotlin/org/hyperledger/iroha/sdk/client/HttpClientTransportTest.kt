@@ -4841,10 +4841,59 @@ class HttpClientTransportTest {
     }
 
     @Test
+    fun publicPipelineStatusRejectsStateResolvedAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        for (scope in listOf("local", "global")) {
+            val payload = mapOf(
+                "hash" to hash,
+                "status" to mapOf("kind" to "Applied"),
+                "scope" to scope,
+                "resolved_from" to "state",
+            )
+            val error = assertFailsWith<IllegalStateException> {
+                PipelineStatusExtractor.normalizePublicStatus(payload)
+            }
+            assertContains(error.message.orEmpty(), "height")
+        }
+        val body = """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}"""
+        val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray())
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val error = assertFailsWith<CompletionException> {
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+            assertIs<IllegalStateException>(error.cause)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusContinuesPastQueueAndCacheAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"queue"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"cache"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied","block_height":9},"scope":"global","resolved_from":"state"}""",
+        ))
+        val observations = mutableListOf<Map<String, Any>>()
+        val options = PipelineStatusOptions(intervalMillis = 0, maxAttempts = 3, observer = { _, payload, _ ->
+            observations.add(payload)
+        })
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val outcome = client.waitForTransactionStatus(hash, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(outcome, hash)
+            assertEquals(listOf("queue", "cache", "state"), observations.map { it["resolved_from"] })
+            for (pending in observations.take(2)) {
+                assertEquals(mapOf("kind" to "Applied"), pending["status"])
+                assertFailsWith<IllegalStateException> { TransactionFinality.requireApplied(pending, hash) }
+            }
+            assertEquals(3, backend.requests.size)
+        }
+    }
+
+    @Test
     fun publicPipelineStatusRequiresExactPositiveU64BlockHeights() {
         val hash = "ab".repeat(32)
-        fun observe(height: String): Map<String, Any> {
-            val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"state"}"""
+        fun observe(height: String, source: String = "state"): Map<String, Any> {
+            val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"$source"}"""
             val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray())
             return HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
                 client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
@@ -4856,9 +4905,11 @@ class HttpClientTransportTest {
             TransactionFinality.requireApplied(payload, hash)
             assertEquals(height, (payload["status"] as Map<*, *>)["block_height"].toString())
         }
-        for (height in listOf("0", "-1", "1.0", "1e2", "1.0000000000000001", "18446744073709551616")) {
-            val error = assertFailsWith<CompletionException>(height) { observe(height) }
-            assertIs<IllegalStateException>(error.cause)
+        for (source in listOf("state", "cache", "queue")) {
+            for (height in listOf("null", "0", "-1", "1.0", "1e2", "1.0000000000000001", "18446744073709551616")) {
+                val error = assertFailsWith<CompletionException>("$source $height") { observe(height, source) }
+                assertIs<IllegalStateException>(error.cause)
+            }
         }
     }
 

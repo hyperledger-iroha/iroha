@@ -13,7 +13,7 @@ use crate::{
             governance,
             inbound::{SccpProvenInboundV1, record_proven},
             test_support::{
-                ONE_XOR, assert_escrow_invariant, authority, funded_xor_state, header,
+                ONE_XOR, assert_escrow_invariant, authority, funded_route_state, header,
                 install_value_route, xor_balance,
             },
             voids::{SccpProvenVoidV1, apply_void},
@@ -48,7 +48,7 @@ fn holder() -> AccountId {
 }
 
 fn state() -> State {
-    funded_xor_state(&holder(), 1_000_000 * ONE_XOR)
+    funded_route_state(&holder(), 1_000_000 * ONE_XOR)
 }
 
 fn id_of(label: &str) -> [u8; 32] {
@@ -593,7 +593,8 @@ fn refund_local_capacity_refusal_preserves_pending_reason_and_registration() {
 
 #[test]
 fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration() {
-    use iroha_allocation::AllocationCharge;
+    use iroha_data_model::asset::AssetId;
+    use iroha_primitives::numeric::QuantityAccumulator;
     let state = state();
     let before_state = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let recipient = authority(23);
@@ -617,14 +618,9 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
                 .unwrap()
                 .unwrap();
         recipients::register_recipient(&mut tx, &recipient, ETH, Some(id)).unwrap();
-        let mut account_backings = 0;
-        recipient
-            .for_each_admission_clone_layout(|_| account_backings += 1)
-            .unwrap();
-        let layout = std::alloc::Layout::array::<AllocationCharge>(account_backings).unwrap();
-        // Exercise only the preflight's fallible allocation boundary. Registration
-        // has completed; the separate capacity controls above cover both actual
-        // settlement callers' propagation of a refusal returned by this check.
+        // Account commitments stay inline. Refuse the two touched balances of this
+        // one-leg UID preflight after registration has actually succeeded.
+        let layout = std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(2).unwrap();
         let (result, refused) =
             crate::test_allocations::refuse_one_layout_during(layout, || prepared.check(&tx));
         assert!(refused);
@@ -662,7 +658,7 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
 }
 
 #[test]
-fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
+fn codec3_registered_multisig_commitment_releases_without_decoder_deferral() {
     use iroha_data_model::{
         account::{
             NewAccount,
@@ -702,13 +698,17 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     }
     let recipient = AccountId::new_multisig(multisig.clone());
     let recipient_bytes = address_bytes(&recipient);
-    // Seven fixed bytes plus five framing bytes and the key bytes per member.
-    assert_eq!(recipient_bytes.len(), 7 + 9 * (5 + 32) + 18 * (5 + 33));
-    assert_eq!(recipient_bytes.len(), MAX_TAIRA_ACCOUNT_BYTES);
+    // Codec 3 carries the fixed commitment. The full policy belongs to the
+    // registered controller, independently of the outer transport ceiling.
+    assert_eq!(
+        recipient_bytes.len(),
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN
+    );
+    assert_eq!(recipient_bytes.as_slice(), recipient.id_bytes().as_ref());
 
     let state = state();
     let mut block = state.block(header(5));
-    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"maximal-codec3-recipient"));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"registered-codec3-recipient"));
     let original_policy = stx
         .crypto_admission_policy()
         .expect("fixture policy retained from the block preimage")
@@ -716,15 +716,24 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     assert!(original_policy.allows(Algorithm::Ed25519));
     assert!(original_policy.allows(Algorithm::Secp256k1));
     install(&mut stx);
-    // An unregistered multisig recipient is refused, never created
-    // (`specs/account_id_commitment.md` section 7.3), so the maximal recipient registers
-    // with its policy first.
+    // A commitment extended to the transport ceiling is still undecodable.
+    let mut padded = recipient_bytes.clone();
+    padded.resize(MAX_TAIRA_ACCOUNT_BYTES, 0);
+    assert_eq!(
+        recipients::classify_recipient(&stx, &padded).unwrap(),
+        recipients::SccpRecipientClassV1::Undecodable
+    );
+    // An unregistered multisig recipient is refused (`specs/account_id_commitment.md` §7.3).
+    assert!(
+        matches!(recipients::classify_recipient(&stx, &recipient_bytes).unwrap(),
+        recipients::SccpRecipientClassV1::Uncreditable { account, .. } if account == recipient)
+    );
     Register::account(
         NewAccount::with_revealed_controller(AccountController::multisig(multisig))
             .expect("fixture controller commits"),
     )
     .execute(&holder(), &mut stx)
-    .expect("register the maximal multisig recipient with its policy");
+    .expect("register the multisig recipient with its policy");
     fund(&mut stx, ETH, 1, 10 * ONE_XOR);
     let escrow = escrow_of(&stx, ETH);
     let holder_after_lock = xor_balance(&*stx.world, &holder());
@@ -791,8 +800,8 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
             }),
         ]
     );
-    assert_escrow_invariant(&*stx.world, "maximal recipient release");
-    assert_pending_counts(&stx, "maximal recipient release");
+    assert_escrow_invariant(&*stx.world, "registered multisig release");
+    assert_pending_counts(&stx, "registered multisig release");
 
     execute_settle(SettleSccpV1::inbound(id), &holder(), &mut stx).expect_err("not pending");
     assert_eq!(xor_balance(&*stx.world, &recipient), 3 * ONE_XOR);
@@ -806,8 +815,8 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     assert!(!stx.is_execution_deferred());
     assert!(stx.borrow_execution_deferral().is_none());
     assert_eq!(stx.crypto_admission_policy().unwrap(), &original_policy);
-    assert_escrow_invariant(&*stx.world, "maximal recipient retry");
-    assert_pending_counts(&stx, "maximal recipient retry");
+    assert_escrow_invariant(&*stx.world, "registered multisig retry");
+    assert_pending_counts(&stx, "registered multisig retry");
 }
 
 #[test]

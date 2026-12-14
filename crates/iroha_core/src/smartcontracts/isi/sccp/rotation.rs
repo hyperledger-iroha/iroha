@@ -18,7 +18,7 @@ use iroha_sccp::{
     light_client::proof::SccpNormalizedEventV1,
     v1::{
         evidence::anchor_chunk_position,
-        finality::{SccpFinalityHeaderV1, outer_result},
+        finality::{SccpFinalityHeaderV1, outer_result, rotation_advances, rotation_cause},
     },
 };
 
@@ -79,6 +79,7 @@ fn original_handoff(
         || successor.committee_root != x.next_committee_root()
         || successor.validity_ms != x.validity_ms()
         || successor.start_timestamp_ms != x.timestamp_ms()
+        || successor.cause != rotation_cause(x.committee_root(), x.next_committee_root())
         || !successor.is_well_formed()
     {
         return Err(refuse("SCCP rotation differs from its original successor"));
@@ -134,10 +135,7 @@ pub(super) fn execute(
         .filter(|_| row.rotation_client_revision == client_revision)
         .unwrap_or(revision.initial_committee);
     let x = original_handoff(stx, proof)?;
-    if x.generation() < previous.generation
-        || x.height() < previous.start_height
-        || x.generation() < revision.forgery_floor
-    {
+    if !rotation_advances(&x, &previous, revision.forgery_floor) {
         return Err(refuse("SCCP deployment progress cannot repeat or regress"));
     }
     let verified = light_clients::verify_source_proof(stx, proof.network, &proof.proof)?;
@@ -152,7 +150,10 @@ mod tests {
     use super::*;
     use iroha_data_model::{
         bridge::SccpNetworkV1,
-        sccp::{governance::SccpGovernanceSubjectV1, inbound::SccpSourceLocatorV1},
+        sccp::{
+            generation::SccpGenerationCauseV1, governance::SccpGovernanceSubjectV1,
+            inbound::SccpSourceLocatorV1,
+        },
     };
     use iroha_sccp::{
         light_client::proof::SccpSourceEmitterV1,
@@ -479,13 +480,40 @@ mod tests {
             proof,
         };
         let parent = taira.state().view().native_execution_tip().unwrap();
-        let mut block = taira.state().block(BlockHeader::new(
+        let header = BlockHeader::new(
             NonZeroU64::new(parent.height() + 1).unwrap(),
             Some(parent.iroha_hash()),
             None,
             now,
             0,
-        ));
+        );
+        // Only committed generation history controls the result. A transaction-local
+        // patch cannot turn a degraded resync into an ordinary handoff.
+        {
+            use crate::smartcontracts::isi::sccp::test_support::{
+                generation_fixture_data, install_generation,
+            };
+            let next = generation_fixture_data(
+                store::committee_generations::get(taira.state().view().world(), &pin.generation)
+                    .unwrap(),
+            );
+            taira.setup_world_at(now, |stx| {
+                let mut resync = next.clone();
+                resync.cause = SccpGenerationCauseV1::Resync;
+                install_generation(stx, pin.generation, &resync).unwrap();
+            });
+            {
+                let mut trial = taira.state().block(header);
+                let mut stx = trial.transaction();
+                install_generation(&mut stx, pin.generation, &next).unwrap();
+                let error = original_handoff(&stx, &proof).unwrap_err();
+                assert!(error.to_string().contains("original successor"), "{error}");
+            }
+            taira.setup_world_at(now, |stx| {
+                install_generation(stx, pin.generation, &next).unwrap();
+            });
+        }
+        let mut block = taira.state().block(header);
         let mut stx = block.transaction();
         store::routes::insert(&mut stx, network, route).unwrap();
         light_clients::initialize(
@@ -556,7 +584,17 @@ mod tests {
         }
         let mut stx = block.transaction();
         store::set_governance_revision(&mut stx, subject, 2);
+        // A completed review fixes a lower bound on the installed generation.
+        // Replacing the verifier must neither strand that pin nor lower the floor.
+        let mut reviewed = store::routes::get(&*stx.world, &network).unwrap().clone();
+        reviewed.revisions.get_mut(&1).unwrap().forgery_floor = pin.generation;
+        store::routes::insert(&mut stx, network, reviewed).unwrap();
         execute(&proof, &mut stx).expect("a replacement can authenticate the same handoff");
+        assert_eq!(
+            store::routes::get(&*stx.world, &network).unwrap().revisions[&1].forgery_floor,
+            pin.generation
+        );
+        assert!(execute(&proof, &mut stx).is_err(), "same verifier replay");
         assert_eq!(
             risk::get(&*stx.world, (network, 1)).rotation_client_revision,
             2

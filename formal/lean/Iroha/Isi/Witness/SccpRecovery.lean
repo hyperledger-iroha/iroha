@@ -26,7 +26,7 @@ theorem funding_succeeds :
 witness "iroha.sccp.fund_reconciliation.v1" := funding_succeeds
 
 def handoff : Rotation.Proof :=
-  ⟨(1, 0), ⟨111, 8, 1, 27, 5000, 1209600000, true, true, 2⟩, 6, none, 40⟩
+  ⟨(1, 0), ⟨111, 8, 1, 24, 27, 5000, 1209600000, true, true, 2⟩, 6, none, 40⟩
 
 def rotationState : Rotation.Store where
   selected := true
@@ -34,24 +34,36 @@ def rotationState : Rotation.Store where
   network := 111
   current := 2
   route := fun k => if k = (1, 0) then
-    some ⟨⟨1, 1, 24, 1209600000⟩, 1, { rev0 with activation := .staged, liability := 0 }⟩ else none
+    some ⟨⟨1, 1, 24, 1209600000⟩, 2, { rev0 with activation := .staged, liability := 0 }⟩ else none
   height := 10
   client := fun _ => ⟨2, some false, 10⟩
   proven := fun k => if k = (1, 0) then some (1, ⟨2, 9, 27, 1209604000⟩) else none
   lc := 1
-  generation := fun g => if g = 2 then some ⟨2, 9, 27, 5000, 1209600000⟩ else none
+  generation := fun g => if g = 2 then some ⟨2, 9, 27, 5000, 1209600000, .keyChange⟩ else none
   anchor := fun h _ => if h = 8 then some 33 else none
   result := fun x body => x.nextRoot + body
   checkpoint := fun x => x.rest + x.height
   verified := fun lc n revision proof => if lc = 1 ∧ n = 1 ∧ revision = 2 ∧ proof = 40 then
     some ⟨9, 10, 4000, ⟨2, 9, 27, 1209604000⟩, 2⟩ else none
 
-/-- A staged deployment reauthenticates the prior installation under the replacement
+/-- A staged deployment reauthenticates the reviewed generation under the replacement
 client. The earlier source clock fixes the pin deadline. -/
 theorem rotation_succeeds :
     (Rotation.exec alice handoff).succeeds ⟨(w s0).ledger, (w s0).authz, rotationState⟩ = true := by
   decide +kernel
 witness "iroha.sccp.prove_rotation.v1" := rotation_succeeds
+
+/-- Matching coordinates on a resynchronization cannot authenticate a handoff. -/
+example : (Rotation.exec alice handoff).succeeds
+    ⟨(w s0).ledger, (w s0).authz,
+      { rotationState with generation := fun _ => some ⟨2, 9, 27, 5000, 1209600000, .resync⟩ }⟩ = false := by
+  decide +kernel
+
+/-- A key change cannot be relabelled as a heartbeat. -/
+example : (Rotation.exec alice handoff).succeeds
+    ⟨(w s0).ledger, (w s0).authz,
+      { rotationState with generation := fun _ => some ⟨2, 9, 27, 5000, 1209600000, .heartbeat⟩ }⟩ = false := by
+  decide +kernel
 
 /-- The same proof cannot be stamped with a revision before the verifier's first
 height, during a freeze, with no client, or with the absent revision zero. -/

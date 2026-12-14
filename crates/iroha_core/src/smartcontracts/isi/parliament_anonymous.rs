@@ -6,6 +6,7 @@
 //!   admission cap of design §9). Core selects the purpose, freezes the policy from committed
 //!   parameters, and derives every identifier, binding and the compare-and-set head; the
 //!   caller chooses none of them. Excess admission is refused before any State is written.
+//!   SCCP requires its own admitted proposal and qualified ballot even on a candidate network.
 //! - [`SubmitAnonymousParliamentTransitionV1`](iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1) records one account-signed fact or intent of
 //!   design §8.1. Risk escalation and the two early-close intents need `CanManageParliament`;
 //!   the sortition registrations are permissionless and derive their snapshot from committed
@@ -301,6 +302,11 @@ fn create_attempt(
     request: CreateAnonymousParliamentAttemptV1,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
+    if matches!(&request.proposal, ProposalKind::SccpRouteGovernance(_)) {
+        // Neither generic attempt creation nor a retry may substitute a candidate
+        // ballot or a runtime-only bootstrap for the binding SCCP ballot.
+        super::sccp::governance::require_parliament_attempt(&*state.world)?;
+    }
     if let Some(reason) = request
         .proposal
         .first_release_exact_json_u64_invariant_error()
@@ -363,6 +369,24 @@ fn create_attempt(
     } else {
         committed_purpose(&request.proposal, state)?
     };
+    if let ProposalKind::SccpRouteGovernance(payload) = &request.proposal {
+        purpose.require_production().map_err(refused)?;
+        // Permissionless creation does not confer permission to propose. Bind
+        // the exact content that passed admission and recheck its heads and
+        // bootstrap lifetime under the executing block's policy (§4.14.5).
+        if state
+            .world
+            .governance_proposals
+            .get(content.as_bytes())
+            .is_none_or(|row| {
+                row.kind != request.proposal
+                    || row.status != crate::state::GovernanceProposalStatus::Proposed
+            })
+        {
+            return Err(refused("SCCP requires the exact open governance proposal"));
+        }
+        super::sccp::governance::preflight_attempt(state, &payload.proposal)?;
+    }
     // A production attempt must be able to reach its terminal G3 receipt.
     if purpose.is_production() {
         crate::runtime::catalog::parliament_runtime_enactment::require_production_support(

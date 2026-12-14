@@ -333,26 +333,130 @@ def test_wait_for_transaction_status_caps_poll_timeout_to_deadline() -> None:
     assert 0 < session.calls[0]["timeout"] <= 2
 
 
+@pytest.fixture
+def poll_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Advance the monotonic clock whenever transport backoff sleeps."""
+    clock = Mock()
+    clock.monotonic.return_value = 10.0
+    clock.sleep.side_effect = lambda delay: setattr(
+        clock.monotonic, "return_value", clock.monotonic.return_value + delay
+    )
+    monkeypatch.setattr("iroha_python.client.time", clock)
+    return clock
+
+
+@pytest.mark.parametrize("failure", ["http", "transport"])
+@pytest.mark.parametrize("elapsed", [0.4, 1.0])
+def test_poll_retry_cannot_outlive_wait_deadline(
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock, failure: str, elapsed: float
+) -> None:
+    session = requests.Session()
+    client = ToriiClient("https://torii.example", session=session, max_retries=1, backoff_initial=2)
+    unavailable = StubResponse(status_code=503)
+    close = Mock()
+    monkeypatch.setattr(unavailable, "close", close)
+
+    def attempt(*_args: Any, **_kwargs: Any) -> StubResponse:
+        poll_clock.monotonic.return_value += elapsed
+        if failure == "transport":
+            raise requests.ReadTimeout("status unavailable")
+        return unavailable
+
+    request = Mock(side_effect=attempt)
+    monkeypatch.setattr(session, "request", request)
+    observer = Mock()
+    with pytest.raises(TimeoutError, match=TRANSACTION_HASH):
+        client.wait_for_transaction_status(TRANSACTION_HASH, timeout=1, on_status=observer)
+    request.assert_called_once()
+    observer.assert_not_called()
+    assert poll_clock.monotonic() <= 11.0
+    if failure == "http":
+        close.assert_called_once()
+
+
+def test_late_http_error_closes_without_masking_the_wait_deadline(
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock,
+) -> None:
+    session = requests.Session()
+    client = ToriiClient("https://torii.example", session=session, max_retries=0)
+    error = StubResponse(status_code=503)
+    close = Mock()
+    monkeypatch.setattr(error, "close", close)
+
+    def read(*_args: Any, **_kwargs: Any) -> StubResponse:
+        poll_clock.monotonic.return_value = 11.0
+        return error
+
+    monkeypatch.setattr(session, "request", read)
+    with pytest.raises(TimeoutError, match=TRANSACTION_HASH):
+        client.wait_for_transaction_status(TRANSACTION_HASH, timeout=1)
+    close.assert_called_once()
+    monkeypatch.setattr(session, "request", Mock(return_value=StubResponse(payload=APPLIED_STATUS)))
+    assert client.get_transaction_status(TRANSACTION_HASH) == APPLIED_STATUS
+
+
+def test_poll_retries_use_only_remaining_time_and_leave_standalone_reads_unchanged(
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock,
+) -> None:
+    session = requests.Session()
+    client = ToriiClient("https://torii.example", session=session, timeout=0.75, backoff_initial=0.25)
+    timeouts: list[float] = []
+
+    def read(*_args: Any, **kwargs: Any) -> StubResponse:
+        timeouts.append(kwargs["timeout"])
+        if len(timeouts) == 1:
+            poll_clock.monotonic.return_value += 0.5
+            return StubResponse(status_code=503)
+        return StubResponse(payload=APPLIED_STATUS)
+
+    monkeypatch.setattr(session, "request", read)
+    assert client.wait_for_transaction_status(TRANSACTION_HASH, timeout=1) == APPLIED_STATUS
+    poll_clock.monotonic.return_value += 1
+    assert client.get_transaction_status(TRANSACTION_HASH) == APPLIED_STATUS
+    assert timeouts == [0.75, 0.25, 0.75]
+
+
+def test_zero_standalone_timeout_does_not_read_status() -> None:
+    session = TimeoutRecordingSession(StubResponse(payload=APPLIED_STATUS))
+    client = ToriiClient("https://torii.example", session=session)
+    with pytest.raises(TimeoutError, match=TRANSACTION_HASH):
+        client.wait_for_transaction_status(TRANSACTION_HASH, timeout=0)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("source", ["state", "cache", "queue"])
+def test_only_state_applied_requires_a_block_height(source: str) -> None:
+    status = {**APPLIED_STATUS, "status": {"kind": "Applied"}, "resolved_from": source}
+    session = TimeoutRecordingSession(StubResponse(payload=status))
+    client = ToriiClient("https://torii.example", session=session)
+    observer = Mock()
+    if source == "state":
+        with pytest.raises(ValueError, match="block_height"):
+            client.wait_for_transaction_status(TRANSACTION_HASH, max_attempts=1, on_status=observer)
+        observer.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="after 1 attempts"):
+            client.wait_for_transaction_status(TRANSACTION_HASH, max_attempts=1, on_status=observer)
+        observer.assert_called_once_with("Applied", status, 1)
+
+
 @pytest.mark.parametrize("kind", ["Applied", "Rejected", "Expired"])
 @pytest.mark.parametrize("deadline_during", ["read", "callback"])
 def test_wait_for_transaction_status_rejects_late_terminal_observation(
-    monkeypatch: pytest.MonkeyPatch, kind: str, deadline_during: str
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock, kind: str, deadline_during: str
 ) -> None:
-    clock = Mock()
-    clock.monotonic.return_value = 10.0
-    monkeypatch.setattr("iroha_python.client.time", clock)
     session = requests.Session()
     client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
     payload = {**APPLIED_STATUS, "status": {"kind": kind, "block_height": 2}}
     observed: list[str | None] = []
 
     def read(*_args: Any, **_kwargs: Any) -> StubResponse:
-        clock.monotonic.return_value = 11.0 if deadline_during == "read" else 10.5
+        poll_clock.monotonic.return_value = 11.0 if deadline_during == "read" else 10.5
         return StubResponse(payload=payload)
 
     def observe(status: str | None, _payload: Any, _attempt: int) -> None:
         observed.append(status)
-        clock.monotonic.return_value = 11.5
+        poll_clock.monotonic.return_value = 11.5
 
     monkeypatch.setattr(session, "request", read)
     with pytest.raises(TimeoutError, match=r"within 1\.0 seconds"):
@@ -360,3 +464,29 @@ def test_wait_for_transaction_status_rejects_late_terminal_observation(
             TRANSACTION_HASH, interval=0, timeout=1, max_attempts=1, on_status=observe
         )
     assert observed == ([] if deadline_during == "read" else [kind])
+
+
+@pytest.mark.parametrize("source", ["read", "callback"])
+@pytest.mark.parametrize("elapsed", [0.5, 1.0, 1.5])
+def test_wait_deadline_takes_precedence_over_late_read_and_callback_errors(
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock, source: str, elapsed: float
+) -> None:
+    client = ToriiClient("https://torii.example")
+    failure = RuntimeError("status integration failed")
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        poll_clock.monotonic.return_value += elapsed
+        raise failure
+
+    reader = Mock(side_effect=fail) if source == "read" else Mock(return_value=APPLIED_STATUS)
+    monkeypatch.setattr(client, "get_transaction_status", reader)
+    observer = Mock(side_effect=fail)
+    with pytest.raises(TimeoutError if elapsed >= 1 else RuntimeError) as exc:
+        client.wait_for_transaction_status(TRANSACTION_HASH, timeout=1, on_status=observer)
+    if elapsed >= 1:
+        assert TRANSACTION_HASH in str(exc.value)
+        assert exc.value.__context__ is failure
+    else:
+        assert exc.value is failure
+    reader.assert_called_once()
+    assert observer.call_count == int(source == "callback")

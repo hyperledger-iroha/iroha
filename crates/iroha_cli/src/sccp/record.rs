@@ -6,7 +6,7 @@ use iroha::data_model::sccp::{
     deployment::SccpDeploymentV1, generation::SccpCommitteeGenerationV1, params::SccpParametersV1,
     registry::SccpRouteRevisionV1,
 };
-use iroha_sccp::v1::{committee::CommitteeStateV1, proof::DestinationV1};
+use iroha_sccp::v1::{committee::CommitteeStateV1, finality::rotation_cause, proof::DestinationV1};
 use iroha_sccp_wallet::{
     flow::SccpFlowActionV1 as Action,
     journal::{SccpEvidenceItemV1, SccpFlowKindV1},
@@ -131,23 +131,12 @@ pub(super) fn preflight(
     let mut steps = Vec::new();
     let mut cursor = from;
     while cursor < current {
-        let page = client.sccp().rotations(
-            cursor,
-            iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL,
-        )?;
-        ensure!(!page.is_empty(), "original rotation history is unavailable");
+        let target = sync_target(cursor, current)?;
+        let page = reconcile::rotation_page(client, original, cursor, target)?;
         for step in page {
-            if cursor == current {
-                break;
-            }
-            step.check_shape()?;
             let header =
                 iroha_sccp::v1::finality::SccpFinalityHeaderV1::parse(&step.certificate.header)
                     .map_err(|error| eyre!("rotation header: {error}"))?;
-            ensure!(
-                header.generation() == cursor,
-                "rotation page skips or repeats a generation"
-            );
             cursor = cursor
                 .checked_add(1)
                 .ok_or_else(|| eyre!("generation overflows"))?;
@@ -165,7 +154,11 @@ pub(super) fn preflight(
             let successor = original.verify_generation(cursor, successor)?;
             ensure!(
                 header.next_committee_root() == successor.committee_root
-                    && header.height().checked_add(1) == Some(successor.start_height),
+                    && header.height().checked_add(1) == Some(successor.start_height)
+                    && header.timestamp_ms() == successor.start_timestamp_ms
+                    && header.validity_ms() == successor.validity_ms
+                    && successor.cause
+                        == rotation_cause(header.committee_root(), header.next_committee_root()),
                 "rotation successor differs from original World history"
             );
             native = successor;

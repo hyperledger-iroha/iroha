@@ -1222,7 +1222,8 @@ impl SyntheticTonChainV1 {
             .uint(7, 4)
             .bytes(minter)
             .uint(u128::from(lt), 64)
-            .uint(0, 256)
+            // Reserve the all-zero cursor for the first account transaction.
+            .uint(u128::from(lt - 1), 256)
             .uint(u128::from(lt - 1), 64)
             .uint(u128::from(now), 32)
             .uint(count, 15)

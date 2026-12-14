@@ -17372,6 +17372,49 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsHeightlessStateApplied() async throws {
+        StubURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+            """
+            return (response, Data(body.utf8))
+        }
+        do {
+            _ = try await makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+            XCTFail("Accepted state-resolved Applied without a block height")
+        } catch ToriiClientError.invalidPayload(let message) {
+            XCTAssertTrue(message.contains("positive block height"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testWaitSkipsHeightlessAppliedHintsUntilStateResolves() async throws {
+        var sources = ["cache", "queue", "state"].makeIterator()
+        StubURLProtocol.handler = { request in
+            let source = try XCTUnwrap(sources.next())
+            let height = source == "state" ? #","block_height":42"# : ""
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"\(height)},"scope":"global","resolved_from":"\(source)"}
+            """
+            return (response, Data(body.utf8))
+        }
+        let status = try await makeClient().waitForTransactionStatus(
+            hashHex: Self.pipelineHash, pollOptions: .init(pollInterval: 0, timeout: 0, maxAttempts: 3)
+        )
+        XCTAssertEqual(status.resolvedFrom, "state")
+        XCTAssertEqual(status.status.blockHeight, 42)
+        XCTAssertTrue(status.isApplied)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testGetTransactionStatusAllowsCachedTerminalHint() async throws {
         StubURLProtocol.handler = { request in
             let response = HTTPURLResponse(

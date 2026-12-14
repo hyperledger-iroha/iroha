@@ -1161,41 +1161,20 @@ pub(super) fn verify_equivocation_native<V: SccpLcStateView + ?Sized>(
 // Freshness and work
 // ---------------------------------------------------------------------------------------------
 
-/// Taira time from which the newest epoch is stale (`(utime_until + stake_held_for) · 1000 −
-/// margin`), or `u64::MAX` when it is not stored.
-pub(super) fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-) -> u64 {
-    weak_subjectivity_deadline_ms_native(profile, view, light_client, &LcMemory::detached())
-        .unwrap_or(u64::MAX)
-}
-
 /// Decode the original stored epoch under the caller's pool; resource refusal is never age.
-pub(super) fn weak_subjectivity_deadline_ms_native<V: SccpLcStateView + ?Sized>(
+pub(super) fn weak_subjectivity_deadline_ms_native(
     profile: &TonChainProfileV1,
-    view: &V,
+    set: Option<SccpLcConsensusSetRefV1<'_>>,
     light_client: &SccpLightClientV1,
     memory: &LcMemory<'_>,
 ) -> Result<u64, SccpLcAttemptErrorV1> {
-    let Some(set) =
-        view.consensus_set(light_client.params.network, light_client.head.latest_set_id)
-    else {
-        return Ok(u64::MAX);
-    };
+    let set_id = light_client.head.latest_set_id;
+    let set = set.ok_or(SccpLcError::UnknownSigningSet { set_id })?;
+    if !set.is_current() || set.set_id != set_id {
+        return Err(SccpLcError::from(TonLcError::MalformedStoredSet { set_id }).into());
+    }
     let owner = decode_epoch_native(light_client.params.network, &set, memory)?;
     Ok(stale_ref(profile, &epoch_ref(epoch_data(&owner)?)))
-}
-
-/// Whether the newest epoch is stale.
-pub(super) fn is_aged<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-    taira_now_ms: u64,
-) -> bool {
-    weak_subjectivity_deadline_ms(profile, view, light_client) <= taira_now_ms
 }
 
 /// Scalar optional supersession, retaining no copy of the stored validator graph.

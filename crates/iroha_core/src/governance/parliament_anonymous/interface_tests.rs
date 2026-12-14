@@ -200,6 +200,31 @@ fn creation_records_what_core_derives_and_nothing_the_caller_chose() {
 }
 
 #[test]
+fn sccp_candidate_cannot_admit_a_binding_attempt_or_take_a_casting_slot() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_proposal;
+    use iroha_data_model::governance::types::SccpRouteGovernanceProposal;
+
+    let state = state(world(true, Some(1)));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, 100);
+    let proposal = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+        proposal: Box::new(sample_proposal(network())),
+    });
+    for attempt_sequence in [0, 1] {
+        let instruction = CreateAnonymousParliamentAttemptV1 {
+            proposal: proposal.clone(),
+            attempt_sequence,
+        };
+        let error = run(&mut tx, &ALICE_ID, instruction).expect_err("candidate is unqualified");
+        assert!(error.contains("ParliamentBallotUnavailable"), "{error}");
+        assert_eq!(tx.world.parliament_anonymous_attempts.iter().count(), 0);
+        assert_eq!(tx.world.parliament_anonymous_due.iter().count(), 0);
+    }
+    run(&mut tx, &ALICE_ID, create(0x31, 0)).expect("the candidate's one slot remains available");
+}
+
+#[test]
 fn creation_without_a_candidate_selection_or_with_a_bad_retry_stores_nothing() {
     // An unqualified release on a network whose genesis selected no candidate testing.
     let state = state(world(false, None));

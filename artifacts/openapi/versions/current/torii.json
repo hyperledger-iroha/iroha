@@ -14386,7 +14386,7 @@
             ]
           },
           "input_key": {
-            "description": "Ed25519 gameplay key with no wallet-spending authority.",
+            "description": "Profile-specific gameplay key with no wallet-spending authority.",
             "minLength": 2,
             "type": "string"
           }
@@ -14727,6 +14727,150 @@
           "network_id",
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "GameSessionProofV1": {
+        "additionalProperties": false,
+        "properties": {
+          "block_hash": {
+            "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$",
+            "type": "string"
+          },
+          "height": {
+            "minimum": 2,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "position": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "items": {
+                        "maximum": 255,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 32,
+                      "minItems": 32,
+                      "type": "array"
+                    },
+                    "table": {
+                      "const": "world.game_sessions",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "table",
+                    "key"
+                  ],
+                  "type": "object"
+                },
+                "value": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "witness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "steps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bit": {
+                            "maximum": 4294967295,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "sibling": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "digest": {
+                                "pattern": "^[0-9A-Fa-f]{64}$",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "count",
+                              "digest"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "bit",
+                          "sibling"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "terminal": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "key": {
+                              "pattern": "^[0-9A-Fa-f]{64}$",
+                              "type": "string"
+                            },
+                            "value": {
+                              "pattern": "^[0-9A-Fa-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "value"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "terminal",
+                    "steps"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "position",
+                "value",
+                "witness"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "schema_hash": {
+            "pattern": "^[0-9A-Fa-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "height",
+          "block_hash",
+          "schema_hash",
+          "rows"
         ],
         "type": "object"
       },
@@ -15132,7 +15276,7 @@
         "properties": {
           "signature": {
             "$ref": "#/components/schemas/CanonicalSignature",
-            "description": "Canonical Ed25519 signature over the exact domain-separated body."
+            "description": "Canonical profile-specific signature over the exact domain-separated body."
           },
           "slot": {
             "description": "Permanent participant slot assigned at admission.",
@@ -38905,17 +39049,46 @@
         "type": "string"
       },
       "RamLfeExecuteRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "encrypted_input": {
-            "description": "Hex-encoded Norito BFV ciphertext envelope. Plaintext RAM-LFE inputs are rejected.",
-            "type": "string"
+        "description": "The active on-chain program selects the request shape. The owner signs the exact POST body.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "HKDF owner request, at most 16384 bytes including JSON framing.",
+            "properties": {
+              "input_nonce": {
+                "description": "Fresh nonzero 32-byte nonce in lowercase hexadecimal.",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "normalized_input": {
+                "description": "Owner input of 1 to 512 UTF-8 bytes.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "normalized_input",
+              "input_nonce"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Taira only, for registered BFV affine and programmed evaluations on public test data. The diagnostic profile provides no confidentiality. The complete JSON body is limited to 524288 bytes.",
+            "properties": {
+              "input_ciphertext_hex": {
+                "description": "Uppercase hex of the canonical Norito BfvIdentifierCiphertext frame for the registered public parameters.",
+                "pattern": "^(?:[0-9A-F]{2})+$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "input_ciphertext_hex"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "encrypted_input"
-        ],
-        "type": "object"
+        ]
       },
       "RamLfeExecuteResponse": {
         "additionalProperties": false,
@@ -38943,12 +39116,12 @@
             "type": "string"
           },
           "opaque_output": {
-            "description": "Uppercase hex-encoded opaque encrypted output bytes produced by the RAM-LFE evaluator.",
+            "description": "Uppercase hex of the HKDF opaque result or the Taira BFV output ciphertext frame.",
             "pattern": "^(?:[0-9A-F]{2})*$",
             "type": "string"
           },
           "output_hash": {
-            "description": "Hash of the encrypted output ciphertext bytes.",
+            "description": "RAM-LFE output hash of the decoded opaque_output bytes.",
             "type": "string"
           },
           "program_id": {
@@ -38993,7 +39166,7 @@
         "additionalProperties": false,
         "properties": {
           "attestation": {
-            "$ref": "#/components/schemas/RamLfeReceiptAttestation"
+            "$ref": "#/components/schemas/RamLfeSignedReceiptAttestation"
           },
           "payload": {
             "$ref": "#/components/schemas/RamLfeExecutionReceiptPayload"
@@ -39350,7 +39523,7 @@
         "additionalProperties": false,
         "properties": {
           "output_hex": {
-            "description": "Optional hex-encoded encrypted output ciphertext bytes to compare against `receipt.payload.output_hash`.",
+            "description": "Optional opaque_output from the execution response to compare against receipt.payload.output_hash.",
             "type": "string"
           },
           "receipt": {
@@ -48001,6 +48174,16 @@
             "$ref": "#/components/schemas/GameCheckpointV1",
             "description": "Cumulative certified checkpoint; the native genesis checkpoint needs no signatures."
           },
+          "replay": {
+            "description": "Canonical input prefix signed with a Stock checkpoint. Empty for genesis and other profiles.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "signatures": {
             "description": "Every original participant signature in increasing slot order.",
             "items": {
@@ -48011,6 +48194,7 @@
         },
         "required": [
           "checkpoint",
+          "replay",
           "signatures"
         ],
         "type": "object"
@@ -83702,6 +83886,121 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/games/sessions/{session_id}/proof": {
+      "get": {
+        "description": "Returns one original game record and its lookup witness. No account signature, table selector, height or query input is accepted. Match the exact session key and verify the witness against an independently authenticated execution and pinned schema before use. A chain without the keyed State commitment cannot serve this proof.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:0[xX])?[0-9a-fA-F]{63}[13579bBdDfF]$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GameSessionProofV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 33554432,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_data_model::sumeragi_finality::KeyedStateRowsV1"
+                }
+              }
+            },
+            "description": "One original game session and witness under the certified Global keyed State root.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The exact native record is absent; the response body is empty.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "description": "The requested response media type is unsupported.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No original current keyed execution is available.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Prove one exact game session at the current keyed Global execution.",
+        "tags": [
+          "Applications"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "game.sessions.proof"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/gov/anonymous-ballots": {
       "post": {
         "description": "Submit one canonical signerless anonymous-ballot envelope frame. The route is account- and session-free: it reads no API token, account, cookie or caller address, and the deployment API token is not required on a global root. The envelope's admission stamp and membership proof alone admit it, under ingress permits and one global submission rate of its own. An admitted ballot, a nullifier that is already pending and a nullifier that is already committed all return the same empty 202, which acknowledges handling and not finalized acceptance: confirm acceptance from the scope's public corpus. Do not send identifying headers, and do not submit a ballot through the account-authenticated transaction routes.",
@@ -104586,7 +104885,7 @@
     },
     "/v1/ram-lfe/programs/{program_id}/execute": {
       "post": {
-        "description": "Execute a RAM-LFE program from a BFV ciphertext envelope and return the encrypted output ciphertext plus stateless execution receipt.",
+        "description": "Execute an active RAM-LFE program as its authenticated owner and return the output with a signed receipt. BFV execution is restricted to public test data on Taira.",
         "parameters": [
           {
             "description": "RAM-LFE program identifier.",
@@ -104657,7 +104956,7 @@
     },
     "/v1/ram-lfe/receipts/verify": {
       "post": {
-        "description": "Validate a stateless RAM-LFE execution receipt against the published on-chain program policy and optionally compare a caller-supplied output blob to the receipt output hash.",
+        "description": "Submit the signed receipt object from the execution response unchanged. Torii validates it against the active ledger policy, resolver key and expiry. Taira BFV receipts also bind the network and are rejected on other chains.",
         "requestBody": {
           "content": {
             "application/json": {

@@ -27,7 +27,7 @@ use iroha_data_model::{
     },
 };
 use iroha_sccp::{
-    light_client::proof::SccpNormalizedEventV1,
+    light_client::{proof::SccpNormalizedEventV1, state::SccpLcStateView},
     v1::{amount::taira_units, hashes, network, payload::SccpTransferPayloadRefV1},
 };
 
@@ -88,6 +88,21 @@ fn at_or_before(earlier: SccpLcPointV1, later: SccpLcPointV1) -> bool {
             && earlier.source_time_ms <= later.source_time_ms)
 }
 
+/// A higher head does not override conflicting evidence at the pinned height.
+/// Checkpoints can expire, and TON has no per-height EVM checkpoint table.
+fn checkpoint_agrees(
+    view: &impl SccpLcStateView,
+    network: SccpNetworkV1,
+    cut: SccpLcPointV1,
+) -> bool {
+    view.checkpoint(network, cut.source_height)
+        .is_none_or(|row| {
+            row.data.source_height == cut.source_height
+                && row.data.block_hash == cut.block_hash
+                && row.data.source_time_ms == cut.source_time_ms
+        })
+}
+
 /// After the finalized source cut, only proofs through that point may enroll.
 /// For TON the verifier supplies the registering masterchain height.
 pub(super) fn check_cutoff(
@@ -95,18 +110,21 @@ pub(super) fn check_cutoff(
     key: records::Key,
     finality: SccpLcPointV1,
     taira_ms: u64,
-    head: Option<SccpLcPointV1>,
+    view: &impl SccpLcStateView,
 ) -> Result<(), Error> {
     check_open(world, key)?;
     let Some(record) = records::get(world, &key) else {
         return Ok(());
     };
     let row = risk::get(world, key);
+    let head = view
+        .light_client(key.0)
+        .map(|client| client.head.latest_finalized);
     if let Some(window) = row.proof_window {
         if !at_or_before(finality, window.source)
+            || !checkpoint_agrees(view, key.0, window.source)
             || head.is_some_and(|point| {
-                point.source_height >= window.source.source_height
-                    && !at_or_before(window.source, point)
+                !at_or_before(window.source, point) && !at_or_before(point, window.source)
             })
         {
             return Err(refuse(
@@ -137,14 +155,12 @@ pub(super) fn accept_proof(
     key: records::Key,
     finality: SccpLcPointV1,
 ) -> Result<(), Error> {
-    let head =
-        store::light_clients::get(&*state.world, &key.0).map(|client| client.head.latest_finalized);
     check_cutoff(
         &*state.world,
         key,
         finality,
         state.block_unix_timestamp_ms(),
-        head,
+        &light_clients::WorldLightClientView(&*state.world),
     )?;
     let mut row = risk::get(&*state.world, key);
     if finality.source_height > row.latest_verified_height {
@@ -427,18 +443,20 @@ fn proof_grace(
 ) -> Result<bool, Error> {
     let now = state.block_unix_timestamp_ms();
     let profiles = light_clients::executing_profiles(state)?;
+    let usable = light_clients::usable_in_transaction(state, &profiles, key.0)?;
     let world = &*state.world;
     let mut row = risk::get(world, key);
     let target = cutoff_time(record.opened_at_ms, row.latest_deadline_ms)?;
     let point = store::light_clients::get(world, &key.0)
-        .filter(|_| light_clients::is_usable(world, &profiles, key.0, now))
+        .filter(|_| usable)
         .map(|client| client.head.latest_finalized)
         .filter(|point| {
             point.source_time_ms >= target && point.source_height >= row.latest_verified_height
         })
         .filter(|point| {
-            row.proof_window
-                .is_none_or(|window| at_or_before(window.source, *point))
+            let cut = row.proof_window.map_or(*point, |window| window.source);
+            at_or_before(cut, *point)
+                && checkpoint_agrees(&light_clients::WorldLightClientView(world), key.0, cut)
         });
     let lc = *store::liability_clock::get(world);
     let revision = store::governance_revision(world, &SccpGovernanceSubjectV1::LightClient(key.0));

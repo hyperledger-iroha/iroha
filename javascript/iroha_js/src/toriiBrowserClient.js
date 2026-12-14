@@ -15,6 +15,7 @@ import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePageText, stringifyRequestJson } from "./query/page.js";
 import { filterQueryText } from "./query/listQuery.js";
 import { decodeEventFrames, readSseEvents } from "./toriiEventStream.js";
+import { awaitWithSignal, scheduleTransportTimeout } from "./transportGuards.js";
 import { Buffer } from "buffer";
 
 import { blake2b256 } from "./blake2b.js";
@@ -30,6 +31,11 @@ import {
   explorerTransactionProofHash,
 } from "./explorerTransactionProof.js";
 import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
+import {
+  NODE_CAPABILITIES_JSON_CONTEXT,
+  NODE_CAPABILITIES_JSON_MAX_BYTES,
+  validateNodeCapabilityVersions,
+} from "./toriiCompatibility.js";
 import {
   SCCP_CAPABILITIES_MAX_BYTES, normalizeSccpCapabilitiesV1,
 } from "./sccpRead.js";
@@ -581,7 +587,8 @@ function normalizePublicPipelineStatusEnvelope(value, context) {
     rejectType(`${context}${TEXT_STATUS_KIND_IS_NOT_A_CURRENT_PIPELINE_STATUS}`);
   }
   const status = { kind: value.status.kind };
-  if (value.status.block_height !== undefined) {
+  if (value.status.block_height !== undefined ||
+      (status.kind === PIPELINE_SUCCESS_STATUS && value.resolved_from === "state")) {
     if (
       !Number.isSafeInteger(value.status.block_height) ||
       value.status.block_height < 1
@@ -625,7 +632,8 @@ function classifyGlobalPipelineStatusEnvelope(value, requestedHash, context) {
     rejectError(`${context}${TEXT_RESOLVED_FROM_IS_NOT_A_CURRENT_STATUS_SOURCE}`);
   }
   const kind = value.status.kind;
-  if (kind === PIPELINE_SUCCESS_STATUS) {
+  if (kind === PIPELINE_SUCCESS_STATUS &&
+      (value.resolved_from === "state" || value.status.block_height !== undefined)) {
     const blockHeight = value.status.block_height;
     if (!Number.isSafeInteger(blockHeight) || blockHeight < 1) {
       rejectError(`${context}${TEXT_STATUS_BLOCK_HEIGHT_MUST_BE_A_POSITIVE_SAFE_INTEGER}`);
@@ -1054,30 +1062,6 @@ function responseStatus(response) {
   return response?.ok === true ? 200 : 0;
 }
 
-async function responseText(response) {
-  if (typeof response?.text === FIELD_FUNCTION) {
-    return response.text().catch(() => "");
-  }
-  if (typeof response?.json === FIELD_FUNCTION) {
-    try {
-      return JSON.stringify(await response.json());
-    } catch {
-      return "";
-    }
-  }
-  return "";
-}
-
-// A Norito error body is binary, so its exact bytes are kept for envelope
-// classification; an unreadable body is empty, as `responseText` treats it.
-async function responseBytes(response) {
-  if (typeof response?.arrayBuffer !== FIELD_FUNCTION) return null;
-  return response.arrayBuffer().then(
-    (buffer) => new Uint8Array(buffer),
-    () => new Uint8Array(0),
-  );
-}
-
 function requestSignal(options, timeoutMs) {
   const callerSignal = options.signal;
   if (!(timeoutMs > 0) || typeof AbortController !== FIELD_FUNCTION) {
@@ -1092,9 +1076,9 @@ function requestSignal(options, timeoutMs) {
       callerSignal.addEventListener("abort", onCallerAbort, { once: true });
     }
   }
-  const timeoutId = controller.signal.aborted
+  const cancelDeadline = controller.signal.aborted
     ? undefined
-    : setTimeout(
+    : scheduleTransportTimeout(
         () => controller.abort(abortError(`Torii request timed out after ${timeoutMs} ms`)),
         timeoutMs,
       );
@@ -1104,7 +1088,7 @@ function requestSignal(options, timeoutMs) {
     cleanup() {
       if (cleaned) return;
       cleaned = true;
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      cancelDeadline?.();
       callerSignal?.removeEventListener("abort", onCallerAbort);
     },
   };
@@ -1140,36 +1124,18 @@ async function fetchUntilAborted(fetchImpl, url, init) {
   const pending = Reflect.apply(fetchImpl, undefined, [url, init]);
   if (!signal) return pending;
   // An injected Fetch can ignore its signal or abort synchronously on dispatch.
-  let onAbort;
-  const interrupted = new Promise((_, reject) => {
-    onAbort = () => reject(abortReasonOf(signal));
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([
-      interrupted,
-      Promise.resolve(pending).then((response) => {
-        if (signal.aborted) cancelResponseBodyBestEffort(response, abortReasonOf(signal));
-        return response;
-      }),
-    ]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  return awaitWithSignal(Promise.resolve(pending).then((response) => {
+    if (signal.aborted) cancelResponseBodyBestEffort(response, abortReasonOf(signal));
+    return response;
+  }), signal);
 }
 
-/**
- * Dispatch one request. On success the caller owns `cleanupSignal` and must
- * call it once the body has been read, so the timeout and the caller's abort
- * signal keep covering the body; on failure it is released here.
- */
+// The caller owns the signal through signing, dispatch and reading either body.
 async function fetchToriiResponse(
   fetchImpl,
   url,
   init,
   successStatuses,
-  cleanupSignal,
   errorBodyOptions,
 ) {
   const expectedUrl = url.href;
@@ -1179,22 +1145,17 @@ async function fetchToriiResponse(
     if (init.redirect === "error" && response?.redirected === true) {
       rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
     }
-    const endpoint = errorBodyOptions?.pipelineEndpoint;
+    const endpoint = errorBodyOptions?.expectedEndpoint;
     if (endpoint && response?.url && response.url !== expectedUrl) {
-      rejectType(`${endpoint} URL differs from the configured pipeline endpoint`);
+      rejectType(`${endpoint} URL differs from the configured endpoint`);
     }
   } catch (error) {
     cancelResponseBodyBestEffort(response, error);
-    cleanupSignal();
     throw error;
   }
   const status = responseStatus(response);
   if (!successStatuses.includes(status)) {
-    try {
-      throw await toriiHttpErrorFromResponse(response, status, successStatuses, errorBodyOptions);
-    } finally {
-      cleanupSignal();
-    }
+    throw await toriiHttpErrorFromResponse(response, status, successStatuses, errorBodyOptions);
   }
   return { response, status };
 }
@@ -1206,46 +1167,35 @@ async function toriiHttpErrorFromResponse(response, status, expected, bodyOption
   // A route negotiating Norito receives Torii's canonical error envelope as
   // binary, so it classifies the exact body bytes first; any other body keeps
   // the text handling below under the route's existing size bound.
-  const decodeErrorEnvelope = bodyOptions?.decodeErrorEnvelope;
-  let bytes = null;
-  let bodyText;
-  if (bodyOptions?.maximumBodyBytes === undefined) {
-    bytes = decodeErrorEnvelope === undefined ? null : await responseBytes(response);
-    if (bytes === null) bodyText = await responseText(response);
-  } else {
-    try {
-      bytes = await readBoundedResponseBytes(
-        response,
-        bodyOptions.maximumBodyBytes,
-        bodyOptions.context,
-        bodyOptions.signal,
-      );
-    } catch (error) {
-      cancelResponseBodyBestEffort(response, error);
-      throw error;
-    }
+  const { decodeErrorEnvelope, maximumBodyBytes, context, signal } = bodyOptions;
+  let bytes;
+  try {
+    bytes = await readBoundedResponseBytes(
+      response,
+      maximumBodyBytes ?? DEFAULT_JSON_RESPONSE_MAX_BYTES,
+      context,
+      signal,
+    );
+  } catch (error) {
+    cancelResponseBodyBestEffort(response, error);
+    throw error;
   }
-  if (bytes !== null) {
-    const decoded = decodeErrorEnvelope === undefined ? null : decodeErrorEnvelope(contentType, bytes);
-    if (decoded !== null) {
-      // The envelope supplies its exact message and details; the reject-code
-      // header keeps its usual precedence as `code`.
-      return new ToriiHttpError({
-        status,
-        statusText,
-        expected,
-        ...toriiErrorEnvelopeFields(decoded, bytes, rejectCodeHeader),
-      });
-    }
-    if (bodyOptions?.maximumBodyBytes === undefined) {
-      bodyText = new TextDecoder().decode(bytes);
-    } else {
-      try {
-        bodyText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      } catch (error) {
-        rejectType(`${bodyOptions.context} must be valid UTF-8`, { cause: error });
-      }
-    }
+  const decoded = decodeErrorEnvelope?.(contentType, bytes);
+  if (decoded != null) {
+    return new ToriiHttpError({
+      status,
+      statusText,
+      expected,
+      ...toriiErrorEnvelopeFields(decoded, bytes, rejectCodeHeader),
+    });
+  }
+  // Preserve the lossy text diagnostic for opaque binary and ordinary HTTP errors.
+  let bodyText;
+  try {
+    const fatal = maximumBodyBytes !== undefined && !bodyOptions.allowOpaqueBody;
+    bodyText = new TextDecoder("utf-8", { fatal }).decode(bytes);
+  } catch (error) {
+    rejectType(`${context} must be valid UTF-8`, { cause: error });
   }
   return toriiHttpErrorFromResponseText({
     status,
@@ -1947,30 +1897,21 @@ export class ToriiBrowserClient {
     const opts = requireSupportedOptions(options ?? {}, context, COLLECTION_QUERY_OPTION_KEYS);
     const target = `${path}/query`;
     const bodyText = stringifyRequestJson(query.toJSON(), `${target} body`);
-    let headers = opts.headers;
-    let oneShot = false;
-    if (this.#canonicalRequestAuth !== null) {
+    const auth = this.#canonicalRequestAuth;
+    if (auth !== null) {
       rejectPrecomputedCanonicalHeaders({ ...this.#defaultHeaders, ...(opts.headers ?? {}) });
-      const signed = await buildCanonicalJsonRequest({
-        accountId: this.#canonicalRequestAuth.accountId,
-        nativeIdentity: this.#canonicalRequestAuth.nativeIdentity,
-        networkId: this.#networkId,
-        method: "POST",
-        path: target,
-        baseUrl: this.#baseUrl,
-        bodyText,
-        headers: opts.headers,
-        sign: this.#canonicalRequestAuth.sign,
-        publicKey: this.#canonicalRequestAuth.publicKey,
-      });
-      headers = signed.headers;
-      oneShot = true;
     }
     return this._json("POST", target, {
       rawBody: bodyText,
       contentType: FIELD_APPLICATION_JSON,
-      headers,
-      oneShot,
+      headers: opts.headers,
+      canonicalRequest: auth === null ? undefined : {
+        accountId: auth.accountId,
+        nativeIdentity: auth.nativeIdentity,
+        bodyText,
+        sign: auth.sign,
+        publicKey: auth.publicKey,
+      },
       omitCredentials: true,
       signal: signalFrom(opts),
       jsonParser: (text) => decodePageText(text, `${target} response`),
@@ -2006,18 +1947,17 @@ export class ToriiBrowserClient {
     const opts = signalOnlyOptions(options, "getAccountCapabilities options");
     const { signal, cleanup } = requestSignal(opts, this.#timeoutMs);
     try {
-      const response = await Reflect.apply(this.#fetchImpl, undefined, [
-        this._url((TEXT_V1_ACCOUNTS + "capabilities")),
-        {
-          method: "GET",
-          headers: { Accept: FIELD_APPLICATION_JSON },
-          credentials: "omit",
-          cache: "no-store",
-          redirect: "error",
-          signal,
-        },
-      ]);
-      return await readAccountCapabilitiesResponseV1(response, { signal });
+      const url = this._url(TEXT_V1_ACCOUNTS + "capabilities");
+      const expectedUrl = url.href;
+      const response = await fetchUntilAborted(this.#fetchImpl, url, {
+        method: "GET",
+        headers: { Accept: FIELD_APPLICATION_JSON },
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+      return await readAccountCapabilitiesResponseV1(response, { signal, expectedUrl });
     } finally {
       cleanup();
     }
@@ -2041,7 +1981,8 @@ export class ToriiBrowserClient {
       ? this.#canonicalRequestAuth
       : normalizeBrowserCanonicalRequestAuth(requestAuth, this.#networkId, this.#baseUrl);
     if (canonicalRequestAuth === null) return;
-    const signed = await buildCanonicalJsonRequest({
+    throwIfAborted(init.signal);
+    const signed = await awaitWithSignal(buildCanonicalJsonRequest({
       accountId: canonicalRequestAuth.accountId,
       nativeIdentity: canonicalRequestAuth.nativeIdentity,
       baseUrl: this.#baseUrl,
@@ -2052,7 +1993,7 @@ export class ToriiBrowserClient {
       headers: init.headers,
       sign: canonicalRequestAuth.sign,
       publicKey: canonicalRequestAuth.publicKey,
-    });
+    }), init.signal);
     init.headers = signed.headers;
     init.redirect = "error";
   }
@@ -2063,17 +2004,18 @@ export class ToriiBrowserClient {
       normalizedOptions.successStatuses,
       `${method} ${path} successStatuses`,
     );
+    // Fetch's credentials mode does not remove explicitly set authorization headers.
+    const publicRequest = normalizedOptions.publicRequest === true;
     const headers = {
       Accept: FIELD_APPLICATION_JSON,
-      ...this.#defaultHeaders,
-      ...(normalizedOptions.headers ?? {}),
+      ...(publicRequest ? {} : this.#defaultHeaders),
+      // The canonical builder normalizes tuple lists and Headers before merging.
+      ...(normalizedOptions.canonicalRequest === undefined ? normalizedOptions.headers : {}),
     };
-    const { signal, cleanup } = requestSignal(normalizedOptions, this.#timeoutMs);
     const init = {
       method,
       cache: "no-store",
       headers,
-      signal,
     };
     const hasCanonicalNonce = Object.keys(headers).some(
       (name) => name.toLowerCase() === "x-iroha-nonce",
@@ -2095,42 +2037,55 @@ export class ToriiBrowserClient {
       };
     }
     const url = this._url(path, normalizedOptions.params);
-    if (normalizedOptions.omitCredentials === true) {
+    if (publicRequest || normalizedOptions.omitCredentials === true) {
       init.credentials = "omit";
     }
-    if (normalizedOptions.dataspaceVisible === true) {
-      await this._applyDataspaceReadIdentity(url, init, normalizedOptions.canonicalRequestAuth);
-    }
-    if (normalizedOptions.operatorSigningContext !== undefined) {
-      if (method !== "GET" || init.body !== undefined) {
-        rejectType(("browser operator" + TEXT_AUTHENTICATION_ONLY_SUPPORTS_EMPTY_BODY_GETS));
+    const { signal, cleanup } = requestSignal(normalizedOptions, this.#timeoutMs);
+    init.signal = signal;
+    let response;
+    try {
+      throwIfAborted(signal);
+      if (normalizedOptions.canonicalRequest !== undefined) {
+        const signed = await awaitWithSignal(buildCanonicalJsonRequest({
+          ...normalizedOptions.canonicalRequest,
+          method,
+          path,
+          networkId: this.#networkId,
+          baseUrl: this.#baseUrl,
+          headers: normalizedOptions.headers,
+        }), signal);
+        init.headers = { ...headers, ...signed.headers };
+        if (normalizedOptions.contentType) init.headers["Content-Type"] = normalizedOptions.contentType;
+        init.body = signed.body || undefined;
+        init.redirect = "error";
       }
-      await applyOperatorGetHeaders(
-        init.headers,
-        requireOperatorSigningContext(
-          normalizedOptions.operatorSigningContext,
-          `${method} ${path}`,
-        ),
-        url,
-      );
-      init.credentials = "omit";
-      init.redirect = "error";
-    }
-    const { response, status } = await fetchToriiResponse(
-      this.#fetchImpl,
-      url,
-      init,
-      successStatuses,
-      cleanup,
-      {
+      if (normalizedOptions.dataspaceVisible === true) {
+        await this._applyDataspaceReadIdentity(url, init, normalizedOptions.canonicalRequestAuth);
+      }
+      if (normalizedOptions.operatorSigningContext !== undefined) {
+        if (method !== "GET" || init.body !== undefined) {
+          rejectType(("browser operator" + TEXT_AUTHENTICATION_ONLY_SUPPORTS_EMPTY_BODY_GETS));
+        }
+        await awaitWithSignal(applyOperatorGetHeaders(
+          init.headers,
+          requireOperatorSigningContext(
+            normalizedOptions.operatorSigningContext,
+            `${method} ${path}`,
+          ),
+          url,
+        ), signal);
+        init.credentials = "omit";
+        init.redirect = "error";
+      }
+      const result = await fetchToriiResponse(this.#fetchImpl, url, init, successStatuses, {
         maximumBodyBytes: normalizedOptions.maximumBodyBytes,
         context: `${method} ${path} error`,
-        pipelineEndpoint: normalizedOptions.pipelineEndpoint,
+        expectedEndpoint: normalizedOptions.expectedEndpoint,
         decodeErrorEnvelope: normalizedOptions.decodeErrorEnvelope,
         signal,
-      },
-    );
-    try {
+      });
+      response = result.response;
+      const { status } = result;
       if (normalizedOptions.responseObserver !== undefined) {
         if (typeof normalizedOptions.responseObserver !== FIELD_FUNCTION) {
           rejectType(`${method} ${path} responseObserver${TEXT_MUST_BE_A_2}function`);
@@ -2179,22 +2134,25 @@ export class ToriiBrowserClient {
       ...(normalizedOptions.headers ?? {}),
       Accept: FIELD_APPLICATION_X_NORITO,
     };
+    const url = this._url(path, normalizedOptions.params);
+    const maximumBodyBytes = normalizedOptions.maximumBodyBytes ?? DEFAULT_BINARY_RESPONSE_MAX_BYTES;
     const { signal, cleanup } = requestSignal(normalizedOptions, this.#timeoutMs);
-    const { response } = await fetchToriiResponse(
-      this.#fetchImpl,
-      this._url(path, normalizedOptions.params),
-      {
-        method,
-        cache: "no-store",
-        headers,
-        signal,
-      },
-      DEFAULT_SUCCESS_STATUSES,
-      cleanup,
-      // Torii answers this Norito negotiation with a binary error envelope.
-      { decodeErrorEnvelope: decodeTypedToriiErrorEnvelope },
-    );
+    let response;
     try {
+      const result = await fetchToriiResponse(
+        this.#fetchImpl,
+        url,
+        { method, cache: "no-store", headers, signal },
+        DEFAULT_SUCCESS_STATUSES,
+        {
+          maximumBodyBytes,
+          context: `${method} ${path} error`,
+          signal,
+          decodeErrorEnvelope: decodeTypedToriiErrorEnvelope,
+          allowOpaqueBody: true,
+        },
+      );
+      response = result.response;
       const contentType = response.headers?.get?.(FIELD_CONTENT_TYPE) ?? "";
       if (!/^application\/x-norito(?:\s*;|$)/iu.test(contentType)) {
         rejectType(`${method} ${path} must return application/x-norito`);
@@ -2202,11 +2160,14 @@ export class ToriiBrowserClient {
       return Buffer.from(
         await readBoundedResponseBytes(
           response,
-          normalizedOptions.maximumBodyBytes ?? DEFAULT_BINARY_RESPONSE_MAX_BYTES,
+          maximumBodyBytes,
           `${method} ${path}`,
           signal,
         ),
       );
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, error);
+      throw error;
     } finally {
       cleanup();
     }
@@ -2221,25 +2182,18 @@ export class ToriiBrowserClient {
     if (this.#networkId === null) {
       rejectType(`${method} ${path} ${TEXT_REQUIRES_TORII_BROWSER_CLIENT_OPTIONS_NETWORK_ID}`);
     }
-    const signed = await buildCanonicalJsonRequest({
-      accountId: requireNonEmptyString(opts.authAccountId, `${method} ${path} options.authAccountId`),
-      nativeIdentity: opts.nativeIdentity,
-      networkId: this.#networkId,
-      method,
-      path,
-      baseUrl: this.#baseUrl,
-      body,
-      headers: opts.headers,
-      sign: opts.sign,
-      publicKey: opts.publicKey,
-      timestampMs: opts.timestampMs,
-      nonce: opts.nonce,
-    });
     return this._json(method, path, {
-      rawBody: signed.body || undefined,
+      canonicalRequest: {
+        accountId: requireNonEmptyString(opts.authAccountId, `${method} ${path} options.authAccountId`),
+        nativeIdentity: opts.nativeIdentity,
+        body,
+        sign: opts.sign,
+        publicKey: opts.publicKey,
+        timestampMs: opts.timestampMs,
+        nonce: opts.nonce,
+      },
       contentType: body === undefined ? undefined : FIELD_APPLICATION_JSON,
-      headers: signed.headers,
-      oneShot: true,
+      headers: opts.headers,
       signal: signalFrom(opts),
     });
   }
@@ -2268,7 +2222,7 @@ export class ToriiBrowserClient {
       signal: signalFrom(opts),
       successStatuses: TRANSACTION_ADMISSION_SUCCESS_STATUSES,
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
-      pipelineEndpoint: "transaction receipt",
+      expectedEndpoint: "transaction receipt",
       decodeErrorEnvelope: decodeTypedToriiErrorEnvelope,
       // A header-only acknowledgement must have zero body bytes.
       preserveBom: true,
@@ -2398,7 +2352,7 @@ export class ToriiBrowserClient {
       oneShot: true,
       successStatuses: [200, 404],
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
-      pipelineEndpoint: "transaction status",
+      expectedEndpoint: "transaction status",
       responseObserver: (response) => {
         if (response.status === 200 && !isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType(`${context} must use application/json`);
@@ -2503,7 +2457,7 @@ export class ToriiBrowserClient {
     } catch (error) {
       // The hash is derived from the exact signed bytes, so a node that already
       // queued or committed this transaction only needs the finality wait.
-      if (!isIdempotentSubmissionRejection(error)) {
+      if (!isIdempotentSubmissionRejection(error, hashHex)) {
         throw error;
       }
     }
@@ -2519,7 +2473,18 @@ export class ToriiBrowserClient {
     const opts = requireSupportedOptions(options, "getNodeCapabilities options", LEDGER_READ_OPTION_KEYS);
     return this._json("GET", "/v1/node/capabilities", {
       signal: signalFrom(opts),
-      omitCredentials: true,
+      publicRequest: true,
+      oneShot: true,
+      expectedEndpoint: "node capabilities",
+      maximumBodyBytes: NODE_CAPABILITIES_JSON_MAX_BYTES,
+      responseObserver: (response) => {
+        if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
+          rejectType("node capabilities response must use application/json");
+        }
+      },
+      jsonParser: (text) => validateNodeCapabilityVersions(
+        parseStrictLosslessIntegerJson(text, NODE_CAPABILITIES_JSON_CONTEXT),
+      ),
     });
   }
 
@@ -2545,30 +2510,7 @@ export class ToriiBrowserClient {
       if (this.#networkId === null) {
         rejectType((TEXT_GET_CONTRACT_DEPLOYMENT_STATE + TEXT_REQUIRES_TORII_BROWSER_CLIENT_OPTIONS_NETWORK_ID));
       }
-      const signed = await buildCanonicalJsonRequest({
-        accountId: requireNonEmptyString(
-          opts.authAccountId,
-          (TEXT_GET_CONTRACT_DEPLOYMENT_STATE + "options.authAccountId"),
-        ),
-        nativeIdentity: opts.nativeIdentity,
-        networkId: this.#networkId,
-        method: "POST",
-        path: FIELD_V1_CONTRACTS_DEPLOYMENT_STATE,
-        baseUrl: this.#baseUrl,
-        body,
-        headers: opts.headers,
-        sign: opts.sign,
-        publicKey: opts.publicKey,
-        timestampMs: opts.timestampMs,
-        nonce: opts.nonce,
-      });
-      const response = await this._json("POST", FIELD_V1_CONTRACTS_DEPLOYMENT_STATE, {
-        rawBody: signed.body,
-        contentType: FIELD_APPLICATION_JSON,
-        headers: signed.headers,
-        oneShot: true,
-        signal: signalFrom(opts),
-      });
+      const response = await this._canonicalJson("POST", FIELD_V1_CONTRACTS_DEPLOYMENT_STATE, body, opts);
       return normalizeContractDeploymentStateResponse(response, body);
     }
     const response = await this._json("POST", FIELD_V1_CONTRACTS_DEPLOYMENT_STATE, {

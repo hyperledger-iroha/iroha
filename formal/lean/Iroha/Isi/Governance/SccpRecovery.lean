@@ -345,6 +345,7 @@ structure Header where
   network : Nat
   height : Nat
   generation : Nat
+  root : Nat
   nextRoot : Nat
   timestamp : Nat
   validity : Nat
@@ -359,12 +360,18 @@ structure Proof where
   witnessPath : Option Nat
   source : Nat
 
+inductive Cause where
+  | heartbeat | keyChange | resync | genesis
+  deriving DecidableEq
+
 structure Successor where
   generation : Nat
   startHeight : Nat
   root : Nat
   timestamp : Nat
   validity : Nat
+  /-- Only a heartbeat or a key change can be the successor of a rotation. -/
+  cause : Cause
   deriving DecidableEq
 
 structure Pin where
@@ -405,7 +412,8 @@ structure Store where
   verified : (lc network revision proof : Nat) → Option Installation
 
 def successor (x : Header) : Successor :=
-  ⟨x.generation + 1, x.height + 1, x.nextRoot, x.timestamp, x.validity⟩
+  ⟨x.generation + 1, x.height + 1, x.nextRoot, x.timestamp, x.validity,
+    if x.root = x.nextRoot then .heartbeat else .keyChange⟩
 
 def boundPin (x : Header) (source : Nat) : Pin :=
   ⟨x.generation + 1, x.height + 1, x.nextRoot, min u64Max (min source x.timestamp + x.validity)⟩
@@ -430,7 +438,7 @@ def allowed (s : Store) (p : Proof) (d : Deployment) : Bool :=
   let c := s.client p.key.1
   decide (d.rev.destinationFrozen = false ∧ c.progressRevision s.height = some c.revision ∧
     d.rev.activation ≠ .retired ∧
-    d.floor ≤ p.x.generation ∧ prior.generation ≤ p.x.generation ∧ prior.startHeight ≤ p.x.height)
+    d.floor ≤ p.x.generation + 1 ∧ prior.generation ≤ p.x.generation ∧ prior.startHeight ≤ p.x.height)
 
 def installed (s : Store) (p : Proof) (d : Deployment) (i : Installation) : Bool :=
   decide (i.emitter = d.rev.deployment ∧ i.checkpoint = s.checkpoint p.x ∧
@@ -497,6 +505,17 @@ theorem current_client {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
   obtain ⟨unfrozen, active, governed, _⟩ := ProgressClient.current hd.2.1
   exact ⟨unfrozen, active, governed⟩
 
+/-- Even after a verifier change the installation cannot regress below the reviewed floor. -/
+theorem reviewed_floor {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
+    ∃ d pin, w.fam.route p.key = some d ∧
+      w'.fam.proven p.key = some ((w.fam.client p.key.1).revision, pin) ∧
+      d.floor ≤ pin.generation := by
+  obtain ⟨_, _, _, _, d, i, hr, hd, _, _, _, hi, _, hp⟩ := authenticated h
+  simp only [allowed, decide_eq_true_eq] at hd
+  refine ⟨d, i.pin, hr, hp, ?_⟩
+  rw [hi]
+  exact hd.2.2.2.1
+
 /-- Strict progress compares only pins authenticated by the same nonzero client revision.
 After replacement, progress restarts from the deployment's original pin. -/
 theorem strictly_newer {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
@@ -540,11 +559,13 @@ theorem preserves {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
   exact ⟨trivial, trivial, fun k hk => put_ne _ _ hk⟩
 
 isi "iroha.sccp.prove_rotation.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::iroha_data_model::isi::sccp::ProveSccpRotationV1 =>", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::pub(super) fn execute(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn original_handoff(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<", "crates/iroha_sccp/src/light_client/proof.rs::pub fn rotation_installation(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_rotation_selected(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::iroha_data_model::isi::sccp::ProveSccpRotationV1 =>", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::pub(super) fn execute(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn original_handoff(",
+    "crates/iroha_sccp/src/v1/finality.rs::pub fn rotation_cause(",
+    "crates/iroha_sccp/src/v1/finality.rs::pub fn rotation_advances(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<", "crates/iroha_sccp/src/light_client/proof.rs::pub fn rotation_installation(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_rotation_selected(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authenticated, current_client]
-  invariant := [strictly_newer, no_replay, replacement, preserves]
+  invariant := [reviewed_floor, strictly_newer, no_replay, replacement, preserves]
 
 end Iroha.Isi.Governance.Sccp.Rotation

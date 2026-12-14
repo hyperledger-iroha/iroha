@@ -1,7 +1,7 @@
 //! Original successful Begin input survives replay, refused funding and final namespace checks.
 
 use super::*;
-use crate::query::native_receipts::begin_amx_relay;
+use crate::{query::native_receipts::begin_amx_relay, sumeragi::certified_chain::committed_block};
 use iroha_data_model::isi::sumeragi_amx::PrepareAmxV1;
 
 #[inline(never)]
@@ -59,18 +59,23 @@ fn native_amx_begin_delivery_after_restart_uses_successful_input_and_exact_regis
     let _state_retirement = crossbeam_epoch::pin();
     let (mut roots, restored, tx) = restarted_paid_begin();
     let tip = restored.height();
-    let budget = restored.state().ivm_execution_budget();
+    let network = restored.network_id();
+    let state = Arc::clone(restored.state());
+    // The replay worker can still own its funded AvailableBody when the reply
+    // arrives. Join it before sampling the pool, keeping this exact State and Kura.
+    drop(restored);
+    let budget = state.ivm_execution_budget();
     budget.with_deferred_refund_notifications(|_| {
-        let view = restored.state().view();
+        let view = state.view();
         let baseline = budget.reserved_bytes();
         let mut read = begin_amx_relay(&view, tip, tx, FIRST).unwrap();
         let intent = read.complete().unwrap();
         let descriptor = *intent.descriptor();
-        assert_eq!(descriptor.source_network(), restored.network_id());
+        assert_eq!(descriptor.source_network(), network);
         assert_eq!(descriptor.source_height(), tip);
         assert_eq!(
             descriptor.source_carrier(),
-            restored.committed(tip).block().hash()
+            committed_block(&state.view(), tip).unwrap().block().hash()
         );
         assert_eq!(
             descriptor.target_network(),
@@ -99,7 +104,7 @@ fn native_amx_begin_delivery_after_restart_uses_successful_input_and_exact_regis
         assert_eq!(prepare.dataspace, FIRST);
         assert_eq!(prepare.begin.record.tx(), tx);
         let comparison_baseline = budget.reserved_bytes();
-        let source = restored.committed(tip);
+        let source = committed_block(&state.view(), tip).unwrap();
         let (_, signed) = source.block().external_signed_transaction_at(1).unwrap();
         let Executable::Instructions(instructions) = signed.instructions() else {
             panic!("original signed instructions");
@@ -162,7 +167,7 @@ fn native_amx_begin_delivery_after_restart_uses_successful_input_and_exact_regis
             Quantity::zero()
         );
         assert_eq!(
-            restored.height(),
+            u64::try_from(state.view().height()).unwrap(),
             tip,
             "original Begin delivery needs no subsequent Global traffic"
         );
@@ -201,15 +206,18 @@ fn native_amx_begin_delivery_final_namespace_refusal_preserves_original_instruct
     // Pin before replay can retire charged generations into the shared epoch collector.
     let _state_retirement = crossbeam_epoch::pin();
     let (_, restored, tx) = restarted_paid_begin();
-    let budget = restored.state().ivm_execution_budget();
+    let tip = restored.height();
+    let replacement = IntentNamespaceReplacement::new(&restored);
+    let state = Arc::clone(restored.state());
+    // Join the same replay owner before the exact refund checks below.
+    drop(restored);
+    let budget = state.ivm_execution_budget();
     budget.with_deferred_refund_notifications(|_| {
-        let view = restored.state().view();
+        let view = state.view();
         let baseline = budget.reserved_bytes();
-        let replacement = std::rc::Rc::new(std::cell::RefCell::new(
-            IntentNamespaceReplacement::new(&restored),
-        ));
+        let replacement = std::rc::Rc::new(std::cell::RefCell::new(replacement));
         let pointers = std::rc::Rc::new(std::cell::Cell::new(None));
-        let mut read = begin_amx_relay(&view, restored.height(), tx, FIRST).unwrap();
+        let mut read = begin_amx_relay(&view, tip, tx, FIRST).unwrap();
         read.probe_instruction_prepared_once({
             let replacement = replacement.clone();
             let pointers = pointers.clone();

@@ -46,6 +46,13 @@ accepts the same kind of decoder as `decode_error_envelope`, a
 reports `code`, `error_message` and `details` on its submission errors; they
 never change whether an outcome counts as definitive.
 
+The one-shot sender requires the complete HTTP 202 receipt to arrive before
+the transport deadline. If supplied, a single `Content-Length` must match
+the receipt bytes. Expiry before dispatch raises
+`TransactionSubmissionNotDispatchedError`. An expired or inconsistent response
+after dispatch raises `AmbiguousTransactionSubmissionError`. Reconcile its
+`hash_hex` before taking further action.
+
 Collections: `domains`, `accounts`, `asset_definitions`, `nfts`, `rwas`,
 `transactions`, `repo_agreements`, `subscription_plans`, `subscriptions`,
 `contract_activity`, `contract_events`, `accounts.assets(id)`,
@@ -193,7 +200,8 @@ operational-health surface; its queue and historical lane telemetry must not be
 treated as consensus-authoritative state.
 
 Typed public pipeline metadata keeps every lifecycle kind and both exact read
-scopes visible. When present, `block_height` must be a positive unsigned 64-bit integer.
+scopes visible. `block_height` must be a positive unsigned 64-bit integer when
+present. State-resolved `Applied` responses require this height.
 `PipelineTransactionStatusResponse.is_authoritatively_applied`
 is the sole finality-success helper: it is true only for `Applied` with
 `scope == "global"` and `resolved_from == "state"`. `Committed`, local results,

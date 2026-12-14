@@ -105,33 +105,16 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
     ) -> Result<u64, SccpLcAttemptErrorV1> {
         let network = client.params.network;
         self.value.expect_network(network)?;
-        let support = profiles
-            .supported_until_ms(network)
-            .ok_or(SccpLcError::UnsupportedNetwork(network))?;
-        if view
+        let set = view
             .consensus_set(network, client.head.latest_set_id)
-            .is_none_or(|set| !set.is_current())
-        {
-            return Err(SccpLcAttemptErrorV1::Invariant("missing bootstrap set"));
-        }
-        let deadline = match network {
-            SccpNetworkV1::EthereumMainnet => {
-                ethereum::weak_subjectivity_deadline_ms(&profiles.ethereum, client)
-            }
-            SccpNetworkV1::BscMainnet => bsc::weak_subjectivity_deadline_ms(client),
-            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
-                ton::weak_subjectivity_deadline_ms_native(
-                    profiles
-                        .ton_for(network)
-                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-                    view,
-                    client,
-                    &LcMemory::admitted(&self.budget, self.maximum),
-                )?
-            }
-            SccpNetworkV1::SoraTaira => return Err(SccpLcError::UnsupportedNetwork(network).into()),
-        };
-        Ok(deadline.min(support))
+            .ok_or(SccpLcAttemptErrorV1::Invariant("missing bootstrap set"))?;
+        super::super::recovery_deadline_ms_admitted(
+            profiles,
+            client,
+            set,
+            &self.budget,
+            self.maximum,
+        )
     }
 
     /// Verify the governance expectation, bootstrap and retained conflicts in the same pool.

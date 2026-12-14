@@ -22,6 +22,12 @@ function bytes(value, length, name) {
     assert(/^[0-9a-fA-F]+$/.test(digits) && digits.length % 2 === 0, `${name}: canonical hex bytes`);
     value = `0x${digits}`;
   }
+  // Block wires have variable length. Check their original bytes without
+  // copying a whole block into a hex buffer or treating presence as finality.
+  if (length === null) {
+    assert(value.length > 0, `${name}: nonempty wire required`);
+    return;
+  }
   const encoded = m.ethers.hexlify(typeof value === "string" ? value : Uint8Array.from(value));
   assert.equal(m.ethers.getBytes(encoded).length, length, name);
   return encoded;
@@ -33,7 +39,7 @@ async function replay(file) {
   assert.equal(source.version, 1);
   assert.equal(typeof source.chain_id, "string");
   assert(source.chain_id.length > 0);
-  assert(source.signed_genesis_wire.length > 0, "the source retains original SignedBlockWire");
+  bytes(source.signed_genesis_wire, null, "original signed genesis");
   const generation = source.initial_generation;
   const cert = source.certificate;
   const keys = cert.committee.map((key) => bytes(key, 48, "committee key"));

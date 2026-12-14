@@ -122,9 +122,10 @@ pub(super) fn has_unrequested_dependency(
     bindings: &IrohaRuntimeProviderBindingsV1,
     dependencies: &IrohaRuntimeDeps,
 ) -> bool {
-    // Gateway admission authority is constructed from local Core; no broker catalog
-    // binding may install an externally asserted admission provider.
-    dependencies.sorafs_stream_token_gateway_admission.is_some()
+    // PQ publication belongs to the explicit validator launcher. Gateway admission
+    // belongs to local Core. Neither authority is delegated to a registry.
+    dependencies.sumeragi_pq_finality.is_some()
+        || dependencies.sorafs_stream_token_gateway_admission.is_some()
         || dependency_is_unrequested(
             bindings,
             IrohaRuntimeProviderSlotV1::GlobalBeaconPartialSigner,
@@ -849,6 +850,44 @@ mod tests {
         ) -> Result<IrohaRuntimeDeps, IrohaRuntimeProviderRegistryErrorV1> {
             Ok(self.0.clone())
         }
+    }
+    #[test]
+    fn registry_cannot_inject_pq_publication_authority() {
+        use iroha_core::sumeragi::{
+            finality::pq::{
+                publisher::{PqFinalityPublisherV1, PqPublisherStepV1},
+                service::PqFinalityRuntimeV1,
+            },
+            node::NodeIdentity,
+        };
+        use iroha_data_model::NetworkId;
+
+        struct Unrequested;
+        impl PqFinalityRuntimeV1 for Unrequested {
+            fn open(
+                &self,
+                _: NetworkId,
+                _: &NodeIdentity,
+            ) -> std::io::Result<PqFinalityPublisherV1> {
+                panic!("registry resolution must never open PQ custody")
+            }
+            fn votes(&self, _: NetworkId, _: u64) -> Vec<Vec<u8>> {
+                panic!("registry resolution must never contact a PQ mirror")
+            }
+            fn publish(&self, _: NetworkId, _: &PqPublisherStepV1) -> bool {
+                panic!("registry resolution must never publish a PQ vote")
+            }
+        }
+
+        let extra = IrohaRuntimeDeps {
+            sumeragi_pq_finality: Some(std::sync::Arc::new(Unrequested)),
+            ..IrohaRuntimeDeps::default()
+        };
+        assert!(!extra.is_empty());
+        assert!(matches!(
+            resolve_runtime_deps_from_bindings(&bindings_for(&[]), Some(&FixedRegistry(extra))),
+            Err(IrohaRuntimeProviderRegistryErrorV1::UnexpectedProviders)
+        ));
     }
     fn bindings_for(slots: &[IrohaRuntimeProviderSlotV1]) -> IrohaRuntimeProviderBindingsV1 {
         let bindings = slots

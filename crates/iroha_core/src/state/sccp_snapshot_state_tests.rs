@@ -112,6 +112,8 @@ fn validate_risk_cuts(world: &mut WorldData) -> Result<(), SccpRestoreError> {
         &mut world.sccp_governance_revisions,
         &mut world.sccp_reconciliations,
         &world.sccp_liability_clock,
+        &mut world.sccp_committee_generations,
+        &world.sccp_committee_current,
     )?;
     validate_pending_inbound(
         &mut world.sccp_inbound_messages,
@@ -120,6 +122,181 @@ fn validate_risk_cuts(world: &mut WorldData) -> Result<(), SccpRestoreError> {
         &mut world.sccp_release_at,
         &budget,
     )
+}
+
+#[test]
+fn sccp_rotation_restore_requires_original_successor_and_monotone_progress() {
+    use crate::smartcontracts::isi::sccp::test_support::{
+        sample_generation_at, sample_pin, sample_route,
+    };
+    use iroha_data_model::sccp::risk::{SccpRiskV1, risk_key};
+
+    let network = SccpNetworkV1::EthereumMainnet;
+    let id = risk_key(network, 1);
+    let generation = sample_generation_at(2, 42);
+    let pin = sample_pin(&generation);
+    let proof = SccpRiskV1 {
+        rotation_client_revision: 1,
+        proven_rotation: Some(pin),
+        ..SccpRiskV1::default()
+    };
+    let mut world = World::default();
+    let budget = world.sccp_committee_generations.allocation_budget().clone();
+    let mut block = world.block();
+    block.sccp_routes.insert(network, sample_route(network));
+    block
+        .sccp_governance_revisions
+        .insert(SccpGovernanceSubjectV1::LightClient(network), 1);
+    *block.sccp_committee_current.get_mut() = 2;
+    block
+        .sccp_committee_generations
+        .try_insert_admitted(
+            2,
+            RetainedSccpGeneration::admit(&generation, &budget).unwrap(),
+        )
+        .unwrap();
+    block.sccp_risk.insert(id, proof);
+    block.commit();
+    assert!(
+        validate_risk_cuts(&mut world).is_err(),
+        "a new generation cannot authenticate itself"
+    );
+
+    world.block().commit();
+    validate_risk_cuts(&mut world).expect("retained native generation");
+    // Both generations use the same committee. A retained resync or a
+    // manufactured change of keys cannot explain this proven rotation.
+    let mut outgoing = sample_generation_at(1, 1);
+    outgoing.end = Some(iroha_data_model::sccp::generation::SccpGenerationEndV1 {
+        end_height: pin.start_height - 1,
+        end_timestamp_ms: generation.start_timestamp_ms,
+        next_committee_root: pin.committee_root,
+        successor_validity_ms: generation.validity_ms,
+    });
+    let mut modified = generation.clone();
+    modified.cause = iroha_data_model::sccp::generation::SccpGenerationCauseV1::KeyChange;
+    let mut block = world.block();
+    for record in [&outgoing, &modified] {
+        block
+            .sccp_committee_generations
+            .try_insert_admitted(
+                record.generation,
+                RetainedSccpGeneration::admit(record, &budget).unwrap(),
+            )
+            .unwrap();
+    }
+    block.commit();
+    assert!(
+        validate_risk_cuts(&mut world).is_err(),
+        "wrong handoff cause"
+    );
+    let mut block = world.block();
+    block
+        .sccp_committee_generations
+        .try_insert_admitted(
+            2,
+            RetainedSccpGeneration::admit(&generation, &budget).unwrap(),
+        )
+        .unwrap();
+    block.commit();
+    assert!(validate_risk_cuts(&mut world).is_err(), "wrong prior cause");
+    world.block().commit();
+    validate_risk_cuts(&mut world).expect("same-root heartbeat");
+    for (hash, start, deadline) in [
+        ([5; 32], pin.start_height, pin.until_ms),
+        (pin.committee_root, pin.start_height + 1, pin.until_ms),
+        (pin.committee_root, pin.start_height, pin.until_ms + 1),
+        (
+            pin.committee_root,
+            pin.start_height,
+            generation.validity_ms - 1,
+        ),
+    ] {
+        let mut other = pin;
+        other.committee_root = hash;
+        other.start_height = start;
+        other.until_ms = deadline;
+        let mut block = world.block();
+        block.sccp_risk.insert(
+            id,
+            SccpRiskV1 {
+                proven_rotation: Some(other),
+                ..proof
+            },
+        );
+        block.commit();
+        world.block().commit();
+        assert!(
+            validate_risk_cuts(&mut world).is_err(),
+            "conflicting retained successor"
+        );
+        let mut block = world.block();
+        block.sccp_risk.insert(id, proof);
+        block.commit();
+        assert!(
+            validate_risk_cuts(&mut world).is_err(),
+            "conflicting predecessor"
+        );
+        world.block().commit();
+        validate_risk_cuts(&mut world).unwrap();
+    }
+    let mut earlier = pin;
+    earlier.until_ms -= 1;
+    let mut block = world.block();
+    block.sccp_risk.insert(
+        id,
+        SccpRiskV1 {
+            proven_rotation: Some(earlier),
+            ..proof
+        },
+    );
+    block.commit();
+    assert!(
+        validate_risk_cuts(&mut world).is_err(),
+        "one verifier cannot rewrite an installation"
+    );
+    world.block().commit();
+    validate_risk_cuts(&mut world).expect("destination skew may shorten the native deadline");
+    // Once the original generation is pruned, its historical pin may stay
+    // recorded. It cannot be acquired anew from either surviving image.
+    let mut block = world.block();
+    let next = sample_generation_at(3, 43);
+    block
+        .sccp_committee_generations
+        .try_insert_admitted(3, RetainedSccpGeneration::admit(&next, &budget).unwrap())
+        .unwrap();
+    *block.sccp_committee_current.get_mut() = 3;
+    block
+        .sccp_committee_generations
+        .try_remove_admitted(2)
+        .unwrap();
+    block.commit();
+    validate_risk_cuts(&mut world).unwrap();
+    world.block().commit();
+    validate_risk_cuts(&mut world).expect("stale evidence after pruning");
+    let mut block = world.block();
+    block
+        .sccp_governance_revisions
+        .insert(SccpGovernanceSubjectV1::LightClient(network), 2);
+    block.sccp_risk.insert(
+        id,
+        SccpRiskV1 {
+            rotation_client_revision: 2,
+            ..proof
+        },
+    );
+    block.commit();
+    assert!(
+        validate_risk_cuts(&mut world).is_err(),
+        "missing handoff at reauthentication"
+    );
+    let mut block = world.block();
+    block.sccp_risk.insert(id, SccpRiskV1::default());
+    block.commit();
+    assert!(
+        validate_risk_cuts(&mut world).is_err(),
+        "lost progress on a retained deployment"
+    );
 }
 
 #[test]
@@ -399,6 +576,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
 
 #[test]
 fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
+    use crate::smartcontracts::isi::sccp::test_support::{sample_generation_at, sample_pin};
     use iroha_data_model::sccp::{
         deployment::SccpCommitteePinV1,
         risk::{SccpRiskV1, risk_key},
@@ -407,11 +585,23 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
     let key = risk_key(network, 1);
     let id = [0xAB; 32];
     let pending = held_burn(network, 3);
-    let rotation = SccpCommitteePinV1 {
-        generation: 2,
-        committee_root: [5; 32],
-        start_height: 2,
-        until_ms: 1_000,
+    let generation = sample_generation_at(2, 2);
+    let rotation = sample_pin(&generation);
+    // The native successor must already be committed when its first proof arrives.
+    let with_successor = || {
+        let world = World::default();
+        let budget = world.sccp_committee_generations.allocation_budget().clone();
+        let mut block = world.block();
+        *block.sccp_committee_current.get_mut() = generation.generation;
+        block
+            .sccp_committee_generations
+            .try_insert_admitted(
+                generation.generation,
+                RetainedSccpGeneration::admit(&generation, &budget).unwrap(),
+            )
+            .unwrap();
+        block.commit();
+        world
     };
     let exact = SccpRiskV1 {
         pending_inbound_amount: 3,
@@ -490,7 +680,7 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
     .into_iter()
     .chain(malformed_rotations)
     {
-        let mut world = World::default();
+        let mut world = with_successor();
         let mut block = world.block();
         block.sccp_inbound_messages.insert(id, pending.clone());
         block
@@ -555,7 +745,7 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
 
     // Removal of a never-activated deployment must discard its installation proof
     // in the same transaction. The predecessor still has the original deployment.
-    let mut world = World::default();
+    let mut world = with_successor();
     let mut block = world.block();
     block.sccp_routes.insert(
         network,
@@ -857,7 +1047,11 @@ fn restore_rejects_unbacked_or_retired_obligations_in_either_image() {
             }
         });
         let check = |world: &mut WorldData| {
-            validate_revision_obligations(&mut world.sccp_routes, &mut world.sccp_pending_counts)
+            validate_revision_obligations(
+                &mut world.sccp_routes,
+                &mut world.sccp_pending_counts,
+                None,
+            )
         };
         assert!(check(&mut world).is_err(), "current {bad}");
         let mut block = world.block();
@@ -869,6 +1063,106 @@ fn restore_rejects_unbacked_or_retired_obligations_in_either_image() {
         assert!(check(&mut world).is_err(), "predecessor {bad}");
         world.block().commit();
         check(&mut world).expect("drained and retired");
+    }
+}
+
+#[test]
+fn sccp_review_restore_joins_both_images_and_never_rolls_back_a_floor() {
+    use crate::smartcontracts::isi::sccp::test_support::{
+        sample_generation_at, sample_pin, sample_route,
+    };
+    use iroha_data_model::sccp::risk::{SccpRiskV1, risk_key};
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = risk_key(network, 1);
+    let pin = sample_pin(&sample_generation_at(2, 42));
+    let proof = SccpRiskV1 {
+        rotation_client_revision: 1,
+        proven_rotation: Some(pin),
+        ..Default::default()
+    };
+    let check = |world: &mut WorldData| {
+        validate_revision_obligations(
+            &mut world.sccp_routes,
+            &mut world.sccp_pending_counts,
+            Some(&mut world.sccp_risk),
+        )
+    };
+    let route = |floor, frozen| {
+        let mut route = sample_route(network);
+        let revision = route.revisions.get_mut(&1).unwrap();
+        revision.forgery_floor = floor;
+        revision.destination_frozen = frozen;
+        route
+    };
+    for (floor, frozen, evidence) in [
+        (0, false, None),
+        (2, false, None),
+        (3, false, Some(proof)),
+        (u64::MAX, true, Some(proof)),
+        (
+            u64::MAX,
+            false,
+            Some(SccpRiskV1 {
+                frozen_void_client_revision: 2,
+                ..proof
+            }),
+        ),
+    ] {
+        let mut world = world_with(|block| {
+            block.sccp_routes.insert(network, route(floor, frozen));
+            if let Some(row) = evidence {
+                block.sccp_risk.insert(key, row);
+            }
+        });
+        assert!(
+            check(&mut world).is_err(),
+            "unsupported current floor {floor}"
+        );
+        let mut block = world.block();
+        block.sccp_routes.insert(network, route(u64::MAX, true));
+        block.sccp_risk.insert(
+            key,
+            SccpRiskV1 {
+                frozen_void_client_revision: 2,
+                ..proof
+            },
+        );
+        block.commit();
+        assert!(
+            check(&mut world).is_err(),
+            "unsupported predecessor floor {floor}"
+        );
+        world.block().commit();
+        check(&mut world).expect("backed frozen review");
+    }
+
+    for change in ["lower", "deployment", "initial", "thaw"] {
+        let mut world = world_with(|block| {
+            block
+                .sccp_routes
+                .insert(network, route(2, change == "thaw"));
+            block.sccp_risk.insert(key, proof);
+        });
+        check(&mut world).expect("historically backed review");
+        let mut next = route(2, false);
+        let revision = next.revisions.get_mut(&1).unwrap();
+        match change {
+            "lower" => revision.forgery_floor = 1,
+            "deployment" => {
+                let iroha_data_model::sccp::deployment::SccpDeploymentV1::Evm(ref mut deployment) =
+                    revision.deployment
+                else {
+                    unreachable!()
+                };
+                deployment.address[0] ^= 1;
+            }
+            "initial" => revision.initial_committee.until_ms += 1,
+            _ => {}
+        }
+        let mut block = world.block();
+        block.sccp_routes.insert(network, next);
+        block.commit();
+        assert!(check(&mut world).is_err(), "changed {change}");
     }
 }
 
@@ -990,6 +1284,8 @@ fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
             &mut world.sccp_governance_revisions,
             &mut world.sccp_reconciliations,
             &world.sccp_liability_clock,
+            &mut world.sccp_committee_generations,
+            &world.sccp_committee_current,
         )
     };
     assert!(
@@ -1508,7 +1804,14 @@ fn frozen_recovery_restores_both_cuts_and_rejects_skipped_unvetted_rows() {
         recorded_at_taira_ms: 8_000,
         origin: SccpLcCheckpointOriginV1::Parliament,
     };
-    for malformed in [None, Some(0), Some(1)] {
+    let profiles = iroha_sccp::light_client::profile::SccpChainProfilesV1::genesis();
+    let deadline = profiles
+        .ethereum
+        .period_end_ms(head.latest_set_id)
+        .unwrap()
+        .saturating_add(params.ws_bound_ms)
+        .min(profiles.supported_until_ms(network).unwrap());
+    for malformed in [None, Some(0), Some(1), Some(2), Some(3)] {
         let world = World::default();
         let mut block = world.block();
         block.sccp_light_clients.insert(network, client);
@@ -1540,7 +1843,14 @@ fn frozen_recovery_restores_both_cuts_and_rejects_skipped_unvetted_rows() {
                 ..pin
             },
         );
-        block.sccp_light_client_stride_index.insert(marker, 9_000);
+        block.sccp_light_client_stride_index.insert(
+            marker,
+            if malformed == Some(2) {
+                deadline + 1
+            } else {
+                deadline
+            },
+        );
         block
             .sccp_light_client_stride_index
             .insert((network, 0), 100);
@@ -1550,6 +1860,14 @@ fn frozen_recovery_restores_both_cuts_and_rejects_skipped_unvetted_rows() {
         }
         block.commit();
         let mut block = world.block();
+        block.sccp_light_client_stride_index.insert(
+            marker,
+            if malformed == Some(3) {
+                deadline - 1
+            } else {
+                deadline
+            },
+        );
         if malformed != Some(1) {
             block.sccp_light_client_checkpoints.remove((network, 150));
         }
@@ -1571,7 +1889,7 @@ fn frozen_recovery_restores_both_cuts_and_rejects_skipped_unvetted_rows() {
         assert_eq!(store::light_client_stride_index::get(&undo, &cursor), None);
         assert_eq!(
             store::light_client_stride_index::get(&undo, &marker),
-            Some(&9_000)
+            Some(&deadline)
         );
         assert!(store::light_client_checkpoints::contains(
             &undo,

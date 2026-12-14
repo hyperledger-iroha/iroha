@@ -110,6 +110,16 @@ theorem once {e : Env P} {v a n r bytes proof w w'} (h : (exec e v a n r bytes p
   rw [hi, put_ne _ _ hj]
   simp only [proven, learn, put_ne _ _ hj]
 
+/-- A higher client head cannot override contradictory evidence at the pinned height. -/
+theorem retained_cut {e : Env P} {v a n r bytes proof w w' cut row}
+    (h : (exec e v a n r bytes proof).run w = .ok ((), w'))
+    (hp : w.fam.pinned (n, r) = some cut)
+    (hr : w.fam.checkpoint n proof cut.height = some row) : row = cut := by
+  obtain ⟨_, ⟨hc, _⟩, _⟩ := (ok_iff ..).1 h
+  have ha := hc (admitsProof w.fam n r proof, .policy) (by simp [checks])
+  simp only [admitsProof, hp, hr, Option.all_some, Bool.and_eq_true, beq_iff_eq] at ha
+  exact ha.2.2
+
 theorem solvent {e : Env P} {v a n r bytes proof w w'}
     (h : (exec e v a n r bytes proof).run w = .ok ((), w')) (hs : Solvent e w) : Solvent e w' :=
   guarded_solvent h hs
@@ -122,6 +132,8 @@ isi "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpInboundMessageV1 => inbound::execute_submit_inbound,", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn execute_submit_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn record_proven(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn release_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn bounce_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn claims_closed(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_open(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::fn at_or_before(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::fn checkpoint_agrees(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_cutoff(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn accept_proof(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn enroll(",
@@ -129,7 +141,7 @@ isi "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [proof_required]
+  authority := [proof_required, retained_cut]
   conservation := [conserved, solvent]
   invariant := [once, solvent]
 

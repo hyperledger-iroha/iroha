@@ -1181,7 +1181,7 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
       { algorithm: signerAlgorithm },
     ),
   ));
-  const quote = ToriiClient._validateFeeQuoteForDraft(
+  const quote = ToriiClient.validateFeeQuoteForDraft(
     draft,
     await client.quoteFees(draft, {
       canonicalAuth,
@@ -1367,7 +1367,7 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
     throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
   const walletDraft = buildTransactionPayload.call(this, input);
-  const quote = ToriiClient._validateFeeQuoteForDraft(
+  const quote = ToriiClient.validateFeeQuoteForDraft(
     walletDraft,
     await client.quoteFees(walletDraft, { canonicalAuth, authorityWitness, signal }),
     "prepareExternalSignerTransactionPayload fee quote",
@@ -3868,7 +3868,7 @@ export async function submitSignedTransaction(
   try {
     submission = await client.submitTransaction(txBuffer);
   } catch (error) {
-    if (!waitForCommit || !isIdempotentSubmissionRejection(error)) throw error;
+    if (!waitForCommit || !isIdempotentSubmissionRejection(error, hashHex)) throw error;
   }
 
   if (!waitForCommit) {

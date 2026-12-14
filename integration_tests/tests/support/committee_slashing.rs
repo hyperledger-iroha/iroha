@@ -9,8 +9,8 @@ use super::*;
 use iroha::data_model::{
     block::consensus::{NexusFeeReceipt, PublicLaneStakingPolicy},
     nexus::{
-        FeeDebitSource, PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
-        PublicLanePrepareBondV1, PublicLanePrepareClaimV1,
+        FeeDebitSource, PublicLanePreparationBalanceV1, PublicLanePreparationOperationV1,
+        PublicLanePreparationRequestV1, PublicLanePrepareBondV1, PublicLanePrepareClaimV1,
     },
 };
 use iroha_test_samples::{BOB_ID, CARPENTER_ID};
@@ -44,9 +44,7 @@ pub struct Custody {
     /// Committed height every value was read at.
     pub height: u64,
     block_hash: Hash,
-    escrow_balance: Quantity,
-    stake_reserved: Quantity,
-    rewards_reserved: Quantity,
+    escrow: PublicLanePreparationBalanceV1,
     sink_balance: Quantity,
     supply: Quantity,
 }
@@ -62,6 +60,29 @@ impl Custody {
         );
         Ok(())
     }
+
+    /// The withdrawal changes the escrow and fees reduce supply. Only the slash
+    /// sink must still match the original application cut after all restarts.
+    pub(super) fn verify_restored(
+        &self,
+        chain: &[CertifiedBlock],
+        applied: &Self,
+        escrow: &PublicLanePreparationBalanceV1,
+        supply: &Quantity,
+    ) -> Result<()> {
+        applied.authenticate(chain)?;
+        self.authenticate(chain)?;
+        ensure!(
+            chain.last().is_some_and(|tip| tip.height() == self.height)
+                && self.height > applied.height
+                && self.sink_balance == applied.sink_balance
+                && self.escrow.asset == applied.escrow.asset
+                && &self.escrow == escrow
+                && &self.supply == supply,
+            "restored tip, slash sink, escrow, reserves or XOR supply differs"
+        );
+        Ok(())
+    }
 }
 
 /// Read stake custody around one unchanged committed tip.
@@ -73,6 +94,7 @@ pub async fn custody(
     policy: &PublicLaneStakingPolicy,
     escrow: &AssetId,
     probe: &AccountId,
+    deadline: Instant,
 ) -> Result<Custody> {
     ensure!(
         escrow.account() == &policy.stake_escrow_account_id
@@ -94,7 +116,6 @@ pub async fn custody(
             amount: 1_u64.into(),
         }),
     };
-    let deadline = Instant::now() + WAIT;
     let bounded = admin.client().with_request_deadline(deadline);
     let prepare = async || {
         committee_read_until(deadline, async || {
@@ -116,16 +137,14 @@ pub async fn custody(
                 let definition = policy.stake_asset_id.clone();
                 move || -> Result<(Quantity, Quantity)> {
                     let client = admin.client().with_request_deadline(deadline);
-                    Ok((
-                        client
-                            .query_single(FindAssetById::new(sink))?
-                            .value()
-                            .clone(),
-                        client
-                            .query_single(FindAssetDefinitionById::new(definition))?
-                            .total_quantity()
-                            .clone(),
-                    ))
+                    let balance = client.query_single(FindAssetById::new(sink.clone()))?;
+                    let asset =
+                        client.query_single(FindAssetDefinitionById::new(definition.clone()))?;
+                    ensure!(
+                        balance.id() == &sink && asset.id() == &definition,
+                        "slash custody query returned a different sink or staking currency"
+                    );
+                    Ok((balance.value().clone(), asset.total_quantity().clone()))
                 }
             }),
         )
@@ -138,8 +157,11 @@ pub async fn custody(
             continue;
         }
         ensure!(
-            before == after,
-            "one committed tip returned inconsistent stake custody"
+            before == after
+                && before.network_id == *admin.client().network_id()
+                && before.request == request
+                && before.xor_asset_definition_id == policy.stake_asset_id,
+            "one committed tip returned inconsistent or foreign stake custody"
         );
         let row = before
             .balances
@@ -153,9 +175,7 @@ pub async fn custody(
         return Ok(Custody {
             height: before.observed_height,
             block_hash: before.observed_block_hash,
-            escrow_balance: row.balance.clone(),
-            stake_reserved: row.stake_reserved.clone(),
-            rewards_reserved: row.rewards_reserved.clone(),
+            escrow: row.clone(),
             sink_balance,
             supply,
         });
@@ -287,9 +307,11 @@ pub fn assert_slashed(
     after.authenticate(chain)?;
     let burned = burned_fees(chain, before.height, xor)?;
     ensure!(
-        before.escrow_balance.checked_sub(slashed)? == after.escrow_balance
-            && before.stake_reserved.checked_sub(slashed)? == after.stake_reserved
-            && before.rewards_reserved == after.rewards_reserved
+        before.escrow.asset == after.escrow.asset
+            && before.escrow.asset.definition() == xor
+            && before.escrow.balance.checked_sub(slashed)? == after.escrow.balance
+            && before.escrow.stake_reserved.checked_sub(slashed)? == after.escrow.stake_reserved
+            && before.escrow.rewards_reserved == after.escrow.rewards_reserved
             && before.sink_balance.checked_add(slashed)? == after.sink_balance
             && before.supply.checked_sub(&burned)? == after.supply,
         "consensus slash did not move exactly the signed fraction from stake escrow to the signed sink"
@@ -395,7 +417,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
 
         // Ordinary paid progress first: the offence must be judged by committed history.
         advance_to_height(&network, &voters, 3).await?;
-        let before = custody(&admin, &policy, &escrow, &probe).await?;
+        let before = custody(&admin, &policy, &escrow, &probe, Instant::now() + WAIT).await?;
         let chain = authenticated(before.height).await?;
         before.authenticate(&chain)?;
         let tip = chain
@@ -417,7 +439,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
             SLASHING_DELAY,
         )
         .await?;
-        let after = custody(&admin, &policy, &escrow, &probe).await?;
+        let after = custody(&admin, &policy, &escrow, &probe, Instant::now() + WAIT).await?;
         ensure!(
             after.height == penalty.applied_height
                 && penalty.applied_height == penalty.admitted_height + SLASHING_DELAY,
@@ -435,7 +457,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
         // The slashed seat is still obligated: the same exact quorum keeps finalizing paid
         // work, and no further penalty follows the single committed offence.
         advance_to_height(&network, &voters, after.height + 2).await?;
-        let settled = custody(&admin, &policy, &escrow, &probe).await?;
+        let settled = custody(&admin, &policy, &escrow, &probe, Instant::now() + WAIT).await?;
         let chain = authenticated(settled.height).await?;
         before.authenticate(&chain)?;
         after.authenticate(&chain)?;
@@ -443,9 +465,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
         penalty.verify_history(&chain, &sign, &offender_process.account_id(), &policy, BOND)?;
         ensure!(
             settled.height == after.height + 2
-                && settled.escrow_balance == after.escrow_balance
-                && settled.stake_reserved == after.stake_reserved
-                && settled.rewards_reserved == after.rewards_reserved
+                && settled.escrow == after.escrow
                 && settled.sink_balance == after.sink_balance
                 && after
                     .supply
@@ -550,25 +570,65 @@ mod tests {
         };
         let mut fixture = CertifiedTestChain::start(TestChainConfig::new(World::new(), 10_000))
             .map_err(|error| eyre!("certified custody fixture: {error:?}"))?;
-        fixture.commit(Vec::new());
+        for _ in 2..=4 {
+            fixture.commit(Vec::new());
+        }
         let view = fixture.state().view();
         let source = CertifiedChain::new(&view).map_err(|error| eyre!("{error:?}"))?;
-        let chain = [source.certified(2).map_err(|error| eyre!("{error:?}"))?];
-        let mut observed = Custody {
-            height: 2,
-            block_hash: Hash::from(chain[0].block_hash()),
-            escrow_balance: 1_000_u64.into(),
-            stake_reserved: 1_000_u64.into(),
-            rewards_reserved: Quantity::zero(),
-            sink_balance: Quantity::zero(),
+        let chain = (2..=4)
+            .map(|height| source.certified(height).map_err(|error| eyre!("{error:?}")))
+            .collect::<Result<Vec<_>>>()?;
+        let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
+        let at = |block: &CertifiedBlock| Custody {
+            height: block.height(),
+            block_hash: Hash::from(block.block_hash()),
+            escrow: PublicLanePreparationBalanceV1 {
+                asset: AssetId::new(xor.clone(), CARPENTER_ID.clone()),
+                balance: 1_000_u64.into(),
+                stake_reserved: 900_u64.into(),
+                rewards_reserved: 10_u64.into(),
+            },
+            sink_balance: 100_u64.into(),
             supply: 2_000_u64.into(),
         };
+        let mut observed = at(&chain[0]);
         observed.authenticate(&chain)?;
         observed.height = 3;
         assert!(observed.authenticate(&chain).is_err());
         observed.height = 2;
         observed.block_hash = Hash::new(b"other block at height two");
         assert!(observed.authenticate(&chain).is_err());
+        let mut applied = at(&chain[0]);
+        applied.escrow.balance = 1_100_u64.into();
+        applied.escrow.stake_reserved = 1_000_u64.into();
+        applied.supply = 2_002_u64.into();
+        let survivor = at(&chain[2]);
+        let check = |peer: &Custody| {
+            peer.verify_restored(&chain, &applied, &survivor.escrow, &survivor.supply)
+        };
+        check(&survivor)?;
+        assert!(check(&at(&chain[1])).is_err(), "stale certified cut");
+        for mutation in 0..7 {
+            let mut peer = at(&chain[2]);
+            match mutation {
+                0 => peer.block_hash = Hash::new(b"foreign restored tip"),
+                1 => peer.sink_balance = 200_u64.into(),
+                2 => peer.escrow.asset = AssetId::new(xor.clone(), BOB_ID.clone()),
+                3 => peer.escrow.balance = 999_u64.into(),
+                4 => peer.escrow.stake_reserved = 899_u64.into(),
+                5 => peer.escrow.rewards_reserved = 11_u64.into(),
+                _ => peer.supply = 2_001_u64.into(),
+            }
+            assert!(
+                check(&peer).is_err(),
+                "accepted custody mutation {mutation}"
+            );
+        }
+        assert!(
+            survivor
+                .verify_restored(&chain, &observed, &survivor.escrow, &survivor.supply)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -591,16 +651,19 @@ mod tests {
 
     #[test]
     fn slash_accounting_requires_exact_escrow_sink_and_supply_movement() -> Result<()> {
+        let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
         let observed = |height, escrow: u64, reserved: u64, sink: u64, supply: u64| Custody {
             height,
             block_hash: Hash::new(b"custody observation"),
-            escrow_balance: escrow.into(),
-            stake_reserved: reserved.into(),
-            rewards_reserved: Quantity::zero(),
+            escrow: PublicLanePreparationBalanceV1 {
+                asset: AssetId::new(xor.clone(), CARPENTER_ID.clone()),
+                balance: escrow.into(),
+                stake_reserved: reserved.into(),
+                rewards_reserved: Quantity::zero(),
+            },
             sink_balance: sink.into(),
             supply: supply.into(),
         };
-        let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
         let before = observed(3, 4_000, 4_000, 10, 9_000);
         // An interval without an authenticated tip at the observed height is refused
         // before any balance is compared.

@@ -9309,7 +9309,7 @@ impl Executor {
             crate::runtime::resolve_executing(state_transaction, instruction)
                 .map_err(ValidationFail::InstructionFailed)?;
         }
-        root_scope::ensure_instruction_scope(instruction, state_transaction)?;
+        root_scope::ensure_instruction_scope(instruction, authority, state_transaction)?;
         ensure_contract_deployment_permission_mutation_allowed(
             state_transaction,
             authority,

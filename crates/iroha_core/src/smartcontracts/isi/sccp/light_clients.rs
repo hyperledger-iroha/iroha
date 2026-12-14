@@ -387,13 +387,50 @@ pub fn is_usable(
     network: SccpNetworkV1,
     now_ms: u64,
 ) -> bool {
-    profiles
-        .supported_until_ms(network)
-        .is_some_and(|until| now_ms < until)
-        && store::light_clients::get(world, &network)
-            .is_some_and(|light_client| !light_client.is_frozen())
+    supported_client(world, profiles, network, now_ms).is_some()
         && lc::is_aged_with_profiles(profiles, &WorldLightClientView(world), network, now_ms)
             == Ok(false)
+}
+
+fn supported_client(
+    world: &(impl WorldReadOnly + ?Sized),
+    profiles: &SccpChainProfilesV1,
+    network: SccpNetworkV1,
+    now_ms: u64,
+) -> Option<SccpLightClientV1> {
+    if now_ms >= profiles.supported_until_ms(network)? {
+        return None;
+    }
+    store::light_clients::get(world, &network)
+        .filter(|client| !client.is_frozen())
+        .copied()
+}
+
+/// Exposure and reconciliation require a live verifier. Reopen the exact TON
+/// epoch under the executing pool so a local refusal cannot decide either gate.
+pub(super) fn usable_in_transaction(
+    state: &mut StateTransaction<'_, '_>,
+    profiles: &SccpChainProfilesV1,
+    network: SccpNetworkV1,
+) -> Result<bool, Error> {
+    let now = state.block_unix_timestamp_ms();
+    let Some(client) = supported_client(&*state.world, profiles, network, now) else {
+        return Ok(false);
+    };
+    let maximum =
+        usize::try_from(state.zk().sccp.max_proof_bytes_per_proof.get()).unwrap_or(usize::MAX);
+    match lc::weak_subjectivity_deadline_ms_admitted(
+        profiles,
+        &WorldLightClientView(&*state.world),
+        network,
+        &client,
+        &state.execution_budget(),
+        maximum,
+    ) {
+        Ok(deadline) => Ok(now < deadline),
+        Err(SccpLcAttemptErrorV1::Protocol(_)) => Ok(false),
+        Err(error) => Err(native_attempt_error(state, error)),
+    }
 }
 
 /// Apply an enacted `ActivateLightClientProfile` (§4.13.2, §4.14.3): record `version` of

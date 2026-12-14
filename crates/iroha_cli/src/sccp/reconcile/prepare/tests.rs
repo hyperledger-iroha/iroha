@@ -281,6 +281,35 @@ fn signed_handoff_requires_the_exact_original_anchor_and_successor() {
     };
     let (_, body) = check_handoff(&rotation, &network, &instance, &anchor).unwrap();
     assert_eq!(body, qc.result_body);
+    // A valid signature is insufficient when discovery gives a stale or
+    // conflicting decision, or changes the requested generation interval.
+    let page = std::slice::from_ref(&rotation);
+    let retained = |height| {
+        assert_eq!(height, 150);
+        Ok(anchor)
+    };
+    verify_page(page, 7..8, &network, &instance, retained).unwrap();
+    assert!(verify_page(page, 8..9, &network, &instance, retained).is_err());
+    assert!(verify_page(page, 7..9, &network, &instance, retained).is_err());
+    assert!(verify_page(&[], 7..8, &network, &instance, retained).is_err());
+    assert!(verify_page(page, 7..8, &network, &instance, |_| Err(eyre!("missing"))).is_err());
+    let mut repeated = [rotation.clone(), rotation.clone()];
+    for height in [150, 149] {
+        repeated[1].certificate.height = height;
+        let err = verify_page(&repeated, 7..9, &network, &instance, retained).unwrap_err();
+        assert!(err.to_string().contains("non-increasing"), "{err}");
+    }
+    for field in 0..2 {
+        let mut conflict = anchor;
+        if field == 0 {
+            conflict.core_hash[0] ^= 1;
+        } else {
+            conflict.result[0] ^= 1;
+        }
+        assert!(verify_page(page, 7..8, &network, &instance, |_| Ok(conflict)).is_err());
+    }
+    stale_rotation_page(&rotation);
+
     let mut staged = SccpRouteRevisionV1::staged(
         1,
         SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
@@ -305,6 +334,11 @@ fn signed_handoff_requires_the_exact_original_anchor_and_successor() {
         until_ms: x.timestamp_ms() + x.validity_ms(),
     });
     assert!(check_progress(&staged, proven, &x).is_err());
+    staged.forgery_floor = x.generation() + 2;
+    assert!(check_progress(&staged, None, &x).is_err());
+    staged.forgery_floor = x.generation() + 1;
+    check_progress(&staged, None, &x).expect("replacement reauthenticates the reviewed pin");
+    assert!(check_progress(&staged, proven, &x).is_err());
     staged.destination_frozen = true;
     assert!(check_progress(&staged, None, &x).is_err());
     staged.destination_frozen = false;
@@ -319,4 +353,48 @@ fn signed_handoff_requires_the_exact_original_anchor_and_successor() {
     assert!(check_handoff(&bad, &network, &instance, &anchor).is_err());
     anchor.result[0] ^= 1;
     assert!(check_handoff(&rotation, &network, &instance, &anchor).is_err());
+}
+
+fn stale_rotation_page(rotation: &SccpRotationV1) {
+    use iroha::data_model::{
+        sumeragi_finality::WorldStateSnapshotV1, testing::native_finality::NativeFinalityFixture,
+    };
+    use iroha::http::{HttpTransport, Response, TransportFuture, TransportRequest};
+
+    #[derive(Debug)]
+    struct Page(Vec<u8>);
+    impl HttpTransport for Page {
+        fn send_blocking(&self, req: TransportRequest) -> Result<Response<Vec<u8>>> {
+            assert_eq!(req.url.path(), "/v1/sccp/committees/rotations");
+            assert_eq!(req.url.query(), Some("after_generation=7&limit=1"));
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(self.0.clone())?)
+        }
+        fn send(&self, req: TransportRequest) -> TransportFuture<'_> {
+            Box::pin(async move { self.send_blocking(req) })
+        }
+    }
+    let client = BlockingClient::with_http_transport(
+        crate::fallback_config(),
+        std::sync::Arc::new(Page(norito::json::to_vec(&vec![rotation.clone()]).unwrap())),
+    )
+    .unwrap();
+    let snapshot = WorldStateSnapshotV1 {
+        schema_hash: iroha_crypto::Hash::new(b"stale catch-up cut"),
+        entries: Vec::new(),
+    };
+    let mut native = NativeFinalityFixture::start("sccp-rotation-page");
+    let block = native.block_with_submitted_work(native.next_header());
+    let proof = native.certify_with_world_root(block, snapshot.root().unwrap());
+    let original = origin::test_cut(&native, &snapshot, &proof);
+    for (from, target) in [(0, 1), (7, 7), (8, 7), (1, 18)] {
+        assert!(rotation_page(&client, &original, from, target).is_err());
+    }
+    let err = rotation_page(&client, &original, 7, 8).unwrap_err();
+    assert!(
+        err.to_string().contains("newer than the selected cut"),
+        "{err}"
+    );
 }

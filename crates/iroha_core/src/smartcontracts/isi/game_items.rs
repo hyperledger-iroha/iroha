@@ -15,6 +15,7 @@ impl Execute for StakeGameItemV1 {
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         let slot = validate_item_admission(
             &session,
             authority,
@@ -84,7 +85,7 @@ fn prepare_item_reservation(
     projected.item_stakes.push(item.clone());
     projected.item_stakes.sort_by_key(|item| item.slot);
     GameAdmissionBodyV1::from_session(&projected)
-        .validate()
+        .validate_for_manifest(&projected.manifest)
         .map_err(invalid)?;
     Ok((native, item))
 }
@@ -94,6 +95,9 @@ fn validate_item_admission(
     manifest_hash: &Hash,
     height: u64,
 ) -> Result<u8, Error> {
+    if session.profile_id == stock_replay_profile_id_v1() {
+        return Err(invalid("Stock does not accept NFT wagers"));
+    }
     let slot = session
         .participants
         .iter()
@@ -177,7 +181,7 @@ pub(super) fn prepare_item_payouts(
         })
         .collect::<Vec<_>>();
     GameAdmissionBodyV1::from_session(session)
-        .validate()
+        .validate_for_manifest(&session.manifest)
         .map_err(invalid)?;
     if session
         .resources
@@ -234,7 +238,7 @@ pub fn validate_restored_items(world: &World, session: &GameSessionRecordV1) -> 
     {
         return Err("game item stakes are not uniquely ordered by permanent slot".into());
     }
-    GameAdmissionBodyV1::from_session(session).validate()?;
+    GameAdmissionBodyV1::from_session(session).validate_for_manifest(&session.manifest)?;
     if session.phase != GamePhaseV1::Lobby
         && session.roster_hash
             != game_roster_hash_v1(

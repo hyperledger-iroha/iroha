@@ -767,10 +767,8 @@ impl Exchange {
         })?
     }
     pub(crate) fn resume_second_bank(&self) -> Result<()> {
-        self.runtime.block_on(async {
-            self.roots[2].network.start_all().await?;
-            self.roots[2].restart_service().await
-        })
+        // B stopped immediately after its independently certified H2 grant.
+        self.runtime.block_on(self.roots[2].restart_stopped_from(2))
     }
     pub(crate) fn audit_fees(&self, heights: [u64; 3]) -> Result<()> {
         self.runtime.block_on(async {

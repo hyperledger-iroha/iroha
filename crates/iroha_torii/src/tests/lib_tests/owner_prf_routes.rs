@@ -154,6 +154,244 @@ mod owner_prf_mounted_tests {
     }
 
     #[tokio::test]
+    async fn taira_bfv_registered_programs_execute_and_verify_only_for_the_signed_owner() {
+        use crate::tests_runtime_handlers::{mk_native_app_state_for_chain, world_with_account};
+        use iroha_crypto::ram_lfe::{
+            HiddenRamFheInstruction, HiddenRamFheProgram, bfv_affine_policy_commitment,
+            bfv_programmed_policy_commitment_with_program, encrypt_taira_bfv_input,
+            taira_bfv_key_material, try_bfv_programmed_public_parameters_with_program,
+        };
+        use iroha_torii_shared::TAIRA_CHAIN_ID;
+
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+        let owner_key = checked_torii_test_ed25519_keypair(0x65, "Taira program owner");
+        let owner = AccountId::new(owner_key.public_key().clone());
+        let other_key = checked_torii_test_ed25519_keypair(0x66, "Taira non-owner");
+        let other = AccountId::new(other_key.public_key().clone());
+        let signer = identifier_attestation_signer(0x67);
+        let wrong_chain = mk_native_app_state_for_chain(world_with_account(&owner), "other".into());
+        assert_eq!(
+            ram_lfe_execution_body_limit(&wrong_chain),
+            OWNER_EXECUTE_MAX_BODY_BYTES
+        );
+
+        // A non-default tape makes accidental execution of a built-in program observable.
+        let mut builder = HiddenRamFheProgram::builder().unwrap();
+        for instruction in [
+            HiddenRamFheInstruction::LoadInput(0, 1),
+            HiddenRamFheInstruction::LoadInput(1, 2),
+            HiddenRamFheInstruction::Add(2, 0, 1),
+            HiddenRamFheInstruction::Output(2),
+        ] {
+            builder.push(instruction).unwrap();
+        }
+        let hidden_program = builder.finish().unwrap();
+
+        for (name, programmed) in [("taira_affine", false), ("taira_programmed", true)] {
+            let program_id: RamLfeProgramId = name.parse().unwrap();
+            let aad = identifier_resolution::program_id_bytes(&program_id);
+            let secret = &TEST_IDENTIFIER_SECRET;
+            let (encryption, opening, relinearization_key) =
+                taira_bfv_key_material(TAIRA_CHAIN_ID, 63, secret, &aad).unwrap();
+            let parameters = encryption.parameters;
+            let ciphertext =
+                encrypt_taira_bfv_input(TAIRA_CHAIN_ID, &encryption, b"public fixture").unwrap();
+            let commitment = if programmed {
+                let public = try_bfv_programmed_public_parameters_with_program(
+                    encryption,
+                    iroha_crypto::BfvEvaluationKeyBundle {
+                        relinearization_key,
+                        rotation_keys: Vec::new(),
+                        galois_keys: Vec::new(),
+                        bootstrap_key: None,
+                    },
+                    &hidden_program,
+                    RamLfeVerificationMode::Signed,
+                    None,
+                )
+                .unwrap();
+                bfv_programmed_policy_commitment_with_program(
+                    secret,
+                    &norito::encode_canonical(&public).unwrap(),
+                    &hidden_program,
+                )
+            } else {
+                bfv_affine_policy_commitment(
+                    secret,
+                    &norito::encode_canonical(&encryption).unwrap(),
+                )
+            }
+            .unwrap();
+            let mut program = RamLfeProgramPolicy::new(
+                program_id.clone(),
+                owner.clone(),
+                commitment.backend,
+                RamLfeVerificationMode::Signed,
+                commitment,
+                signer.public_key().clone(),
+            );
+            let resolver = Arc::new(identifier_resolution::IdentifierResolutionService::new());
+            resolver
+                .register_program_runtime(
+                    program_id.clone(),
+                    iroha_crypto::RamLfeSecret::try_from(secret.to_vec()).unwrap(),
+                    hidden_program.clone(),
+                    signer.clone(),
+                    Some(30_000),
+                )
+                .unwrap();
+            let mut app =
+                mk_native_app_state_for_chain(world_with_account(&owner), TAIRA_CHAIN_ID.into());
+            Arc::get_mut(&mut app).unwrap().identifier_resolver = Some(resolver.clone());
+            {
+                let mut block =
+                    app.state
+                        .block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+                let mut tx = block.transaction();
+                iroha_data_model::isi::Register::account(Account::new(other.clone()))
+                    .execute(&owner, &mut tx)
+                    .unwrap();
+                RegisterRamLfeProgramPolicy {
+                    policy: program.clone(),
+                }
+                .execute(&owner, &mut tx)
+                .unwrap();
+                ActivateRamLfeProgramPolicy {
+                    program_id: program_id.clone(),
+                }
+                .execute(&owner, &mut tx)
+                .unwrap();
+                tx.apply();
+                block.commit_world_overlay_for_testing().unwrap();
+            }
+            program.active = true;
+            let uri: Uri = format!("/v1/ram-lfe/programs/{program_id}/execute")
+                .parse()
+                .unwrap();
+            let body = norito::json::to_vec(&norito::json!({
+                "input_ciphertext_hex": (hex::encode_upper(&ciphertext))
+            }))
+            .unwrap();
+            let limit = ram_lfe_execution_body_limit(&app);
+            assert!(body.len() > OWNER_EXECUTE_MAX_BODY_BYTES && body.len() <= limit);
+            // Even the same enrolled runtime and policy cannot enable a different chain.
+            assert!(
+                identifier_resolution::taira_bfv::execute(
+                    &wrong_chain,
+                    &resolver,
+                    &program,
+                    body.clone().into()
+                )
+                .await
+                .is_err()
+            );
+            let router = mounted_router(app.clone(), limit * 2);
+            let (status, _) = send(
+                &router,
+                Method::POST,
+                &uri,
+                HeaderMap::new(),
+                vec![b' '; limit + 1],
+            )
+            .await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            let smaller = mounted_router(app.clone(), OWNER_EXECUTE_MAX_BODY_BYTES);
+            let (status, _) =
+                send(&smaller, Method::POST, &uri, HeaderMap::new(), body.clone()).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            let sign = |path: &Uri, bytes: &[u8]| {
+                signed_network_app_headers(
+                    app.state.network_id_ref(),
+                    &owner,
+                    &owner_key,
+                    &Method::POST,
+                    path,
+                    bytes,
+                )
+            };
+            let unauthorized = signed_network_app_headers(
+                app.state.network_id_ref(),
+                &other,
+                &other_key,
+                &Method::POST,
+                &uri,
+                &body,
+            );
+            let (status, _) = send(&router, Method::POST, &uri, unauthorized, body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let malformed = br#"{"input_ciphertext_hex":"00"}"#.to_vec();
+            let (status, _) = send(
+                &router,
+                Method::POST,
+                &uri,
+                sign(&uri, &malformed),
+                malformed,
+            )
+            .await;
+            assert!(status.is_client_error());
+            let headers = sign(&uri, &body);
+            let (status, response) =
+                send(&router, Method::POST, &uri, headers.clone(), body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+            let executed: routing::RamLfeExecuteResponseDto =
+                norito::json::from_slice(&response).unwrap();
+            let (status, _) = send(&router, Method::POST, &uri, headers, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(executed.backend, program.backend.as_str());
+            assert_eq!(executed.associated_data_hash, Hash::new(&aad).to_string());
+            let output = hex::decode(&executed.opaque_output).unwrap();
+            let encrypted: iroha_crypto::BfvIdentifierCiphertext =
+                norito::decode_canonical(&output).expect("canonical encrypted output frame");
+            if programmed {
+                assert_eq!(encrypted.slots.len(), 1);
+                let opened =
+                    iroha_crypto::decrypt(&parameters, &opening, &encrypted.slots[0]).unwrap();
+                assert_eq!(opened[0], u64::from(b'p') + u64::from(b'u'));
+            } else {
+                assert_eq!(encrypted.slots.len(), 32);
+            }
+            let payload = &executed.receipt.payload;
+            assert_eq!(
+                payload.input_ciphertext_hash,
+                Hash::new(&ciphertext).to_string()
+            );
+            assert_eq!(
+                payload.output_ciphertext_hash,
+                ram_lfe_output_hash(&output).to_string()
+            );
+            assert_eq!(payload.output_hash, executed.output_hash);
+            assert_eq!(payload.expires_at_ms, Some(payload.executed_at_ms + 30_000));
+
+            let verify: Uri = "/v1/ram-lfe/receipts/verify".parse().unwrap();
+            for (output_hex, matches) in [(executed.opaque_output, true), ("00".to_owned(), false)]
+            {
+                let body = norito::json::to_vec(&norito::json!({
+                    "receipt": (executed.receipt.clone()),
+                    "output_hex": (output_hex)
+                }))
+                .unwrap();
+                let (status, response) =
+                    send(&router, Method::POST, &verify, sign(&verify, &body), body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&response)
+                );
+                let verified: routing::RamLfeReceiptVerifyResponseDto =
+                    norito::json::from_slice(&response).unwrap();
+                assert_eq!(verified.output_hash_matches, Some(matches));
+                assert_eq!(verified.valid, matches, "{:?}", verified.error);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn owner_routes_consume_one_nonce_and_preserve_original_opening_for_distinct_beneficiary()
     {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
@@ -212,6 +450,27 @@ mod owner_prf_mounted_tests {
             StatusCode::FORBIDDEN,
             "the original nonce must still reject replay"
         );
+
+        let verify: Uri = "/v1/ram-lfe/receipts/verify".parse().unwrap();
+        let verify_body = norito::json::to_vec(&routing::RamLfeReceiptVerifyRequestDto {
+            receipt: executed.receipt.into_signed_receipt().unwrap(),
+            output_hex: Some(executed.opaque_output),
+        })
+        .unwrap();
+        let headers = signed_network_app_headers(
+            app.state.network_id_ref(),
+            &owner,
+            &owner_key,
+            &Method::POST,
+            &verify,
+            &verify_body,
+        );
+        let (status, body) = send(&router, Method::POST, &verify, headers, verify_body).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let verified: routing::RamLfeReceiptVerifyResponseDto =
+            norito::json::from_slice(&body).unwrap();
+        assert_eq!(verified.output_hash_matches, Some(true));
+        assert!(verified.valid, "{:?}", verified.error);
 
         let claim_uri: Uri = format!("/v1/accounts/{beneficiary}/identifiers/claim-receipt")
             .parse()

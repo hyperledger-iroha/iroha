@@ -210,11 +210,15 @@ impl SoracloudInrouPersistedStateV1<'_> {
         clippy::too_many_lines,
         reason = "first-release restore validation keeps every authoritative Inrou-reachable store in one fail-closed boundary"
     )]
-    fn validate(self) -> Result<(), json::Error> {
+    fn validate(self, chain_id: Option<&ChainId>) -> Result<(), json::Error> {
+        let require_support = |requirement| match chain_id {
+            Some(id) => iroha_data_model::soracloud::require_fhe_support(id, requirement),
+            None => requirement,
+        };
         let mut authoritative_sequences = std::collections::BTreeSet::new();
         let service_revisions = self.service_revisions.view();
         for (key, bundle) in service_revisions.iter() {
-            bundle.require_production_support().map_err(|error| {
+            require_support(bundle.require_production_support()).map_err(|error| {
                 invalid_soracloud_state("soracloud_service_revisions", error.to_string())
             })?;
             bundle.validate_for_admission().map_err(|error| {
@@ -266,12 +270,28 @@ impl SoracloudInrouPersistedStateV1<'_> {
             }
         }
         for (key, deployment) in service_deployments.iter() {
-            deployment.require_production_support().map_err(|error| {
+            require_support(deployment.require_production_support()).map_err(|error| {
                 invalid_soracloud_state("soracloud_service_deployments", error.to_string())
             })?;
             deployment.validate().map_err(|error| {
                 invalid_soracloud_state("soracloud_service_deployments", error.to_string())
             })?;
+            if let Some(id) = chain_id {
+                for policy in deployment.fhe_policy_records.values() {
+                    for version in policy.versions.values() {
+                        iroha_data_model::soracloud::require_fhe_material_support(
+                            id,
+                            &version.material,
+                        )
+                        .map_err(|error| {
+                            invalid_soracloud_state(
+                                "soracloud_service_deployments",
+                                error.to_string(),
+                            )
+                        })?;
+                    }
+                }
+            }
             if key != &deployment.service_name {
                 return Err(invalid_soracloud_state(
                     "soracloud_service_deployments",
@@ -881,12 +901,9 @@ impl SoracloudInrouPersistedStateV1<'_> {
         let mut service_binding_total_bytes =
             std::collections::BTreeMap::<(String, String), u64>::new();
         for (key, entry) in self.service_state_entries.view().iter() {
-            entry
-                .encryption
-                .require_production_support()
-                .map_err(|error| {
-                    invalid_soracloud_state("soracloud_service_state_entries", error.to_string())
-                })?;
+            require_support(entry.encryption.require_production_support()).map_err(|error| {
+                invalid_soracloud_state("soracloud_service_state_entries", error.to_string())
+            })?;
             entry.validate().map_err(|error| {
                 invalid_soracloud_state("soracloud_service_state_entries", error.to_string())
             })?;
@@ -8855,16 +8872,27 @@ fn expect_completed_restore_rejection(error: StateRestoreError) -> json::Error {
     }
 }
 
+// Isolated World fixtures have no authenticated chain and use production rules.
+#[cfg(test)]
+fn decode_world_fields(
+    execution_budget: &iroha_allocation::AllocationBudget,
+    map: SnapshotJsonMap<'_>,
+    ivm_seed: &IvmSeed<'_, World>,
+) -> Result<World, StateRestoreError> {
+    decode_world_fields_for_chain(execution_budget, map, ivm_seed, None)
+}
+
 #[allow(clippy::too_many_lines)]
 /// Decode the original World allocation before any full rollback validation starts.
 /// Its large per-field decoding temporaries must leave the stack before the next
 /// phase acquires the complete original writer inventory. The only caller below
 /// immediately performs every existing validation and index rebuild in order.
 #[inline(never)]
-fn decode_world_fields(
+fn decode_world_fields_for_chain(
     execution_budget: &iroha_allocation::AllocationBudget,
     mut map: SnapshotJsonMap<'_>,
     ivm_seed: &IvmSeed<'_, World>,
+    chain_id: Option<&ChainId>,
 ) -> Result<World, StateRestoreError> {
     // Check the admitted index itself; no caller's earlier check is assumed.
     if !cfg!(all(test, sumeragi_core_mutation = "HC930")) {
@@ -8887,7 +8915,7 @@ fn decode_world_fields(
         take_required(&mut map, "account_controllers")?;
     let account_aliases = take_required(&mut map, "account_aliases")?;
     let ram_lfe_program_policies = take_ram_lfe_program_policies(&mut map)?;
-    validate_ram_lfe_program_policies(&ram_lfe_program_policies)?;
+    validate_ram_lfe_program_policies(&ram_lfe_program_policies, chain_id)?;
     let identifier_policies = take_required(&mut map, "identifier_policies")?;
     let fee_sponsor_programs = take_required(&mut map, "fee_sponsor_programs")?;
     let fee_sponsor_program_revisions = take_required(&mut map, "fee_sponsor_program_revisions")?;
@@ -9576,7 +9604,7 @@ fn decode_world_fields(
         mailbox_messages: &soracloud_mailbox_messages,
         runtime_receipts: &soracloud_runtime_receipts,
     }
-    .validate()?;
+    .validate(chain_id)?;
     let provider_owners = take_required(&mut map, "provider_owners")?;
     let provider_ingest_completion_authorities =
         take_required(&mut map, "provider_ingest_completion_authorities")?;
@@ -10269,12 +10297,22 @@ mod generic_carrier_snapshot;
 #[path = "runtime_support_restore.rs"]
 mod runtime_support_restore;
 
+#[cfg(test)]
 fn parse_world(
     execution_budget: &iroha_allocation::AllocationBudget,
     map: SnapshotJsonMap<'_>,
     ivm_seed: &IvmSeed<'_, World>,
 ) -> Result<World, StateRestoreError> {
-    let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
+    parse_world_for_chain(execution_budget, map, ivm_seed, None)
+}
+
+fn parse_world_for_chain(
+    execution_budget: &iroha_allocation::AllocationBudget,
+    map: SnapshotJsonMap<'_>,
+    ivm_seed: &IvmSeed<'_, World>,
+    chain_id: Option<&ChainId>,
+) -> Result<World, StateRestoreError> {
+    let mut world = decode_world_fields_for_chain(execution_budget, map, ivm_seed, chain_id)?;
     validate_private_swap_persistence(&world)?;
     validate_private_settlement_pin_persistence(&world)?;
     child_runtime_snapshot::validate_world(&world, execution_budget)?;

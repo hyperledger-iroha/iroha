@@ -1,5 +1,6 @@
 //! Identifier resolution service plumbing for app-facing endpoints.
 pub mod owner_prf;
+pub(crate) mod taira_bfv;
 use iroha_crypto::{
     BfvIdentifierPublicParameters, BfvProgrammedPublicParameters, BfvRamProgramProfile,
     ClientRequest, Hash, HiddenRamFheProgram, KeyPair, RamLfeBackend, RamLfeError, RamLfeSecret,
@@ -30,7 +31,7 @@ use std::{
 use thiserror::Error;
 struct ProgramRuntime {
     secret: RamLfeSecret,
-    _hidden_program: HiddenRamFheProgram,
+    hidden_program: HiddenRamFheProgram,
     signer: KeyPair,
     receipt_ttl_ms: Option<u64>,
 }
@@ -167,7 +168,7 @@ impl IdentifierResolutionService {
                 program_id,
                 Arc::new(ProgramRuntime {
                     secret,
-                    _hidden_program: hidden_program,
+                    hidden_program,
                     signer,
                     receipt_ttl_ms,
                 }),
@@ -210,6 +211,13 @@ impl IdentifierResolutionService {
         require_supported_program_policy(program_policy)?;
         draft.backend.require_production_support()?;
         let runtime = self.runtime(program_policy)?;
+        Self::sign_execution_receipt(&runtime, program_policy, draft)
+    }
+    fn sign_execution_receipt(
+        runtime: &ProgramRuntime,
+        program_policy: &RamLfeProgramPolicy,
+        draft: &RamLfeExecutionDraft,
+    ) -> Result<iroha_data_model::ram_lfe::RamLfeExecutionReceipt, IdentifierResolutionError> {
         if runtime.signer.public_key() != &program_policy.resolver_public_key {
             return Err(IdentifierResolutionError::SignerMismatch);
         }

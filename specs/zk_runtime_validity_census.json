@@ -4395,10 +4395,11 @@
    "gates": "RAM-LFE: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
    "attribution": "read",
-   "note": "`PROOF_RELATION_UNAVAILABLE` (crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs): the RAM-LFE proof relation is not implemented, so the instructions that need it return this error; and `RamLfeError::UnsupportedBackend` (crates/iroha_crypto/src/ram_lfe.rs) for a backend name this release does not define. Mandatory unfinished work of R.12.",
+   "note": "Core rejects proof-mode programs and receipts on all chains because no execution relation is compiled. Taira accepts only signed BFV tests through its diagnostic evaluator. Unsupported backends fail before evaluation.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "unsupported", 3]
+    ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "unavailable", "unavailable", 2],
+    ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "unsupported", 4],
+    ["crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "unavailable", "unsupported", 1]
    ]
   },
   {
@@ -4702,13 +4703,14 @@
    "gates": "SoraCloud FHE: code that names a qualification, a readiness record or a reviewer.",
    "decided_by": "Remove as a prerequisite of use. Proof validity under the committed relation, key and policy State decides; qualification and review records stay evidence outside consensus.",
    "attribution": "read",
-   "note": "The reviewer signature of the BFV full-bootstrap release audit: the FHE policy carries `full_bootstrap_release_audit_trusted_reviewer_id` and `..._public_key` (crates/iroha_data_model/src/soracloud/fhe.rs), and the instruction handler validates the audit package against them (`validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1` in crates/iroha_core/src/smartcontracts/isi/soracloud.rs, with `BfvFullBootstrapReleaseAuditSignoffV1`, `reviewer_id`, `reviewer_public_key` and `signoff` in crates/iroha_crypto/src/fhe_bfv.rs). A reviewer signoff decides whether full-bootstrap artifacts are accepted.",
+   "note": "The full-bootstrap policy pins a reviewer and release audit digest. TairaBfvFullBootstrapAuditV1 checks the package, artifacts and reviewer signature for test evaluations on Taira. These checks do not establish production qualification.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "qualification", "reviewer", 26],
+    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "qualification", "reviewer", 12],
     ["crates/iroha_crypto/src/fhe_bfv.rs", "qualification", "qualification", 5],
-    ["crates/iroha_crypto/src/fhe_bfv.rs", "qualification", "reviewer", 784],
+    ["crates/iroha_crypto/src/fhe_bfv.rs", "qualification", "reviewer", 792],
+    ["crates/iroha_crypto/src/fhe_bfv/taira.rs", "qualification", "reviewer", 4],
     ["crates/iroha_data_model/src/soracloud.rs", "qualification", "reviewer", 2],
-    ["crates/iroha_data_model/src/soracloud/fhe.rs", "qualification", "reviewer", 20]
+    ["crates/iroha_data_model/src/soracloud/fhe.rs", "qualification", "reviewer", 19]
    ]
   },
   {
@@ -4737,7 +4739,7 @@
    "gates": "SoraCloud FHE: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
    "attribution": "read",
-   "note": "Unfinished or insecure operations: `SoracloudManifestError::FheUnavailable` is returned for every FHE policy and FHE secret declaration (`require_production_support` in crates/iroha_data_model/src/soracloud/fhe.rs, deployment.rs, schema.rs) because the one BFV profile is known insecure; `BfvError::ProductionQualificationUnavailable` and `EightPartyShareRelationProofUnavailable` (crates/iroha_crypto/src/fhe_bfv.rs, eight_party_decryption.rs) say the same for the RAM-LFE BFV profile and for the missing share-relation verifier. Not gates: `Suspended` is a state of a hosted service, `max_unavailable_replicas` a rollout bound, `unsupported_backend` the text of a backend validation error, `Unavailable` in hosting.rs and soracloud_runtime.rs a runtime status, and `SERVICE_UNAVAILABLE` an HTTP status of Torii.",
+   "note": "Production refuses the unqualified BFV profile. require_fhe_support in crates/iroha_data_model/src/soracloud.rs permits the FheUnavailable error only on Taira. Provenance, admissibility, key and proof checks still apply to test inputs. The eight-party share verifier remains unavailable. Suspended is a hosting state, max_unavailable_replicas is a rollout bound and SERVICE_UNAVAILABLE is a Torii HTTP status.",
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "suspended", 3],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unavailable", 1],
@@ -4745,6 +4747,7 @@
     ["crates/iroha_core/src/soracloud_runtime.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_crypto/src/fhe_bfv.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_crypto/src/fhe_bfv/eight_party_decryption.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha_data_model/src/soracloud.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_data_model/src/soracloud/deployment.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_data_model/src/soracloud/fhe.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "unavailable", "unavailable", 2],
@@ -7576,7 +7579,7 @@
  },
  "summary": {
   "entries": 248,
-  "sites": 1589,
+  "sites": 1592,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 128, "open": 38, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 149, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

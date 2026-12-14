@@ -3114,65 +3114,47 @@ impl Drop for RamLfeExecuteRequestDto {
         zeroize::Zeroize::zeroize(&mut self.input_nonce);
     }
 }
+pub use iroha_torii_shared::ram_lfe::{
+    RamLfeExecuteResponseDto, RamLfeExecutionReceiptDto, RamLfeExecutionReceiptPayloadDto,
+    RamLfeReceiptAttestationDto,
+};
+// Preserve the native Norito receipt in binary requests. JSON consumes exactly
+// the public receipt object returned by the execution endpoint.
+mod execution_receipt_json {
+    use super::RamLfeExecutionReceiptDto;
+    use iroha_data_model::ram_lfe::RamLfeExecutionReceipt;
+    use norito::json::{self, JsonDeserialize, JsonSerialize};
+
+    pub(super) fn serialize(value: &RamLfeExecutionReceipt, out: &mut String) {
+        RamLfeExecutionReceiptDto::from(value).json_serialize(out);
+    }
+
+    pub(super) fn serialize_bounded(
+        value: &RamLfeExecutionReceipt,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        RamLfeExecutionReceiptDto::from(value).json_serialize_to(out)
+    }
+
+    pub(super) fn deserialize(
+        parser: &mut json::Parser<'_>,
+    ) -> Result<RamLfeExecutionReceipt, json::Error> {
+        RamLfeExecutionReceiptDto::json_deserialize(parser)?
+            .into_signed_receipt()
+            .map_err(|message| json::Error::Message(message.to_owned()))
+    }
+}
 derived_items! {
 ( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Successful response emitted by `/v1/ram-lfe/programs/{program_id}/execute`.
-pub struct RamLfeExecuteResponseDto {
-    pub program_id: String,
-    /// Original native canonical `ProgramId` frame in uppercase hex (at most 4096 bytes).
-    /// It is DATA bound by the signed receipt `associated_data_hash`, not a new authority.
-    pub program_id_canonical: String,
-    pub opaque_hash: String,
-    pub receipt_hash: String,
-    pub opaque_output: String,
-    pub output_hash: String,
-    pub associated_data_hash: String,
-    pub executed_at_ms: u64,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-    pub backend: String,
-    pub verification_mode: String,
-    pub receipt: RamLfeExecutionReceiptDto,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Canonical public RAM-LFE execution receipt payload.
-pub struct RamLfeExecutionReceiptPayloadDto {
-    pub program_id: String,
-    pub program_digest: String,
-    pub backend: String,
-    pub verification_mode: String,
-    pub input_ciphertext_hash: String,
-    pub output_ciphertext_hash: String,
-    pub parameter_digest: String,
-    pub evaluation_key_digest: String,
-    pub output_hash: String,
-    pub associated_data_hash: String,
-    pub executed_at_ms: u64,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Public receipt attestation union.
-pub struct RamLfeReceiptAttestationDto {
-    pub kind: String,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub proof_backend: Option<String>,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub proof_b64: Option<String>,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Canonical public RAM-LFE execution receipt.
-pub struct RamLfeExecutionReceiptDto {
-    pub payload: RamLfeExecutionReceiptPayloadDto,
-    pub attestation: RamLfeReceiptAttestationDto,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
 /// Stateless receipt-verification request for RAM-LFE execution receipts.
+#[norito(deny_unknown_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::routing::RamLfeReceiptVerifyRequestDto")]
 pub struct RamLfeReceiptVerifyRequestDto {
+    #[norito(
+        with = "execution_receipt_json",
+        bounded_with = "execution_receipt_json::serialize_bounded"
+    )]
     pub receipt: iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, ensure, eyre};
 use iroha::blocking::Client;
-use iroha_torii_shared::ErrorEnvelope;
+use iroha_torii_shared::{ErrorEnvelope, route_catalog::RouteDescriptor};
 
 const BUSY_CODE: &str = "sccp_state_busy";
 const BUSY_MESSAGE: &str = "The SCCP committed state is temporarily busy.";
@@ -12,7 +12,7 @@ const BUSY_MESSAGE: &str = "The SCCP committed state is temporarily busy.";
 /// Retry only the canonical busy observation, retaining one original HTTP bound.
 pub(super) fn read<T>(
     client: &Client,
-    operation: &'static str,
+    route: RouteDescriptor,
     mut request: impl FnMut(&Client) -> iroha::Result<T>,
 ) -> Result<T> {
     let timeout = client.client().torii_request_timeout();
@@ -25,7 +25,7 @@ pub(super) fn read<T>(
         .ok_or_else(|| eyre!("SCCP fixture HTTP deadline overflow"))?;
     let bounded = client.with_request_deadline(deadline)?;
     read_before(
-        operation,
+        route.stable_route_id(),
         deadline,
         || request(&bounded),
         Instant::now,
@@ -128,6 +128,7 @@ fn read_before<T>(
 mod tests {
     use super::*;
     use iroha_torii_shared::ErrorDetails;
+    use iroha_torii_shared::route_catalog::sccp as routes;
     use std::cell::Cell;
 
     const OPERATION: &str = "sccp.evidence.anchor";
@@ -215,11 +216,33 @@ mod tests {
 
     #[test]
     fn fast_pause_retries_only_its_exact_busy_envelope_within_the_original_deadline() {
-        const FAST_PAUSE: &str = "sccp.fast_pause";
-        let fast_pause_refusal = |code, message| {
+        assert_only_exact_busy_retries("sccp.fast_pause");
+    }
+
+    #[test]
+    fn finality_retries_only_its_exact_busy_envelope_within_the_original_deadline() {
+        assert_only_exact_busy_retries(routes::FINALITY.stable_route_id());
+    }
+
+    #[test]
+    fn committed_observations_retry_only_the_matching_route_busy_response() {
+        for route in [
+            routes::CAPABILITIES,
+            routes::COMMITTEE,
+            routes::GOVERNANCE_READINESS,
+            routes::GOVERNANCE_PROPOSALS,
+            routes::EVIDENCE,
+            routes::FORGERY_HOLD,
+        ] {
+            assert_only_exact_busy_retries(route.stable_route_id());
+        }
+    }
+
+    fn assert_only_exact_busy_retries(expected: &'static str) {
+        let operation_refusal = |code, message| {
             let mut error = refusal(503, code, message, 1);
             if let iroha::Error::Http { operation, .. } = &mut error {
-                *operation = FAST_PAUSE;
+                *operation = expected;
             }
             error
         };
@@ -228,12 +251,12 @@ mod tests {
         let calls = Cell::new(0);
         let deadline = start + Duration::from_secs(2);
         let value = read_before(
-            FAST_PAUSE,
+            expected,
             deadline,
             || {
                 calls.set(calls.get() + 1);
                 if calls.get() == 1 {
-                    Err(fast_pause_refusal(BUSY_CODE, BUSY_MESSAGE))
+                    Err(operation_refusal(BUSY_CODE, BUSY_MESSAGE))
                 } else {
                     Ok(7)
                 }
@@ -245,23 +268,23 @@ mod tests {
         assert_eq!((value, calls.get()), (7, 2));
         assert_eq!(clock.get(), start + Duration::from_secs(1));
         for refusal in [
-            fast_pause_refusal("sccp_capacity", BUSY_MESSAGE),
-            fast_pause_refusal("sccp_unavailable", BUSY_MESSAGE),
-            fast_pause_refusal(BUSY_CODE, "original State reader is poisoned"),
+            operation_refusal("sccp_capacity", BUSY_MESSAGE),
+            operation_refusal("sccp_unavailable", BUSY_MESSAGE),
+            operation_refusal(BUSY_CODE, "original State reader is poisoned"),
             busy(), // Another operation's busy response cannot authorize this retry.
         ] {
             clock.set(start);
             calls.set(0);
             let mut refusal = Some(refusal);
             let error = read_before::<()>(
-                FAST_PAUSE,
+                expected,
                 deadline,
                 || {
                     calls.set(calls.get() + 1);
                     Err(refusal.take().expect("permanent refusal must not retry"))
                 },
                 || clock.get(),
-                |_| panic!("non-busy fast-pause refusal cannot wait"),
+                |_| panic!("non-busy refusal cannot wait"),
             )
             .unwrap_err();
             assert_eq!(calls.get(), 1);

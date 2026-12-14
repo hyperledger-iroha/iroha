@@ -27,6 +27,10 @@ def _transaction_receipt_hash_hex(receipt: Any) -> str:
         "signer",
     }:
         raise ValueError("transaction receipt payload has missing or unsupported fields")
+    # A delegated submitter may return objects with custom equality semantics.
+    for field in ("entrypoint_hash", "signed_transaction_hash"):
+        if type(payload[field]) is not str:
+            raise ValueError(f"transaction receipt {field} must be a hash literal string")
     literal = _offline_hash_literal(payload["entrypoint_hash"], "transaction receipt entrypoint_hash")
     if payload["signed_transaction_hash"] != literal:
         raise ValueError("transaction receipt signed_transaction_hash differs from entrypoint_hash")
@@ -56,6 +60,7 @@ def _validate_transaction_wait_options(
     timeout: Optional[float] = None,
     max_attempts: Optional[int] = None,
     on_status: Any = None,
+    submitting: bool = False,
 ) -> None:
     """Check polling arguments before a transaction can be submitted."""
 
@@ -67,6 +72,8 @@ def _validate_transaction_wait_options(
             raise TypeError(message)
         if not math.isfinite(value) or value < 0:
             raise ValueError(message)
+        if submitting and name == "timeout" and value == 0:
+            raise ValueError("wait_for_transaction_status.timeout must be positive before submission")
     if max_attempts is not None:
         message = "wait_for_transaction_status.max_attempts must be a positive integer"
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):

@@ -20468,6 +20468,13 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "pipeline status has unsupported kind \(kind)."
             )
         }
+        // Raw reads and polling require the same evidence for a state result.
+        // Cache and queue observations may still be heightless hints.
+        if status.resolvedFrom == "state", status.state == .applied, (status.status.blockHeight ?? 0) == 0 {
+            throw ToriiClientError.invalidPayload(
+                "state-resolved Applied pipeline status must include a positive block height."
+            )
+        }
     }
 
     func classifyAuthoritativePipelineStatus(
@@ -20480,11 +20487,6 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         switch status.state {
         case .applied:
-            guard let blockHeight = status.status.blockHeight, blockHeight > 0 else {
-                throw ToriiClientError.invalidPayload(
-                    "state-resolved Applied pipeline status must include a positive block height."
-                )
-            }
             return .applied
         case .rejected, .expired:
             return .failed(status.status.kind)

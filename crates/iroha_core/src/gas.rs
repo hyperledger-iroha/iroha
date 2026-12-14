@@ -105,6 +105,12 @@ const PARLIAMENT_RELEASE_VERIFY: u64 = 250_000;
 const PARLIAMENT_AGGREGATE_OPEN: u64 = 250_000;
 /// Cost per canonical public record inspected from committed lifecycle state.
 const PER_PARLIAMENT_CACHED_RECORD: u64 = 500;
+// Provisional Stock replay weights. Keep state-dependent work deterministic
+// and charge for both sets of signatures when a frontier is published.
+// Funding remains disabled until the measured validator schedule is qualified.
+const STOCK_SLOT_TICK: u64 = 10;
+const STOCK_SIGNATURE: u64 = 40_000;
+const STOCK_MAX_SLOT_TICKS: u64 = iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8;
 /// Default gas charged for a single confidential proof verification before any other factors.
 pub const DEFAULT_ZK_GAS_BASE_VERIFY: u64 = 250_000;
 /// Default gas multiplier per public input exposed by a confidential proof.
@@ -532,6 +538,13 @@ fn meter_instruction_without_proof_attachment(
     let any = instr.as_any();
     // Native game charges reserve bounded record traversal and crypto before execution.
     if let Some(proof) = any.downcast_ref::<dm_isi::game::SettleGameSessionV1>() {
+        // The 52 wire bytes select up to 64,800 slot-ticks from state. Reserve
+        // the entire bounded traversal, including eight ML-DSA signatures.
+        if proof.proof.profile_id == iroha_data_model::game::stock_replay_profile_id_v1() {
+            return DEFAULT_ZK_GAS_BASE_VERIFY
+                + STOCK_MAX_SLOT_TICKS * STOCK_SLOT_TICK
+                + 8 * STOCK_SIGNATURE;
+        }
         return 250_000_u64
             .saturating_add((proof.proof.proof_bytes.len() as u64).saturating_mul(5));
     }
@@ -543,7 +556,21 @@ fn meter_instruction_without_proof_attachment(
         return 32_000;
     }
     if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitGameCheckpointV1>() {
-        return 40_000_u64.saturating_add((checkpoint.encode().len() as u64).saturating_mul(5));
+        let bytes = checkpoint.encode().len() as u64;
+        let replay = checkpoint.checkpoint.replay.len() as u64;
+        if replay != 0 {
+            let signatures = checkpoint.checkpoint.signatures.len().saturating_add(
+                checkpoint
+                    .frontier
+                    .as_ref()
+                    .map_or(0, |f| f.signatures.len()),
+            ) as u64;
+            return 40_000_u64
+                .saturating_add(bytes)
+                .saturating_add(replay.saturating_mul(STOCK_SLOT_TICK))
+                .saturating_add(signatures.saturating_mul(STOCK_SIGNATURE));
+        }
+        return 40_000_u64.saturating_add(bytes.saturating_mul(5));
     }
     if let Some(session) = any.downcast_ref::<dm_isi::game::OpenGameSessionV1>() {
         let seats = u64::from(session.manifest.max_participants.min(32));
@@ -917,6 +944,84 @@ where
 mod tests {
     use super::*;
     use iroha_model_base::domain::DomainId;
+
+    #[test]
+    fn stock_maximum_checkpoint_frontier_and_settlement_fit_shipped_gas() {
+        use iroha_crypto::{Algorithm, Hash, HashOf, Signature};
+        use iroha_data_model::{
+            NetworkId,
+            block::BlockHeader,
+            execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
+            game::{
+                GameCheckpointV1, GameCommitmentSetV1, GameOutcomeV1, GameSlotSignatureV1,
+                SignedGameCheckpointV1, stock_replay_profile_id_v1,
+            },
+            isi::game::{CommitGameCheckpointV1, SettleGameSessionV1},
+        };
+        let id = Hash::new(b"stock gas fixture");
+        let signatures: Vec<_> = (0..8)
+            .map(|slot| GameSlotSignatureV1 {
+                slot,
+                signature: Signature::from_bytes(&vec![
+                    1;
+                    Algorithm::MlDsa.signature_payload_len()
+                ]),
+            })
+            .collect();
+        let checkpoint = GameCheckpointV1 {
+            session_id: id,
+            epoch: 0,
+            tick: 8094,
+            transcript_root: id,
+            state_root: id,
+            terminal: false,
+        };
+        let frontier = GameCommitmentSetV1 {
+            session_id: id,
+            epoch: 0,
+            start_tick: checkpoint.tick,
+            parent_transcript_root: id,
+            commitments: vec![id; 8],
+            signatures: signatures.clone(),
+        };
+        let signed = SignedGameCheckpointV1 {
+            checkpoint,
+            signatures,
+            replay: vec![0; checkpoint.tick as usize * 8],
+        };
+        let publication: InstructionBox =
+            CommitGameCheckpointV1::new(id, signed, Some(frontier)).into();
+        let proposal = ExecutionProofEnvelopeV1 {
+            version: 1,
+            profile_id: stock_replay_profile_id_v1(),
+            proof_bytes: vec![0; 52],
+            statement: ExecutionPublicInputsV1 {
+                network_id: NetworkId::from_genesis_hash(
+                    HashOf::<BlockHeader>::from_untyped_unchecked(id),
+                ),
+                session_id: id,
+                manifest_hash: id,
+                roster_hash: id,
+                dispute_root: id,
+                transcript_root: id,
+                outcome_hash: id,
+            },
+        };
+        let outcome = GameOutcomeV1 {
+            terminal_tick: 8100,
+            winner_slots: vec![0],
+            result: vec![],
+        };
+        let settlement: InstructionBox = SettleGameSessionV1::new(id, proposal, outcome).into();
+        let publish = meter_instruction(&publication, &DEFAULT_ZK_GAS).unwrap();
+        let settle = meter_instruction(&settlement, &DEFAULT_ZK_GAS).unwrap();
+        assert!(publish >= 16 * STOCK_SIGNATURE + 8094 * 8 * STOCK_SLOT_TICK);
+        assert_eq!(settle, 1_218_000);
+        assert!(
+            publish < 1_680_000 && settle < 1_680_000,
+            "{publish}, {settle}"
+        );
+    }
 
     #[test]
     fn account_controller_record_gas_is_base_plus_canonical_bytes() {

@@ -28,7 +28,7 @@ use crate::{
     BfvEvaluationKeyBundle, BfvIdentifierCiphertext, BfvIdentifierPublicParameters, BfvParameters,
     BfvRnsModulusChain, BfvSecretKey, Hash, RAM_LFE_BFV_IDENTIFIER_MAX_INPUT_BYTES,
     RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT, RAM_LFE_BFV_PLAINTEXT_MODULUS, add_ciphertexts_rns_exact,
-    add_plain_scalar, decrypt, decrypt_identifier, derive_identifier_key_material_from_seed,
+    add_plain_scalar, decrypt_identifier, derive_identifier_key_material_from_seed,
     evaluate_affine_circuit, multiply_ciphertexts_rns_exact, multiply_plain_scalar,
     registered_bfv_parameter_digest, registered_bfv_rns_modulus_chain,
     subtract_ciphertexts_rns_exact, validate_registered_bfv_parameters,
@@ -66,6 +66,7 @@ mod reference;
 #[cfg(test)]
 mod specification_tests;
 mod taira;
+mod taira_bfv;
 mod trace;
 pub use bgv_affine::{
     RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
@@ -128,6 +129,9 @@ pub use reference::{
 #[cfg(feature = "rand")]
 pub use taira::{TairaAffineError, evaluate_taira_affine};
 pub use taira::{TairaAffineEvaluation, expected_taira_affine};
+#[cfg(feature = "rand")]
+pub use taira_bfv::encrypt_taira_bfv_input;
+pub use taira_bfv::{evaluate_taira_bfv_with_hidden_program, taira_bfv_key_material};
 pub use trace::RamLfeProgramExecutionTrace;
 use trace::{OwnedCiphertext, OwnedCiphertexts};
 mod policy_secret;
@@ -484,7 +488,7 @@ pub struct BfvProgrammedPublicParameters {
 pub enum RamLfeBackend {
     /// HKDF-SHA3-512 commitment-bound PRF evaluator.
     HkdfSha3_512PrfV1,
-    /// BFV-backed secret affine evaluator producing a 32-byte opaque seed.
+    /// BFV-backed secret affine evaluator returning 32 encrypted byte slots.
     BfvAffineV1,
     /// BFV-backed stateful secret program with non-linear per-slot transforms.
     BfvProgrammedV1,
@@ -918,7 +922,7 @@ pub fn identifier_hashes_from_output_hash(program_id: &[u8], output_hash: &Hash)
 ///
 /// # Errors
 /// Returns [`RamLfeError`] when the encryption parameters are not registered
-/// production BFV parameters or the evaluation-key metadata is invalid.
+/// diagnostic BFV parameters or the evaluation-key metadata is invalid.
 pub fn try_bfv_programmed_public_parameters(
     encryption: BfvIdentifierPublicParameters,
     evaluation_keys: BfvEvaluationKeyBundle,
@@ -935,7 +939,7 @@ pub fn try_bfv_programmed_public_parameters(
 ///
 /// # Errors
 /// Returns [`RamLfeError`] when the encryption parameters are not registered
-/// production BFV parameters, the evaluation keys are not valid for the
+/// diagnostic BFV parameters, the evaluation keys are not valid for the
 /// programmed backend, or the hidden-program/proof metadata fails admission.
 pub fn try_bfv_programmed_public_parameters_with_program(
     encryption: BfvIdentifierPublicParameters,
@@ -1243,6 +1247,41 @@ fn hkdf_request_transcript(
 #[path = "ram_lfe/canonical_transcript_tests.rs"]
 mod canonical_transcript_tests;
 
+/// Recompute Taira's public opaque identifier and receipt hash for the
+/// returned BFV ciphertext frame. Verify the resolver signature separately.
+///
+/// # Errors
+/// Returns an error for non-BFV commitments.
+pub fn taira_bfv_output_hashes(
+    commitment: &PolicyCommitment,
+    output: &[u8],
+) -> Result<(Hash, Hash), RamLfeError> {
+    let (opaque_domain, receipt_domain) = match commitment.backend {
+        RamLfeBackend::BfvAffineV1 => (
+            BFV_AFFINE_OPAQUE_HASH_DOMAIN,
+            BFV_AFFINE_RECEIPT_HASH_DOMAIN,
+        ),
+        RamLfeBackend::BfvProgrammedV1 => (
+            BFV_PROGRAM_OPAQUE_HASH_DOMAIN,
+            BFV_PROGRAM_RECEIPT_HASH_DOMAIN,
+        ),
+        RamLfeBackend::HkdfSha3_512PrfV1 => {
+            return Err(RamLfeError::UnsupportedBackend(
+                commitment.backend.as_str().into(),
+            ));
+        }
+    };
+    let opaque_id =
+        Hash::new_from_chunks(&[opaque_domain, commitment.policy_hash.as_ref(), output]);
+    let receipt_hash = Hash::new_from_chunks(&[
+        receipt_domain,
+        commitment.policy_hash.as_ref(),
+        output,
+        opaque_id.as_ref(),
+    ]);
+    Ok((opaque_id, receipt_hash))
+}
+
 fn evaluate_bfv_affine(
     secret: &[u8],
     commitment: &PolicyCommitment,
@@ -1253,7 +1292,7 @@ fn evaluate_bfv_affine(
         return Err(RamLfeError::CommitmentMismatch);
     }
     let public_parameters = decode_bfv_public_parameters(&commitment.public_parameters)?;
-    let (derived_public_parameters, secret_key, _) = derive_identifier_key_material_from_seed(
+    let (derived_public_parameters, _, _) = derive_identifier_key_material_from_seed(
         &public_parameters.parameters,
         public_parameters.max_input_bytes,
         secret,
@@ -1269,18 +1308,9 @@ fn evaluate_bfv_affine(
     let outputs =
         evaluate_affine_circuit(&public_parameters.parameters, &circuit, &ciphertext.slots)
             .map_err(|err| map_bfv_error(&err))?;
-    let output_bytes = decrypt_affine_outputs(&public_parameters, &secret_key, &outputs)?;
-    let opaque_id = Hash::new_from_chunks(&[
-        BFV_AFFINE_OPAQUE_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-    ]);
-    let receipt_hash = Hash::new_from_chunks(&[
-        BFV_AFFINE_RECEIPT_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-        opaque_id.as_ref(),
-    ]);
+    // Return ciphertext on both BFV paths. A resolver must never open caller inputs.
+    let output_bytes = OwnedCiphertexts::from_vec(outputs).encode_output()?;
+    let (opaque_id, receipt_hash) = taira_bfv_output_hashes(commitment, &output_bytes)?;
     Ok(EvalResponse {
         output: output_bytes,
         opaque_id,
@@ -1398,20 +1428,7 @@ fn evaluate_bfv_programmed_inner(
         .transpose()?;
     let output_bytes =
         execute_hidden_program(&execution, program, &inputs, &mut state, trace.as_mut())?;
-    let opaque_id = Hash::new_from_chunks(&[
-        BFV_PROGRAM_OPAQUE_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-    ]);
-    let receipt_hash = Hash::new_from_chunks(&[
-        BFV_PROGRAM_RECEIPT_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-        opaque_id.as_ref(),
-    ]);
-    if let Some(destination) = trace_output {
-        *destination = trace;
-    }
+    let (opaque_id, receipt_hash) = taira_bfv_output_hashes(commitment, &output_bytes)?;
     Ok(EvalResponse {
         output: output_bytes,
         opaque_id,
@@ -2085,6 +2102,9 @@ fn derive_secret_affine_circuit(
         .map_err(|err| map_bfv_error(&err))?;
     Ok(circuit)
 }
+// Only test owners open these outputs to check byte semantics. The resolver
+// signs the canonical ciphertext and has no plaintext output path.
+#[cfg(test)]
 fn decrypt_affine_outputs(
     public_parameters: &BfvIdentifierPublicParameters,
     secret_key: &crate::BfvSecretKey,
@@ -2093,7 +2113,7 @@ fn decrypt_affine_outputs(
     let mut bytes = Zeroizing::new(Vec::with_capacity(outputs.len()));
     for output in outputs {
         let plaintext = Zeroizing::new(
-            decrypt(&public_parameters.parameters, secret_key, output)
+            crate::decrypt(&public_parameters.parameters, secret_key, output)
                 .map_err(|err| map_bfv_error(&err))?,
         );
         if plaintext

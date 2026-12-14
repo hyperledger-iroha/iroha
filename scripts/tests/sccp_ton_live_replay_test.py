@@ -35,6 +35,7 @@ def ordinary() -> dict:
         "signed_genesis_wire": [1],  # presence only; the adapter does not authenticate it
         "initial_generation": {
             **row["pin"], "keys": committee, "deadline_ms": row["pin"]["until_ms"],
+            "start_timestamp_ms": row["pin"]["until_ms"] - 1_209_600_000, "validity_ms": 1_209_600_000, "end": None,
         },
         "certificate": {
             "height": row["header_fields"]["height"],
@@ -195,6 +196,33 @@ def test_original_handoff_requires_matching_history(request, source: str) -> Non
             replay.decode_bundle(bad)
 
 
+@pytest.mark.parametrize("source", ["heartbeat", "key_change"])
+def test_handoff_rejects_rewritten_generation_times_and_mixed_roles(request, source: str) -> None:
+    original = request.getfixturevalue(source)
+    for mutate in (
+        lambda bundle: bundle["generations"][0].update(start_timestamp_ms=1),
+        lambda bundle: bundle["initial_generation"].update(end=bundle["generations"][0]["end"]),
+        lambda bundle: bundle.update({"heartbeat" if source == "key_change" else "transition": {}}),
+    ):
+        bad = copy.deepcopy(original)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            replay.decode_bundle(bad)
+    for field in ("validity_ms", "deadline_ms"):
+        bad = copy.deepcopy(original)
+        bad["initial_generation"][field] += 1
+        bad["generations"][0][field] += 1
+        with pytest.raises(ValueError, match="initial deadline"):
+            replay.decode_bundle(bad)
+    bad = copy.deepcopy(original)
+    rotation, successor = replay.decode_bundle(original).certificates[1:]
+    bad["certificates"][2]["header"] = dataclasses.replace(
+        successor.parsed, timestamp_ms=rotation.parsed.timestamp_ms,
+    ).encode().hex()
+    with pytest.raises(ValueError, match="increasing"):
+        replay.decode_bundle(bad)
+
+
 def test_heartbeat_retains_its_original_block_and_predecessor(heartbeat: dict) -> None:
     for change in ({"height": 1}, {"signed_block_wire": []}):
         bad = copy.deepcopy(heartbeat)
@@ -231,6 +259,7 @@ def test_render_forces_full_verification_before_acceptance(heartbeat: dict) -> N
     assert "liveRefusal(env, cert2, SccpErrors.NothingToDo, null)" in rendered
     assert "deployWithInit(storage, deployer, REPLAY_VALUE)" in rendered
     assert "secrets: []" in rendered
+    assert rendered.count("profile: mainnetProfile()") == 2
     for forbidden in ("deployPinned(", "installPinned(", "setMinterStorage(", "seedCheckpoint(", "signCertificate("):
         assert forbidden not in rendered
     for cert in bundle.certificates:
@@ -383,6 +412,7 @@ def test_latch_render_requires_persistent_exact_state_and_refusal(latch_bundle: 
     assert rendered.count("get fun `test ") == 2
     assert decoded.latch.signature.hex() in rendered and decoded.latch.header[:109].hex() in rendered
     assert rendered.count("eventLatched(1,") == 1
+    assert "profile: mainnetProfile()" in replay.render_latch_test(decoded)
     assert "expected.equivocated = true;" in rendered and "expectedCommittee.untilMs = 0;" in rendered
     assert rendered.count("minterStorage(env).toCell().hash()).toEqual(expected.toCell().hash())") == 2
     assert "expectOutcome(later, SccpErrors.Equivocated)" in rendered

@@ -635,6 +635,21 @@ pub(super) fn prepare_admissions_observing_replay(
     proofs: &[Evidence],
     replay: &mut Option<(Hash, LocalLane)>,
 ) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    // Cancelling or completing an old acquisition can release both pools.
+    // Retire the cache guard before notifying waiters on either one.
+    with_deferred_evidence_refunds(state, || {
+        prepare_guarded(state, generation, carrier, proofs, replay)
+    })
+}
+
+#[inline(never)]
+fn prepare_guarded(
+    state: &State,
+    generation: u64,
+    carrier: u64,
+    proofs: &[Evidence],
+    replay: &mut Option<(Hash, LocalLane)>,
+) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
     *replay = None;
     if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation()) {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());

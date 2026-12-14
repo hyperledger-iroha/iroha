@@ -115,5 +115,14 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
         after[0] < transaction.deadline,
         "certified time closure must decide before height expiry"
     );
+    for root in &exchange.roots {
+        exchange.runtime.block_on(root.restart_all())?;
+    }
+    let recovered = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
+    ensure!(
+        recovered == resumed,
+        "restart must preserve the original expiry, refund and late bank delivery"
+    );
+    exchange.audit_fees(after)?;
     exchange.assert_no_background_blocks(after)
 }

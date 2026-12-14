@@ -77,8 +77,13 @@ pub(super) fn attest(
                 || pin.generation > *store::committee_current::get(world)
                 || store::committee_generations::get(world, &pin.generation).is_none_or(|record| {
                     !record.is_well_formed()
-                        || pin.committee_root != record.committee_root
-                        || pin.start_height != record.start_height
+                        || !record.matches_rotation_pin(
+                            &pin,
+                            store::committee_generations::get(
+                                world,
+                                &pin.generation.saturating_sub(1),
+                            ),
+                        )
                 })
             {
                 return Err(refuse(

@@ -5,7 +5,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const m = require("./sccp_v1_model.js");
-const { certificate, decodeBundle, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
+const { certificate, decodeBundle, parseExport, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
+const { bytes } = require("./sccp_live_fourpeer.js");
 const vectors = require("../../../../fixtures/sccp/finality_v1.json");
 
 function row(label) {
@@ -25,7 +26,8 @@ function sequence(role) {
     generation: normal.generation + 1n, committeeRoot: m.committeeRoot(next.keys) };
   const result = { version: 1, chain_id: "structural-test-only", signed_genesis_wire: [1],
     network_id: normal.networkId, consensus_instance: vectors.verification_context.consensus_instance,
-    initial_generation: { ...old.source.pin, deadline_ms: old.source.pin.until_ms, keys: old.keys },
+    initial_generation: { ...old.source.pin, deadline_ms: old.source.pin.until_ms, keys: old.keys,
+      start_timestamp_ms: old.source.pin.until_ms - 1_209_600_000, validity_ms: 1_209_600_000, end: null },
     certificate_roles: ["normal", role, "successor"], certificates: [old.certificate,
       { ...old.certificate, height: Number(rotation.height), header: m.encodeHeader(rotation) },
       { ...next.certificate, height: Number(successor.height), header: m.encodeHeader(successor) }] };
@@ -56,12 +58,46 @@ test("certificate adapter retains original QC, header and compressed-signature p
   assert.equal(decoded.encoded[2], input.source.evm.signature);
 });
 
+test("handoff input preserves exact u64 values and rejects rounded coordinates", () => {
+  assert.equal(parseExport('{"height":18446744073709551615}').height, m.U64_MAX);
+  for (const number of ["18446744073709551616", "1e2", "1.0", "-1"]) {
+    assert.throws(() => parseExport(`{"height":${number}}`));
+  }
+  assert.equal(decodeBundle(parseExport(JSON.stringify(sequence("heartbeat")))).role, "heartbeat");
+  const unsafe = sequence("key_change");
+  unsafe.initial_generation.generation = Number.MAX_SAFE_INTEGER + 1;
+  assert.throws(() => decodeBundle(unsafe), /exact integer/);
+});
+
+test("signed block markers must be nonempty bytes", () => {
+  for (const wire of [[1], "0x00ff"]) bytes(wire, null, "signed block");
+  for (const wire of [[], [true], [-1], [256], "0x", "abc", "zz", { length: 1 }]) {
+    assert.throws(() => bytes(wire, null, "signed block"));
+  }
+});
+
 for (const role of ["heartbeat", "key_change"]) {
   test(`accepts the original committees of a structurally valid ${role}`, () => {
     const decoded = decodeBundle(sequence(role));
     assert.equal(decoded.role, role);
     assert.equal(decoded.successor.generation, decoded.normal.generation + 1n);
     assert.equal(decoded.root === decoded.nextRoot, role === "heartbeat");
+  });
+  test(`rejects changed initial generation times and ambiguous ${role} source data`, () => {
+    for (const mutate of [
+      (input) => { input.generations[0].start_timestamp_ms += 1; },
+      (input) => { input.initial_generation.end = input.generations[0].end; },
+      (input) => { input.initial_generation.validity_ms++; input.generations[0].validity_ms++; },
+      (input) => { input.initial_generation.deadline_ms++; input.generations[0].deadline_ms++; },
+      (input) => { input.generations[1].start_height = String(input.generations[1].start_height); },
+      (input) => { input.signed_genesis_wire = [false]; },
+      (input) => { if (input.transition) input.heartbeat = {}; else input.transition = {}; },
+      (input) => { if (input.transition) input.transition.original_boundary_wire = [256]; else input.heartbeat.signed_block_wire = "zz"; },
+    ]) {
+      const input = sequence(role);
+      mutate(input);
+      assert.throws(() => decodeBundle(input));
+    }
   });
   test(`rejects incomplete or conflicting ${role} generation records`, () => {
     for (const mutate of [

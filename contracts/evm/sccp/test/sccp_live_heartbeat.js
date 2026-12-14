@@ -10,13 +10,30 @@ const m = require("./sccp_v1_model.js");
 const h = require("./sccp_edr_harness.js");
 const { bytes } = require("./sccp_live_fourpeer.js");
 
+// Never perform BigInt coercion on an input string, a boolean or a rounded
+// JSON number. The export reader preserves large integers at parse time.
+function uint(value) {
+  assert(typeof value === "bigint" || Number.isSafeInteger(value), "exact integer required");
+  const result = BigInt(value);
+  assert(result >= 0n && result <= m.U64_MAX, "u64 required");
+  return result;
+}
+
+function parseExport(text) {
+  return JSON.parse(text, (key, value, context) => {
+    if (typeof value !== "number") return value;
+    assert(/^[0-9]{1,20}$/.test(context.source), "unsigned integer required");
+    return Number.isSafeInteger(value) ? value : uint(BigInt(context.source));
+  });
+}
+
 function certificate(input, network, keys) {
   assert.deepEqual(input.committee.map((key) => bytes(key, 48, "committee key")), keys);
   const qc = bytes(input.qc, 116, "original QC");
   const header = bytes(input.header, 221, "original X");
   const parsed = m.parseHeader(header);
   assert.equal(parsed.networkId, network);
-  assert.equal(parsed.height, BigInt(input.height));
+  assert.equal(parsed.height, uint(input.height));
   assert.equal(parsed.active, true);
   assert.equal(parsed.committeeRoot, m.committeeRoot(keys));
   const signers = m.signerIndices(m.parseQcFixed(qc).signers);
@@ -36,7 +53,7 @@ function decodeBundle(source) {
   assert.equal(source.version, 1);
   assert.equal(typeof source.chain_id, "string");
   assert(source.chain_id.length > 0);
-  assert(source.signed_genesis_wire.length > 0, "retain the original signed genesis");
+  bytes(source.signed_genesis_wire, null, "original signed genesis");
   assert(!Object.hasOwn(source, "certificate"), "ambiguous certificate sequences");
   assert.equal(source.certificates.length, 3, "normal, rotation, successor certificates");
   const role = source.certificate_roles[1];
@@ -59,16 +76,21 @@ function decodeBundle(source) {
   assert.equal(normal.rotation, false);
   assert.equal(rotation.rotation, true);
   assert.equal(successor.rotation, false);
-  assert.equal(normal.generation, BigInt(initial.generation));
+  assert.equal(normal.generation, uint(initial.generation));
   assert.equal(rotation.generation, normal.generation, "the outgoing generation signs the rotation");
   assert.equal(rotation.nextCommitteeRoot, nextRoot, "the signed rotation binds the successor's ordered keys");
   assert.equal(successor.generation, rotation.generation + 1n);
-  assert(normal.height >= BigInt(initial.start_height) && BigInt(initial.start_height) > 0n);
+  assert(normal.height >= uint(initial.start_height) && uint(initial.start_height) > 0n);
   assert.equal(rotation.height, normal.height + 1n, "the native export includes the immediately preceding block");
   assert.equal(successor.height, rotation.height + 1n);
   assert(rotation.timestampMs > normal.timestampMs);
   assert(successor.timestampMs > rotation.timestampMs);
-  const initialDeadline = BigInt(initial.deadline_ms);
+  const initialDeadline = uint(initial.deadline_ms);
+  const startTime = uint(initial.start_timestamp_ms);
+  const validity = uint(initial.validity_ms);
+  assert.equal(initial.end, null, "the pin must precede generation closure");
+  assert(startTime <= normal.timestampMs && validity > 0n && validity <= m.MAX_VALIDITY_MS);
+  assert.equal(initialDeadline, startTime + validity > m.U64_MAX ? m.U64_MAX : startTime + validity);
   const renewedDeadline = rotation.timestampMs + rotation.validityMs;
   const successorDeadline = renewedDeadline > m.U64_MAX ? m.U64_MAX : renewedDeadline;
   assert(successorDeadline > initialDeadline, "the actual rotation renews validity");
@@ -78,32 +100,36 @@ function decodeBundle(source) {
   const [ended, next] = source.generations;
   assert.equal(ended.generation, initial.generation);
   assert.equal(ended.start_height, initial.start_height);
+  assert.equal(ended.start_timestamp_ms, initial.start_timestamp_ms);
+  assert.equal(ended.validity_ms, initial.validity_ms);
   assert.equal(ended.deadline_ms, initial.deadline_ms);
   assert.deepEqual(ended.keys.map((key) => bytes(key, 48, "ended key")), keys);
   assert.equal(bytes(ended.committee_root, 32, "ended root"), root);
-  assert.equal(BigInt(ended.end.end_height), rotation.height);
-  assert.equal(BigInt(ended.end.end_timestamp_ms), rotation.timestampMs);
-  assert.equal(BigInt(ended.end.successor_validity_ms), rotation.validityMs);
+  assert.equal(uint(ended.end.end_height), rotation.height);
+  assert.equal(uint(ended.end.end_timestamp_ms), rotation.timestampMs);
+  assert.equal(uint(ended.end.successor_validity_ms), rotation.validityMs);
   assert.equal(bytes(ended.end.next_committee_root, 32, "handoff root"), nextRoot);
   assert.deepEqual(next.keys.map((key) => bytes(key, 48, "successor key")), nextKeys);
   assert.equal(bytes(next.committee_root, 32, "successor root"), nextRoot);
-  assert.equal(BigInt(next.generation), successor.generation);
-  assert.equal(BigInt(next.start_height), successor.height);
-  assert.equal(BigInt(next.start_timestamp_ms), rotation.timestampMs);
-  assert.equal(BigInt(next.validity_ms), rotation.validityMs);
-  assert.equal(BigInt(next.deadline_ms), successorDeadline);
+  assert.equal(uint(next.generation), successor.generation);
+  assert.equal(uint(next.start_height), successor.height);
+  assert.equal(uint(next.start_timestamp_ms), rotation.timestampMs);
+  assert.equal(uint(next.validity_ms), rotation.validityMs);
+  assert.equal(uint(next.deadline_ms), successorDeadline);
   assert.equal(next.end, null);
   if (role === "key_change") {
+    assert(!Object.hasOwn(source, "heartbeat"));
     const transition = source.transition;
-    assert.equal(BigInt(transition.boundary_height), rotation.height);
-    assert.equal(BigInt(transition.successor_height), successor.height);
+    assert.equal(uint(transition.boundary_height), rotation.height);
+    assert.equal(uint(transition.successor_height), successor.height);
     assert.deepEqual(transition.ordered_old_committee.map((key) => bytes(key, 48, "old key")), keys);
     assert.deepEqual(transition.ordered_new_committee.map((key) => bytes(key, 48, "new key")), nextKeys);
-    assert(transition.original_boundary_wire.length > 0 && transition.original_successor_wire.length > 0);
+    bytes(transition.original_boundary_wire, null, "original boundary block");
+    bytes(transition.original_successor_wire, null, "original successor block");
   } else {
     assert(!Object.hasOwn(source, "transition"));
-    assert.equal(BigInt(source.heartbeat.height), rotation.height);
-    assert(source.heartbeat.signed_block_wire.length > 0);
+    assert.equal(uint(source.heartbeat.height), rotation.height);
+    bytes(source.heartbeat.signed_block_wire, null, "original heartbeat block");
   }
   for (const [index, item] of certificates.entries()) {
     assert(((item.parsed.timestampMs + 999n) / 1000n) * 1000n <= (index < 2 ? initialDeadline : successorDeadline), "generation remains live at replay time");
@@ -112,8 +138,8 @@ function decodeBundle(source) {
     tairaNetworkId: network, consensusInstance: instance,
     networkTag: m.PROFILES.ethereum.tag, routeRevision: 1,
     maxWrappedSupply: 1_000_000_000_000_000_000n,
-    initialGeneration: BigInt(initial.generation), initialCommitteeRoot: root,
-    initialStartHeight: BigInt(initial.start_height), initialUntilMs: initialDeadline,
+    initialGeneration: normal.generation, initialCommitteeRoot: root,
+    initialStartHeight: uint(initial.start_height), initialUntilMs: initialDeadline,
   };
   if (role === "heartbeat") assert(Object.hasOwn(source, "destination_latch"), "heartbeat export requires explicit destination latch certificate");
   let latch = null;
@@ -201,7 +227,7 @@ function verifyCheckpointLogs(logs, { parsed, encoded }, successorDeadline) {
 
 async function replay(file) {
   const raw = fs.readFileSync(file);
-  const source = JSON.parse(raw.toString("utf8"));
+  const source = parseExport(raw.toString("utf8"));
   const bundle = decodeBundle(source);
   const { role, certificates, normal, successor, initial, root, nextRoot, initialDeadline, successorDeadline, deployment } = bundle;
   const results = [];
@@ -264,4 +290,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { certificate, decodeBundle, verifyCheckpointLogs, replayLatch, replay };
+module.exports = { certificate, decodeBundle, parseExport, verifyCheckpointLogs, replayLatch, replay };

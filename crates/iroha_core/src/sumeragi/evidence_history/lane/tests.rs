@@ -965,7 +965,7 @@ fn native_lane_admission_and_restore_keep_original_carrier_clock_through_penalty
         .state()
         .world
         .consensus_evidence
-        .try_with_admitted_block(|records| {
+        .try_with_admitted_replacement(|records| {
             records
                 .try_insert_admitted(key, forged)
                 .map_err(|(_, error)| error)
@@ -976,7 +976,7 @@ fn native_lane_admission_and_restore_keep_original_carrier_clock_through_penalty
         .state()
         .world
         .consensus_evidence
-        .try_with_admitted_block(|records| {
+        .try_with_admitted_replacement(|records| {
             records
                 .try_insert_admitted(key, current)
                 .map_err(|(_, error)| error)

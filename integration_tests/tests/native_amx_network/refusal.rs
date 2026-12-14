@@ -1,24 +1,28 @@
 //! A real bank refusal delayed by loss of the Global quorum and relay restarts.
 
 use super::*;
-use iroha::workflow::{WorkflowJournalV1, contract::MAX_WORKFLOW_JOURNAL_BYTES_V1};
+use iroha::workflow::{
+    TransactionStateV1, WorkflowJournalV1, contract::MAX_WORKFLOW_JOURNAL_BYTES_V1,
+};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    isi::{Grant, Revoke, sumeragi_amx::RelayAmxPreparedV1},
+    isi::{
+        Grant, Revoke,
+        sumeragi_amx::{PrepareAmxV1, RelayAmxPreparedV1},
+    },
     sumeragi_amx::{AmxRecordV1, AmxTransferLegV1, AmxVoteV1},
-    transaction::{Executable, SignedTransaction},
+    transaction::{Executable, SignedTransaction, TransactionBuilder, TransactionPayload},
 };
 use iroha_version::codec::DecodeVersioned as _;
 use std::{fs, time::Duration};
 
-// Bank B has exactly one outbound obligation. Its journal identifies the
-// interrupted dispatch. Only independently verified Global execution can close it.
-fn pending_refusal(
+// Inspect one bounded record at a time. The service publishes records atomically.
+fn visit_journals(
     exchange: &Exchange,
-    tx: [u8; 32],
-) -> Result<Option<(Vec<u8>, HashOf<SignedTransaction>)>> {
-    let directory = exchange.custody.join("workflow-2");
-    let mut retained = None;
+    root: usize,
+    mut visit: impl FnMut(WorkflowJournalV1) -> Result<()>,
+) -> Result<()> {
+    let directory = exchange.custody.join(format!("workflow-{root}"));
     for (index, entry) in fs::read_dir(directory)?.enumerate() {
         ensure!(index < 128, "unexpected number of bank workflows");
         let entry = entry?;
@@ -30,7 +34,19 @@ fn pending_refusal(
             continue;
         }
         ensure!(fs::metadata(&path)?.len() <= MAX_WORKFLOW_JOURNAL_BYTES_V1 as u64);
-        let journal = WorkflowJournalV1::decode_record(&fs::read(path)?)?;
+        visit(WorkflowJournalV1::decode_record(&fs::read(path)?)?)?;
+    }
+    Ok(())
+}
+
+// Bank B has exactly one outbound obligation. Its journal identifies the
+// interrupted dispatch. Only independently verified Global execution can close it.
+fn pending_refusal(
+    exchange: &Exchange,
+    tx: [u8; 32],
+) -> Result<Option<(Vec<u8>, HashOf<SignedTransaction>)>> {
+    let mut retained = None;
+    visit_journals(exchange, 2, |journal| {
         for operation in journal
             .steps
             .iter()
@@ -74,8 +90,136 @@ fn pending_refusal(
             ensure!(retained.is_none(), "duplicate bank refusal journal");
             retained = Some((bytes.clone(), signed.hash()));
         }
-    }
+        Ok(())
+    })?;
     Ok(retained)
+}
+
+// A missing journal would only prove that the service had not yet reached B.
+// Require the exact original funded Prepare in unsigned custody, with no prior attempt.
+fn unsigned_prepare(exchange: &Exchange, tx: [u8; 32]) -> Result<Option<Hash>> {
+    let mut retained = None;
+    visit_journals(exchange, 0, |journal| {
+        for operation in journal
+            .steps
+            .iter()
+            .filter_map(|step| step.transaction.as_ref())
+        {
+            let Some(bytes) = &operation.unsigned_payload else {
+                continue;
+            };
+            let payload: TransactionPayload = norito::decode_canonical(bytes)?;
+            if payload.network_id() != Some(&exchange.roots[2].network.network_id()) {
+                continue;
+            }
+            let Executable::Instructions(instructions) = payload.instructions() else {
+                return Err(eyre!("expected a native Prepare"));
+            };
+            ensure!(instructions.len() == 1);
+            let prepare = instructions[0]
+                .as_any()
+                .downcast_ref::<PrepareAmxV1>()
+                .ok_or_else(|| eyre!("unexpected unsigned operation for bank B"))?;
+            ensure!(prepare.transaction.id()? == tx && prepare.dataspace == DATASPACES[1]);
+            ensure!(payload.authority() == &account(&relay(2)));
+            ensure!(payload.fee_payment_intent() == &fee_intent());
+            ensure!(operation.state == TransactionStateV1::ReadyToSign);
+            ensure!(operation.signed_transaction.is_none());
+            ensure!(matches!(operation.attempts.as_slice(), [only]
+                if only.identity.is_none() && only.dispatch_ordinal == 0 && only.possible_admissions == 0));
+            ensure!(retained.is_none(), "duplicate unsigned bank Prepare");
+            retained = Some(Hash::from(
+                TransactionBuilder::from_payload(payload)?.hash_as_entrypoint(),
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(retained)
+}
+
+#[test]
+#[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
+fn revoked_before_signing_preserves_unsigned_prepare_until_exact_owner_regrant() -> Result<()> {
+    let exchange = Exchange::start()?;
+    run_revocation(&exchange)
+}
+
+#[inline(never)]
+fn run_revocation(exchange: &Exchange) -> Result<()> {
+    let global = &exchange.roots[0];
+    let bank = &exchange.roots[2];
+    exchange.runtime.block_on(global.pause_service())?;
+    let (transaction, approvals) = exchange.begin(420, 0xA5, false)?;
+    let tx = transaction.id()?;
+    let mut changed = transaction.clone();
+    changed.expires_at_ms -= 1;
+    let mut replacement = approvals[1].clone();
+    replacement.transaction_id = changed.id()?;
+    ensure!(replacement.transaction_id != tx);
+    let revoked = submit(
+        bank,
+        &payer(1),
+        vec![
+            Revoke::account_permission(approvals[1].permission()?, account(&relay(2))).into(),
+            Grant::account_permission(replacement.permission()?, account(&relay(2))).into(),
+        ],
+        &exchange.runtime,
+    )?;
+    read_roles::verify_preserved_debit(bank, &replacement, &revoked, &exchange.runtime)?;
+
+    // The original grant was valid at Begin. On replay only A may prepare.
+    exchange.runtime.block_on(global.restart_all())?;
+    exchange.wait_for_first_escrow(&transaction, &approvals[0])?;
+    exchange.global_progress(&transaction, GlobalProgress::FirstYes)?;
+    let original = exchange.runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let hash = tokio::time::timeout_at(deadline, async {
+            loop {
+                if let Some(hash) = unsigned_prepare(exchange, tx)? {
+                    return Ok::<_, eyre::Report>(hash);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await??;
+        // ReadyToSign is persisted before asking the signer. Leave the relay
+        // running across retries so a transient pre-sign cut cannot pass.
+        let revoked_height = revoked.height();
+        crate::status_poll::observe_idle_until(
+            deadline,
+            Duration::from_secs(3),
+            |until| async move {
+                ensure!(unsigned_prepare(exchange, tx)? == Some(hash));
+                for peer in bank.network.validators() {
+                    let status = crate::status_poll::read_until(until, || peer.status()).await?;
+                    ensure!(status.blocks == revoked_height);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok::<_, eyre::Report>(hash)
+    })?;
+    exchange.runtime.block_on(global.pause_service())?;
+    ensure!(unsigned_prepare(exchange, tx)? == Some(original));
+    read_roles::verify_preserved_debit(bank, &replacement, &revoked, &exchange.runtime)?;
+    submit(
+        bank,
+        &payer(1),
+        vec![
+            Revoke::account_permission(replacement.permission()?, account(&relay(2))).into(),
+            Grant::account_permission(approvals[1].permission()?, account(&relay(2))).into(),
+        ],
+        &exchange.runtime,
+    )?;
+    exchange.runtime.block_on(global.restart_service())?;
+    let settled = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Commit, [true; 2])?;
+    ensure!(
+        settled.preparations[1].is_some_and(|receipt| Hash::from(receipt.hash) == original),
+        "regrant must resume the original unsigned Prepare"
+    );
+    let heights = exchange.quiescent_fee_heights()?;
+    exchange.assert_no_background_blocks(heights)
 }
 
 fn interrupt_refusal(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> Result<Vec<u8>> {

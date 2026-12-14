@@ -86,11 +86,30 @@ test("submitSignedTransaction polls the local hash after typed duplicate respons
   }
 });
 
+test("duplicate recovery binds every supplied transaction identity to the local hash", async () => {
+  const otherHash = "cd".repeat(32);
+  for (const key of ["entrypoint_hash", "tx_hash"]) {
+    const { client, calls, submit } = fixture();
+    const duplicate = (value) => new ToriiHttpError({
+      status: 409, expected: [202], envelopeCode: "already_enqueued", details: { [key]: value },
+    });
+    for (const value of [otherHash, hash.toUpperCase(), ""]) {
+      const error = duplicate(value);
+      client.submitTransaction = async () => { throw error; };
+      await assert.rejects(submit({ waitForCommit: true }), (received) => received === error);
+    }
+    assert.deepEqual(calls, ["hash", "hash", "hash"]);
+    client.submitTransaction = async () => { throw duplicate(hash); };
+    assert.deepEqual(await submit({ waitForCommit: true }), { hash, submission: null, status: applied });
+  }
+});
+
 test("submitSignedTransaction propagates unrelated submission errors without polling", async () => {
   const { calls, client, submit } = fixture();
   const failures = [
     new ToriiHttpError({ status: 409, envelopeCode: "transaction_rejected" }),
     new ToriiHttpError({ status: 400, envelopeCode: "already_committed" }),
+    new ToriiHttpError({ status: 409, expected: [200], envelopeCode: "already_committed" }),
     new ToriiHttpError({ status: 409, envelopeCode: "already_committed", code: "transaction_rejected" }),
     new Error("already_enqueued"),
   ];
@@ -123,13 +142,13 @@ test("Node and browser 409 decoding requires a duplicate envelope and consistent
       headers: header ? { "x-iroha-reject-code": header } : {},
     });
     const nodeError = await client._buildHttpError(response(), [202]);
-    assert.equal(isIdempotentSubmissionRejection(nodeError), expected);
+    assert.equal(isIdempotentSubmissionRejection(nodeError, hash), expected);
     const browser = new ToriiBrowserClient("https://torii.example", { fetchImpl: response });
     await assert.rejects(
-      browser._json("POST", "/v1/pipeline/transactions", { rawBody: wire }),
+      browser._json("POST", "/v1/pipeline/transactions", { rawBody: wire, successStatuses: [202] }),
       (error) => {
         assert.ok(error instanceof ToriiHttpError);
-        assert.equal(isIdempotentSubmissionRejection(error), expected);
+        assert.equal(isIdempotentSubmissionRejection(error, hash), expected);
         return true;
       },
     );

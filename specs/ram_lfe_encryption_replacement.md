@@ -2,7 +2,8 @@
 
 Date: 2026-09-29; RNS-BGV section added 2026-10-05. Status: source-coupled
 design work, no qualified replacement. Both BFV production backends remain
-unavailable. An exact modular RNS-BGV starting candidate is implemented in
+unavailable. [Taira](ram_lfe_execution_proof.md#registered-programs-on-taira)
+allows signed BFV tests on public synthetic data. An exact modular RNS-BGV starting candidate is implemented in
 [`iroha_fhe::bgv`](../crates/iroha_fhe/README.md#rns-bgv) and costed
 [below](#rns-bgv-starting-candidate). Local RAM-LFE arithmetic consumes it.
 No production profile is qualified. This plan refines

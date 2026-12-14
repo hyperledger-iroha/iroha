@@ -173,10 +173,18 @@ const IDEMPOTENT_SUBMISSION_CODES = new Map([
  * Whether a submission error means Torii already queued or committed the same
  * signed transaction, so a caller can continue with the finality wait.
  */
-export function isIdempotentSubmissionRejection(error) {
+export function isIdempotentSubmissionRejection(error, hashHex) {
   if (!(error instanceof ToriiHttpError) || error.status !== 409) return false;
+  // The capability probe can fail before any transaction bytes are sent.
+  // Its HTTP 200 contract cannot establish a duplicate HTTP 202 admission.
+  if (error.expected.length > 0 && !error.expected.includes(202)) return false;
   const expected = IDEMPOTENT_SUBMISSION_CODES.get(error.envelopeCode);
   if (!expected) return false;
+  for (const key of ["entrypoint_hash", "tx_hash"]) {
+    if (error.details && Object.hasOwn(error.details, key) && error.details[key] !== hashHex) {
+      return false;
+    }
+  }
   // A proxy can omit the reject code. When present, the header takes precedence
   // in rejectCode, so also check the body for a conflicting admission result.
   return (

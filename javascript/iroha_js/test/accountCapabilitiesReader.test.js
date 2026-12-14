@@ -17,6 +17,28 @@ const response = (value) => new Response(JSON.stringify(value), {
   headers: { "content-type": "application/json" },
 });
 
+test("capability reader retains the advertised prefix when a transport reuses its buffer", async () => {
+  const bytes = Buffer.from(JSON.stringify(CAPABILITIES));
+  const prefix = bytes.indexOf('"network_prefix":369') + '"network_prefix":'.length;
+  const reader = {
+    async read() {
+      if (!this.sent) {
+        this.sent = true;
+        return { done: false, value: bytes };
+      }
+      bytes.write("123", prefix);
+      return { done: true };
+    },
+    releaseLock() {},
+  };
+  const result = await readAccountCapabilitiesResponseV1({
+    status: 200,
+    headers: new Headers({ "content-type": "application/json" }),
+    body: { getReader: () => reader },
+  });
+  assert.equal(result.network_prefix, CAPABILITIES.network_prefix);
+});
+
 test("capability reader accepts unordered discovery and discards unrelated metadata", async () => {
   const decoded = await readAccountCapabilitiesResponseV1(response({
     ...CAPABILITIES,

@@ -297,6 +297,9 @@ function describeInstruction(instruction, bonds) {
   const [key] = Object.keys(instruction ?? {});
   const body = instruction?.[key] ?? {};
   switch (key) {
+    case "SettleGameSessionV1":
+    case "ClaimGamePayoutV1":
+      throw new Error(`${key} requires verified wallet settlement review`);
     case "Transfer": {
       const asset = body.Asset;
       if (asset) {

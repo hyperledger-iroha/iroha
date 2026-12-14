@@ -107,7 +107,7 @@ where
                         profiles
                             .ton_for(network)
                             .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-                        view,
+                        view.consensus_set(network, installed.head.latest_set_id),
                         &installed,
                         memory,
                     )? <= now

@@ -274,6 +274,15 @@ pub struct WithdrawalLifecycle {
     history: Arc<committee_staking_history::RetainedHistory>,
 }
 
+/// Retain the original signed inputs, terminal marker and observed transfer
+/// together across both the seven-seat and four-seat restarts.
+#[cfg(unix)]
+pub(super) struct UnbondingOffence {
+    sign: committee_equivocation::DoubleSign,
+    penalty: committee_equivocation::AppliedPenalty,
+    applied: committee_slashing::Custody,
+}
+
 impl WithdrawalLifecycle {
     fn unbond_intent(&self) -> PublicLanePreparationOperationV1 {
         PublicLanePreparationOperationV1::FinalizeUnbond(PublicLanePrepareUnbondV1 {
@@ -684,12 +693,7 @@ impl WithdrawalLifecycle {
         voters: &[PeerId],
         carrier: &PeerId,
         slashing_delay_blocks: u64,
-    ) -> Result<
-        Box<(
-            committee_equivocation::DoubleSign,
-            committee_equivocation::AppliedPenalty,
-        )>,
-    > {
+    ) -> Result<Box<UnbondingOffence>> {
         let policy = committee_slashing::signed_policy(self.escrow.definition());
         // Read through the owner's ingress: a retained return-committee seat that is a
         // current voter and can never be the stopped transport process.
@@ -707,9 +711,14 @@ impl WithdrawalLifecycle {
                 .wrap_err("slash finality worker failed")
             }
         };
-        let before =
-            committee_slashing::custody(admin, &policy, &self.escrow, &self.reserve_validator)
-                .await?;
+        let before = committee_slashing::custody(
+            admin,
+            &policy,
+            &self.escrow,
+            &self.reserve_validator,
+            Instant::now() + WAIT,
+        )
+        .await?;
         let chain = authenticated(before.height).await?;
         before.authenticate(&chain)?;
         let tip = chain
@@ -740,9 +749,14 @@ impl WithdrawalLifecycle {
             slashing_delay_blocks,
         )
         .await?;
-        let after =
-            committee_slashing::custody(admin, &policy, &self.escrow, &self.reserve_validator)
-                .await?;
+        let after = committee_slashing::custody(
+            admin,
+            &policy,
+            &self.escrow,
+            &self.reserve_validator,
+            Instant::now() + WAIT,
+        )
+        .await?;
         ensure!(
             after.height == penalty.applied_height && after.height < TARGET_LAST,
             "custody must be observed at the exact seven-seat height that applied the penalty"
@@ -779,12 +793,22 @@ impl WithdrawalLifecycle {
             "authenticated release of current and frozen committee obligations",
         )
         .await?;
-        Ok(Box::new((sign, penalty)))
+        Ok(Box::new(UnbondingOffence {
+            sign,
+            penalty,
+            applied: after,
+        }))
     }
 
     /// All processes were restarted while the owner was still a seven-seat voter.
-    pub(super) async fn verify_retained_after_restart(&self) -> Result<()> {
-        let observation = self.observe(self.unbond_intent()).await?;
+    #[cfg(unix)]
+    pub(super) async fn verify_retained_after_restart(
+        &self,
+        network: &Network,
+        offence: &UnbondingOffence,
+    ) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        let observation = self.observe_until(self.unbond_intent(), deadline).await?;
         self.withdrawal(&observation)?;
         ensure!(
             observation.prepared.observed_height < TARGET_LAST
@@ -798,7 +822,13 @@ impl WithdrawalLifecycle {
                     .any(|seat| seat.validator == self.owner.peer)),
             "restart lost the pending principal or released a still-voting validator"
         );
-        Ok(())
+        // The record is still required at this cut. After the liability horizon
+        // it can be pruned, so the later restart uses certified history instead.
+        offence.applied.authenticate(&observation.chain)?;
+        let reader = exact_process_roster(network, std::slice::from_ref(&self.ingress))?[0];
+        let record =
+            committee_equivocation::committed_record(reader, &offence.sign, deadline).await?;
+        offence.penalty.verify_restored_record(record.as_ref())
     }
 
     async fn reject_early(&self, before: Observation, reason: &str) -> Result<Observation> {
@@ -828,19 +858,63 @@ impl WithdrawalLifecycle {
         Ok(after)
     }
 
+    /// Check the original eight processes at the idle restart cut. Keep the
+    /// administrator and probe fixed while changing only the queried endpoint.
+    #[cfg(unix)]
+    async fn verify_restored_custody(
+        &self,
+        network: &Network,
+        admin: &Client,
+        restored: &Observation,
+        offence: &UnbondingOffence,
+    ) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        let policy = committee_slashing::signed_policy(self.escrow.definition());
+        let escrow = restored.asset(&self.escrow)?;
+        let mut peers = BTreeSet::new();
+        let mut endpoints = BTreeSet::new();
+        for peer in network.all_peers() {
+            let client = rebind_blocking_client(admin, |builder| {
+                builder.torii_url = peer.client().client().endpoint().clone();
+            });
+            ensure!(
+                peer.is_running()
+                    && peers.insert(peer.id())
+                    && endpoints.insert(client.client().endpoint().clone()),
+                "restored custody requires one live process and endpoint per participant"
+            );
+            let custody = Box::pin(committee_slashing::custody(
+                &client,
+                &policy,
+                &self.escrow,
+                &self.reserve_validator,
+                deadline,
+            ))
+            .await
+            .wrap_err_with(|| format!("restored custody read at {}", peer.id()))?;
+            custody
+                .verify_restored(&restored.chain, &offence.applied, escrow, &restored.supply)
+                .wrap_err_with(|| format!("restored custody at {}", peer.id()))?;
+        }
+        ensure!(
+            peers.len() == QualificationScenario::ActivateSevenThenReturnFour.pool_size()
+                && Instant::now() < deadline,
+            "incomplete or late all-process custody observation"
+        );
+        Ok(())
+    }
+
     /// Prove replacement, retain slashable custody, then withdraw the full real bond.
     // The restart joins the Unix external-signer broker's original shutdown evidence.
     #[cfg(unix)]
     pub(super) async fn complete_withdrawal(
         self,
         network: &sandbox::SerializedNetwork,
+        admin: &Client,
         voters: &[PeerId],
         expected: &BTreeSet<PeerId>,
         nomination: FinalizePublicLaneUnbond,
-        offence: &(
-            committee_equivocation::DoubleSign,
-            committee_equivocation::AppliedPenalty,
-        ),
+        offence: &UnbondingOffence,
     ) -> Result<()> {
         let after_replacement = self.observe(self.unbond_intent()).await?;
         ensure!(
@@ -984,6 +1058,7 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &Quantity::zero(),
         )?;
+        Box::pin(self.verify_restored_custody(network, admin, &restored, offence)).await?;
         let restarted_replay =
             submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), false).await?;
         ensure!(
@@ -1043,9 +1118,9 @@ impl WithdrawalLifecycle {
         )?;
         // Audit the whole retained prefix again after pruning, replay and
         // restart. A second admission, slash or applied marker is a failure.
-        let slashed = offence.1.verify_history(
+        let slashed = offence.penalty.verify_history(
             &after_successor.chain,
-            &offence.0,
+            &offence.sign,
             &self.owner.account,
             &committee_slashing::signed_policy(self.escrow.definition()),
             self.bonded,
@@ -1056,6 +1131,21 @@ impl WithdrawalLifecycle {
         );
         committee_slashing::assert_no_reward_entitlement(&self.owner.client, &self.owner.account)
             .await?;
+        // The return and subsequent retention decisions all need their own
+        // paid first successor in the same final certified prefix.
+        for height in (TARGET_LAST..release).step_by(usize::try_from(EPOCH)?) {
+            let cutoff = after_successor
+                .chain
+                .iter()
+                .find(|block| block.height() == height)
+                .ok_or_else(|| eyre!("missing liability boundary at height {height}"))?;
+            verify_paid_successor(
+                &after_successor.chain,
+                cutoff,
+                self.escrow.definition(),
+                None,
+            )?;
+        }
         for block in after_successor
             .chain
             .iter()

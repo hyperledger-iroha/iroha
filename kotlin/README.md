@@ -577,6 +577,16 @@ from its exact owned payload. SORA Nexus uses only the canonical `ed25519` algor
 value to change authority or signing context. Transfer receipts snapshot nested JSON status
 and bind their hash to the exact signed transaction; admission alone does not establish Applied.
 
+After a Nexus submission attempt, `NexusAppError.transactionHashHex` identifies
+the local transaction to reconcile, even when the response was lost or carried
+a different hash. Check that identity before signing a replacement. The hash
+alone does not prove admission. A delegated client must return HTTP `202`
+without a rejection code. When final status is requested, the facade checks
+and retains the same global, state-resolved `Applied` observation. The polling
+budget starts after admission and includes time spent inside the delegated
+waiter. The facade cancels a pending future on timeout and discards a late
+result if the waiter blocked before returning its future.
+
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
 pipeline status. An external binary submission requires HTTP `202` and exactly one each of
@@ -590,6 +600,11 @@ response detail. Never resend the same signed bytes. `RetryPolicy` applies only 
 caller-managed replay-safe reads, and configured pending queues are explicit local staging:
 submission neither fills nor drains them.
 
+If an `HttpClientTransport` failure observer throws, the original error remains
+available to the caller and to subsequent observers. Observer failures are
+attached as suppressed exceptions. A request or status observer that aborts a
+poll completes the wait exceptionally even when its deadline is disabled.
+
 Within one JVM, handles to the same file or directory coordinate enqueues and drains.
 Both queues decode the whole batch before removing records, so a read or decode failure
 leaves the batch available for recovery. The file queue separates a complete final
@@ -602,8 +617,9 @@ path. A crash or an I/O failure can still interrupt removal of multiple files.
 
 Public pipeline status contains only the canonical transaction hash—exactly
 `[0-9a-f]{63}[13579bdf]`, including the Iroha `HashOf` marker—closed status kind,
-optional positive `u64` block height, read scope, and resolution source. `Applied` requires
-a height. The parser rejects fractions, exponent notation, and out-of-range heights.
+optional positive `u64` block height, read scope, and resolution source. A state-resolved
+`Applied` requires a height. Queue and cache observations of `Applied` may omit the height
+and remain pending. The parser rejects fractions, exponent notation, and out-of-range heights.
 It also rejects diagnostic or rejection text, trigger completions, batch outcomes, unknown
 kinds, and noncanonical metadata. Status scope is exactly `local` or `global`. The SDK rejects
 `auto`, and `waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,

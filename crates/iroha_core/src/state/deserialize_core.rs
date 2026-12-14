@@ -1737,7 +1737,15 @@ impl KuraSeed {
             ivm: &ivm_runtime,
             _marker: PhantomData,
         };
-        let mut world = parse_world(&self.execution_budget, world_map, &ivm_seed)?;
+        // Apply the same profile admission rule as live execution using the
+        // signed State envelope. No node-local setting can enable test profiles.
+        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+        let mut world = parse_world_for_chain(
+            &self.execution_budget,
+            world_map,
+            &ivm_seed,
+            Some(&chain_id),
+        )?;
         world.public_lane_validators =
             take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
                 .decode(
@@ -1812,7 +1820,6 @@ impl KuraSeed {
         let canonical_runtime: Cell<SnapshotNexusRuntime> =
             take_required(&mut map, "nexus_runtime")?;
         let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
-        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
         let network_id: NetworkId = take_required(&mut map, "network_id")?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
@@ -2476,7 +2483,8 @@ pub(in crate::state) fn decode_world_snapshot_projection_for_testing(
             ivm: &ivm,
             _marker: PhantomData,
         };
-        let mut world = parse_world(execution_budget, world_map, &seed)?;
+        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+        let mut world = parse_world_for_chain(execution_budget, world_map, &seed, Some(&chain_id))?;
         world.public_lane_validators =
             take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
                 .decode(
@@ -3245,6 +3253,7 @@ fn validate_automatic_replication_capacity_state(
 }
 pub(super) fn validate_ram_lfe_program_policies(
     policies: &Storage<RamLfeProgramId, RamLfeProgramPolicy>,
+    chain_id: Option<&ChainId>,
 ) -> Result<(), json::Error> {
     for (program_id, policy) in policies.view().iter() {
         if program_id != &policy.program_id {
@@ -3256,11 +3265,14 @@ pub(super) fn validate_ram_lfe_program_policies(
                 ),
             });
         }
-        crate::smartcontracts::isi::ram_lfe::validate_program_policy(policy).map_err(|err| {
-            json::Error::InvalidField {
-                field: format!("world.ram_lfe_program_policies.{program_id}"),
-                message: err.to_string(),
-            }
+        use crate::smartcontracts::isi::ram_lfe;
+        match chain_id {
+            Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),
+            None => ram_lfe::validate_program_policy(policy),
+        }
+        .map_err(|err| json::Error::InvalidField {
+            field: format!("world.ram_lfe_program_policies.{program_id}"),
+            message: err.to_string(),
         })?;
     }
     Ok(())

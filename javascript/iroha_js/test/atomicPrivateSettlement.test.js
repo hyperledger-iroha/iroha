@@ -249,6 +249,28 @@ test("exact-route client binds sponsor requests and validates leg identity", asy
   assert.throws(() => result.bytes(), /closed/u);
 });
 
+test("leg status retains the original bytes when the transport reuses its buffer", async () => {
+  const original = jsonBytes(fixture.responses.leg_status);
+  const chunk = Buffer.from(original);
+  const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+    sponsorHeaderProvider: sponsorHeaders,
+    async fetchImpl(target) {
+      const reply = response(original, target);
+      reply.body = new ReadableStream({
+        start(controller) { controller.enqueue(chunk); },
+        pull(controller) {
+          chunk.set(jsonBytes({ ...fixture.responses.leg_status, leg_ordinal: 1 }));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return reply;
+    },
+  });
+  const result = await client.getLegStatus(fixture.identifiers.payload_hex);
+  assert.deepEqual(result.bytes(), original);
+  result.close();
+});
+
 test("sponsor phase-certificate recovery is path-bound and strictly allowlisted", async () => {
   const calls = [];
   const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {

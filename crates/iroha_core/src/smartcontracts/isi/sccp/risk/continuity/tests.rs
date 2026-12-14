@@ -5,7 +5,8 @@ use crate::smartcontracts::isi::sccp::{
     reconciliation, reconciliation_store,
     risk::{self, preserves_obligations},
     test_support::{
-        ONE_XOR, authority, funded_xor_state, header, install_exposure_fixture, install_value_route,
+        ONE_XOR, authority, funded_route_state, header, install_exposure_fixture,
+        install_value_route,
     },
 };
 use crate::state::StateReadOnly as _;
@@ -48,7 +49,7 @@ fn restricted(
 
 #[test]
 fn recovery_execution_honors_the_same_height_as_runtime_dispatch() {
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     let mut block = state.block(header(9));
     let mut tx = block.transaction();
     let current = tx.world.runtime_selection().clone();
@@ -78,7 +79,7 @@ fn recovery_execution_honors_the_same_height_as_runtime_dispatch() {
 
 #[test]
 fn a_live_route_preserves_every_completion_root_but_not_new_work() {
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     let mut block = state.block(header(4));
     let mut tx = block.transaction();
     install_value_route(&mut tx, ETH, 1, SccpRouteActivationV1::InboundOnly, ONE_XOR);
@@ -135,7 +136,7 @@ fn anonymous_activation_replaces_timed_admission_and_the_genesis_operator_needs_
     };
     use iroha_data_model::parameter::Parameter;
 
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     activate_additions_for_testing(&state.world, PARLIAMENT_ANONYMOUS.module).unwrap();
     let mut block = state.block(header(4));
     let mut tx = block.transaction();
@@ -182,7 +183,7 @@ fn anonymous_activation_replaces_timed_admission_and_the_genesis_operator_needs_
 
 #[test]
 fn a_valid_change_set_can_contain_unexposed_staging_but_cannot_strand_new_exposure() {
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     let mut block = state.block(header(4));
     let mut tx = block.transaction();
     install_value_route(&mut tx, ETH, 1, SccpRouteActivationV1::Staged, ONE_XOR);
@@ -228,7 +229,7 @@ fn a_valid_change_set_can_contain_unexposed_staging_but_cannot_strand_new_exposu
 
 #[test]
 fn retained_obligations_pin_only_the_paths_they_need() {
-    let state = funded_xor_state(&authority(1), ONE_XOR);
+    let state = funded_route_state(&authority(1), ONE_XOR);
     let mut block = state.block(header(4));
     let mut tx = block.transaction();
     install_value_route(&mut tx, ETH, 1, SccpRouteActivationV1::Retired, ONE_XOR);

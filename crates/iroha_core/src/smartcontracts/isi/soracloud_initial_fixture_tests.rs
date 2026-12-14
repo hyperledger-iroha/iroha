@@ -249,11 +249,20 @@ fn initial_soracloud_business_world(
 // Start from policy-free business fixture rows. Signed genesis owns both the initial crypto
 // policy and the Soracloud permission; the separate component fixture remains unauthenticated.
 fn state_with_initial_soracloud_permission(kura: &Arc<Kura>) -> Result<Arc<State>, eyre::Report> {
+    state_with_initial_soracloud_permission_on_chain(
+        kura,
+        iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000"),
+    )
+}
+
+fn state_with_initial_soracloud_permission_on_chain(
+    kura: &Arc<Kura>,
+    chain_id: iroha_model_base::chain::ChainId,
+) -> Result<Arc<State>, eyre::Report> {
     use crate::sumeragi::{
         startup,
         test_chain::{CertifiedTestChain, TestChainConfig},
     };
-    let chain_id = iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000");
     let world = initial_soracloud_business_world(kura, &chain_id)?;
     let mut config = TestChainConfig::new(world, 0);
     config.chain_id = chain_id;
@@ -386,7 +395,7 @@ fn soracloud_permission_rejects_ungranted_taira_testnet_authority() -> Result<()
     let kura = Kura::blank_kura_for_testing();
     let state = state_with_soracloud_permission_on_chain(
         &kura,
-        iroha_model_base::chain::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
     )?;
     let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
         .as_ref()

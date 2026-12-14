@@ -5,6 +5,25 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { AnonymousBallotClientV1, AnonymousBallotRefusal } from "../src/anonymousBallot.js";
 
+test("anonymous ballot board preserves each chunk when the transport reuses its buffer", async (t) => {
+  const chunk = Buffer.from([1, 2]);
+  t.mock.method(globalThis, "fetch", async (url) => ({
+    url, status: 200, ok: true, redirected: false,
+    headers: new Headers({ "content-type": "application/x-norito" }),
+    body: new ReadableStream({
+      start(controller) { controller.enqueue(chunk); },
+      pull(controller) {
+        chunk.set([3, 4]);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    }, { highWaterMark: 0 }),
+  }));
+  const client = new AnonymousBallotClientV1("https://torii.example");
+  const board = await client.getAnonymousBallotBoard(new Uint8Array(64));
+  assert.deepEqual(board, Uint8Array.of(1, 2, 3, 4));
+});
+
 test("anonymous ballot transport preserves whole records and carries no caller credentials", async (t) => {
   const requests = [];
   const fixture = (name) => readFileSync(new URL("../../../fixtures/governance/anonymous_ballot_http_v1/" + name, import.meta.url));

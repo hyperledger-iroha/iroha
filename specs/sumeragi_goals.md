@@ -77,7 +77,10 @@ frames and signed evidence retain their original allocations. Root evidence
 reserves the complete demotion array before reading history. Evidence edits
 must keep their original World refusal through transaction discard. Restore
 streams current rows and undo preimages into private admitted writers. It
-publishes neither map if a key, value or reservation fails. Semantic proof
+publishes neither map if a key, value or reservation fails. Native restart
+checks the predecessor capacity, exact pending preimage of a newly applied
+penalty and the original certified carriers of terminal rows removed at this
+height. Evidence refunds notify waiters after queue and cache unlock. Semantic proof
 and nested header decoding and mutable State graphs remain open.
 
 ### Current validation contract (2026-10-12)

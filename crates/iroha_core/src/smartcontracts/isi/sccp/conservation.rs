@@ -258,7 +258,8 @@ fn escrow_units(world: &(impl WorldReadOnly + ?Sized), escrow: &AccountId) -> Re
 mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
-        ONE_XOR, authority, funded_xor_state, header, install_value_route, set_xor_balance,
+        ONE_XOR, authority, funded_route_state, funded_xor_state, header, install_value_route,
+        set_xor_balance,
     };
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
 
@@ -293,7 +294,7 @@ mod tests {
 
     #[test]
     fn only_an_empty_close_moves_the_full_reserve_to_stranded() {
-        let state = funded_xor_state(&authority(1), 100 * ONE_XOR);
+        let state = funded_route_state(&authority(1), 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -322,7 +323,7 @@ mod tests {
     #[test]
     fn balanced_transitions_pass() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -359,7 +360,7 @@ mod tests {
     #[test]
     fn unbalanced_transitions_are_refused() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -410,7 +411,7 @@ mod tests {
     #[test]
     fn liability_growth_past_the_cap_is_refused_but_existing_excess_is_not() {
         let holder = authority(1);
-        let state = funded_xor_state(&holder, 100 * ONE_XOR);
+        let state = funded_route_state(&holder, 100 * ONE_XOR);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         install_value_route(
@@ -439,7 +440,7 @@ mod tests {
     fn routes_created_in_the_transition_start_from_zero() {
         let holder = authority(1);
         let state = funded_xor_state(&holder, 100 * ONE_XOR);
-        let mut block = state.block(header(2));
+        let mut block = state.block(header(1));
         let mut stx = block.transaction();
         let guard = ValueGuard::capture(&*stx.world).unwrap();
         install_value_route(

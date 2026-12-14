@@ -142,13 +142,13 @@ async fn relay_authenticates_last_payment_without_successor_and_after_restart() 
 async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
     for (rejected, hint) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
         let (mut ledger, identity, _) = fixture(rejected);
-        assert!(
-            ledger
-                .select_carrier_identity(&identity)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            ledger.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
         // Crash after publishing the destination checkpoint, before reporting the
         // outcome to the workflow. No status index or online proof survives.
         ledger.reads.store(2, Ordering::Relaxed);
@@ -201,6 +201,103 @@ async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
         ));
         assert_eq!(ledger.committed_outcome(&identity).await, outcome);
     }
+}
+
+#[tokio::test]
+async fn pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk() {
+    for (rejected, inspected) in [(false, 0u64), (true, 0), (false, 1), (true, 1)] {
+        let (mut ledger, identity, _) = fixture(rejected);
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        assert!(matches!(
+            ledger.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
+        if inspected == 1 {
+            ledger.reads.store(1, Ordering::Relaxed);
+            assert!(ledger.carrier_block(&identity, u64::MAX).await.is_err());
+        }
+        // Interrupt after selecting the signed bytes or after the first publication.
+        // Neither the old locator, the consumed proof nor an H3 is available on reopen.
+        let mut proofs = BTreeMap::new();
+        for height in inspected + 1..=2 {
+            let proof = ledger
+                .source
+                .proof(NonZeroU64::new(height).unwrap())
+                .await
+                .unwrap();
+            proofs.insert(height, proof.decode_checked().unwrap());
+        }
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.source = Arc::new(FixtureSource {
+            proofs,
+            height: None,
+            absent: true,
+        });
+        ledger.begin_test_observation(instruction, None).unwrap();
+        ledger.reads.store(1, Ordering::Relaxed);
+        if inspected == 0 {
+            assert!(
+                matches!(
+                    ledger.committed_outcome(&identity).await,
+                    CommittedOutcome::ReadFailed { .. }
+                ),
+                "one read cannot authenticate H2 or permit redispatch"
+            );
+            ledger.begin_test_observation(instruction, None).unwrap();
+            ledger.reads.store(1, Ordering::Relaxed);
+        }
+        let outcome = ledger.committed_outcome(&identity).await;
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        if rejected {
+            assert!(matches!(outcome, CommittedOutcome::Rejected { .. }));
+        } else {
+            assert_eq!(
+                outcome,
+                CommittedOutcome::Applied {
+                    block_height: Some(2)
+                }
+            );
+        }
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
+async fn inflated_missing_carrier_hint_cannot_require_an_idle_successor() {
+    let (mut ledger, _, _) = fixture(false);
+    let hash = *Hash::new(b"unsubmitted AMX carrier").as_ref();
+    let identity = TransactionIdentityV1 {
+        signed_transaction_hash: hash,
+        entrypoint_hash: hash,
+    };
+    ledger.select_carrier_identity(&identity).await.unwrap();
+    ledger.reads.store(1, Ordering::Relaxed);
+    assert!(ledger.carrier_block(&identity, u64::MAX).await.is_err());
+    let h2 = ledger
+        .source
+        .proof(NonZeroU64::new(2).unwrap())
+        .await
+        .unwrap();
+    ledger.source = Arc::new(FixtureSource {
+        proofs: [(2, h2.decode_checked().unwrap())].into(),
+        height: None,
+        absent: true,
+    });
+    ledger.reads.store(1, Ordering::Relaxed);
+    assert_eq!(
+        ledger.committed_outcome(&identity).await,
+        CommittedOutcome::ExactAbsence
+    );
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        ledger.committed_outcome(&identity).await,
+        CommittedOutcome::ExactAbsence
+    );
+    assert!(ledger.authorize_new_identity().await.is_err());
 }
 
 #[tokio::test]
@@ -321,13 +418,13 @@ async fn cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity
             .next()
             .unwrap()
             .clone();
-        assert!(
-            original
-                .select_carrier_identity(&identity)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            original.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
         if state != "unknown" {
             let outcome = original.committed_outcome(&identity).await;
             assert!(matches!(
@@ -464,7 +561,12 @@ async fn relay_durable_restart_retransmits_identical_bytes_and_never_resigns_unk
     }
     impl Source for GatedSource {
         fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
-            self.original.applied_height()
+            // H2 contains the carrier. It cannot be visible before the second send.
+            if self.visible.load(Ordering::Relaxed) {
+                self.original.applied_height()
+            } else {
+                Box::pin(async { Ok(1) })
+            }
         }
         fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
             Box::pin(async move {

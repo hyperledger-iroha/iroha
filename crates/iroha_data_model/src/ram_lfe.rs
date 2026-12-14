@@ -227,8 +227,88 @@ impl RamLfeProgramPolicy {
         self
     }
 }
+/// Validate the Taira BFV policy and return its parameter and evaluation-key digests.
+/// An affine policy has no evaluation-key bundle, so the digest commits to
+/// that absence and the exact public key.
+///
+/// # Errors
+/// Rejects other chains, mismatched tags, proof policies and malformed public parameters.
+pub fn taira_bfv_parameter_digests(
+    policy: &RamLfeProgramPolicy,
+    chain_id: &iroha_model_base::chain::ChainId,
+) -> Result<(Hash, Hash), String> {
+    if !crate::is_taira_testnet(chain_id)
+        || policy.backend != policy.commitment.backend
+        || policy.verification_mode != RamLfeVerificationMode::Signed
+    {
+        return Err("expected a signed Taira BFV policy with matching backend tags".into());
+    }
+    let bytes = &policy.commitment.public_parameters;
+    match policy.backend {
+        RamLfeBackend::HkdfSha3_512PrfV1 => Err("expected a BFV program policy".to_owned()),
+        RamLfeBackend::BfvAffineV1 => {
+            let public: iroha_crypto::BfvIdentifierPublicParameters =
+                norito::decode_canonical(bytes)
+                    .map_err(|err| format!("invalid BFV public parameters: {err}"))?;
+            public
+                .validate()
+                .map_err(|err| format!("invalid BFV public parameters: {err}"))?;
+            let parameters = iroha_crypto::registered_bfv_parameter_digest(&public.parameters)
+                .map_err(|err| err.to_string())?;
+            let public_key =
+                iroha_crypto::bfv_public_key_digest(&public.parameters, &public.public_key)
+                    .map_err(|err| err.to_string())?;
+            Ok((
+                parameters,
+                Hash::new_from_chunks(&[
+                    b"iroha:ram-lfe:taira:v1:affine-no-evaluation-key\0",
+                    public_key.as_ref(),
+                ]),
+            ))
+        }
+        RamLfeBackend::BfvProgrammedV1 => {
+            let public = iroha_crypto::decode_bfv_programmed_public_parameters(bytes)
+                .map_err(|err| format!("invalid programmed BFV public parameters: {err}"))?;
+            if public.verification_mode != policy.verification_mode {
+                return Err("programmed BFV verification mode differs from the policy".to_owned());
+            }
+            if norito::encode_canonical(&public).map_err(|err| err.to_string())? != *bytes {
+                return Err("noncanonical programmed BFV public parameters".to_owned());
+            }
+            Ok((public.parameter_digest, public.evaluation_key_digest))
+        }
+    }
+}
+
+/// Compute the program, parameter and evaluation-key digests for a Taira BFV receipt.
+///
+/// The stateless receipt has no separate network field. Bind the exact genesis
+/// and the complete published commitment in its signed program digest. Callers
+/// must source the chain and network from state and check policy activation.
+///
+/// # Errors
+/// Returns an error outside Taira, for unsupported policies, or if the published
+/// BFV parameters are invalid or cannot be encoded.
+pub fn taira_bfv_execution_metadata(
+    policy: &RamLfeProgramPolicy,
+    chain_id: &iroha_model_base::chain::ChainId,
+    network_id: &NetworkId,
+) -> Result<(Hash, Hash, Hash), String> {
+    let (parameters, evaluation_key) = taira_bfv_parameter_digests(policy, chain_id)?;
+    policy
+        .require_attestation_keys()
+        .map_err(|err| err.to_string())?;
+    let commitment = norito::encode_canonical(&policy.commitment).map_err(|err| err.to_string())?;
+    let program = Hash::new_from_chunks(&[
+        b"iroha:ram-lfe:taira:v1:bfv-program\0",
+        network_id.as_bytes(),
+        &commitment,
+    ]);
+    Ok((program, parameters, evaluation_key))
+}
 // TODO(R.12): replace with `RamLfeReceiptV1`. This payload binds neither the
-// full policy, the network, the beneficiary, the initialized memory nor a replay nonce.
+// full policy, the beneficiary, the initialized memory nor a replay nonce.
+// Taira BFV commits to the network in the signed program digest.
 /// Canonical stateless RAM-LFE execution receipt payload.
 #[derive(
     Debug,

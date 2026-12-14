@@ -10,7 +10,7 @@ use crate::{
 };
 #[cfg(test)]
 use iroha_crypto::fhe_bfv::{
-    BfvFullBootstrapExecutionProofInputMaterialV1,
+    BfvFullBootstrapExecutionProofInputMaterialV1, BfvFullBootstrapReleaseAuditPackageV1,
     validate_bfv_full_bootstrap_arithmetic_air_evaluation_material_for_trace_v1,
     validate_bfv_full_bootstrap_arithmetic_trace_material_v1,
 };
@@ -34,10 +34,10 @@ use iroha_crypto::{
         BfvBootstrapKeyMode, BfvCiphertext, BfvEvaluationBudget, BfvEvaluationKeyBundle,
         BfvEvaluationPlan, BfvFullBootstrapCircuitArtifactBundleV1,
         BfvFullBootstrapCircuitArtifactRoleV1, BfvFullBootstrapExecutionProofBoundModeV1,
-        BfvFullBootstrapReleaseAuditPackageV1, BfvIdentifierCiphertext, BfvParameters,
-        BfvPublicKey, RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT,
-        add_ciphertexts_bounded_noise_registered_rns_exact, add_ciphertexts_registered_rns_exact,
-        bfv_add_bounded_noise_output_bound, bfv_add_output_residual_multiple_bound,
+        BfvIdentifierCiphertext, BfvParameters, BfvPublicKey, RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT,
+        TairaBfvFullBootstrapAuditV1, add_ciphertexts_bounded_noise_registered_rns_exact,
+        add_ciphertexts_registered_rns_exact, bfv_add_bounded_noise_output_bound,
+        bfv_add_output_residual_multiple_bound,
         bfv_bootstrap_key_refresh_bounded_noise_output_bound,
         bfv_bootstrap_key_refresh_output_residual_multiple_bound,
         bfv_bounded_noise_ciphertext_proof_statement_digest,
@@ -46,8 +46,6 @@ use iroha_crypto::{
         bfv_full_bootstrap_execution_proof_claim_with_witness_digest_v1,
         bfv_full_bootstrap_execution_proof_statement_digest_with_witness_v1,
         bfv_full_bootstrap_output_residual_multiple_bound_v1,
-        bfv_full_bootstrap_with_release_audited_artifacts_bounded_noise_output_bound_v1,
-        bfv_full_bootstrap_with_release_audited_artifacts_output_residual_multiple_bound_v1,
         bfv_multiply_bounded_noise_output_bound, bfv_multiply_output_residual_multiple_bound,
         bfv_packed_rotate_left_bounded_noise_output_bound,
         bfv_packed_rotate_left_output_residual_multiple_bound, bfv_public_key_digest,
@@ -59,8 +57,6 @@ use iroha_crypto::{
         decode_bfv_full_bootstrap_proof_key_artifact_v1,
         full_bootstrap_ciphertext_bounded_noise_registered_rns_basis_extension_exact_v1,
         full_bootstrap_ciphertext_registered_rns_exact_v1,
-        full_bootstrap_ciphertext_with_release_audited_artifacts_bounded_noise_registered_rns_basis_extension_exact_v1,
-        full_bootstrap_ciphertext_with_release_audited_artifacts_registered_rns_exact_v1,
         multiply_ciphertexts_bounded_noise_registered_rns_basis_extension_exact,
         multiply_ciphertexts_registered_rns_exact, multiply_plain_scalar,
         ram_lfe_bfv_parameters_v1, registered_bfv_key_switch_decomposition_chain_digest,
@@ -73,7 +69,6 @@ use iroha_crypto::{
         validate_bfv_full_bootstrap_circuit_artifact_bundle_v1,
         validate_bfv_full_bootstrap_execution_artifacts_preflight_v1,
         validate_bfv_full_bootstrap_proof_key_material_envelope_bytes_for_key_v1,
-        validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1,
         validate_bfv_full_bootstrap_release_audit_trusted_reviewer_id_v1,
         validate_bfv_full_bootstrap_release_audit_trusted_reviewer_public_key_v1,
         validate_registered_bfv_parameters,
@@ -195,8 +190,8 @@ use iroha_data_model::{
         encode_training_job_retry_provenance_payload, encode_training_job_start_provenance_payload,
         encode_uploaded_model_bundle_register_provenance_payload,
         encode_uploaded_model_finalize_provenance_payload, is_canonical_agent_wallet_request_id_v1,
-        is_canonical_hf_commit_oid_v1, is_canonical_hf_repo_id_v1,
-        soracloud_fhe_bootstrap_key_proof_open_verify_bounds,
+        is_canonical_hf_commit_oid_v1, is_canonical_hf_repo_id_v1, require_fhe_material_support,
+        require_fhe_support, soracloud_fhe_bootstrap_key_proof_open_verify_bounds,
         soracloud_fhe_bootstrap_key_proof_public_inputs_schema_hash_v1,
         soracloud_fhe_full_bootstrap_execution_proof_open_verify_bounds,
         soracloud_fhe_full_bootstrap_execution_proof_public_inputs_schema_hash_v1,
@@ -221,8 +216,6 @@ use std::{
 };
 const CAN_MANAGE_SORACLOUD_PERMISSION: &str = "CanManageSoracloud";
 const CAN_GOVERN_SORACLOUD_FHE_PERMISSION: &str = "CanGovernSoracloudFhe";
-#[cfg(test)]
-const TAIRA_TESTNET_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const TRAINING_MAX_RETRIES: u8 = 16;
 const TRAINING_MAX_WORKER_GROUP_SIZE: u16 = 1024;
 const TRAINING_MAX_REASON_BYTES: usize = 512;
@@ -1182,6 +1175,91 @@ fn validate_soracloud_fhe_input_admission_envelope(
     }
     Ok(())
 }
+// Taira uses a publicly known secret to check each BFV opening in full. The
+// registered STARK proves the signed statement binding independently.
+fn verify_taira_fhe_input_openings(
+    proof: &SoracloudFheInputAdmissionProofV1,
+    ciphertext: &BfvIdentifierCiphertext,
+) -> Result<(), InstructionExecutionError> {
+    use iroha_crypto::fhe_bfv::{
+        bfv_exact_residual_ciphertext_proof_input_material_v1, taira_public_test_keypair_v1,
+    };
+    let (secret, public, _) = taira_public_test_keypair_v1()
+        .map_err(|err| invalid_parameter(format!("invalid Taira BFV fixture: {err}")))?;
+    if proof.public_key.as_ref() != Some(&public)
+        || proof.bound_mode != BfvCiphertextBoundModeV1::ExactResidualMultiple
+        || proof.ciphertext_proof_statement_digests.len() != ciphertext.slots.len()
+    {
+        return Err(invalid_parameter(
+            "Taira requires the public exact BFV input fixture",
+        ));
+    }
+    let params = ram_lfe_bfv_parameters_v1();
+    for (slot, expected) in ciphertext
+        .slots
+        .iter()
+        .zip(&proof.ciphertext_proof_statement_digests)
+    {
+        let opening = bfv_exact_residual_ciphertext_proof_input_material_v1(
+            &params,
+            &public,
+            &secret,
+            slot,
+            proof.residual_multiple_bound,
+        )
+        .map_err(|err| invalid_parameter(format!("invalid Taira BFV ciphertext opening: {err}")))?;
+        if opening.statement_hash != *expected {
+            return Err(invalid_parameter(
+                "Taira BFV ciphertext opening statement mismatch",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_taira_fhe_statement(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    attachment: &ProofAttachment,
+    statement_hash: Hash,
+    envelope: &OpenVerifyEnvelope,
+    verifier_key: &iroha_data_model::proof::VerifyingKeyBox,
+) -> Result<(), InstructionExecutionError> {
+    let guardrails = crate::zk_guardrails::guardrails_from_config(&state_transaction.zk);
+    let proof_bytes = attachment.proof.bytes.len();
+    if !guardrails.stark_enabled || proof_bytes > guardrails.stark_max_envelope_bytes {
+        return Err(invalid_parameter(
+            "Taira BFV proof exceeds committed STARK limits",
+        ));
+    }
+    state_transaction
+        .register_confidential_proof(proof_bytes)
+        .map_err(|err| {
+            invalid_parameter(format!("Taira BFV proof quota accounting failed: {err}"))
+        })?;
+    let limits = crate::zk_stark::StarkVerifierLimits {
+        max_envelope_bytes: guardrails.stark_max_proof_bytes,
+        ..crate::zk_stark::StarkVerifierLimits::default()
+    };
+    let verified = crate::zk_stark::taira_fhe::verify_statement(
+        state_transaction.chain_id().as_str(),
+        verifier_key,
+        statement_hash,
+        envelope,
+        &limits,
+    )
+    .map_err(|err| {
+        let deferred =
+            crate::zk::VerificationAttemptError::<InstructionExecutionError>::Deferred(err);
+        state_transaction.attempt_error_to_instruction_error(deferred.into())
+    })?;
+    if !verified {
+        return Err(invalid_parameter(
+            "invalid Taira BFV STARK statement binding",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_soracloud_fhe_input_admission_backend(
     attachment: &ProofAttachment,
     statement_hash: Hash,
@@ -1364,6 +1442,16 @@ fn verify_soracloud_fhe_input_admission_backend(
         &vk_box,
         SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
     )?;
+    if iroha_data_model::is_taira_testnet(state_transaction.chain_id()) {
+        // The caller independently checked the complete BFV opening before registry lookup.
+        return verify_taira_fhe_statement(
+            state_transaction,
+            attachment,
+            statement_hash,
+            &envelope,
+            &vk_box,
+        );
+    }
     validate_soracloud_fhe_stark_native_air_binding(
         "FHE input admission",
         attachment.backend.as_str(),
@@ -2677,6 +2765,28 @@ fn verify_soracloud_fhe_public_key_proof_backend(
         &vk_box,
         SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
     )?;
+    if iroha_data_model::is_taira_testnet(state_transaction.chain_id()) {
+        let (secret, public, _) = iroha_crypto::fhe_bfv::taira_public_test_keypair_v1()
+            .map_err(|err| invalid_parameter(format!("invalid Taira BFV fixture: {err}")))?;
+        let opening = iroha_crypto::fhe_bfv::bfv_exact_residual_public_key_proof_input_material_v1(
+            &ram_lfe_bfv_parameters_v1(),
+            &secret,
+            &public,
+        )
+        .map_err(|err| invalid_parameter(format!("invalid Taira BFV key opening: {err}")))?;
+        if opening.statement_hash != statement_hash {
+            return Err(invalid_parameter(
+                "Taira BFV public-key opening statement mismatch",
+            ));
+        }
+        return verify_taira_fhe_statement(
+            state_transaction,
+            attachment,
+            statement_hash,
+            &envelope,
+            &vk_box,
+        );
+    }
     validate_soracloud_fhe_stark_native_air_binding(
         "FHE public-key",
         attachment.backend.as_str(),
@@ -2875,6 +2985,17 @@ fn verify_soracloud_fhe_bootstrap_key_proof_backend(
         &vk_box,
         SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
     )?;
+    if iroha_data_model::is_taira_testnet(state_transaction.chain_id()) {
+        // require_fhe_material_support independently opens every encrypted zero
+        // and binds the replayed transcript to this governed statement digest.
+        return verify_taira_fhe_statement(
+            state_transaction,
+            attachment,
+            statement_hash,
+            &envelope,
+            &vk_box,
+        );
+    }
     validate_soracloud_fhe_stark_native_air_binding(
         "FHE bootstrap-key",
         attachment.backend.as_str(),
@@ -3991,6 +4112,9 @@ fn verify_soracloud_fhe_input_admission_proof(
         &envelope,
         expected_statement_hash,
     )?;
+    if iroha_data_model::is_taira_testnet(state_transaction.chain_id()) {
+        verify_taira_fhe_input_openings(proof, &input_envelope)?;
+    }
     verify_soracloud_fhe_input_admission_backend(
         &proof.proof,
         expected_statement_hash,
@@ -6032,9 +6156,11 @@ pub(crate) fn apply_soracloud_state_mutation(
     (linkage_hash, sequence): (Hash, u64),
 ) -> Result<(SoraServiceDeploymentStateV1, SoraDeploymentBundleV1), InstructionExecutionError> {
     if operation == SoraStateMutationOperationV1::Upsert {
-        encryption
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            encryption.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
     }
     if state_key.trim().is_empty() {
         return Err(invalid_parameter("state_key must not be empty"));
@@ -6616,10 +6742,11 @@ fn apply_service_secret_mutation(
         next_service_material_generation(service_name, "secret", deployment.secret_generation)?;
     match secret {
         Some(secret) => {
-            secret
-                .encryption
-                .require_production_support()
-                .map_err(|error| invalid_parameter(error.to_string()))?;
+            require_fhe_support(
+                state_transaction.chain_id(),
+                secret.encryption.require_production_support(),
+            )
+            .map_err(|error| invalid_parameter(error.to_string()))?;
             deployment.service_secrets.insert(
                 secret_name.to_owned(),
                 SoraServiceSecretEntryV1 {
@@ -6653,10 +6780,11 @@ fn record_service_state_entry(
     state_transaction: &mut StateTransaction<'_, '_>,
     entry: SoraServiceStateEntryV1,
 ) -> Result<(), InstructionExecutionError> {
-    entry
-        .encryption
-        .require_production_support()
-        .map_err(|error| invalid_parameter(error.to_string()))?;
+    require_fhe_support(
+        state_transaction.chain_id(),
+        entry.encryption.require_production_support(),
+    )
+    .map_err(|error| invalid_parameter(error.to_string()))?;
     entry
         .validate()
         .map_err(|err| invalid_parameter(err.to_string()))?;
@@ -8827,13 +8955,6 @@ fn preflight_soracloud_fhe_full_bootstrap_execution_proofs(
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug)]
-struct BfvFullBootstrapReleaseAuditRuntimeContext<'a> {
-    package: &'a BfvFullBootstrapReleaseAuditPackageV1,
-    expected_package_digest: Hash,
-    trusted_reviewer_id: &'a str,
-    trusted_reviewer_public_key: &'a PublicKey,
-}
 const FHE_FULL_BOOTSTRAP_RELEASE_AUDIT_CONTEXT_REQUIRED: &str =
     "FHE full-bootstrap artifact execution requires release audit package context";
 fn full_bootstrap_release_audit_context_required_error() -> iroha_crypto::fhe_bfv::BfvError {
@@ -8842,12 +8963,13 @@ fn full_bootstrap_release_audit_context_required_error() -> iroha_crypto::fhe_bf
     )
 }
 fn soracloud_fhe_full_bootstrap_release_audit_runtime_context<'a>(
+    chain_id: &'a str,
     params: &BfvParameters,
     evaluation_keys: &'a BfvEvaluationKeyBundle,
     job: &FheJobSpecV1,
     full_bootstrap_circuit_artifacts: Option<&'a BfvFullBootstrapCircuitArtifactBundleV1>,
     policy: &'a FheExecutionPolicyV1,
-) -> Result<Option<BfvFullBootstrapReleaseAuditRuntimeContext<'a>>, InstructionExecutionError> {
+) -> Result<Option<TairaBfvFullBootstrapAuditV1<'a>>, InstructionExecutionError> {
     let is_bootstrap_job = job.operation == FheJobOperationV1::Bootstrap && job.bootstrap_count > 0;
     let Some(bootstrap_key) = evaluation_keys.bootstrap_key.as_ref() else {
         return Ok(None);
@@ -8856,7 +8978,7 @@ fn soracloud_fhe_full_bootstrap_release_audit_runtime_context<'a>(
         return Ok(None);
     }
     validate_soracloud_fhe_full_bootstrap_single_count(job)?;
-    let material = bootstrap_key
+    bootstrap_key
         .full_bootstrap_material
         .as_ref()
         .ok_or_else(|| {
@@ -8908,26 +9030,21 @@ fn soracloud_fhe_full_bootstrap_release_audit_runtime_context<'a>(
             "FHE full-bootstrap execution policy trusted release audit reviewer public key failed validation: {err}"
         ))
     })?;
-    validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1(
-        params,
-        material,
-        artifacts,
+    let audit = TairaBfvFullBootstrapAuditV1 {
+        chain_id,
         package,
         expected_package_digest,
         trusted_reviewer_id,
         trusted_reviewer_public_key,
-    )
-    .map_err(|err| {
-        invalid_parameter(format!(
-            "FHE full-bootstrap release audit package failed validation: {err}"
-        ))
-    })?;
-    Ok(Some(BfvFullBootstrapReleaseAuditRuntimeContext {
-        package,
-        expected_package_digest,
-        trusted_reviewer_id,
-        trusted_reviewer_public_key,
-    }))
+    };
+    audit
+        .validate(params, bootstrap_key, artifacts)
+        .map_err(|err| {
+            invalid_parameter(format!(
+                "FHE full-bootstrap release audit package failed validation: {err}"
+            ))
+        })?;
+    Ok(Some(audit))
 }
 fn soracloud_fhe_job_output_residual_multiple_bound(
     params: &BfvParameters,
@@ -8936,7 +9053,7 @@ fn soracloud_fhe_job_output_residual_multiple_bound(
     inputs: &[BfvIdentifierCiphertext],
     input_residual_bounds: &[u128],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<Option<u128>, InstructionExecutionError> {
     if inputs.len() != input_residual_bounds.len() {
         return Err(invalid_parameter(
@@ -9050,17 +9167,7 @@ fn soracloud_fhe_job_output_residual_multiple_bound(
                             params,
                             bootstrap_key,
                             input_bound,
-                        ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| bfv_full_bootstrap_with_release_audited_artifacts_output_residual_multiple_bound_v1(
-                                params,
-                                bootstrap_key,
-                                artifacts,
-                                &evaluation_keys.galois_keys,
-                                input_bound,
-                                audit.package,
-                                audit.expected_package_digest,
-                                audit.trusted_reviewer_id,
-                                audit.trusted_reviewer_public_key,
-                            )))
+                        ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| audit.output_bound(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::ExactResidualMultiple, input_bound,)))
                 }
             };
             result.map(Some).map_err(|err| {
@@ -9076,7 +9183,7 @@ fn soracloud_fhe_job_output_bounded_noise_bound(
     inputs: &[BfvIdentifierCiphertext],
     input_noise_bounds: &[u128],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<Option<u128>, InstructionExecutionError> {
     if inputs.len() != input_noise_bounds.len() {
         return Err(invalid_parameter(
@@ -9189,21 +9296,30 @@ fn soracloud_fhe_job_output_bounded_noise_bound(
                 }
                 BfvBootstrapKeyMode::FullBootstrapV1 => {
                     validate_soracloud_fhe_full_bootstrap_single_count(job)?;
-                    full_bootstrap_circuit_artifacts.map_or_else(|| bfv_full_bootstrap_bounded_noise_output_bound_v1(
-                            params,
-                            bootstrap_key,
-                            input_bound,
-                        ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| bfv_full_bootstrap_with_release_audited_artifacts_bounded_noise_output_bound_v1(
+                    full_bootstrap_circuit_artifacts.map_or_else(
+                        || {
+                            bfv_full_bootstrap_bounded_noise_output_bound_v1(
                                 params,
                                 bootstrap_key,
-                                artifacts,
-                                &evaluation_keys.galois_keys,
                                 input_bound,
-                                audit.package,
-                                audit.expected_package_digest,
-                                audit.trusted_reviewer_id,
-                                audit.trusted_reviewer_public_key,
-                            )))
+                            )
+                        },
+                        |artifacts| {
+                            full_bootstrap_release_audit.map_or_else(
+                                || Err(full_bootstrap_release_audit_context_required_error()),
+                                |audit| {
+                                    audit.output_bound(
+                                        params,
+                                        bootstrap_key,
+                                        artifacts,
+                                        &evaluation_keys.galois_keys,
+                                        BfvFullBootstrapExecutionProofBoundModeV1::BoundedNoise,
+                                        input_bound,
+                                    )
+                                },
+                            )
+                        },
+                    )
                 }
             };
             result.map(Some).map_err(|err| {
@@ -9240,7 +9356,7 @@ fn validate_soracloud_fhe_full_bootstrap_circuit_artifacts_for_job(
     job: &FheJobSpecV1,
     inputs: &[BfvIdentifierCiphertext],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<(), InstructionExecutionError> {
     let is_bootstrap_job = job.operation == FheJobOperationV1::Bootstrap && job.bootstrap_count > 0;
     let Some(bootstrap_key) = evaluation_keys.bootstrap_key.as_ref() else {
@@ -9290,7 +9406,7 @@ fn execute_soracloud_fhe_job_with_residual_bounds_and_full_bootstrap_artifacts(
     inputs: &[BfvIdentifierCiphertext],
     input_residual_bounds: &[u128],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<(BfvIdentifierCiphertext, Option<u128>), InstructionExecutionError> {
     ensure_matching_fhe_slots(inputs)?;
     validate_soracloud_fhe_evaluation_budget(job, inputs)?;
@@ -9350,7 +9466,7 @@ fn execute_soracloud_fhe_job_with_bounded_noise_bounds_and_full_bootstrap_artifa
     inputs: &[BfvIdentifierCiphertext],
     input_noise_bounds: &[u128],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<(BfvIdentifierCiphertext, Option<u128>), InstructionExecutionError> {
     ensure_matching_fhe_slots(inputs)?;
     validate_soracloud_fhe_evaluation_budget(job, inputs)?;
@@ -9403,7 +9519,7 @@ fn execute_soracloud_fhe_job_with_full_bootstrap_artifacts(
     job: &FheJobSpecV1,
     inputs: &[BfvIdentifierCiphertext],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<BfvIdentifierCiphertext, InstructionExecutionError> {
     ensure_matching_fhe_slots(inputs)?;
     validate_soracloud_fhe_evaluation_budget(job, inputs)?;
@@ -9473,17 +9589,7 @@ fn execute_soracloud_fhe_job_with_full_bootstrap_artifacts(
                                     params,
                                     bootstrap_key,
                                     slot,
-                                ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| full_bootstrap_ciphertext_with_release_audited_artifacts_registered_rns_exact_v1(
-                                        params,
-                                        bootstrap_key,
-                                        artifacts,
-                                        &evaluation_keys.galois_keys,
-                                        slot,
-                                        audit.package,
-                                        audit.expected_package_digest,
-                                        audit.trusted_reviewer_id,
-                                        audit.trusted_reviewer_public_key,
-                                    )))
+                                ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| audit.evaluate(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::ExactResidualMultiple, slot,)))
                         }
                     };
                     result.map_err(|err| invalid_parameter(format!("FHE bootstrap failed: {err}")))
@@ -9515,7 +9621,7 @@ fn execute_soracloud_fhe_job_bounded_noise_with_full_bootstrap_artifacts(
     job: &FheJobSpecV1,
     inputs: &[BfvIdentifierCiphertext],
     full_bootstrap_circuit_artifacts: Option<&BfvFullBootstrapCircuitArtifactBundleV1>,
-    full_bootstrap_release_audit: Option<&BfvFullBootstrapReleaseAuditRuntimeContext<'_>>,
+    full_bootstrap_release_audit: Option<&TairaBfvFullBootstrapAuditV1<'_>>,
 ) -> Result<BfvIdentifierCiphertext, InstructionExecutionError> {
     ensure_matching_fhe_slots(inputs)?;
     validate_soracloud_fhe_evaluation_budget(job, inputs)?;
@@ -9593,17 +9699,7 @@ fn execute_soracloud_fhe_job_bounded_noise_with_full_bootstrap_artifacts(
                                     params,
                                     bootstrap_key,
                                     slot,
-                                ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| full_bootstrap_ciphertext_with_release_audited_artifacts_bounded_noise_registered_rns_basis_extension_exact_v1(
-                                        params,
-                                        bootstrap_key,
-                                        artifacts,
-                                        &evaluation_keys.galois_keys,
-                                        slot,
-                                        audit.package,
-                                        audit.expected_package_digest,
-                                        audit.trusted_reviewer_id,
-                                        audit.trusted_reviewer_public_key,
-                                    )))
+                                ), |artifacts| full_bootstrap_release_audit.map_or_else(|| Err(full_bootstrap_release_audit_context_required_error()), |audit| audit.evaluate(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::BoundedNoise, slot,)))
                         }
                     };
                     result
@@ -9958,14 +10054,17 @@ fn admit_bundle(
         precondition,
         &provenance,
     )?;
-    bundle
-        .require_production_support()
-        .map_err(|error| invalid_parameter(error.to_string()))?;
+    require_fhe_support(
+        state_transaction.chain_id(),
+        bundle.require_production_support(),
+    )
+    .map_err(|error| invalid_parameter(error.to_string()))?;
     for secret in initial_service_secrets.values() {
-        secret
-            .encryption
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            secret.encryption.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
     }
     bundle
         .validate_for_admission()
@@ -10564,9 +10663,11 @@ impl Execute for isi::RollbackSoracloudService {
             &bundle,
             !soracloud_management_authority_is_authorized(&state_transaction.world, authority),
         )?;
-        bundle
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            bundle.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
         crate::soracloud_runtime::validate_soracloud_service_revision_identity(
             &current_bundle,
             &bundle,
@@ -10834,10 +10935,11 @@ impl Execute for isi::SetSoracloudServiceSecret {
             ServiceOperation::Secret,
             state_transaction,
         )?;
-        self.secret
-            .encryption
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            self.secret.encryption.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
         verify_service_secret_set_provenance(
             authority,
             &self.service_name,
@@ -11005,9 +11107,11 @@ impl Execute for isi::MutateSoracloudState {
             state_transaction,
         )?;
         if operation == SoraStateMutationOperationV1::Upsert {
-            encryption
-                .require_production_support()
-                .map_err(|error| invalid_parameter(error.to_string()))?;
+            require_fhe_support(
+                state_transaction.chain_id(),
+                encryption.require_production_support(),
+            )
+            .map_err(|error| invalid_parameter(error.to_string()))?;
         }
         let (signed_value_size_bytes, signed_payload_commitment) = match operation {
             SoraStateMutationOperationV1::Upsert => {
@@ -11147,10 +11251,7 @@ impl Execute for isi::RegisterSoracloudFhePolicy {
             &self.material,
             &self.provenance,
         )?;
-        self.material
-            .governance_bundle
-            .execution_policy
-            .require_production_support()
+        require_fhe_material_support(state_transaction.chain_id(), &self.material)
             .map_err(|error| invalid_parameter(error.to_string()))?;
         self.material
             .validate()
@@ -11276,10 +11377,7 @@ impl Execute for isi::RotateSoracloudFhePolicy {
             &self.material,
             &self.provenance,
         )?;
-        self.material
-            .governance_bundle
-            .execution_policy
-            .require_production_support()
+        require_fhe_material_support(state_transaction.chain_id(), &self.material)
             .map_err(|error| invalid_parameter(error.to_string()))?;
         self.material
             .validate()
@@ -11480,9 +11578,11 @@ impl Execute for isi::RunSoracloudFheJob {
             ),
             &self.provenance,
         )?;
-        SoraStateEncryptionV1::FheCiphertext
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            SoraStateEncryptionV1::FheCiphertext.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
         // Resolve the exact authenticated version before deriving any proof
         // statement or beginning deterministic execution. A transaction signed
         // against a superseded or revoked version must never fall through to a
@@ -11490,6 +11590,8 @@ impl Execute for isi::RunSoracloudFheJob {
         let (deployment, bundle) = load_active_bundle(state_transaction, &self.service_name)?;
         let (material, governance_tx_hash) =
             resolve_active_soracloud_fhe_material(&deployment, &self.policy_reference)?;
+        require_fhe_material_support(state_transaction.chain_id(), &material)
+            .map_err(|error| invalid_parameter(error.to_string()))?;
         material
             .validate()
             .map_err(|err| invalid_parameter(err.to_string()))?;
@@ -11567,6 +11669,7 @@ impl Execute for isi::RunSoracloudFheJob {
         )?;
         let full_bootstrap_release_audit =
             soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+                state_transaction.chain_id().as_str(),
                 &bfv_params,
                 &evaluation_keys,
                 &self.job,
@@ -11817,10 +11920,11 @@ impl Execute for isi::RecordSoracloudDecryptionRequest {
                     .into(),
                 )
             })?;
-        binding
-            .encryption
-            .require_production_support()
-            .map_err(|error| invalid_parameter(error.to_string()))?;
+        require_fhe_support(
+            state_transaction.chain_id(),
+            binding.encryption.require_production_support(),
+        )
+        .map_err(|error| invalid_parameter(error.to_string()))?;
         if binding.encryption == SoraStateEncryptionV1::Plaintext {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
@@ -17088,7 +17192,7 @@ fn validate_soracloud_fhe_full_bootstrap_release_audit_package_for_evaluation_ke
         transcript,
         required_refresh_mode,
     )?;
-    validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1(
+    iroha_crypto::fhe_bfv::validate_bfv_full_bootstrap_release_audit_integrity_v1(
         params,
         full_bootstrap_material,
         artifacts,
@@ -17300,23 +17404,20 @@ fn validate_soracloud_fhe_full_bootstrap_release_audited_execution_output_v1(
             "FHE full-bootstrap release-audited execution output slot count does not match input slot count",
         ));
     }
+    let audit = TairaBfvFullBootstrapAuditV1 {
+        chain_id: iroha_primitives::chain_id::TAIRA_CHAIN_ID,
+        package: release_audit_package,
+        expected_package_digest: expected_release_audit_package_digest,
+        trusted_reviewer_id,
+        trusted_reviewer_public_key,
+    };
     let expected_output_bound = match bound_mode {
         BfvCiphertextBoundModeV1::ExactResidualMultiple => {
             for (slot_index, (input_ciphertext, output_ciphertext)) in
                 input.slots.iter().zip(output.slots.iter()).enumerate()
             {
                 let expected_output =
-                    full_bootstrap_ciphertext_with_release_audited_artifacts_registered_rns_exact_v1(
-                        params,
-                        bootstrap_key,
-                        artifacts,
-                        &evaluation_keys.galois_keys,
-                        input_ciphertext,
-                        release_audit_package,
-                        expected_release_audit_package_digest,
-                        trusted_reviewer_id,
-                        trusted_reviewer_public_key,
-                    )
+                    audit.evaluate(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::ExactResidualMultiple, input_ciphertext,)
                     .map_err(|err| {
                         invalid_parameter(format!(
                             "FHE full-bootstrap release-audited exact execution failed for slot {slot_index}: {err}"
@@ -17328,39 +17429,27 @@ fn validate_soracloud_fhe_full_bootstrap_release_audited_execution_output_v1(
                     )));
                 }
             }
-            bfv_full_bootstrap_with_release_audited_artifacts_output_residual_multiple_bound_v1(
-                params,
-                bootstrap_key,
-                artifacts,
-                &evaluation_keys.galois_keys,
-                input_bound,
-                release_audit_package,
-                expected_release_audit_package_digest,
-                trusted_reviewer_id,
-                trusted_reviewer_public_key,
-            )
-            .map_err(|err| {
-                invalid_parameter(format!(
-                    "FHE full-bootstrap release-audited exact output bound failed: {err}"
-                ))
-            })?
+            audit
+                .output_bound(
+                    params,
+                    bootstrap_key,
+                    artifacts,
+                    &evaluation_keys.galois_keys,
+                    BfvFullBootstrapExecutionProofBoundModeV1::ExactResidualMultiple,
+                    input_bound,
+                )
+                .map_err(|err| {
+                    invalid_parameter(format!(
+                        "FHE full-bootstrap release-audited exact output bound failed: {err}"
+                    ))
+                })?
         }
         BfvCiphertextBoundModeV1::BoundedNoise => {
             for (slot_index, (input_ciphertext, output_ciphertext)) in
                 input.slots.iter().zip(output.slots.iter()).enumerate()
             {
                 let expected_output =
-                    full_bootstrap_ciphertext_with_release_audited_artifacts_bounded_noise_registered_rns_basis_extension_exact_v1(
-                        params,
-                        bootstrap_key,
-                        artifacts,
-                        &evaluation_keys.galois_keys,
-                        input_ciphertext,
-                        release_audit_package,
-                        expected_release_audit_package_digest,
-                        trusted_reviewer_id,
-                        trusted_reviewer_public_key,
-                    )
+                    audit.evaluate(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::BoundedNoise, input_ciphertext,)
                     .map_err(|err| {
                         invalid_parameter(format!(
                             "FHE full-bootstrap release-audited bounded-noise execution failed for slot {slot_index}: {err}"
@@ -17372,17 +17461,7 @@ fn validate_soracloud_fhe_full_bootstrap_release_audited_execution_output_v1(
                     )));
                 }
             }
-            bfv_full_bootstrap_with_release_audited_artifacts_bounded_noise_output_bound_v1(
-                params,
-                bootstrap_key,
-                artifacts,
-                &evaluation_keys.galois_keys,
-                input_bound,
-                release_audit_package,
-                expected_release_audit_package_digest,
-                trusted_reviewer_id,
-                trusted_reviewer_public_key,
-            )
+            audit.output_bound(params, bootstrap_key, artifacts, &evaluation_keys.galois_keys, BfvFullBootstrapExecutionProofBoundModeV1::BoundedNoise, input_bound,)
             .map_err(|err| {
                 invalid_parameter(format!(
                     "FHE full-bootstrap release-audited bounded-noise output bound failed: {err}"

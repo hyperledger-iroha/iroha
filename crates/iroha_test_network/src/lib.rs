@@ -3033,6 +3033,38 @@ impl Network {
     where
         I: IntoIterator<Item = usize>,
     {
+        self.start_with_layers(genesis_submitters, None).await
+    }
+
+    /// Restart a stopped network with one node-local service on the first validator.
+    ///
+    /// The service opens its durable state on the first replay. The other validators
+    /// never receive its extra configuration. Keep the ordinary bootstrap watchdogs
+    /// and require current-run HTTP readiness from the service owner.
+    ///
+    /// # Errors
+    /// Returns an error for a running or uninitialized network or failed startup.
+    pub async fn restart_with_first_validator_layer(&self, layer: &Table) -> Result<&Self> {
+        if self.peers.is_empty()
+            || self
+                .all_peers()
+                .any(|peer| peer.is_running() || peer.restart_genesis_file(false).is_none())
+        {
+            return Err(eyre!(
+                "restart requires stopped peers with retained genesis"
+            ));
+        }
+        self.start_with_layers([0], Some(layer)).await
+    }
+
+    async fn start_with_layers<I>(
+        &self,
+        genesis_submitters: I,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<&Self>
+    where
+        I: IntoIterator<Item = usize>,
+    {
         if self.all_peers().all(NetworkPeer::should_run_bind_preflight) {
             let preflight = preflight_bind_addresses(
                 self.all_peers()
@@ -3156,8 +3188,21 @@ impl Network {
                         tokio::time::sleep(delay).await;
                     }
                 }
-                peer.start_checked_prepared(self.config_layers(), Some(&prepared_genesis))
+                if index == 0
+                    && let Some(layer) = first_validator_layer
+                {
+                    // The existing signed genesis is pinned in the peer's run directory.
+                    // Passing None disables the Kura-only startup fallback on this peer.
+                    peer.start_checked_prepared(
+                        self.config_layers_for_peer(peer)
+                            .chain([Cow::Borrowed(layer)]),
+                        None,
+                    )
                     .await?;
+                } else {
+                    peer.start_checked_prepared(self.config_layers(), Some(&prepared_genesis))
+                        .await?;
+                }
                 info!(
                     index,
                     %mnemonic,

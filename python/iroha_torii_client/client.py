@@ -2834,12 +2834,15 @@ class PipelineTransactionStatusResponse:
 
     @property
     def is_authoritatively_applied(self) -> bool:
-        """Return whether this is exact global, state-resolved Applied finality."""
+        """Return whether global state proves Applied at a positive block height."""
 
+        height = self.status.block_height
         return (
             self.status.kind == "Applied"
             and self.scope == "global"
             and self.resolved_from == "state"
+            and type(height) is int
+            and 0 < height < 1 << 64
         )
 
     @property
@@ -11119,6 +11122,8 @@ class ToriiClient(
                     f"{context}.status.block_height must be a positive u64"
                 )
             block_height = raw_block_height
+        if status_kind == "Applied" and resolved_from == "state" and block_height is None:
+            raise RuntimeError(f"{context}.status.block_height is required for state-resolved Applied")
         return PipelineTransactionStatusResponse(
             hash=ToriiClient._require_exact_signed_transaction_hash(
                 record.get("hash"),

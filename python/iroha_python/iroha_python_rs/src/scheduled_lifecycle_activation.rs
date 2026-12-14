@@ -473,10 +473,7 @@ mod tests {
     /// After the Taira bootstrap the family's four wires have their own owner; the lifecycle
     /// bundle still owns everything else, so the witness verifies. Any other second owner,
     /// or a family bound in part, is still refused.
-    #[test]
-    fn lifecycle_activation_accepts_only_the_family_as_a_second_binding_owner() {
-        pyo3::Python::initialize();
-        let combined = merged_selections_for_testing()[0].clone();
+    fn scoped_transition(combined: &RootSelectionV1) -> (RootSelectionV1, RootSelectionV1) {
         let catalog = iroha_core::runtime::release_catalog().unwrap();
         let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
             Hash::new(b"scoped Taira SDK witness"),
@@ -506,10 +503,36 @@ mod tests {
         .apply(&previous, &catalog.definitions)
         .unwrap()
         .selection;
+        (previous, scoped)
+    }
+
+    // The deployed certificate is a separate release requirement. A new catalog's
+    // internally consistent witness must never substitute for these selections.
+    #[test]
+    fn lifecycle_activation_matches_the_certified_taira_scope() {
+        pyo3::Python::initialize();
+        let (keyed, scoped) = scoped_transition(&merged_selections_for_testing()[0]);
         assert_eq!(
             scoped.id().unwrap(),
             iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
         );
+        assert_eq!(
+            keyed.id().unwrap(),
+            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
+        );
+    }
+
+    #[test]
+    fn lifecycle_activation_accepts_only_the_family_as_a_second_binding_owner() {
+        pyo3::Python::initialize();
+        let combined = merged_selections_for_testing()[0].clone();
+        let catalog = iroha_core::runtime::release_catalog().unwrap();
+        let (mut expected, scoped) = scoped_transition(&combined);
+        expected
+            .active
+            .push(iroha_data_model::runtime::taira_read_scope::SCOPED_PERMISSION);
+        expected.active.sort_unstable();
+        assert_eq!(scoped, expected);
         let bootstrapped =
             activate_for_testing("iroha.governance.parliament.anonymous.v1", &scoped);
         assert_ne!(bootstrapped.services_profile, combined.services_profile);

@@ -889,6 +889,7 @@ def _client_for_finalized_result(result, *, submit_result=None):
         {"success_statuses": "local"},
         {"additional_failure_statuses": "local"},
         {"max_attempts": 0},
+        {"timeout": 0},
         {"on_status": False},
     ],
 )
@@ -907,6 +908,22 @@ def test_nexus_app_rejects_invalid_transaction_wait_options_before_submission(op
     assert excinfo.value.code == "invalid_wait_options"
     assert torii.submitted == []
     assert torii.waited == []
+
+
+def test_wallet_transfer_rejects_impossible_wait_before_requesting_a_signature(monkeypatch):
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": b"signed", "hash_hex": "d" * 64}
+    )
+    session = _nexus_connect_session(
+        approved_account=FIXTURE_ACCOUNT_ID, signing_public_key=FIXTURE_PUBLIC_KEY,
+    )
+    monkeypatch.setattr(
+        client, "request_signature", lambda *_: pytest.fail("invalid wait must not reach the wallet")
+    )
+    with pytest.raises(NexusAppError) as excinfo:
+        client.transfer_with_wallet(session, draft.input, wait_options={"timeout": 0})
+    assert excinfo.value.code == "invalid_wait_options"
+    assert torii.submitted == []
 
 
 def test_nexus_app_forwards_only_current_transaction_wait_options():
@@ -962,6 +979,7 @@ def test_nexus_app_requires_a_transaction_status_waiter_before_submission(monkey
         {"resolved_from": "queue"},
         {"status": {"kind": "Committed", "block_height": 7}},
         {"status": {"kind": "Rejected", "block_height": 7}},
+        {"status": {"kind": "Applied"}},
         {"status": {"kind": "Applied", "block_height": 1 << 64}},
         {"status": "Applied"},
         {"details": "unsupported"},
@@ -979,6 +997,64 @@ def test_nexus_app_checks_delegated_transaction_status_before_return(monkeypatch
             draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
         )
     assert error.value.code == "status_wait_non_applied"
+    assert torii.submitted == [wire]
+    assert torii.waited == [hash_hex]
+
+
+@pytest.mark.parametrize("stage", ["return", "raise", "decode"])
+@pytest.mark.parametrize("elapsed", [0.5, 1.0, 1.5])
+def test_nexus_wait_deadline_preserves_submitted_identity(monkeypatch, stage, elapsed):
+    from types import SimpleNamespace
+
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    now = 10.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr("iroha_python.nexus_app.time", clock)
+    original = torii.wait_for_transaction_status
+    failure = RuntimeError("custom status failure")
+
+    class SlowResponse(dict):
+        def get(self, *args, **kwargs):
+            nonlocal now
+            now = 10.0 + elapsed
+            return super().get(*args, **kwargs)
+
+    def wait(h, **options):
+        nonlocal now
+        response = original(h, **options)
+        if stage == "decode":
+            return SlowResponse(response)
+        now += elapsed
+        if stage == "raise":
+            raise failure
+        return response
+
+    monkeypatch.setattr(torii, "wait_for_transaction_status", wait)
+
+    def submit():
+        return client.finalize_and_submit(
+            draft.signable,
+            NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
+            wait_options={"timeout": 1},
+        )
+
+    if elapsed < 1 and stage != "raise":
+        assert submit().status["hash"] == hash_hex
+    else:
+        with pytest.raises(NexusAppError) as exc:
+            submit()
+        assert exc.value.code == "status_wait_failed"
+        assert exc.value.signed_transaction_hash_hex == hash_hex
+        if elapsed >= 1:
+            assert isinstance(exc.value.__cause__, TimeoutError)
+            assert hash_hex in str(exc.value)
+            if stage == "raise":
+                assert exc.value.__context__ is failure
+        else:
+            assert exc.value.__cause__ is failure
     assert torii.submitted == [wire]
     assert torii.waited == [hash_hex]
 
@@ -1098,8 +1174,14 @@ def test_nexus_app_accepts_the_checked_transaction_receipt():
         NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
     )
 
-    assert receipt.submission is submission
+    assert receipt.submission == submission
+    assert receipt.submission is not submission
+    assert receipt.submission["payload"] is not submission["payload"]
+    submission["payload"].clear()
+    submission.clear()
+    assert receipt.submission == transaction_receipt_fixture()["receipt"]
     assert receipt.signed_transaction_hash_hex == hash_hex
+    assert torii.submitted == [wire]
     assert torii.waited == [hash_hex]
 
 
@@ -1118,6 +1200,117 @@ def test_nexus_app_rejects_finalizer_hash_mismatch_before_signed_submission():
             draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
         )
     assert session.calls == []
+
+
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("failure", ["lost", "invalid", "mismatch"])
+def test_submission_failures_keep_local_hash_without_replaying(monkeypatch, wait, failure):
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    transport_error = TimeoutError("response lost after dispatch")
+
+    def submit(payload):
+        torii.submitted.append(payload)
+        if failure == "lost":
+            raise transport_error
+        if failure == "invalid":
+            return {"payload": {}}
+        receipt = transaction_receipt_fixture()["receipt"]
+        other = "hash:" + "AB" * 32 + "#B99E"
+        receipt["payload"].update(entrypoint_hash=other, signed_transaction_hash=other)
+        return receipt
+
+    monkeypatch.setattr(torii, "submit_transaction", submit)
+    with pytest.raises(NexusAppError) as exc:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"), wait=wait
+        )
+    assert exc.value.code == {
+        "lost": "submit_failed",
+        "invalid": "invalid_transaction_hash",
+        "mismatch": "transaction_hash_mismatch",
+    }[failure]
+    assert exc.value.signed_transaction_hash_hex == hash_hex
+    if failure == "lost":
+        assert exc.value.__cause__ is transport_error
+    assert torii.submitted == [wire]
+    assert torii.waited == []
+
+
+@pytest.mark.parametrize("stage", ["receipt", "status"])
+def test_unreadable_submission_evidence_keeps_local_hash(stage, monkeypatch):
+    from collections import UserDict
+
+    wire, hash_hex = signed_transaction_fixture()
+    failure = RuntimeError("response unavailable")
+
+    class Unreadable(UserDict):
+        def __iter__(self):
+            raise failure
+
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex},
+        submit_result=Unreadable({"payload": {}}) if stage == "receipt" else None,
+    )
+    if stage == "status":
+        wait = torii.wait_for_transaction_status
+        monkeypatch.setattr(torii, "wait_for_transaction_status", lambda h: Unreadable(wait(h)))
+    with pytest.raises(NexusAppError) as exc:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+        )
+    assert exc.value.code == (
+        "invalid_transaction_hash" if stage == "receipt" else "status_wait_non_applied"
+    )
+    assert exc.value.signed_transaction_hash_hex == hash_hex
+    assert exc.value.__cause__ is failure
+    assert torii.submitted == [wire]
+    assert torii.waited == ([] if stage == "receipt" else [hash_hex])
+
+
+def test_submission_snapshot_requires_an_exact_signed_hash():
+    class HashLookalike:
+        def __eq__(self, other):
+            return True
+
+    wire, hash_hex = signed_transaction_fixture()
+    submission = transaction_receipt_fixture()["receipt"]
+    submission["payload"]["signed_transaction_hash"] = HashLookalike()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}, submit_result=submission
+    )
+    with pytest.raises(NexusAppError) as exc:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+        )
+    assert exc.value.code == "invalid_transaction_hash"
+    assert exc.value.signed_transaction_hash_hex == hash_hex
+    assert torii.submitted == [wire]
+    assert torii.waited == []
+
+
+def test_submission_snapshot_survives_handler_mutations(monkeypatch):
+    wire, hash_hex = signed_transaction_fixture()
+    submission = transaction_receipt_fixture()["receipt"]
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}, submit_result=submission
+    )
+    wait = torii.wait_for_transaction_status
+
+    def observe(hash_hex):
+        submission["payload"]["entrypoint_hash"] = "changed"
+        submission["signature"] = "00"
+        return wait(hash_hex)
+
+    monkeypatch.setattr(torii, "wait_for_transaction_status", observe)
+    receipt = client.finalize_and_submit(
+        draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+    )
+    assert receipt.submission == transaction_receipt_fixture()["receipt"]
+    assert torii.submitted == [wire]
+    assert torii.waited == [hash_hex]
 
 
 @pytest.mark.parametrize(

@@ -13623,7 +13623,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
         ...canonicalReadOptions(),
         signal: liveCaller.signal,
       }),
-    /AbortError|aborted/i,
+    /Torii request timed out after 10 ms/u,
   );
 
   const callerAbort = new AbortController();
@@ -13638,7 +13638,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
     signal: callerAbort.signal,
   });
   callerAbort.abort(callerReason);
-  await assert.rejects(pending, /AbortError|aborted/i);
+  await assert.rejects(pending, (error) => error === callerReason);
 });
 
 test("streamEvents signs the exact final path and query with the default identity", async () => {
@@ -19880,37 +19880,41 @@ test("bounded readers close reentrant abort and hostile signal cleanup races", a
     assert.equal(releaseCalls, 1, abortPoint);
   }
 
-  const shadowedController = new AbortController();
-  const shadowedReason = new Error("intrinsic aborted state wins");
-  shadowedController.abort(shadowedReason);
-  Object.defineProperties(shadowedController.signal, {
-    aborted: { value: false },
-    reason: { value: undefined },
-    addEventListener: { value() {} },
-    removeEventListener: { value() {} },
-    throwIfAborted: { value() {} },
-  });
-  let shadowBodyCancels = 0;
-  const shadowClient = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => ({
-      status: 200,
-      headers: new Headers({ "content-type": "application/json" }),
-      body: {
-        cancel() {
-          shadowBodyCancels += 1;
-        },
+  for (const beforeDispatch of [true, false]) {
+    const shadowedController = new AbortController();
+    const shadowedReason = new Error("intrinsic aborted state wins");
+    if (beforeDispatch) shadowedController.abort(shadowedReason);
+    Object.defineProperties(shadowedController.signal, {
+      aborted: { value: false },
+      reason: { value: undefined },
+      addEventListener: { value() {} },
+      removeEventListener: { value() {} },
+      throwIfAborted: { value() {} },
+    });
+    let dispatches = 0;
+    let shadowBodyCancels = 0;
+    const shadowClient = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => {
+        dispatches += 1;
+        shadowedController.abort(shadowedReason);
+        return {
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: { cancel() { shadowBodyCancels += 1; } },
+        };
       },
-    }),
-  });
-  await assert.rejects(
-    () =>
-      shadowClient.getContractCodeBytes(
-        { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
-        canonicalReadOptions({ signal: shadowedController.signal }),
-      ),
-    /intrinsic aborted state wins/,
-  );
-  assert.equal(shadowBodyCancels, 1);
+    });
+    await assert.rejects(
+      () =>
+        shadowClient.getContractCodeBytes(
+          { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
+          canonicalReadOptions({ signal: shadowedController.signal }),
+        ),
+      (error) => error === shadowedReason,
+    );
+    assert.equal(dispatches, beforeDispatch ? 0 : 1);
+    assert.equal(shadowBodyCancels, dispatches);
+  }
 
   for (const mode of ["add throws", "remove throws"]) {
     let readerCancels = 0;

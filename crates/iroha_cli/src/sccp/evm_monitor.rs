@@ -6,6 +6,7 @@ use iroha::data_model::isi::sccp::SubmitSccpForgeryEvidenceV1;
 use iroha_sccp::v1::{
     committee::signature_from_evm192, destination_abi::TOPIC_CERTIFICATE, evm_abi::CertificateLogV1,
 };
+use iroha_sccp_rpc::evm::EvmLog;
 
 fn checkpoint_heights(
     committee: &CommitteeStateV1,
@@ -17,6 +18,62 @@ fn checkpoint_heights(
         .and_then(|_| committee.start.checked_sub(1))
         .filter(|height| *height > 0);
     high.into_iter().chain(installation)
+}
+
+// Validate the entire bounded response before moving the cursor, including
+// rows preceding a resumed position. Sorting could hide a reorg or a missing
+// continuation. A range-end cursor has no corresponding certificate.
+fn check_log_history(logs: &[EvmLog], after: Option<EvmCursor>) -> Result<()> {
+    let mut resume_seen = after.is_none_or(|cursor| cursor.log_index == u64::MAX);
+    let mut previous: Option<&EvmLog> = None;
+    // A transaction or block cannot reappear at another position, even
+    // separated by intervening rows. Borrow hashes from the bounded RPC page.
+    let mut blocks = BTreeMap::new();
+    let mut transactions = BTreeMap::new();
+    for log in logs {
+        ensure!(
+            !log.removed
+                && log.block_number.is_some()
+                && log.block_hash.is_some()
+                && log.log_index.is_some_and(|index| index != u64::MAX)
+                && log.transaction_index.is_some()
+                && log.transaction_hash.is_some(),
+            "removed or incomplete destination certificate log"
+        );
+        let position = (log.block_number, log.transaction_index);
+        ensure!(
+            *blocks.entry(&log.block_hash).or_insert(log.block_number) == log.block_number
+                && *transactions
+                    .entry(&log.transaction_hash)
+                    .or_insert(position)
+                    == position,
+            "reused destination block or transaction hash"
+        );
+        if let Some(prior) = previous {
+            ensure!(
+                (prior.block_number, prior.log_index) < (log.block_number, log.log_index),
+                "duplicate or reordered destination certificate logs"
+            );
+            if prior.block_number == log.block_number {
+                ensure!(
+                    prior.block_hash == log.block_hash
+                        && prior.transaction_index <= log.transaction_index
+                        && (prior.transaction_index == log.transaction_index)
+                            == (prior.transaction_hash == log.transaction_hash),
+                    "conflicting destination block or transaction"
+                );
+            }
+        }
+        resume_seen |= after.is_some_and(|cursor| {
+            log.block_number == Some(cursor.block) && log.log_index == Some(cursor.log_index)
+        });
+        previous = Some(log);
+    }
+    ensure!(
+        resume_seen,
+        "missing destination certificate at resume cursor"
+    );
+    Ok(())
 }
 
 impl EvmDestination {
@@ -65,23 +122,17 @@ impl EvmDestination {
         let from = after.map_or_else(|| latest.saturating_sub(2047), |cursor| cursor.block);
         ensure!(from <= latest, "certificate cursor is ahead of destination");
         let through = from.saturating_add(2047).min(latest);
-        let mut logs =
+        let logs =
             self.client
                 .destination_logs(self.contract, from, through, &[TOPIC_CERTIFICATE])?;
-        logs.sort_by_key(|log| (log.block_number, log.log_index));
-        ensure!(
-            logs.windows(2)
-                .all(|pair| (pair[0].block_number, pair[0].log_index)
-                    != (pair[1].block_number, pair[1].log_index)),
-            "duplicate destination log positions"
-        );
+        check_log_history(&logs, after)?;
         let mut result = Discovery::default();
         for log in logs {
             let cursor = EvmCursor {
                 block: log.block_number.ok_or_else(|| eyre!("missing log block"))?,
                 log_index: log.log_index.ok_or_else(|| eyre!("missing log index"))?,
             };
-            if log.removed || after.is_some_and(|after| cursor <= after) {
+            if after.is_some_and(|after| cursor <= after) {
                 continue;
             }
             if result.certificates.len() == 16 {
@@ -108,6 +159,73 @@ impl EvmDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_history_refuses_missing_removed_reordered_or_conflicting_rows() {
+        let first = EvmLog {
+            address: [1; 20],
+            topics: vec![TOPIC_CERTIFICATE],
+            data: Vec::new(),
+            log_index: Some(4),
+            transaction_index: Some(2),
+            transaction_hash: Some([2; 32]),
+            block_hash: Some([3; 32]),
+            block_number: Some(20),
+            removed: false,
+        };
+        let next = EvmLog {
+            log_index: Some(7),
+            ..first.clone()
+        };
+        let cursor = EvmCursor {
+            block: 20,
+            log_index: 4,
+        };
+        let logs = [first.clone(), next.clone()];
+        check_log_history(&logs, Some(cursor)).unwrap();
+        check_log_history(
+            &[],
+            Some(EvmCursor {
+                log_index: u64::MAX,
+                ..cursor
+            }),
+        )
+        .unwrap();
+        assert!(check_log_history(&logs[1..], Some(cursor)).is_err());
+        assert!(check_log_history(&[next.clone(), first.clone()], None).is_err());
+        let middle = EvmLog {
+            transaction_index: Some(3),
+            transaction_hash: Some([4; 32]),
+            ..next.clone()
+        };
+        let later = EvmLog {
+            block_number: Some(21),
+            block_hash: Some([5; 32]),
+            transaction_hash: Some([6; 32]),
+            ..first.clone()
+        };
+        let mut page = [first.clone(), middle, later];
+        check_log_history(&page, Some(cursor)).unwrap();
+        page[2].transaction_hash = first.transaction_hash;
+        assert!(check_log_history(&page, Some(cursor)).is_err());
+        page[2].transaction_hash = Some([6; 32]);
+        page[2].block_hash = first.block_hash;
+        assert!(check_log_history(&page, Some(cursor)).is_err());
+        for field in 0..8 {
+            let mut row = next.clone();
+            match field {
+                0 => row.removed = true,
+                1 => row.log_index = first.log_index,
+                2 => row.transaction_index = None,
+                3 => row.transaction_index = Some(1),
+                4 => row.transaction_hash = Some([9; 32]),
+                5 => row.block_hash = Some([9; 32]),
+                6 => row.transaction_index = Some(3),
+                _ => row.log_index = Some(u64::MAX),
+            }
+            assert!(check_log_history(&[first.clone(), row], Some(cursor)).is_err());
+        }
+    }
 
     #[test]
     fn a_rotated_monitor_also_reads_the_handoff_before_the_first_checkpoint() {

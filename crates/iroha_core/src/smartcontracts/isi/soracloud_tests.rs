@@ -103,6 +103,7 @@ use iroha_data_model::{
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+use iroha_primitives::chain_id::TAIRA_CHAIN_ID;
 use iroha_primitives::json::Json;
 use iroha_primitives::numeric::Quantity;
 use iroha_test_samples::{
@@ -10573,7 +10574,7 @@ fn soracloud_fhe_arithmetic_prover_binds_claims_while_production_qualification_i
             &artifacts,
             &reviewer_key_pair,
         );
-    let error =
+    let proofs =
         prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_with_release_audit_v1(
             &params,
             &evaluation_keys,
@@ -10590,25 +10591,7 @@ fn soracloud_fhe_arithmetic_prover_binds_claims_while_production_qualification_i
             "sora-zk-audit-wg-2026",
             reviewer_key_pair.public_key(),
         )
-        .expect_err("signed audit fixtures cannot supply missing production qualification");
-    assert_invalid_parameter_contains(
-        &(error),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
-    );
-    let proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-        &params,
-        &evaluation_keys,
-        &transcript,
-        &artifacts,
-        (&input, &output),
-        (
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            input_bound,
-            output_bound,
-        ),
-        &vk_box,
-    )
-    .expect("artifact-bound arithmetic proof generation");
+        .expect("proof generation validates the signed package and governed artifacts");
     assert_eq!(proofs.len(), input.slots.len());
     let expected_claim_proofs = sample_full_bootstrap_execution_proofs_for_claims(
         &params,
@@ -10699,44 +10682,26 @@ fn soracloud_fhe_bounded_arithmetic_prover_binds_claims_while_production_qualifi
             &artifacts,
             &reviewer_key_pair,
         );
-    let release_audit = BfvFullBootstrapReleaseAuditRuntimeContext {
+    let release_audit = TairaBfvFullBootstrapAuditV1 {
+        chain_id: iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         package: &release_audit_package,
         expected_package_digest: release_audit_package_digest,
         trusted_reviewer_id: "sora-zk-audit-wg-2026",
         trusted_reviewer_public_key: reviewer_key_pair.public_key(),
     };
-    let error = execute_soracloud_fhe_job_with_bounded_noise_bounds_and_full_bootstrap_artifacts(
-        &params,
-        &evaluation_keys,
-        &job,
-        std::slice::from_ref(&input),
-        &[input_bound],
-        Some(&artifacts),
-        Some(&release_audit),
-    )
-    .expect_err("signed audit fixtures cannot qualify production execution");
-    assert_invalid_parameter_contains(
-        &(error),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
-    );
-    let (trace, bounds) = iroha_crypto::fhe_bfv::bfv_full_bootstrap_diagnostic_execution_v1(
-        &params,
-        evaluation_keys
-            .bootstrap_key
-            .as_ref()
-            .expect("bootstrap key"),
-        &artifacts,
-        &evaluation_keys.galois_keys,
-        &input.slots[0],
-        BfvFullBootstrapExecutionProofBoundModeV1::BoundedNoise,
-        input_bound,
-    )
-    .expect("bounded arithmetic diagnostic");
-    let output = BfvIdentifierCiphertext {
-        slots: vec![trace.slot_to_coefficient_output],
-    };
-    let output_bound = bounds.slot_to_coefficient;
-    let error =
+    let (output, output_bound) =
+        execute_soracloud_fhe_job_with_bounded_noise_bounds_and_full_bootstrap_artifacts(
+            &params,
+            &evaluation_keys,
+            &job,
+            std::slice::from_ref(&input),
+            &[input_bound],
+            Some(&artifacts),
+            Some(&release_audit),
+        )
+        .expect("bounded execution validates the signed package and governed artifacts");
+    let output_bound = output_bound.expect("bounded execution emits a noise bound");
+    let proofs =
         prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_with_release_audit_v1(
             &params,
             &evaluation_keys,
@@ -10753,25 +10718,7 @@ fn soracloud_fhe_bounded_arithmetic_prover_binds_claims_while_production_qualifi
             "sora-zk-audit-wg-2026",
             reviewer_key_pair.public_key(),
         )
-        .expect_err("signed audit fixtures cannot qualify production proof generation");
-    assert_invalid_parameter_contains(
-        &(error),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
-    );
-    let proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-        &params,
-        &evaluation_keys,
-        &transcript,
-        &artifacts,
-        (&input, &output),
-        (
-            BfvCiphertextBoundModeV1::BoundedNoise,
-            input_bound,
-            output_bound,
-        ),
-        &vk_box,
-    )
-    .expect("bounded artifact-bound arithmetic proof generation");
+        .expect("proof generation validates the signed package and governed artifacts");
     assert_eq!(proofs.len(), input.slots.len());
     let expected_claim_proofs = sample_full_bootstrap_execution_proofs_for_claims_with_bound_mode(
         &params,
@@ -11646,10 +11593,7 @@ fn soracloud_fhe_full_bootstrap_execution_audited_prover_rejects_wrong_verifier_
         reviewer_key_pair.public_key(),
     )
     .expect_err("wrong verifier key must fail before audited execution proof generation");
-    assert_invalid_parameter_contains(
-        &(err),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
-    );
+    assert_invalid_parameter_contains(&err, "verifier key must match governed artifact");
     let err = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
         &params,
         &evaluation_keys,
@@ -14669,6 +14613,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         .expect("sample bundle carries a full-bootstrap key")
         .full_bootstrap_material = None;
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &missing_material_evaluation_keys,
         &job,
@@ -14680,6 +14625,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     );
     assert_invalid_parameter_contains(&(err), "requires governed material");
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14689,6 +14635,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     .expect_err("full-bootstrap runtime must reject missing artifacts before policy matching");
     assert_invalid_parameter_contains(&(err), "requires circuit artifacts");
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14711,17 +14658,23 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         Some("sora-zk-audit-wg-2026".to_owned());
     policy.full_bootstrap_release_audit_trusted_reviewer_public_key =
         Some(reviewer_key_pair.public_key().clone());
-    let error = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+    let context = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
         Some(&artifacts),
         &policy,
     )
-    .expect_err("a policy-pinned synthetic audit cannot supply missing production evidence");
-    assert_invalid_parameter_contains(
-        &(error),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
+    .expect("the signed package matches the pinned policy")
+    .expect("full bootstrap requires an audit context");
+    assert_eq!(
+        context.expected_package_digest,
+        release_audit_package_digest
+    );
+    assert_eq!(
+        context.trusted_reviewer_public_key,
+        reviewer_key_pair.public_key()
     );
     let complete_policy = policy.clone();
     let governed_material = evaluation_keys
@@ -14743,6 +14696,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     machine_generated_policy.full_bootstrap_release_audit_package_digest =
         Some(machine_generated_package_digest);
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14755,6 +14709,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     let mut missing_digest_policy = complete_policy.clone();
     missing_digest_policy.full_bootstrap_release_audit_package_digest = None;
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14766,6 +14721,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     let mut missing_reviewer_id_policy = complete_policy.clone();
     missing_reviewer_id_policy.full_bootstrap_release_audit_trusted_reviewer_id = None;
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14777,6 +14733,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     let mut missing_reviewer_key_policy = complete_policy.clone();
     missing_reviewer_key_policy.full_bootstrap_release_audit_trusted_reviewer_public_key = None;
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14789,6 +14746,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     placeholder_reviewer_id_policy.full_bootstrap_release_audit_trusted_reviewer_id =
         Some("not-production-ready-reviewer".to_owned());
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14805,6 +14763,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     separator_reviewer_id_policy.full_bootstrap_release_audit_trusted_reviewer_id =
         Some("sora-zk-audit-wg-2026;reviewer-id=other".to_owned());
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14824,6 +14783,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     non_ed25519_reviewer_key_policy.full_bootstrap_release_audit_trusted_reviewer_public_key =
         Some(non_ed25519_reviewer_key_pair.public_key().clone());
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14840,6 +14800,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     wrong_reviewer_id_policy.full_bootstrap_release_audit_trusted_reviewer_id =
         Some("sora-zk-audit-wg-2026-untrusted-runtime".to_owned());
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14854,6 +14815,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
     wrong_reviewer_key_policy.full_bootstrap_release_audit_trusted_reviewer_public_key =
         Some(other_reviewer_key_pair.public_key().clone());
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14868,6 +14830,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         b"stale-soracloud-full-bootstrap-runtime-release-audit-digest",
     ));
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14883,6 +14846,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         let mut aliased_digest_policy = complete_policy.clone();
         aliased_digest_policy.full_bootstrap_release_audit_package_digest = Some(aliased_digest);
         let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+            iroha_primitives::chain_id::TAIRA_CHAIN_ID,
             &params,
             &evaluation_keys,
             &job,
@@ -14901,6 +14865,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         .extend_from_slice(b"; runtime report byte tamper after signing");
     report_tamper_policy.full_bootstrap_release_audit_package = Some(report_tamper_package);
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14917,6 +14882,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         .extend_from_slice(b"; runtime archive byte tamper after signing");
     archive_tamper_policy.full_bootstrap_release_audit_package = Some(archive_tamper_package);
     let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+        iroha_primitives::chain_id::TAIRA_CHAIN_ID,
         &params,
         &evaluation_keys,
         &job,
@@ -14951,6 +14917,7 @@ fn soracloud_full_bootstrap_runtime_requires_policy_pinned_release_audit() {
         placeholder_digest_policy.full_bootstrap_release_audit_package_digest =
             Some(placeholder_digest);
         let err = soracloud_fhe_full_bootstrap_release_audit_runtime_context(
+            iroha_primitives::chain_id::TAIRA_CHAIN_ID,
             &params,
             &evaluation_keys,
             &job,
@@ -18479,7 +18446,7 @@ fn set_inrou_replica_runtime_state_rejects_non_assigned_validator() -> Result<()
     let kura = Kura::blank_kura_for_testing();
     let state = state_with_soracloud_permission_on_chain(
         &kura,
-        iroha_model_base::chain::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
     )?;
     soracloud_transaction!(state, block_header, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
@@ -18552,7 +18519,7 @@ fn clear_inrou_replica_runtime_state_rejects_non_assigned_validator() -> Result<
     let kura = Kura::blank_kura_for_testing();
     let state = state_with_soracloud_permission_on_chain(
         &kura,
-        iroha_model_base::chain::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
     )?;
     soracloud_transaction!(state, block_header, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
@@ -21795,6 +21762,9 @@ fn rollback_soracloud_service_rejects_retained_revision_with_changed_identity()
     );
     Ok(())
 }
+#[path = "soracloud_taira_fhe_tests.rs"]
+mod taira_fhe_tests;
+
 #[test]
 fn fhe_production_routes_refuse_before_payload_work_without_state_changes()
 -> Result<(), eyre::Report> {

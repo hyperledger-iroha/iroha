@@ -207,9 +207,12 @@ qualification remains in the separate fixture and behaviour suites.
 For the heartbeat and four-to-seven key change exports, run
 `node contracts/evm/sccp/test/sccp_live_heartbeat.js <export>` and
 `python3 scripts/sccp_ton_live_replay.py <export> --output target/<new-directory>` for the equivalent Acton
-replay. Both consumers check the outgoing generation's end and the successor's
-start, keys and validity against the three consecutive certified headers.
-The native producer authenticates the original signed blocks. The destination
+replay. Both consumers require the original open pin and check its creation
+time, validity and deadline against the ended generation. They verify the
+handoff and successor against three consecutive certified headers with
+increasing timestamps. The adapters require the corresponding block bytes
+and reject mixed heartbeat and key-change records. The native producer
+authenticates the original signed blocks. The destination
 replays check the full event sequence, including the installing checkpoint
 immediately before rotation. Cached handoffs repeat that checkpoint without
 republishing a certificate, as checked separately by the contract suites.
@@ -247,8 +250,10 @@ execution evidence for the contract, not a measurement of a BSC node.
   event topics of the Rust `evm_calldata_v1.json`, executes its 13 golden
   calls and 15 views, compares its four logs and recorded view returns,
   and deploys its P4 sample at the CREATE2 address derived from the locked
-  creation code and all nine constructor words. Its last test of each hardfork fails when a
-  row did not run or a pinned row count changed.
+  creation code and all nine constructor words. The P4 sender and return
+  recipient use the 50-byte Ed25519 commitments in the BSC and TON mainnet
+  inbound rows of `payload_v1.json`. Its last test of each hardfork fails
+  when a row did not run or a pinned row count changed.
   It also imports `payload_v1.json`, `commitment_tree_v1.json`, `history_v1.json`
   and `native_transfer_event_v1.json`: applicable payloads and exact refusals,
   every tree and history path, leaf-kind confusion negatives, and Ethereum/BSC

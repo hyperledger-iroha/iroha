@@ -537,8 +537,8 @@ fn check_upload_refusals(
     root: &Path,
     height: u64,
 ) {
-    // Isolate admission from proof binding. Only the sponsor changes between
-    // these checks, so the refusal cannot come from rehashing the intent.
+    // Isolate admission from proof binding. Vary the sponsor and its bound
+    // policy together while retaining the original priced bundle identifier.
     {
         use crate::state::private_swap_execution::PricedCommitteeViewV1;
         use iroha_data_model::{

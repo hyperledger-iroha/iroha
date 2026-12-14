@@ -94,6 +94,10 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   extension.
 - WebSocket is the only Connect V1 client transport; WebRTC is unsupported.
 - Fresh-session retry strategy: exponential back-off with full jitter (base 5 s, max 60 s); shared constants across Swift, Android, and JS so retries remain predictable.
+  Attempt zero starts at the base. Each later attempt doubles the cap up to
+  the maximum. The SDKs reduce the unsigned 64-bit `SplitMix64` sample modulo
+  `cap + 1` to include both endpoints. At a cap of `2^64 - 1`, the sample
+  itself is the delay in milliseconds.
 - Ping/pong cadence: 30 s heartbeat with tolerance for three missed pongs before the client abandons the SID and provisions a fresh session; JS clamps minimum interval to 15 s to satisfy browser throttling rules.
 - Push hooks: Android wallet SDK exposes optional FCM integration for wake-ups, while JS stays polling-based (documented limitations for browser push permissions).
 - SDK responsibilities:

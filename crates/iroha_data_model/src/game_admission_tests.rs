@@ -159,3 +159,137 @@ fn ambiguous_typed_nft_identities_are_rejected_before_admission() {
     admissible.wagers[0].nft_id = control;
     admissible.validate().unwrap();
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn stock_admission_binds_invitation_wallet_input_and_asset_rules_to_the_profile() {
+    let public_key = |seed| {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa)
+            .unwrap()
+            .public_key()
+            .clone()
+    };
+    let mut manifest = GameManifestV1 {
+        version: 1,
+        application_id: stock::stock_application_id_v1(),
+        profile_id: stock_replay_profile_id_v1(),
+        application_parameters: Vec::new(),
+        min_participants: 2,
+        max_participants: 8,
+        batch_ticks: 6,
+        max_ticks: 8100,
+        max_input_bytes: 12,
+        max_participant_data_bytes: 1,
+        access: GameAccessV1::Invite(public_key(101)),
+        payout_policy: GamePayoutPolicyV1::EqualWinnersOrRefund,
+    };
+    let original = body();
+    let mut value = original.clone();
+    value.wagers.clear();
+    value.resources.clear();
+    for (participant, slot) in value.participants.iter_mut().zip(0_u8..) {
+        participant.account = AccountId::new(public_key(102 + slot));
+        participant.input_key = public_key(112 + slot);
+    }
+    value.validate_for_manifest(&manifest).unwrap();
+    assert_eq!(
+        GameAdmissionBodyV1::decode(&mut value.encode().as_slice()).unwrap(),
+        value
+    );
+    assert!(value.validate().is_err());
+    for kind in 0..6 {
+        let mut bad = value.clone();
+        match kind {
+            0 => bad.participants[0].account = original.participants[0].account.clone(),
+            1 => bad.participants[0].input_key = original.participants[0].input_key.clone(),
+            2 => {
+                bad.participants[0].account = AccountId::new(bad.participants[0].input_key.clone())
+            }
+            3 => bad.participants[1].input_key = bad.participants[0].input_key.clone(),
+            4 => bad.wagers.clone_from(&original.wagers),
+            _ => bad.resources.clone_from(&original.resources),
+        }
+        assert!(
+            bad.validate_for_manifest(&manifest).is_err(),
+            "mutation {kind}"
+        );
+    }
+    manifest.access = GameAccessV1::Invite(original.participants[0].input_key.clone());
+    assert!(value.validate_for_manifest(&manifest).is_err());
+    manifest.profile_id = Hash::new(b"original game profile");
+    original.validate_for_manifest(&manifest).unwrap();
+    assert!(value.validate_for_manifest(&manifest).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn stock_checkpoint_keeps_replay_and_full_signatures_in_bare_framed_and_json_codecs() {
+    let signer = KeyPair::try_from_seed(vec![133; 32], Algorithm::MlDsa).unwrap();
+    let signed = SignedGameCheckpointV1 {
+        checkpoint: GameCheckpointV1 {
+            session_id: Hash::new(b"Stock codec test"),
+            epoch: 2,
+            tick: 12,
+            transcript_root: Hash::new(b"transcript"),
+            state_root: Hash::new(b"state"),
+            terminal: false,
+        },
+        signatures: vec![GameSlotSignatureV1 {
+            slot: 0,
+            signature: Signature::new(signer.private_key(), &[55; 48]),
+        }],
+        replay: vec![0, 1, 2, 3],
+    };
+    assert_eq!(
+        signed.signatures[0].signature.payload().len(),
+        iroha_crypto::ML_DSA_65_SIGNATURE_BYTES
+    );
+    let bare = signed.encode();
+    assert_eq!(
+        SignedGameCheckpointV1::decode(&mut bare.as_slice()).unwrap(),
+        signed
+    );
+    let framed = norito::to_bytes(&signed).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<SignedGameCheckpointV1>(&framed).unwrap(),
+        signed
+    );
+    let mut json = norito::json::to_value(&signed).unwrap();
+    assert_eq!(
+        norito::json::from_value::<SignedGameCheckpointV1>(json.clone()).unwrap(),
+        signed
+    );
+    json.as_object_mut().unwrap().remove("replay");
+    assert!(norito::json::from_value::<SignedGameCheckpointV1>(json).is_err());
+
+    // The gameplay signature is opaque evidence. Only the distinct relayer key
+    // can authenticate this instruction under the relayer's account witness.
+    use crate::{
+        isi::game::CommitGameCheckpointV1,
+        transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
+    };
+    let relayer = KeyPair::try_from_seed(vec![134; 32], Algorithm::MlDsa).unwrap();
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"Stock native transaction test"),
+    ));
+    let relay = || {
+        let mut builder = TransactionBuilder::new(
+            network,
+            AccountId::new(relayer.public_key().clone()),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        builder.set_creation_time(std::time::Duration::from_millis(1_000));
+        builder.with_instructions([CommitGameCheckpointV1::new(
+            signed.checkpoint.session_id,
+            signed.clone(),
+            None,
+        )])
+    };
+    assert!(relay().try_sign(signer.private_key()).is_err());
+    let tx = relay().try_sign(relayer.private_key()).unwrap();
+    tx.verify_signature().unwrap();
+    let bytes = norito::to_bytes(&tx).unwrap();
+    let decoded = norito::decode_from_bytes::<SignedTransaction>(&bytes).unwrap();
+    decoded.verify_signature().unwrap();
+    assert_eq!(decoded, tx);
+}

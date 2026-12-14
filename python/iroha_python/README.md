@@ -1550,17 +1550,25 @@ must carry that same identity in both checksummed `hash:…#…` fields. The cli
 checks the receipt structure and transaction identity. To verify a receipt against
 a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
 If the response is lost or invalid, check global status by the local hash before
-submitting again.
+submitting again. `NexusAppClient` retains the local transaction identifier on
+`NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
+fails. This identifies the transaction to reconcile without proving dispatch or
+admission. The facade snapshots the receipt before waiting so a delegated waiter
+cannot change the validated result.
 
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
 canonical hash, closed status kind, optional positive 64-bit unsigned block height, scope,
 and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
 Raw reads may explicitly select `local` or `global`. Every wait, submit-and-wait, and
 contract-and-wait helper is fixed to `global`. Only an exact `Applied` status resolved from
-`state` succeeds. With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
+`state` at a positive block height succeeds. With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
 before submitting if the custom Torii client has no waiter. If the waiter returns an
 invalid response or fails to confirm finality for the submitted hash, the error is
 `status_wait_non_applied`. An exception from the waiter produces `status_wait_failed`.
+Both errors expose the submitted hash as `NexusAppError.signed_transaction_hash_hex`.
+With an explicit timeout, Nexus checks the deadline when the waiter returns or raises
+and after validating its response. Expiry produces `status_wait_failed` with a
+`TimeoutError` cause.
 State-resolved `Rejected` and `Expired` always fail, while queue/cache and pre-Applied lifecycle
 observations remain progress. Wait APIs expose no scope or configurable success-status override.
 Signed transaction hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf`
@@ -1572,10 +1580,15 @@ matching the requested hash and scope. They return `None` only for an HTTP `404`
 `pipeline_transaction_status_not_found` and the same hash and
 scope in `details.pipeline_transaction_status_not_found`. Other responses, including
 unrelated `404` errors, `202`, and `204`, raise an error.
-Polling intervals and timeouts must be finite and non-negative, and
-`max_attempts` must be a positive integer. Submit-and-wait helpers check these options
-before dispatch. The wait times out if a status read or callback finishes at or after
-the deadline, even for `Applied`. Each `on_status` callback receives a separate copy of
+Polling intervals must be finite and non-negative. If provided, `max_attempts` must be
+a positive integer. A standalone wait with `timeout=0` times out without a read.
+Submit-and-wait helpers require any supplied timeout to be finite and positive and
+check polling options before signing or submitting. The polling deadline covers
+status reads, HTTP retry delays and callbacks. The client limits each retry to the
+remaining time. Synchronous readers, callbacks and custom waiters must return
+control before the SDK can report a timeout. At or after the deadline a timeout
+takes precedence over their result or exception, even for `Applied`.
+Each `on_status` callback receives a separate copy of
 the response so its edits cannot affect finality or the result returned to the caller.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
 `hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`

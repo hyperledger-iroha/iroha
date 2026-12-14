@@ -115,13 +115,19 @@ Compare the returned network identity with the user's selected network before
 creating an identity. This advert is endpoint discovery, not signed network
 evidence or permission to submit a transaction.
 
-These SDK calls omit configured credentials, reject redirects, validate the required
-V1 fields, ignore unrelated metadata within the existing strict JSON numeric and
-structural constraints, enforce a 4 KiB streamed response limit, and support abort
-through body consumption. The route accepts no query or request body. Standard
-Torii listener access controls still apply. `GET /v1/node/capabilities` is public
-as well: `getNodeCapabilities()` reads it without credentials, and the
-transaction preflight caches only a successful, matching probe.
+These SDK calls omit configured credentials, reject redirects and check the
+final URL when Fetch supplies one. They validate the required V1 fields, ignore
+unrelated metadata within the strict JSON numeric and structural constraints,
+and enforce a 4 KiB streamed response limit. Cancellation and configured
+timeouts cover both Fetch and body consumption. The route accepts no query
+or request body. Standard Torii listener access controls still apply.
+`GET /v1/node/capabilities` is also
+public. In Node and the browser, `getNodeCapabilities()` omits configured
+credentials, rejects redirects, checks the final URL when Fetch provides one
+and limits the JSON response to 1 MiB. Duplicate keys are invalid. The
+`abi_version` and `data_model_version` fields must be positive JSON integers
+that fit in 16 and 32 unsigned bits respectively. The Node transaction
+preflight caches only a successful probe with a matching data model version.
 
 Run the complete source-checkout unit profile with a current authenticated Debug
 N-API artifact from the SDK directory:
@@ -853,7 +859,7 @@ difficulty 1..=256) are refused before solving.
 ### External wallet signers
 
 `transactionPayloadSigningHash(payloadBytes)` returns the exact 32 bytes an
-external wallet Ed25519-signs (`HashOf<TransactionPayload>`), and
+external wallet signs (`HashOf<TransactionPayload>`), and
 `finalizeSignedTransaction({ networkId, payloadBytes, signature, publicKey, authority })`
 attaches that signature, returning the canonical signed wire and the same hash
 as `hashSignedTransaction`.
@@ -888,6 +894,9 @@ NetworkId or authority differs from the session or the payload has more than
 `TRANSACTION_REVIEW_MAX_INSTRUCTIONS` (64) instructions. All rendered text goes
 through `sanitizeReviewText`, which escapes control, format (bidirectional) and
 line-separator characters as `\u{...}` and bounds the length.
+The generic review rejects `SettleGameSessionV1` and `ClaimGamePayoutV1`
+even in mixed instruction lists.
+Use the dedicated wallet review described under [Stock settlement](#stock-settlement).
 
 For a single external transaction, `submitTransaction` requires HTTP 202 and
 both `x-iroha-entrypoint-hash` and `x-iroha-signed-transaction-hash` equal to
@@ -906,26 +915,37 @@ check the final URL when Fetch provides one, and require `application/json`
 for HTTP 200 status responses. Cancelling a request stops the local wait.
 The transaction may already have reached Torii.
 
+For BLS receipt signer keys, `ToriiClient` uses the authenticated native
+codec's public-key checks. The browser validates the corresponding compressed
+points locally. Both reject identity points. A valid key shape alone does
+not authenticate the receipt signer.
+
 Node's `submitTransactionBatch` requires an empty HTTP 202 response with the
 full accepted count for an all-accepted batch. On HTTP 207 it checks the
 count and each outcome's hash against the input at the same position and
-returns `signed_transaction_hash` as lowercase hex for status lookups. A batch
-can be partially accepted. Reconcile each transaction independently.
+returns `signed_transaction_hash` as lowercase hex for status lookups.
+If the response is lost or contradictory, use
+`TransactionBatchAdmissionAmbiguousError.transactionHashes` to check the
+locally derived hashes in input order. A batch can be partially accepted.
+Reconcile each transaction independently before deciding whether to retry.
 
 `ToriiClient.submitTransactionAndWait` and its browser counterpart validate
 polling options before submission. A canonical HTTP 409 error envelope from
 the submission endpoint naming `already_committed` or `already_enqueued`
-lets the client continue polling the locally derived hash. Any supplied
-rejection codes must agree with the envelope. A malformed conflict remains
+lets the client continue polling the locally derived hash. A conflict during
+the capabilities check cannot start polling. Supplied rejection codes must
+agree with the envelope, and any `entrypoint_hash` or `tx_hash` in its details
+must match the local hash. A malformed conflict remains
 an HTTP error even when its diagnostic text mentions a duplicate. The
 `submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
 and returns `submission: null` when the duplicate response supplied no new receipt.
 Without a wait, the helper propagates the HTTP error.
 
-Node, `ToriiBrowserClient` and the built-in Nexus browser transport share
-one deadline for status reads, callbacks and delays. An interval of zero
+Node, `ToriiBrowserClient` and the built-in Nexus browser transport use
+a monotonic deadline across status reads, callbacks and delays. An interval of zero
 still yields to the event loop between attempts so cancellation can run.
-An attempt limit can end a wait before its deadline.
+An attempt limit can end a wait before its deadline. Node and Nexus pass
+`onStatus` a copy so edits cannot alter the final response or error details.
 
 In Node, state-resolved rejections throw `TransactionStatusError` with the authoritative
 status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
@@ -1391,11 +1411,17 @@ An injected `connectTransport.awaitApproval` returns `{ accountId, signingPublic
 The caller owns the session in both paths. The facade adds the approved account
 and signing key to a copy of that session.
 
+`transferWithWallet` snapshots and checks polling options before requesting a
+signature. Cancellation before the wallet request prevents the prompt.
+An injected Torii submitter may return a minimal acknowledgement. Returning
+`false` or a record with an `accepted` field other than `true` stops the
+transfer with `invalid_submission_response` before polling.
 With `finalizeAndSubmit(..., { wait: true, signal })`, an already-aborted signal
 is rejected before finalization, and the signal is checked again after
 finalization and capability capture but before Torii submission. Wait-enabled
 injected Torii clients must provide `waitForTransactionStatus`. The deadline
-includes synchronous work inside that method. A zero timeout skips the
+includes synchronous work inside that method and validation of its result.
+A zero timeout skips the
 waiter after submission and reports `status_wait_timeout`. Retry logic
 must inspect both `code` and `submissionState`. An `operation_aborted` result with
 `not_submitted` was stopped before dispatch; `submission_outcome_unknown` with
@@ -1408,9 +1434,11 @@ retry an `unknown` or `submitted` outcome. This cancellation behavior is scoped
 to status-waiting submissions; `wait: false` must omit `signal` and every other
 status-only polling option. See `recipes/nexus_app_transfer.mjs` for an offline,
 canonical end-to-end example.
-Only global state can settle a wait. A state-resolved `Applied` succeeds and
-a state-resolved `Rejected` or `Expired` fails. Queue and cache observations
-remain pending. Callers cannot override these outcomes.
+Only global state can settle a wait. A state-resolved `Applied` requires a
+positive block height on both direct reads and waits. A state-resolved
+`Rejected` or `Expired` fails the wait. Queue and cache observations remain
+pending and can omit the height. Any supplied height must be a positive safe
+integer.
 
 When supplying a custom `transactionCodec` to `NexusAppClient`, payload hash
 aliases must be exact lowercase 64-character hex and must match the returned
@@ -2646,8 +2674,9 @@ inspection does not expose them. Each supported binary payload container is
 copied before Fetch sees it, so later caller mutation cannot change an in-flight
 request. A per-call `authToken` or `apiToken` replaces its constructor value;
 passing `null` or an empty string removes that credential for the call. Timeout
-values must be non-negative safe integers; constructor `null` means no default
-deadline.
+values must be non-negative safe integers. Constructor `null` means no default
+deadline. A configured deadline covers Fetch and reading the success or error
+body. An already-aborted signal prevents dispatch.
 
 Every `NoritoRpcClient.call(...)` dispatch is one-shot because its binary body
 may be a signed query with a consumable nonce. The client passes
@@ -2850,7 +2879,9 @@ sign the request inside `operation(attempt, { signal, timeoutMs })` so every att
 has fresh nonce and timestamp headers, and forward that attempt's signal and timeout
 to the transport. Each attempt has 45 seconds (the server's 30-second routed-read
 deadline plus transport and response margin), within one 100-second total deadline.
-At most three retries are allowed; a new attempt starts only when its complete
+The caller stops waiting on cancellation or deadline expiry even if a transport
+ignores its signal. That transport may continue running. At most three retries
+are allowed, and a new attempt starts only when its complete
 45-second allowance fits. The exported `CANONICAL_READ_ATTEMPT_TIMEOUT_MS` and
 `CANONICAL_READ_TOTAL_TIMEOUT_MS` define these bounds. The helper honors `retryAfter`
 HTTP header text or `retryAfterSeconds` without shortening it, and preserves the
@@ -3871,7 +3902,9 @@ for another message. Once a submission or poll reports a `payload_hash`, every
 subsequent status must carry that same hash. Each `onPoll` call receives a copy
 so that the observer cannot change the outcome. Polls inherit the submission's
 `signal` and `retryProfile`
-unless overridden inside `wait`. An `AbortSignal` can cancel a pending poll.
+unless overridden inside `wait`. An `AbortSignal` stops the wait during a
+status read, an asynchronous `onPoll` callback or a delay. A late response
+cannot resume polling or change the cancelled result.
 Unknown fields inside `wait` options are rejected up front so mis-configured
 automation fails before any network traffic is sent. Non-zero `pollIntervalMs`
 values below 10 ms are rejected to avoid tight spin loops; keep `0` only for
@@ -4248,6 +4281,9 @@ proofs while that relation remains incomplete.
 Validation-fee authority is ledger-native. Applications obtain bounded policy
 proof pages with `ToriiClient.getValidationFeeCurrentPolicyProofPage`, anchored
 to an immutable exact `NetworkId`/policy-chain binding and a durable checkpoint.
+The client copies each streamed chunk before requesting another, enforces a
+4 MiB response limit and checks any declared length before verification.
+Cancellation covers the body read.
 The ABI 34 native bridge verifies the Norito proof against the complete
 independently selected native checkpoint and returns the policy projection together
 with its promoted canonical checkpoint bytes. A checkpoint is exactly
@@ -4704,7 +4740,9 @@ await torii.setConnectAdmissionManifest({
 `ConnectRetryPolicy` mirrors the Rust `connect_retry::policy` helper so browser and Node.js
 clients share the same exponential back-off with full jitter (base 5 s, cap 60 s). Feed the
 Connect session identifier into `delayMillis()` to derive deterministic jitter that matches
-the Swift and Android SDKs:
+the Swift and Android SDKs. Attempts are zero-based unsigned 32-bit integers.
+Use safe integers for the base and maximum delay in milliseconds. Each element
+of an array-like seed must be an integer byte.
 
 ```js
 import { ConnectRetryPolicy } from "@iroha/iroha-js";
@@ -5045,6 +5083,8 @@ runbooks consume. The status helper, `listPeers()`, `getPipelinePreflight()`, an
 `getPipelineRecovery()` require an immutable `OperatorSigningContext` for the exact genesis
 `NetworkId`. Each call signs the exact `GET`, substituted path, query, and empty body, dispatches
 once, and rejects redirects, retries, tokens, and precomputed authentication headers.
+The operator signer and Fetch share the request deadline. Aborting before signing
+skips the signer, and a signature returned after cancellation cannot trigger a request.
 
 ```js
 const torii = new ToriiClient("http://localhost:8080", { operatorSigningContext });
@@ -5432,6 +5472,13 @@ and unprojected `explorerAssets.list()` rows carry `id`, `definition_id`,
 `account_id`, and the canonical decimal string `value`. The public
 Explorer health call is never signed by this context. Incomplete contexts,
 caller-precomputed canonical headers, and redirects are rejected.
+
+An already-aborted browser request skips signing and Fetch. Cancelling while
+the signer is pending stops the request even if the signer replies later.
+The signer itself may still finish. For non-streaming requests, a configured
+`timeoutMs` covers signing, Fetch and reading the success or error body.
+Event streams use the caller's signal for cancellation.
+
 Browser I105 authentication uses `inspectAccountIdentity(accountId)` on an
 unsigned `ToriiBrowserClient` bound to its exact HTTPS URL and `NetworkId`.
 `POST /v1/accounts/inspect` runs the native Rust codec on the supplied identity
@@ -5875,7 +5922,7 @@ rejected.
   accept the Node client's nested `config` object, and endpoint success statuses
   are fixed by the SDK rather than caller-configurable.
 - Retry settings never apply to signed transaction or batch submission, or to a request carrying `canonicalAuth`/`X-Iroha-Nonce`: those final dispatches always use `redirect: "error"` and make exactly one Fetch call. `ToriiBrowserClient` applies the same redirect policy to signed transactions, canonical nonce-bearing requests, and configured dataspace-visible reads. Pre-dispatch validation reads, such as the node-capabilities check, retain the normal safe retry policy. A custom `fetchImpl` must preserve this one-shot boundary whenever it receives `redirect: "error"`; it must not follow 307/308 responses or replay the request after a network error, timeout, or retryable status.
-- Attach `retryTelemetryHook` to capture deterministic per-attempt telemetry for dashboards and SLO drills; events include phase (`response`/`network`/`timeout`), attempt numbers, method/URL, status or error metadata, backoffMs, profile name when set, durationMs for the attempt, and timestampMs so logs can be correlated with Torii-side traces.
+- Attach `retryTelemetryHook` to capture the retry phase, attempt numbers, method, URL, status or error, backoff, profile, duration and timestamp. Transport telemetry runs without waiting for the hook to finish. A thrown error or rejected promise leaves the request outcome unchanged.
 - Authentication headers can be supplied via `authToken` (maps to `Authorization: Bearer ...`) or `apiToken` (maps to `X-API-Token`). Requests that carry auth headers, `canonicalAuth`, or raw `private_key*` JSON fields pin to the client's base scheme/host; cross-host overrides are rejected, insecure `http`/`ws` requires `allowInsecure: true` (dev-only), and `insecureTransportTelemetryHook` captures any downgraded transports. Cross-host requests without sensitive material require `allowAbsoluteUrl: true`.
 - Runtime defaults can be pulled from `iroha_config` JSON/TOML by passing a camelCase config object (map `torii.api_tokens` to `torii.apiTokens`) to `new ToriiClient(url, { config })`. The helper `resolveToriiClientConfig({ config })` returns the merged settings if you need to inspect them directly.
 - SoraFS and DA integrations use the native SDK owners. Torii constructor options reject private test hooks and retired alias-header policy overrides.
@@ -5918,6 +5965,28 @@ consensus recovery and proof-derived outcomes are application-independent. The
 closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
+Stock requires a dedicated ML-DSA-65 gameplay key, distinct from the ML-DSA-65
+spending authority. Every `SignedGameCheckpointV1` includes a final `replay`
+field. Stock signs the length-delimited network, manifest, admission, checkpoint
+and replay with `stockCheckpointDigestV1`. Replay controls are in tick order and
+then slot order, with zero for removed slots. Other profiles supply an empty
+array. All signatures in a certificate must use one suite.
+
+For browser game transactions, include the approval's opaque `nativeIdentity`
+and the inspected Torii `baseUrl` with `networkId`, `networkPrefix` and
+`authority` when building and validating a signable. Pass the validated
+signable to finalization. The SDK checks the inspected account against the
+transaction and the signing key.
+
+A direct browser `ClaimGamePayoutV1` also requires a separate `payoutIdentity`
+from `await torii.inspectAccountIdentity(destination)` on the same network
+and HTTPS endpoint. Use the raw typed claim as the only instruction, and
+supply the two opaque identities on both input and signable. Both accounts
+must use ML-DSA-65. The destination inspection must be less than two minutes
+old and the transaction TTL at most two minutes. An expired request requires
+a fresh inspection and draft. This only checks the wire data. Core checks
+ownership, authorization and the remaining claim at execution.
+
 The same value codecs support the separate Arena payloads `ArenaTermsV1`,
 `ArenaParticipantV1`, `GamePayoutAllocationV1` and `ArenaResultV1`. Allocation
 slots must increase strictly and amounts must be positive exact quantities.
@@ -5935,7 +6004,8 @@ const instruction = buildJoinGameSessionV1({
   session_id: reviewedSession.session_id,
   input_key: inputPublicKey,
   application_data: applicationData,
-  invitation_signature: null,
+  resources: [],
+  invitation: null,
   expected_manifest_hash: reviewedSession.manifest_hash,
   expected_asset_definition: reviewedSession.asset_definition,
   expected_stake: reviewedSession.stake,
@@ -5950,6 +6020,133 @@ preconditions and the original undeployed four-field encoding are rejected.
 When a transaction also deposits an NFT, its `StakeGameItemV1` must identify the
 same session and expected manifest. The transaction's explicit wallet fee limit
 is separate from the stake and item deposit.
+
+### Stock settlement
+
+Any ML-DSA-65 account can submit a Stock settlement, including a fee payer
+outside the roster. A native builder can derive the entire instruction value
+from the canonical finalized record with
+`deriveStockSettlementV1(sessionRecordBytes, networkPrefix)` from
+`@iroha/iroha-js/stock-settlement`. Wrap the value with
+`buildGameInstructionV1("SettleGameSessionV1", value)`. The Stock profile
+supports zero-stake play and equal winner payouts or refunds. It excludes
+item stakes and equipment.
+
+The requesting app supplies **only** the unsigned transaction bytes to this
+wallet path. The wallet owns all pins and callbacks, including the exact
+session ID, XOR asset, Nexus fee cap and authority key. Read the current
+canonical `GameSessionRecordV1` from the wallet's independently authenticated
+finalized ledger view. An endpoint response or an app-provided record alone
+cannot establish finality.
+
+```js
+import {
+  approveStockSettlementV1,
+  verifyNativeStockSettlementV1,
+} from "@iroha/iroha-js/stock-settlement";
+
+const approved = await approveStockSettlementV1(payloadBytes, walletPins, {
+  readFinalizedSession: ({ networkId, sessionId }) =>
+    wallet.finalizedSessionBytes(networkId, sessionId),
+  verifySettlement: verifyNativeStockSettlementV1,
+  isCurrent: () => wallet.isCurrentRequest(requestId),
+  confirm: review => wallet.confirmStockSettlement(review),
+  signTransactionHash: ({ review }) =>
+    wallet.approvePendingStockHash(requestId, review.payloadHashHex),
+});
+```
+
+Use `verifyNativeStockFinalityV1` in the wallet's read method. Supply
+wallet-provisioned `policyBytes`, the selected `networkId`, `networkPrefix`,
+`sessionId`, and the wallet's last authenticated `previous` position.
+Only `evidenceBytes` can come from a mirror. Enforce a local freshness
+window on `creationTimeMs` and atomically retain `position` before exposing
+`sessionRecordBytes`. Keep the evidence used at approval. After submission,
+use `verifyNativeStockReceiptV1` with the same policy and selection,
+`previous` set to that approval position, `approvedEvidenceBytes`, the
+locally calculated `transactionHashHex` and new `evidenceBytes` ending
+at execution. A rejected transaction, different owner, changed award
+history or conflicting prefix cannot produce an execution receipt.
+See [the proof format](../../docs/source/stock_replay.md#sumeragi-execution-certificates)
+for the deployment and frame size limits.
+
+The pending-request method belongs to the wallet. It must match the request,
+replay the current authenticated row, check consent and consume the request
+once. The [native wallet signing API](../../crates/iroha_wallet/src/stock_signing.rs)
+rebuilds and signs the exact approved transaction. Return only the signature
+on success. No raw-digest signer should be exposed to the renderer.
+
+The Node bridge requires a matching native build. Browser wallets must bind
+their own authenticated native verifier and supply a trusted account inspection
+and its HTTPS origin. The verifier replays the selected session with the
+exact proof and outcome. The SDK independently checks the commitments,
+entrants, wager, pool, ordered awards and fee. Display the complete review,
+including signer, network, session, expiry and transaction digest. Use
+`isCurrent` to bind the request to its original connection, network and
+selected account. The SDK refreshes the source before signing and before
+returning the locally verified `approved.signature` and
+`approved.signedTransaction`. A refusal or error ends the request. Never retry
+it through a generic signing prompt.
+
+This path accepts one direct settlement with an authority-paid Nexus limit,
+no metadata, nonce, gas or attachments, a maximum 120-second lifetime and
+a maximum 524,288-byte Connect frame. `reviewStockSettlementV1` runs a
+read-only check and returns no signing capability.
+
+The [Connect requester](recipes/stock_connect.mjs) returns signed bytes
+to the submitting app. A requested fee limit is a proposal. The desktop
+wallet also authenticates its own fee quote after consent. Wallets using
+a detached ML-DSA-65 signer can send a canonical request with a single-key
+authority witness, then call `ToriiClient.validateFeeQuoteForDraft(draft, response)`
+on the bounded, strictly decoded response. That check establishes the
+quote's structure, payment terms and debit source. Authenticate the
+endpoint separately. Rebuild the transaction with the returned intent
+and compare the bytes with the reviewed payload before signing.
+
+#### Collecting a finalized Stock award
+
+A claim is a separate transaction with its own approval and fee. The signer
+can be any ML-DSA-65 fee payer. The wallet sends the **entire unpaid balance**
+to the account at the original slot. It refuses partial payments and redirects,
+including a redirect requested by the owner. Only a settled Stock record is
+eligible in this flow.
+
+Use `reviewStockClaimV1` for inspection, `approveStockClaimV1` for a custom
+wallet confirmation or `approveStockClaimInWalletV1` for the desktop dialog.
+In addition to the network, signer, session and fee pins, supply the independently
+selected `slot`, `owner`, exact decimal `amount` and finalized `revision` as
+a decimal string. A browser also needs a separate, fresh `payoutIdentity`
+inspection for the owner. Bind `verifyClaim` to `verifyNativeStockClaimV1`
+or its native wallet equivalent. The verifier reads the original award and
+remaining balance from the settled session. Any change of revision or source
+before the signature leaves the wallet invalidates the approval.
+`ClaimGamePayoutV1` signs the session, slot, owner destination and amount.
+Revision is a wallet freshness check. Once the signature is released, payment
+of a different slot can advance the session revision without invalidating
+this claim. The ledger checks the original owner and unpaid balance at execution.
+
+#### Desktop wallet integration
+
+[The source checkout's desktop renderer example](recipes/stock_settlement_wallet.mjs) uses
+`approveStockSettlementInWalletV1` to display the verified review in an
+isolated modal with the fee cap, pool, original slots, awards, full identifiers,
+commitments and expiry. It uses built-in browser APIs. Run this module only
+in a trusted, secure, top-level wallet renderer. Keep requester content and
+scripts in a separate process. The closed shadow root isolates styles and
+cannot protect against scripts running in the same renderer.
+
+Keep the original pending bytes, request ID, authenticated Connect origin,
+network, account, independent fee limit and finality checks in the native
+wallet. Expose narrowly scoped methods for that request. Return the canonical
+record from the wallet's finalized view, and use the native Stock verifier for
+the receipt. `canonicalStockSessionV1(recordJson, networkPrefix)` converts raw
+Torii text without rounding large integers. It does not authenticate the
+record. Recheck the exact pending digest and request lifetime in the native
+signer and consume its authorization once. Never expose private key bytes or a
+general-purpose signer to the renderer. A closed dialog, hidden page, expired
+request or lost connection must end the request without returning a signature.
+
+### Game proof workers and execution limits
 
 `@iroha/iroha-js/game-proof-worker` connects to an independently operated
 `iroha-game-worker-v1` HTTP service. `encodeGameVerificationRequestV1` takes

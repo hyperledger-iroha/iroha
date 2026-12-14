@@ -144,7 +144,7 @@ pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> O
             hash: leaf.read_h256()?,
             lt: leaf.read_u64(64)?,
         };
-        if !leaf.exhausted() || cursor.lt == 0 || found.is_some() {
+        if !leaf.exhausted() || cursor.lt == 0 || !nonzero(&cursor.hash) || found.is_some() {
             return None;
         }
         found = Some(cursor);
@@ -277,36 +277,44 @@ fn visit_page(
         {
             return Err(CertificatePageError::InvalidPage);
         }
-        let mut reader = TonBitReader::new(cell).ok_or(CertificatePageError::InvalidPage)?;
-        if reader.read_u64(4) != Some(7)
-            || reader.read_h256() != Some(*account)
-            || reader.read_u64(64) != Some(expected.lt)
-        {
-            return Err(CertificatePageError::InvalidPage);
-        }
+        let record = ton_account_transaction(&boc, *root, *account, expected.lt)
+            .ok_or(CertificatePageError::InvalidPage)?;
         let previous = Cursor {
-            hash: reader
-                .read_h256()
-                .ok_or(CertificatePageError::InvalidPage)?,
-            lt: reader
-                .read_u64(64)
-                .ok_or(CertificatePageError::InvalidPage)?,
+            hash: record.previous_hash,
+            lt: record.previous_lt,
         };
-        if previous.lt >= expected.lt {
+        if (previous.lt != 0) != nonzero(&previous.hash) {
             return Err(CertificatePageError::InvalidPage);
         }
-        if let Some(transaction) = ton_parse_transaction(&boc, *root, *account, expected.lt) {
+        if let Some(transaction) = record.for_event() {
             for index in 0..transaction.out_message_count {
                 let message = ton_transaction_out_message(&boc, transaction, index)
                     .ok_or(CertificatePageError::InvalidPage)?;
                 if let Some(body) = ton_sccp_ext_out_body(&boc, message, account) {
                     let mut probe = body.clone();
-                    if probe.read_u64(32) == Some(0x5343_4346) {
+                    let opcode = probe.read_u64(32);
+                    if opcode == Some(0x5343_4346) {
                         let cert = certificate_body(&boc, body)
                             .ok_or(CertificatePageError::InvalidPage)?;
                         if !visit(cert) {
                             return Err(CertificatePageError::VisitorRefused);
                         }
+                    } else if opcode == Some(u64::from(TON_SCCP_ROTATED_OP)) {
+                        let Some(TonSccpEventV1::Rotation {
+                            generation,
+                            until_ms,
+                            ..
+                        }) = ton_parse_sccp_rotation(&boc, transaction, index, account, probe)
+                        else {
+                            return Err(CertificatePageError::InvalidPage);
+                        };
+                        if ton_transaction_succeeded(&boc, transaction) != Some(true) {
+                            return Err(CertificatePageError::InvalidPage);
+                        }
+                        observe(Progress::Rotation {
+                            generation,
+                            until_ms,
+                        });
                     } else if let Some(event) = terminal_body(body.clone()) {
                         if ton_transaction_succeeded(&boc, transaction) != Some(true) {
                             return Err(CertificatePageError::InvalidPage);
@@ -376,17 +384,7 @@ fn terminal_body(mut body: TonBitReader<'_>) -> Option<TerminalEvent> {
 
 fn progress_body(mut body: TonBitReader<'_>) -> Option<Progress> {
     let event = match body.read_u64(32)? {
-        0x5343_5252 => {
-            let generation = body.read_u64(64)?;
-            body.read_h256()?;
-            let until_ms = body.read_u64(64)?;
-            body.read_u64(64)?;
-            Progress::Rotation {
-                generation,
-                until_ms,
-            }
-        }
-        0x5343_4b4e => {
+        value if value == u64::from(TON_SCCP_CHECKPOINTED_OP) => {
             let height = body.read_u64(64)?;
             body.read_h256()?;
             Progress::Checkpoint { height }
@@ -739,33 +737,143 @@ mod tests {
     }
 
     #[test]
+    fn rotation_discovery_requires_the_adjacent_checkpoint_and_successful_transaction() {
+        use crate::test_support::ton::{SyntheticTonChainV1, SyntheticTonEventV1};
+        let account = [7; 32];
+        let checkpoint = Some((account, 9, [4; 32]));
+        for (pair, succeeds) in [
+            (checkpoint, true),
+            (checkpoint, false),
+            (None, true),
+            (Some(([8; 32], 9, [4; 32])), true),
+            (Some((account, 8, [4; 32])), true),
+            (Some((account, 9, [0; 32])), true),
+        ] {
+            let event = SyntheticTonEventV1::Rotation {
+                generation: 8,
+                committee_root: [3; 32],
+                until_ms: 50_000,
+                start_height: 10,
+                now: 10,
+                checkpoint: pair,
+            };
+            let (wire, hash) =
+                SyntheticTonChainV1::transaction_boc(&account, 100, &event, succeeds);
+            let mut progress = Vec::new();
+            let result = certificates(
+                &wire,
+                &account,
+                Cursor { lt: 100, hash },
+                |_| panic!("cached handoff"),
+                |step| progress.push(step),
+            );
+            if succeeds && pair == checkpoint {
+                let older = result.unwrap().expect("the synthetic previous transaction");
+                assert_eq!(older.lt, 99);
+                assert!(nonzero(&older.hash));
+                assert_eq!(
+                    progress,
+                    [
+                        Progress::Checkpoint { height: 9 },
+                        Progress::Rotation {
+                            generation: 8,
+                            until_ms: 50_000
+                        },
+                    ]
+                );
+            } else {
+                assert_eq!(result, Err(CertificatePageError::InvalidPage));
+                assert!(
+                    !progress
+                        .iter()
+                        .any(|p| matches!(p, Progress::Rotation { .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_account_history_cannot_advance_past_an_empty_transaction() {
+        let mut arena = CellArenaV1::new();
+        let account = [8; 32];
+        let auxiliary = arena.cell(BitsV1::new().bit(false).bit(false), &[]);
+        let update = arena.cell(
+            BitsV1::new().uint(0x72, 8).bytes(&[1; 32]).bytes(&[2; 32]),
+            &[],
+        );
+        let description = arena.cell(&BitsV1::new(), &[]);
+        for case in 0..5 {
+            let mut bits = BitsV1::new();
+            bits.uint(7, 4)
+                .bytes(&account)
+                .uint(100, 64)
+                .bytes(&[u8::from(case == 1); 32])
+                .uint(if case == 4 { 99 } else { 0 }, 64)
+                .uint(1, 32)
+                .uint(if case == 2 { 513 } else { 0 }, 15)
+                .uint(2, 2)
+                .uint(2, 2)
+                .zero_currency();
+            let refs = [auxiliary, update, description];
+            let root = arena.cell(&bits, &refs[..if case == 3 { 2 } else { 3 }]);
+            let cursor = Cursor {
+                lt: 100,
+                hash: arena.hash(root),
+            };
+            let wire = arena.boc(root);
+            let result = certificates(
+                &wire,
+                &account,
+                cursor,
+                |_| panic!("no outputs"),
+                |_| panic!("no outputs"),
+            );
+            if case == 0 {
+                assert_eq!(result, Ok(None));
+                let boc = parse_ton_boc(&wire).unwrap();
+                assert!(ton_parse_transaction(&boc, boc.roots[0], account, 100).is_none());
+            } else {
+                assert_eq!(result, Err(CertificatePageError::InvalidPage));
+            }
+        }
+    }
+
+    #[test]
     fn account_cursor_selects_exact_shard_account_and_progress_has_exact_shape() {
         let mut arena = CellArenaV1::new();
         let account = [7; 32];
         let hash = [8; 32];
-        let empty = arena.cell(&BitsV1::new(), &[]);
-        let mut data = BitsV1::new();
-        data.uint(0, 5).zero_currency().bytes(&hash).uint(123, 64);
-        let leaf = LeafV1 {
-            bits: data,
-            refs: vec![empty],
+        let mut shard = |hash: [u8; 32]| {
+            let empty = arena.cell(&BitsV1::new(), &[]);
+            let mut data = BitsV1::new();
+            data.uint(0, 5).zero_currency().bytes(&hash).uint(123, 64);
+            let leaf = LeafV1 {
+                bits: data,
+                refs: vec![empty],
+            };
+            let edge = hashmap_edge(&mut arena, &[(key_bits(&account, 256), leaf)], 256, None);
+            let edge = arena.cell(&edge.bits, &edge.refs);
+            let accounts = arena.cell(BitsV1::new().bit(true).uint(0, 5).zero_currency(), &[edge]);
+            let mut bits = BitsV1::new();
+            bits.uint(u128::from(TON_SHARD_STATE_CONSTRUCTOR), 32)
+                .int(-239, 32)
+                .shard_ident(0)
+                .uint(0, 32)
+                .uint(0, 32)
+                .uint(0, 32)
+                .uint(0, 64)
+                .uint(0, 32)
+                .bit(false)
+                .bit(false);
+            let state = arena.cell(&bits, &[empty, accounts, empty]);
+            arena.boc(state)
         };
-        let edge = hashmap_edge(&mut arena, &[(key_bits(&account, 256), leaf)], 256, None);
-        let edge = arena.cell(&edge.bits, &edge.refs);
-        let accounts = arena.cell(BitsV1::new().bit(true).uint(0, 5).zero_currency(), &[edge]);
-        let mut bits = BitsV1::new();
-        bits.uint(u128::from(TON_SHARD_STATE_CONSTRUCTOR), 32)
-            .int(-239, 32)
-            .shard_ident(0)
-            .uint(0, 32)
-            .uint(0, 32)
-            .uint(0, 32)
-            .uint(0, 64)
-            .uint(0, 32)
-            .bit(false)
-            .bit(false);
-        let state = arena.cell(&bits, &[empty, accounts, empty]);
-        let proof = arena.boc(state);
+        let empty_cursor = shard([0; 32]);
+        assert_eq!(
+            account_cursor(SccpNetworkV1::TonMainnet, &empty_cursor, &account),
+            None
+        );
+        let proof = shard(hash);
         assert_eq!(
             account_cursor(SccpNetworkV1::TonMainnet, &proof, &account),
             Some(Cursor { lt: 123, hash })
@@ -792,13 +900,8 @@ mod tests {
             &[],
         );
         let boc = parse_ton_boc(&arena.boc(rotation)).unwrap();
-        assert_eq!(
-            progress_body(ordinary(&boc, boc.roots[0]).unwrap()),
-            Some(Progress::Rotation {
-                generation: 8,
-                until_ms: 99
-            })
-        );
+        // A rotation body alone no longer signals progress.
+        assert!(progress_body(ordinary(&boc, boc.roots[0]).unwrap()).is_none());
         assert!(
             certificates(
                 &proof,

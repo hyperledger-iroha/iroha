@@ -43,7 +43,7 @@ internal object PipelineStatusExtractor {
         return if (kind in STATUS_KINDS) Optional.of(kind) else Optional.empty()
     }
 
-    /** Reject retired detail fields and return a fresh metadata-only map. */
+    /** Validate public status metadata. Only state-resolved Applied requires a height. */
     @JvmStatic
     fun normalizePublicStatus(payload: Map<String, Any>?): Map<String, Any> {
         checkNotNull(payload) { "Pipeline status response must not be empty" }
@@ -92,6 +92,11 @@ internal object PipelineStatusExtractor {
         check(resolvedFrom in setOf("queue", "cache", "state")) {
             "Pipeline status has an unsupported resolution source"
         }
+        if (kind == "Applied" && resolvedFrom == "state") {
+            check("block_height" in normalizedStatus) {
+                "State-resolved Applied pipeline status must have a positive block height"
+            }
+        }
         val normalized = LinkedHashMap<String, Any>()
         normalized["hash"] = hash
         normalized["status"] = Collections.unmodifiableMap(normalizedStatus)
@@ -103,6 +108,13 @@ internal object PipelineStatusExtractor {
     /** Validate one exact global status observation and return its canonical kind. */
     @JvmStatic
     fun requireAuthoritativeStatus(payload: Map<String, Any>?, expectedHash: String): String {
+        val normalized = normalizeGlobalStatus(payload, expectedHash)
+        val status = normalized["status"] as Map<*, *>
+        return status["kind"] as String
+    }
+
+    /** Return a bound, immutable observation for classification and receipt construction. */
+    fun normalizeGlobalStatus(payload: Map<String, Any>?, expectedHash: String): Map<String, Any> {
         check(expectedHash.matches(Regex("[0-9a-f]{63}[13579bdf]"))) {
             "Requested transaction hash must be an exact lowercase marked 32-byte hash"
         }
@@ -111,15 +123,7 @@ internal object PipelineStatusExtractor {
             "Pipeline status hash does not match the requested transaction hash"
         }
         check(normalized["scope"] == "global") { "Pipeline status must use global scope" }
-        val status = normalized["status"] as Map<*, *>
-        val kind = status["kind"] as String
-        val resolvedFrom = normalized["resolved_from"] as String
-        if (kind == "Applied") {
-            check(hasPositiveBlockHeight(status["block_height"])) {
-                "Applied pipeline status must have a positive block height"
-            }
-        }
-        return kind
+        return normalized
     }
 
     // Torii emits a u64. JsonParser preserves integral tokens as Long or BigInteger.

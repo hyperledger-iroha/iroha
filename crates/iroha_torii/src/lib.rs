@@ -10991,64 +10991,13 @@ fn ram_lfe_proof_verifier_metadata_dto(
     })
 }
 #[cfg(feature = "app_api")]
-fn ram_lfe_execution_receipt_payload_dto(
-    payload: &iroha_data_model::ram_lfe::RamLfeExecutionReceiptPayload,
-) -> routing::RamLfeExecutionReceiptPayloadDto {
-    routing::RamLfeExecutionReceiptPayloadDto {
-        program_id: payload.program_id.to_string(),
-        program_digest: payload.program_digest.to_string(),
-        backend: payload.backend.as_str().to_owned(),
-        verification_mode: ram_lfe_verification_mode_label(payload.verification_mode).to_owned(),
-        input_ciphertext_hash: payload.input_ciphertext_hash.to_string(),
-        output_ciphertext_hash: payload.output_ciphertext_hash.to_string(),
-        parameter_digest: payload.parameter_digest.to_string(),
-        evaluation_key_digest: payload.evaluation_key_digest.to_string(),
-        output_hash: payload.output_hash.to_string(),
-        associated_data_hash: payload.associated_data_hash.to_string(),
-        executed_at_ms: payload.executed_at_ms,
-        expires_at_ms: payload.expires_at_ms,
-    }
-}
-#[cfg(feature = "app_api")]
-fn ram_lfe_receipt_attestation_dto(
-    attestation: &iroha_data_model::ram_lfe::RamLfeReceiptAttestation,
-) -> routing::RamLfeReceiptAttestationDto {
-    match attestation {
-        iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Signed(signature) => {
-            routing::RamLfeReceiptAttestationDto {
-                kind: "signed".to_owned(),
-                signature: Some(hex::encode_upper(signature.payload())),
-                proof_backend: None,
-                proof_b64: None,
-            }
-        }
-        iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Proof(proof) => {
-            routing::RamLfeReceiptAttestationDto {
-                kind: "proof".to_owned(),
-                signature: None,
-                proof_backend: Some(proof.backend.clone()),
-                proof_b64: Some(BASE64_STANDARD.encode(&proof.bytes)),
-            }
-        }
-    }
-}
-#[cfg(feature = "app_api")]
-fn ram_lfe_execution_receipt_dto(
-    receipt: &iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
-) -> routing::RamLfeExecutionReceiptDto {
-    routing::RamLfeExecutionReceiptDto {
-        payload: ram_lfe_execution_receipt_payload_dto(&receipt.payload),
-        attestation: ram_lfe_receipt_attestation_dto(&receipt.attestation),
-    }
-}
-#[cfg(feature = "app_api")]
 fn identifier_resolution_receipt_payload_dto(
     payload: &iroha_data_model::identifier::IdentifierResolutionReceiptPayload,
 ) -> routing::IdentifierResolutionReceiptPayloadDto {
     routing::IdentifierResolutionReceiptPayloadDto {
         network_id: hex::encode(payload.network_id.as_bytes()),
         policy_id: payload.policy_id.to_string(),
-        execution: ram_lfe_execution_receipt_payload_dto(&payload.execution),
+        execution: (&payload.execution).into(),
         opening: routing::IdentifierOutputOpeningDto {
             payload: routing::IdentifierOutputOpeningPayloadDto {
                 program_id: payload.opening.payload.program_id.to_string(),
@@ -11160,23 +11109,14 @@ fn identifier_policy_summary_dto(
 fn ram_lfe_execute_response(
     receipt: &iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
     draft: &identifier_resolution::RamLfeExecutionDraft,
-) -> routing::RamLfeExecuteResponseDto {
-    routing::RamLfeExecuteResponseDto {
-        program_id: receipt.payload.program_id.to_string(),
-        program_id_canonical: hex::encode_upper(identifier_resolution::program_id_bytes(
-            &receipt.payload.program_id,
-        )),
-        opaque_hash: draft.opaque_hash.to_string(),
-        receipt_hash: draft.receipt_hash.to_string(),
-        opaque_output: hex::encode_upper(&draft.output),
-        output_hash: draft.output_hash.to_string(),
-        associated_data_hash: draft.associated_data_hash.to_string(),
-        executed_at_ms: draft.executed_at_ms,
-        expires_at_ms: draft.expires_at_ms,
-        backend: draft.backend.as_str().to_owned(),
-        verification_mode: ram_lfe_verification_mode_label(draft.verification_mode).to_owned(),
-        receipt: ram_lfe_execution_receipt_dto(receipt),
-    }
+) -> Result<routing::RamLfeExecuteResponseDto, Error> {
+    routing::RamLfeExecuteResponseDto::from_execution(
+        receipt,
+        &draft.output,
+        draft.opaque_hash,
+        draft.receipt_hash,
+    )
+    .map_err(|error| identifier_internal_error(error.to_string()))
 }
 #[cfg(feature = "app_api")]
 fn ram_lfe_receipt_verify_response(
@@ -11202,7 +11142,7 @@ fn identifier_receipt_response(
 ) -> routing::IdentifierResolveResponseDto {
     routing::IdentifierResolveResponseDto {
         payload: identifier_resolution_receipt_payload_dto(&receipt.payload),
-        attestation: ram_lfe_receipt_attestation_dto(&receipt.attestation),
+        attestation: (&receipt.attestation).into(),
         phone_retail_canonicality: receipt.phone_retail_canonicality.clone(),
     }
 }
@@ -34238,12 +34178,9 @@ async fn handler_ram_lfe_execute(
         &method,
         &uri,
         body.as_ref(),
-        OWNER_EXECUTE_MAX_BODY_BYTES,
+        ram_lfe_execution_body_limit(&app),
     )
     .await?;
-    let request: routing::RamLfeExecuteRequestDto = norito::json::from_slice(body.as_ref())
-        .map_err(|error| identifier_conversion_error(error.to_string()))?;
-
     let program_id = iroha_data_model::ram_lfe::RamLfeProgramId::from_str(
         program_id_literal.trim(),
     )
@@ -34252,29 +34189,65 @@ async fn handler_ram_lfe_execute(
             iroha_data_model::query::error::QueryExecutionFail::Conversion(err.to_string()),
         ))
     })?;
-    let world = app.state.world_view();
-    let Some(program_policy) = world.ram_lfe_program_policies().get(&program_id).cloned() else {
+    let Some(program_policy) = app
+        .state
+        .world_view()
+        .ram_lfe_program_policies()
+        .get(&program_id)
+        .cloned()
+    else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     if !program_policy.active {
         return Ok(StatusCode::CONFLICT.into_response());
     }
     require_identifier_program_owner(&caller, &program_policy)?;
-    identifier_resolution::require_supported_program_policy(&program_policy)
-        .map_err(|value| identifier_execution_error(&value))?;
+    // Only the ledger policy and the node's chain select the wire format.
+    let taira_bfv = iroha_data_model::is_taira_testnet(app.state.chain_id_ref())
+        && matches!(
+            program_policy.backend,
+            iroha_crypto::RamLfeBackend::BfvAffineV1 | iroha_crypto::RamLfeBackend::BfvProgrammedV1
+        );
+    if !taira_bfv {
+        identifier_resolution::require_supported_program_policy(&program_policy)
+            .map_err(|value| identifier_execution_error(&value))?;
+        if body.len() > OWNER_EXECUTE_MAX_BODY_BYTES {
+            return Ok(canonical_account_body_limit_response());
+        }
+    }
     let Some(resolver) = app.identifier_resolver.as_ref() else {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
-    let draft = derive_ram_lfe_request_draft(
-        resolver,
-        &program_policy,
-        &request,
-        app.state.network_id_ref(),
-    )?;
-    let receipt = resolver
-        .issue_execution_receipt(&program_policy, &draft)
-        .map_err(|value| identifier_execution_error(&value))?;
-    let response = ram_lfe_execute_response(&receipt, &draft);
+    let (draft, receipt) = if taira_bfv {
+        let evaluated =
+            identifier_resolution::taira_bfv::execute(&app, resolver, &program_policy, body)
+                .await?;
+        // The owner or policy may have changed while evaluation was queued.
+        if app
+            .state
+            .world_view()
+            .ram_lfe_program_policies()
+            .get(&program_id)
+            != Some(&program_policy)
+        {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        evaluated
+    } else {
+        let request: routing::RamLfeExecuteRequestDto = norito::json::from_slice(body.as_ref())
+            .map_err(|error| identifier_conversion_error(error.to_string()))?;
+        let draft = derive_ram_lfe_request_draft(
+            resolver,
+            &program_policy,
+            &request,
+            app.state.network_id_ref(),
+        )?;
+        let receipt = resolver
+            .issue_execution_receipt(&program_policy, &draft)
+            .map_err(|value| identifier_execution_error(&value))?;
+        (draft, receipt)
+    };
+    let response = ram_lfe_execute_response(&receipt, &draft)?;
     let response = json_ok(&response)?;
     identifier_resolution::owner_prf::validate_owner_prf_lease(
         draft.executed_at_ms,
@@ -34298,14 +34271,15 @@ async fn handler_ram_lfe_receipt_verify(
         "v1/ram-lfe/receipts/verify",
     )
     .await?;
+    let receipt = request.receipt;
     let output_hash_matches = match request.output_hex.as_deref() {
         Some(output_hex) => match parse_hex_bytes(output_hex, "output_hex") {
-            Ok(output) => Some(
-                iroha_crypto::ram_lfe_output_hash(&output) == request.receipt.payload.output_hash,
-            ),
+            Ok(output) => {
+                Some(iroha_crypto::ram_lfe_output_hash(&output) == receipt.payload.output_hash)
+            }
             Err(err) => {
                 return json_ok(&ram_lfe_receipt_verify_response(
-                    &request.receipt,
+                    &receipt,
                     None,
                     Some(err.to_string()),
                 ));
@@ -34313,33 +34287,34 @@ async fn handler_ram_lfe_receipt_verify(
         },
         None => None,
     };
-    let world = app.state.world_view();
-    let Some(program_policy) = world
+    let Some(program_policy) = app
+        .state
+        .world_view()
         .ram_lfe_program_policies()
-        .get(&request.receipt.payload.program_id)
+        .get(&receipt.payload.program_id)
         .cloned()
     else {
         return json_ok(&ram_lfe_receipt_verify_response(
-            &request.receipt,
+            &receipt,
             output_hash_matches,
             Some(format!(
                 "RAM-LFE program policy {} is not registered",
-                request.receipt.payload.program_id
+                receipt.payload.program_id
             )),
         ));
     };
-    if let Err(error) = identifier_resolution::require_supported_program_policy(&program_policy)
-        .and_then(|()| {
-            request
-                .receipt
-                .payload
-                .backend
-                .require_production_support()
-                .map_err(Into::into)
-        })
+    if !iroha_data_model::is_taira_testnet(app.state.chain_id_ref())
+        && let Err(error) = identifier_resolution::require_supported_program_policy(&program_policy)
+            .and_then(|()| {
+                receipt
+                    .payload
+                    .backend
+                    .require_production_support()
+                    .map_err(Into::into)
+            })
     {
         return json_ok(&ram_lfe_receipt_verify_response(
-            &request.receipt,
+            &receipt,
             output_hash_matches,
             Some(error.to_string()),
         ));
@@ -34353,10 +34328,12 @@ async fn handler_ram_lfe_receipt_verify(
         .try_into()
         .unwrap_or(u64::MAX);
     let validation = iroha_core::smartcontracts::isi::ram_lfe::validate_execution_receipt_at(
-        &request.receipt,
+        &receipt,
         &program_policy,
         now_ms,
         iroha_core::zk_guardrails::guardrails_from_config(&app.state.zk_snapshot()),
+        app.state.chain_id_ref(),
+        app.state.network_id_ref(),
     )
     .err();
     let validation = match (validation, output_hash_matches) {
@@ -34366,7 +34343,7 @@ async fn handler_ram_lfe_receipt_verify(
         (result, _) => result,
     };
     json_ok(&ram_lfe_receipt_verify_response(
-        &request.receipt,
+        &receipt,
         output_hash_matches,
         validation,
     ))
@@ -38719,6 +38696,7 @@ impl Torii {
             GAME_CAPABILITIES => public_get(handler_game_capabilities);
             GAME_SESSION_LIST => public_get(handler_game_list);
             GAME_SESSION_GET => public_get(handler_game_get);
+            GAME_SESSION_PROOF => public_get(game::proof::handler);
             GAME_VERIFICATION_GET => public_get(handler_game_verification);
             VPN_PROFILE => public_get(handler_get_vpn_profile);
             VPN_QUOTE_CREATE => limited_canonical_signature_post(handler_create_vpn_quote, vpn::VPN_MUTATION_REQUEST_MAX_BYTES_V1);

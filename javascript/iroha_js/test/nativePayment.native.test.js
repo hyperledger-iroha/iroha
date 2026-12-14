@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { getNativeBinding } from "../src/native.js";
-import { NativePaymentOperation, VerifiedPaymentReceipt, VerifiedPaymentReturn, NativePaymentVerificationError, NativePaymentReturnVerificationError } from "../src/nativePayment.js";
+import { NativePaymentOperation, PaymentInbox, VerifiedPaymentReceipt, VerifiedPaymentReturn, NativePaymentVerificationError, NativePaymentReturnVerificationError } from "../src/nativePayment.js";
 
 const binding = getNativeBinding();
 assert.ok(binding, "an authenticated same-revision native artifact is mandatory");
@@ -24,17 +24,25 @@ for (const name of ["openPaymentInboxV1", "nativePaymentWorkflowIdV1", "nativePa
 
 function withInbox(run) {
   const root = mkdtempSync(join(tmpdir(), "iroha-native-payment-boundary-"));
-  try { return run(binding.openPaymentInboxV1(join(root, "inbox"), 753)); }
+  try {
+    return run(
+      binding.openPaymentInboxV1(join(root, "inbox"), 753),
+      PaymentInbox.open(join(root, "wrapped"), { accountChainDiscriminant: 753 }),
+    );
+  }
   finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 test("raw native handles reject other owner types, ordinary objects, and forged prototypes", () => {
-  withInbox(inbox => {
-    // Installing an opaque N-API External as a prototype crashes V8 during
-    // normalization. Forge the same observable prototype on a plain JS target.
-    const inherited = new Proxy({}, { getPrototypeOf: () => inbox });
-    assert.equal(Object.getPrototypeOf(inherited), inbox);
-    for (const wrong of [inbox, {}, Object.create(null), inherited, new Uint8Array([1])]) {
+  withInbox((inbox, wrapped) => {
+    // Installing an opaque N-API External as a prototype crashes V8 on Node 26.
+    // A proxy can report it safely. Use real inheritance for the JS objects.
+    const spoofed = new Proxy({}, { getPrototypeOf: () => inbox });
+    assert.equal(Object.getPrototypeOf(spoofed), inbox);
+    const forged = Object.create(wrapped);
+    assert.throws(() => forged.credit(null, "customer", "destination"), /payment inbox must come from its native factory/);
+    const inheritedHandle = Object.create(Object.freeze({ handle: inbox }));
+    for (const wrong of [inbox, {}, Object.create(null), spoofed, wrapped, forged, inheritedHandle, new Uint8Array([1])]) {
       for (const operation of [
         () => binding.nativePaymentFullReturnCreateV1(wrong, wrong, "100", "{}"),
         () => binding.nativePaymentReturnTermsJsonV1(wrong),

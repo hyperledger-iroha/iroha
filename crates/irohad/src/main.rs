@@ -3774,6 +3774,15 @@ impl Iroha {
                 handle.startup_recovery(),
                 supervisor.shutdown_signal(),
             ));
+            if let Some(runtime) = runtime_deps.sumeragi_pq_finality.clone() {
+                supervisor.monitor(iroha_core::sumeragi::finality::pq::service::start(
+                    Arc::clone(&state),
+                    handle.identity().clone(),
+                    handle.startup_recovery(),
+                    supervisor.shutdown_signal(),
+                    runtime,
+                ));
+            }
             // Current attestations read only their tip pair once this child has
             // minted the retained authority after the same completed recovery.
             supervisor.monitor(
@@ -8220,6 +8229,24 @@ pub fn run_with_runtime_provider_registry(
 ) -> ReportResult<(), MainError> {
     run_main(build, Some(registry), None)
 }
+/// Launch a validator with an independently commissioned PQ publication service.
+///
+/// The deployment supplies the implementation directly. The standard provider
+/// catalog cannot install it, request signing keys, or choose the PQ roster.
+/// Pass `None` to retain the standard launcher policy for other credentials.
+/// Defer custody access until the supervisor calls the runtime's `open` after
+/// successful native recovery. External launchers cannot host Inrou V1.
+///
+/// # Errors
+/// Returns a launcher error for a non-validator or emergency Fast configuration,
+/// failed provider resolution, startup failure or failed supervised execution.
+pub fn run_with_sumeragi_pq_finality(
+    build: CompiledBuildMetadata,
+    registry: Option<&dyn IrohaRuntimeProviderRegistryV1>,
+    runtime: Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>,
+) -> ReportResult<(), MainError> {
+    run_main_with_config_guard(build, registry, None, None, Some(runtime))
+}
 /// Deployment-launcher guard evaluated over the parsed daemon configuration.
 type IrohaLauncherConfigGuardV1 = fn(&Config) -> Result<(), String>;
 /// Run the standard CLI launcher with a deployment-owned configuration guard.
@@ -8233,7 +8260,7 @@ pub(crate) fn run_with_config_guard(
     build: CompiledBuildMetadata,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, None, None, Some(guard))
+    run_main_with_config_guard(build, None, None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned provider registry and
 /// configuration guard.
@@ -8245,7 +8272,7 @@ pub(crate) fn run_with_runtime_provider_registry_and_config_guard(
     registry: &dyn IrohaRuntimeProviderRegistryV1,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, Some(registry), None, Some(guard))
+    run_main_with_config_guard(build, Some(registry), None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned private Musubi publication factory.
 ///
@@ -8547,6 +8574,7 @@ fn run_main(
         runtime_provider_registry,
         musubi_publication_factory,
         None,
+        None,
     )
 }
 fn run_main_with_config_guard(
@@ -8556,6 +8584,7 @@ fn run_main_with_config_guard(
         Box<dyn musubi_publication_service::MusubiPublicationPrivateServiceFactoryV1>,
     >,
     launcher_config_guard: Option<IrohaLauncherConfigGuardV1>,
+    pq_runtime: Option<Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>>,
 ) -> ReportResult<(), MainError> {
     let args = parse_args(build);
     let lang = i18n::detect_language(args.language.as_deref());
@@ -8591,6 +8620,13 @@ fn run_main_with_config_guard(
         .map_err(|error| Report::new(MainError::Config).attach(error))?;
     }
     let emergency_fast = config.kura.init_mode == InitMode::Fast;
+    if pq_runtime.is_some()
+        && (emergency_fast
+            || config.sumeragi.role != iroha_config::parameters::actual::NodeRole::Validator)
+    {
+        return Err(Report::new(MainError::Config)
+            .attach("Sumeragi PQ publication requires a validator with authenticated recovery"));
+    }
     if let Some(guard) = launcher_config_guard {
         guard(&config).map_err(|error| {
             Report::new(MainError::Config).attach(format!(
@@ -8889,6 +8925,8 @@ fn run_main_with_config_guard(
                 }
             }
         };
+        let mut runtime_deps = runtime_deps;
+        runtime_deps.sumeragi_pq_finality = pq_runtime;
         Ok(runtime_deps.with_sumeragi_fresh_key_assertion(args.startup.sumeragi_assert_fresh_key))
     }) {
         Ok((mut prepared, runtime_deps)) => {

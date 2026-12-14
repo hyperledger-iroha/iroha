@@ -348,6 +348,7 @@ mod tests {
                 stx.world.account(&escrow).is_ok(),
                 "{network:?} escrow registered"
             );
+            assert!(stx.world.account_controller(&escrow).is_none());
             assert!(is_escrow(&*stx.world, &escrow));
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert_eq!(route.escrow, escrow);
@@ -357,6 +358,33 @@ mod tests {
         assert!(!is_escrow(&*stx.world, &authority(1)));
         let error = create_route_escrows(&mut stx).expect_err("second creation");
         assert!(error.to_string().contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn missing_route_accounts_cannot_be_created_after_genesis() {
+        use iroha_data_model::isi::error::AccountAdmissionError;
+
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        assert!(matches!(
+            create_route_escrows(&mut stx),
+            Err(Error::AccountAdmission(
+                AccountAdmissionError::ProtocolAccountRegistration
+            ))
+        ));
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let escrow = escrow_account(stx.network_id(), network).expect("route");
+            assert!(matches!(
+                Register::account(Account::new(escrow.clone())).execute(&authority(1), &mut stx),
+                Err(Error::AccountAdmission(
+                    AccountAdmissionError::ProtocolAccountRegistration
+                ))
+            ));
+            assert!(stx.world.account(&escrow).is_err());
+            assert!(stx.world.account_controller(&escrow).is_none());
+            assert!(!store::routes::contains(&*stx.world, &network));
+        }
     }
 
     #[test]

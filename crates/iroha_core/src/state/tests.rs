@@ -1952,6 +1952,31 @@ fn configure_axt_fixture_lane_catalog(state: &mut State, lane_catalog: &LaneCata
     }
     world.commit();
 }
+state_test! { sync taira_bfv_restores_a_registered_policy_only_for_the_snapshot_chain
+    use iroha_crypto::{Algorithm, KeyPair, bfv_affine_policy_commitment, taira_bfv_key_material};
+    let id: RamLfeProgramId = "taira_restore".parse().unwrap();
+    let owner = AccountId::new(crate::state::checked_keypair().public_key().clone());
+    let signer = KeyPair::try_random_with_algorithm(Algorithm::MlDsa87).unwrap();
+    let context = norito::encode_canonical(&id).unwrap();
+    let chain = iroha_primitives::chain_id::TAIRA_CHAIN_ID;
+    let seed = [0x76; 32];
+    let (public, _, _) = taira_bfv_key_material(chain, 63, &seed, &context).unwrap();
+    let commitment = bfv_affine_policy_commitment(&seed, &norito::encode_canonical(&public).unwrap()).unwrap();
+    let mut policy = RamLfeProgramPolicy::new(
+        id.clone(), owner, RamLfeBackend::BfvAffineV1, RamLfeVerificationMode::Signed,
+        commitment, signer.public_key().clone(),
+    );
+    policy.active = true;
+    let mut world = World::default();
+    world.ram_lfe_program_policies.insert(id.clone(), policy.clone());
+    let mut snapshot = norito::json::to_value(&snapshot_state_from_world(world)).unwrap();
+    let error = deserialize_state_snapshot_value(snapshot.clone()).err().expect("BFV outside Taira");
+    assert!(error.to_string().contains("world.ram_lfe_program_policies.taira_restore"), "{error}");
+    snapshot.as_object_mut().unwrap().insert("chain_id".into(), norito::json::to_value(&ChainId::from(chain)).unwrap());
+    let restored = deserialize_state_snapshot_value(snapshot).expect("Taira restores its BFV policy");
+    let view = restored.view();
+    assert_eq!(view.world().ram_lfe_program_policies().get(&id), Some(&policy));
+}
 state_test! { sync deserialize_rejects_invalid_ram_lfe_program_policy_storage
     let owner = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let resolver = crate::state::checked_keypair();
@@ -1959,7 +1984,7 @@ state_test! { sync deserialize_rejects_invalid_ram_lfe_program_policy_storage
     let_row! { policy = RamLfeProgramPolicy::new( program_id.clone(), owner, RamLfeBackend::HkdfSha3_512PrfV1, RamLfeVerificationMode::Proof, PolicyCommitment { backend: RamLfeBackend::HkdfSha3_512PrfV1, policy_hash: Hash::new(b"policy"), public_parameters: Vec::new(), }, resolver.public_key().clone(), ) };
     let mut policies = Storage::default();
     policies.insert(program_id, policy);
-    let_row! { err = deserialize::validate_ram_lfe_program_policies(&policies) .expect_err("invalid policy must be rejected") };
+    let_row! { err = deserialize::validate_ram_lfe_program_policies(&policies, None) .expect_err("invalid policy must be rejected") };
     let message = err.to_string();
     assert!(
         message.contains("world.ram_lfe_program_policies.test_program"),
@@ -22518,7 +22543,7 @@ state_test! { sync inrou_reachable_restore_rejects_invalid_and_miskeyed_runtime_
         );
     }
 }
-state_test! { sync service_restore_rejects_fhe_bindings_secrets_and_rows
+state_test! { sync taira_fhe_restore_checks_chain_and_validates_bindings_secrets_and_rows
     use iroha_data_model::soracloud::{
         SECRET_ENVELOPE_VERSION_V1, SORA_SERVICE_SECRET_ENTRY_VERSION_V1,
         SORA_SERVICE_STATE_ENTRY_VERSION_V1, SecretEnvelopeEncryptionV1,
@@ -22575,8 +22600,20 @@ state_test! { sync service_restore_rejects_fhe_bindings_secrets_and_rows
         if variant == 0 {
             deserialize_state_snapshot_value(value).expect("supported storage restores");
         } else {
-            let error = deserialize_state_snapshot_value(value).err().expect("FHE restore must fail closed");
+            let error = deserialize_state_snapshot_value(value.clone()).err().expect("other chains refuse FHE");
             assert!(error.to_string().contains("soracloud_fhe_unavailable"), "variant {variant}: {error}");
+            let mut taira = value;
+            taira.as_object_mut().expect("state envelope").insert(
+                "chain_id".into(),
+                norito::json::to_value(&ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID)).unwrap(),
+            );
+            let restored = deserialize_state_snapshot_value(taira);
+            if variant == 1 {
+                restored.expect("Taira restores a valid FHE deployment");
+            } else {
+                let error = restored.err().expect("unrecorded secret changes and malformed rows must still fail");
+                assert!(!error.to_string().contains("soracloud_fhe_unavailable"), "{error}");
+            }
         }
     }
 }

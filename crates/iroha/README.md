@@ -24,6 +24,15 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+`Client::execute_taira_bfv_program(&policy, b"public fixture")` runs a
+registered affine or programmed BFV policy using the configured Taira owner
+account. Supply the active `RamLfeProgramPolicy` from a trusted view of the
+same genesis. The client encrypts the input, signs the exact request and
+checks the resolver's ML-DSA-87 receipt, network, expiry and input and output
+hashes locally. The result contains the original `receipt` and canonical
+Norito `output_ciphertext` bytes. This diagnostic BFV profile provides no
+confidentiality. Use disposable keys and synthetic public data only.
+
 `Client::post_taira_ram_lfe_affine([u8; 32])` signs a public test challenge
 with the configured Taira account. The client checks the genesis, challenge,
 RNS-BGV profile, all 32 affine outputs, ciphertext level and Galois count.

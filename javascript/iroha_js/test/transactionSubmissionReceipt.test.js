@@ -7,6 +7,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 import { ToriiClient, ToriiHttpError } from "../src/toriiClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
+import { parseSubmissionReceiptJson, validateSubmissionReceipt } from "../src/transactionSubmissionReceipt.js";
 
 // The V1 log transaction and receipt use distinct Ed25519 test seeds (32 bytes of 0x41 and 0x42).
 const vector = JSON.parse(readFileSync(
@@ -25,6 +26,10 @@ function transport(reply, overrides = {}, timeoutMs) {
   const client = new ToriiClient("https://node.example", {
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     [TORII_TEST_NATIVE_BINDING]: {
+      accountPublicKeyAdmit(curve, bytes) {
+        const group = new Map([[3, bls12_381.G1], [5, bls12_381.G2]]).get(curve);
+        if (!group || group.Point.fromBytes(bytes).is0()) throw new Error("invalid BLS key");
+      },
       encodeSignedTransactionVersioned: (bytes) => Buffer.from(bytes),
       hashSignedTransaction(bytes) {
         assert.deepEqual(bytes, signed);
@@ -243,6 +248,39 @@ test("receipt shape checks accept compressed curve keys and SM2 distinguished ID
   ]) {
     const { client } = transport(() => response({ ...receipt, payload: { ...receipt.payload, signer } }));
     assert.equal((await client.submitTransaction(signed)).payload.signer, signer);
+  }
+});
+
+test("Node checks both BLS groups through the client's native key owner for JSON and Norito", async () => {
+  for (const [curve, prefix, group] of [[3, "ea0130", bls12_381.G1], [5, "eb0160", bls12_381.G2]]) {
+    const bytes = group.Point.BASE.toBytes(true);
+    const signer = prefix + Buffer.from(bytes).toString("hex").toUpperCase();
+    const signedReceipt = { ...receipt, payload: { ...receipt.payload, signer } };
+    for (const binary of [false, true]) {
+      const refusal = new Error("native key refused");
+      const calls = [];
+      const { client } = transport(() => binary
+        ? new Response(frame, { status: 202, headers: { ...headers, "content-type": "application/x-norito" } })
+        : response(signedReceipt), {
+        decodeTransactionReceiptJson: () => JSON.stringify(signedReceipt),
+        accountPublicKeyAdmit(id, key) { calls.push([id, key]); throw refusal; },
+      });
+      await assert.rejects(client.submitTransaction(signed), (error) => error.cause === refusal);
+      assert.deepEqual(calls, [[curve, bytes]]);
+    }
+    const missing = transport(() => response(signedReceipt), { accountPublicKeyAdmit: undefined });
+    await assert.rejects(missing.client.submitTransaction(signed), /signer/u);
+  }
+});
+
+test("browser receipt validation checks nonidentity BLS keys without a native binding", () => {
+  for (const [prefix, group] of [["ea0130", bls12_381.G1], ["eb0160", bls12_381.G2]]) {
+    const withKey = (point) => ({
+      ...receipt, payload: { ...receipt.payload, signer: prefix + point.toHex(true).toUpperCase() },
+    });
+    const valid = withKey(group.Point.BASE);
+    assert.deepEqual(parseSubmissionReceiptJson(JSON.stringify(valid), "application/json", hash), valid);
+    assert.throws(() => validateSubmissionReceipt(withKey(group.Point.ZERO), hash), /signer/u);
   }
 });
 

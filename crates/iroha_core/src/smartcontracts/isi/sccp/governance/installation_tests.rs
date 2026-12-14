@@ -1,13 +1,11 @@
 //! Atomic route installation behind both unavailable production launch gates.
 //!
-//! A genuine committed Global tip supplies the chain identity. Explicit retained committee
-//! fixture data exercises registration consumers without claiming ballot or launch authority.
+//! Signed SCCP genesis supplies the original Global identity, committee and empty routes.
+//! The fixture does not confer ballot or launch authority.
 
 use super::*;
 use crate::{
-    smartcontracts::isi::sccp::test_support::{
-        authority, install_generation, sample_generation_at, sample_pin,
-    },
+    smartcontracts::isi::sccp::test_support::{authority, sample_pin, signed_sccp_chain},
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
@@ -19,11 +17,9 @@ use iroha_data_model::{
     parameter::{CustomParameter, Parameter, sccp_operator},
     sccp::{
         deployment::SccpEvmDeploymentV1, events::SccpRevisionActivationChangedV1,
-        generation::SccpGenerationMemberV1, params::SccpParametersV1,
-        registry::SccpRouteRevisionV1,
+        params::SccpParametersV1, registry::SccpRouteRevisionV1,
     },
 };
-use iroha_model_base::topology::LaneId;
 use iroha_sccp::v1::evm_abi::ConstructorArgsV1;
 use mv::storage::StorageReadOnly as _;
 use std::num::NonZeroU64;
@@ -39,13 +35,17 @@ fn chain_and_header() -> (CertifiedTestChain, BlockHeader) {
 fn chain_and_header_with_operator(
     operator: Option<&AccountId>,
 ) -> (CertifiedTestChain, BlockHeader) {
-    let mut config = TestChainConfig::new(World::new(), 1_000);
-    if let Some(operator) = operator {
-        config.genesis_parameters.push(Parameter::Custom(
-            sccp_operator::custom_parameter(operator).unwrap(),
-        ));
-    }
-    let chain = CertifiedTestChain::start(config).expect("genuine committed Global parent");
+    let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+        if let Some(operator) = operator {
+            config.genesis_parameters.push(Parameter::Custom(
+                sccp_operator::custom_parameter(operator).unwrap(),
+            ));
+        }
+    });
+    with_successor_header(chain)
+}
+
+fn with_successor_header(chain: CertifiedTestChain) -> (CertifiedTestChain, BlockHeader) {
     let parent = chain.state().view().native_execution_tip().unwrap();
     let header = BlockHeader::new(
         NonZeroU64::new(parent.height() + 1).unwrap(),
@@ -58,27 +58,15 @@ fn chain_and_header_with_operator(
 }
 
 fn initialize(stx: &mut StateTransaction<'_, '_>, instance: [u8; 32]) -> SccpRegisterRouteActionV1 {
-    store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(stx).expect("empty route escrows");
-    let mut generation = sample_generation_at(1, 1);
-    generation.members = (1..=4)
-        .map(|seed| {
-            Some(SccpGenerationMemberV1 {
-                lane_id: LaneId::new(0),
-                validator: authority(seed),
-                activation_height: 1,
-            })
-        })
-        .collect();
-    install_generation(stx, 1, &(generation)).expect("retained resolved committee fixture");
-    store::committee_current::set(stx, 1);
+    let generation =
+        store::committee_generations::get(&*stx.world, &1).expect("registered original committee");
     let constructor = ConstructorArgsV1 {
         taira_network_id: *stx.network_id().as_bytes(),
         consensus_instance: instance,
         network: NETWORK,
         route_revision: 1,
         max_wrapped_supply: 1_000_000_000_000,
-        pin: sample_pin(&generation),
+        pin: sample_pin(generation),
     };
     let register = SccpRegisterRouteActionV1 {
         network: NETWORK,
@@ -581,7 +569,14 @@ fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis()
         "null".parse::<Json>().unwrap(),
     );
     for selected in [None, Some(&operator)] {
-        let (chain, header) = chain_and_header_with_operator(selected);
+        // Exercise the operator slot independently of SCCP initialization.
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        if selected.is_some() {
+            config
+                .genesis_parameters
+                .push(Parameter::Custom(original.clone()));
+        }
+        let (chain, header) = with_successor_header(CertifiedTestChain::start(config).unwrap());
         let mut block = chain.state().block(header);
         let mut stx = block.transaction_for_callback_testing();
         assert!(

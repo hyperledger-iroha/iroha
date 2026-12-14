@@ -126,7 +126,7 @@ impl<W: WorldReadOnly + ?Sized> EligibilityRead for Current<'_, W> {
         super::risk::permits(
             super::risk::get(self.0, key),
             *store::liability_clock::get(self.0),
-            self.0.sccp_release_at().get(&hex::encode(id)).copied(),
+            super::risk::release_time(id, |key| self.0.sccp_release_at().get(key).copied()),
             cap,
             amount,
         )
@@ -246,10 +246,9 @@ macro_rules! parent_read {
                 super::risk::permits(
                     risk,
                     *self.0.sccp_liability_clock.get_before_block(),
-                    self.0
-                        .sccp_release_at
-                        .get_before_block(&hex::encode(id))
-                        .copied(),
+                    super::risk::release_time(id, |key| {
+                        self.0.sccp_release_at.get_before_block(key).copied()
+                    }),
                     cap,
                     amount,
                 )

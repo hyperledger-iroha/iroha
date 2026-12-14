@@ -1,9 +1,14 @@
 //! Reconcile every paid carrier with authenticated fee-account balances and burned supply.
 
 use super::*;
+use iroha::query::QueryError;
 use iroha_data_model::{
-    asset::AssetValue, block::consensus::NexusFeeSettlementV1, isi::sumeragi_amx::PrepareAmxV1,
-    nexus::FeeDebitSource, query::asset::FindAssetDefinitionById, sumeragi_amx::AmxRecordV1,
+    asset::AssetValue,
+    block::consensus::NexusFeeSettlementV1,
+    isi::sumeragi_amx::PrepareAmxV1,
+    nexus::FeeDebitSource,
+    query::{asset::FindAssetDefinitionById, error::QueryExecutionFail},
+    sumeragi_amx::AmxRecordV1,
     transaction::Executable,
 };
 use iroha_torii_shared::resource_names_state::{
@@ -23,6 +28,40 @@ pub enum FeeCut {
     Advanced { observed: u64 },
 }
 
+// Singular QueryError::Http retains the validated envelope, but no HTTP headers.
+// Match the SDK's native payment reader and Torii's one-second capacity backoff.
+// Each invocation signs a fresh query nonce. The enclosing audit bounds all I/O.
+async fn read_definition_until<T, F, Fut>(deadline: tokio::time::Instant, mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = iroha::client::QueryResult<T>>,
+{
+    loop {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "fee definition read deadline elapsed"
+        );
+        match read().await {
+            Err(error)
+                if matches!(
+                    &error,
+                    QueryError::Http { status, code, message }
+                        if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            && code == "query_validation_failed"
+                            && *message == QueryExecutionFail::CapacityLimit.to_string()
+                ) =>
+            {
+                let wake = tokio::time::Instant::now() + Duration::from_secs(1);
+                if wake >= deadline {
+                    return Err(error.into());
+                }
+                tokio::time::sleep_until(wake).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> Result<FeeCut> {
     ensure!(
         (2..=128).contains(&height),
@@ -31,11 +70,12 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
     Box::pin(tokio::time::timeout_at(deadline, async {
         // The ordinary query supplies only an original value. It becomes evidence only
         // after its exact canonical preimage matches the independently authenticated cut.
-        let definition = root
+        let reader = root
             .client(&genesis_key(root.index))
-            .account_client()
-            .query_single(FindAssetDefinitionById::new(fee_asset()))
-            .await?;
+            .with_request_deadline(deadline.into_std())?;
+        let definition = read_definition_until(deadline, || {
+            reader.account_client().query_single(FindAssetDefinitionById::new(fee_asset()))
+        }).await?;
         let cut = world_cut(root).await?;
         let observed = cut.attestation.body.finality_proof.block_header.height().get();
         ensure!(
@@ -175,8 +215,9 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             accounts.push(asset);
         }
         if let Some(bank) = root.index.checked_sub(1) {
-            let principal = root.client(&genesis_key(root.index)).account_client()
-                .query_single(FindAssetDefinitionById::new(currency(bank))).await?;
+            let principal = read_definition_until(deadline, || {
+                reader.account_client().query_single(FindAssetDefinitionById::new(currency(bank)))
+            }).await?;
             world.verify_table_value("world.asset_definitions", &currency(bank), &principal)?;
             ensure!(principal.total_quantity() == &Quantity::from(PRINCIPAL),
                 "bank principal supply changed during settlement");
@@ -346,4 +387,87 @@ async fn world_cut_once(
     );
     cut.attestation.verify(root.scope.into())?;
     Ok(WorldCutReadV1::Cut(Box::new(cut)))
+}
+
+#[cfg(test)]
+mod definition_tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use std::future::ready;
+    use tokio::time::Instant;
+
+    fn capacity() -> QueryError {
+        QueryError::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "query_validation_failed".into(),
+            message: QueryExecutionFail::CapacityLimit.to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_capacity_retries_only_the_value_read() {
+        let start = Instant::now();
+        let mut reads = [Err(capacity()), Ok(17_u32)].into_iter();
+        let value = read_definition_until(start + Duration::from_secs(2), || {
+            ready(reads.next().expect("unexpected extra read"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, 17);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_cannot_renew_the_fee_audit_deadline() {
+        let start = Instant::now();
+        let mut reads = 0;
+        let error = read_definition_until(start + Duration::from_secs(2), || {
+            reads += 1;
+            assert!(reads <= 2);
+            ready(Err::<(), _>(capacity()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<QueryError>(),
+            Some(QueryError::Http { .. })
+        ));
+        assert_eq!(reads, 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_refusals_and_untyped_capacity_text_are_terminal() {
+        let busy = QueryExecutionFail::CapacityLimit.to_string();
+        for error in [
+            QueryError::Http {
+                status: StatusCode::FORBIDDEN,
+                code: "query_validation_failed".into(),
+                message: busy.clone(),
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "proof_rate_limited".into(),
+                message: busy,
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "query_validation_failed".into(),
+                message: "permanent validation failure".into(),
+            },
+            QueryError::Other(eyre!(capacity().to_string())),
+        ] {
+            let start = Instant::now();
+            let mut once = Some(error);
+            let result = read_definition_until(start + Duration::from_secs(2), || {
+                ready(Err::<(), _>(
+                    once.take().expect("terminal refusal was retried"),
+                ))
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(once.is_none());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
 }

@@ -30,7 +30,10 @@ def base : State Unit where
   refunds := fun _ => 0
   refundShortfall := fun _ => none
   cutoff := fun _ => none
-  proofHeight := fun _ _ => 50
+  finality := fun _ _ => ⟨50, 13, 100⟩
+  pinned := fun _ => some ⟨50, 13, 100⟩
+  sourceHead := fun _ _ => some ⟨51, 14, 101⟩
+  checkpoint := fun _ _ _ => some ⟨50, 13, 100⟩
   exposure := fun _ => true
   latestDeadline := fun _ => 0
   clock := 1000

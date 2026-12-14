@@ -10276,8 +10276,11 @@ export declare class TransactionBatchAdmissionAmbiguousError extends Error {
     expectedCount: number,
     acceptedCount?: number | null,
     cause?: unknown,
+    transactionHashes?: ReadonlyArray<string>,
   );
   readonly expectedCount: number;
+  /** Locally derived lowercase hashes in submission order, for independent reconciliation. */
+  readonly transactionHashes: ReadonlyArray<string>;
   readonly acceptedCount: number | null;
   readonly ambiguous: true;
   readonly retryable: false;
@@ -10803,6 +10806,12 @@ export interface ValidationFeePolicyProofCatchUpV1
 }
 
 export declare class ToriiClient {
+  /** Verify a detached response against the local fee draft. Transport authentication is separate. */
+  static validateFeeQuoteForDraft(
+    payload: Record<string, unknown> | TransactionPayloadDraftResult,
+    quote: unknown,
+    context?: string,
+  ): FeeQuoteResponse;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */
   getKagemushaWalletLoadIssuanceOriginalV1(selection: KagemushaWalletLoadSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLoadSelectionV1>>;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */
@@ -11190,6 +11199,7 @@ export declare class ToriiClient {
     payload: VersionedSignedTransactionV1,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  /** On ambiguous admission, reconcile each entry of `TransactionBatchAdmissionAmbiguousError.transactionHashes` in input order. */
   submitTransactionBatch(
     payloads: ReadonlyArray<VersionedSignedTransactionV1>,
     options?: { signal?: AbortSignal },

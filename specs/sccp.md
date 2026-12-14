@@ -269,14 +269,14 @@ destination contract (§4.14). `asset_id` text is `xor`.
 |---|---|---|---|
 | 1 | `canonical_text` | 1..=256 | printable ASCII `0x21..=0x7e`; used for `asset_id` and `route_id` only |
 | 2 | `evm_address20` | 20 | nonzero |
-| 3 | `taira_account` | 1..=1024 | canonical Iroha `AccountAddress` payload bytes (header ‖ controller; the I105 payload without discriminant or checksum). Contracts check only the length; Taira decodes (§4.12.3) |
+| 3 | `taira_account` | 1..=1024 | canonical 50-byte Iroha `AccountAddress` payload (the I105 ID without discriminant or checksum). Contracts check only the envelope length. Taira decodes (§4.12.3) |
 | 7 | `ton_account36` | 36 | `i32` workchain (big-endian) = 0, then a nonzero 32-byte account id |
 
 Codecs 4, 5 and 6 are unassigned; codec 5 belonged to the removed TRON profile
-and every decoder rejects it. The 1024-byte bound admits Taira multisig
-controllers with many members. A Taira authority whose `AccountAddress` exceeds
-it cannot send (§4.4), and wallets refuse such recipients before burning
-(§7.2).
+and every decoder rejects it. The 1024-byte envelope does not authorize a variable
+account layout. A multisig address carries the same fixed-size commitment as
+other accounts. The controller is a separate authenticated record
+(`specs/account_id_commitment.md` §7.3).
 
 ### 3.2 Transfer payload
 
@@ -1734,8 +1734,11 @@ SccpRouteRevisionV1 gains:
   original anchor witness (§4.9). Core authenticates the global parent,
   checks `outer_result(X, result_body)` against the original anchor at
   `X.height`, and checks the retained successor's generation, root, start
-  height, start time and validity against this rotation. The deployment
-  must be registered, non-retired and unfrozen. A staged deployment may
+  height, start time and validity against this rotation. The retained G2
+  cause must be `Heartbeat` for equal signed roots and `KeyChange` for unequal
+  roots. A resync cannot establish a handoff even if every pin coordinate
+  agrees. The deployment must be registered, non-retired and unfrozen.
+  A staged deployment may
   prove progress while a hold blocks its first activation. Removing it also
   discards this proof and leaves the destination word reserved.
 - **Installation proof.** The external proof must authenticate the
@@ -1751,7 +1754,9 @@ SccpRouteRevisionV1 gains:
   verified pin and the authenticating light client's nonzero governance
   revision are retained in `world.sccp_risk`. A client revision change
   requires a fresh proof, which may authenticate the same handoff again.
-  The reviewed floor never falls. If an inline call already stored the
+  The installed generation must reach the reviewed floor, even when the
+  outgoing generation is below it. The reviewed floor never falls.
+  If an inline call already stored the
   handoff, installation repeats the checkpoint immediately before the
   rotation (§5.1.2). A checkpoint from a separate transaction cannot
   complete this proof.
@@ -1836,7 +1841,21 @@ in both the current state and its predecessor. Each cut must also match its
 proof sum, pending refund amount, quarantine binding and open-window supply
 bound. With risk accounting selected, restore checks pending face, enrolled
 message ids, latest deadlines and proof provenance against the corresponding
-cut. Across these two images the opening and pinned source point must
+cut. A new rotation proof requires its native successor in the original
+parent. Any retained successor must match the pin's generation, root, start
+height and deadline bounds, and must come from a heartbeat or key change.
+When both generations are retained the roots determine the exact G2 cause.
+An unchanged root requires a heartbeat and different roots require a key
+change. Registration and native rotation readers enforce the same rule.
+Pruning may leave a historical pin, which cannot authorize a fresh review
+without the retained successor. Verifier provenance cannot regress.
+For a retained revision, the deployment and initial pin are immutable, a
+destination freeze cannot be undone and the reviewed floor cannot fall.
+With risk accounting selected, a floor above the initial pin requires
+installation evidence reaching that floor or, for the maximum floor, a
+frozen destination with frozen-void provenance in that same image. A later
+client revision does not invalidate an earlier completed review.
+Across these two images the opening and pinned source point must
 agree once present. Reinitialization may restart an open grace period without
 changing its duration or the cut. A priced window must have observed the
 full grace period on its own liability clock. Both rates, the window and its
@@ -1888,7 +1907,7 @@ counter. `⊖` is saturating subtraction.
 | # | Requirement |
 |---|---|
 | R1 | **Held and Reconciling.** Quarantine holds every pending and future inbound claim and outbound refund of `r` (`Pending{Held}`). Inbound proving and void proofs continue, so claims and refunds are recorded and wait. |
-| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. Earlier events cannot postdate the cut, and a later head cannot predate it. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
+| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. An earlier event or client head cannot postdate the cut, and a later head cannot predate it. Any retained checkpoint at the pinned height must match the original hash and timestamp even after the client advances. Admission checks the signed advances and proof as one overlay. A contradictory checkpoint blocks enrollment and restarts grace. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
 | R3 | **Pricing.** The rank-three due item closes the population in constant work. Let `L` be remaining liability, `R` pending refund face and `P` total pending burn face. Fix `rho = (min(L ⊖ R, P), max(P, 1))`. Refunds have priority. If `L < R`, fix their separate ratio `(L, R)`. A distinct authenticated forged mint contributes once to evidence total `F`. Unburned mints do not enlarge the denominator. New claims, voids and mint evidence are refused once closed. |
 | R4 | **Settlement.** A registered claim of face `a` receives `floor(a × backing / denominator)` with exact 256-bit intermediates, independent of retries and settlement order. A missing reserve is an invariant error. Registered refunds use their priority rate, or full face if covered. A zero payout completes without credit, fee or bounce. Only terminal outcomes advance settled face. Normal enabled, pause, fee, release and bounce rules still apply. |
 | R5 | **Residuals.** Once both pending populations and their amounts are zero, move unused backing, including rounding dust, to the route's stranded reserve. Only then may the reconciled revision retire under the ordinary retirement checks. No late claimant receives this residual. |
@@ -2084,10 +2103,11 @@ follow it:
 3. Bounce if the recipient can never be credited. These are permanent identity
    refusals:
    - it is an SCCP escrow account (`EscrowRecipient`);
-   - its controller uses a signing algorithm, or a curve derived from it, that
-     the `CryptoAdmissionPolicyV1` in force at the start of the executing block
-     does not allow (`InadmissibleController`); while genesis executes this is
-     the signed genesis policy (`specs/crypto_admission_policy.md`); or
+   - its single-key ID names a clear curve that the `CryptoAdmissionPolicyV1`
+     in force at the start of the executing block refuses
+     (`InadmissibleController`). Genesis uses the signed genesis policy
+     (`specs/crypto_admission_policy.md`). Crediting an existing multisig or
+     protocol account requires no controller disclosure.
    - it does not exist and `Register<Account>(Account::new(recipient))` refuses
      its identity (`UnregistrableRecipient`), for example a retired rekey
      identity or a reserved protocol escrow identity. Core decides this with
@@ -2239,7 +2259,10 @@ sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileAct
   finished too late for activation. External keys remain stride minima.
   Both the current and predecessor snapshot images must bind a recovery
   marker to a Parliament-frozen replacement, its current signing set and,
-  for ETH or BSC, its pinned bootstrap checkpoint.
+  for ETH or BSC, its pinned bootstrap checkpoint. For a nonzero marker,
+  restore recomputes the exact earlier of the signing deadline and the
+  profile support deadline in that image. No profile transition may
+  overlap pending cleanup.
 - Each block gives a pending replacement at most 128 visits from the same
   1,024-visit budget. Discard other signing sets, then old stride entries,
   one row per visit. Next examine checkpoints in descending height order,
@@ -2263,7 +2286,11 @@ sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileAct
 | `FreezeLightClient` | Parliament-enacted action only (§4.14.3) | Sets `frozen` without equivocation evidence. During recovery it cancels pending cleanup and activation. |
 | `ActivateLightClientProfile` | Parliament-enacted action only (§4.14.3) | Makes a compiled chain-profile version the network's active version from the block after enactment (below). The light client's params, sets and checkpoints are untouched |
 
-**Weak subjectivity.** An advance or a proof is accepted only if its signing
+**Weak subjectivity.** A TON freshness decision reopens the exact current,
+unsuperseded signing epoch under the selected profile. Missing or malformed
+epoch data cannot authorize new exposure or fix a reconciliation cut. A local
+resource refusal defers the attempt and preserves its original due work.
+An advance or a proof is accepted only if its signing
 set is fresh: the set is current, or was superseded (by source time) less than
 `params.ws_bound_ms` before the Taira block time. Old events are proven by
 ancestry from a fresh finality point or from a stored checkpoint, never by
@@ -5709,12 +5736,14 @@ the control step of step 5.
    client is not frozen, has at least 25 % of its weak-subjectivity bound left,
    and is not within 7 days of `supported_until` (`GET
    /v1/sccp/light-clients/{network}`). The recipient literal decodes (checksum
-   verified) to `AccountAddress` bytes of at most 1024 bytes whose controller
-   account admission allows. Admission is the `crypto_admission_policy_v1`
+   verified) to a canonical 50-byte `AccountAddress` within the codec 3 envelope.
+   For a multisig the wallet binds the original controller record to that
+   commitment and checks every member algorithm. A single-key address must
+   name an admitted algorithm. Admission is the `crypto_admission_policy_v1`
    parameter of the cut's own `world.parameters` cell: the wallet reads
    `FindParameters` and authenticates the complete value against the cut,
    never a node's capability report, and a cut without the parameter admits no
-   recipient. The account need not exist. The selected World cut is the
+   recipient. A single-key recipient may be new. The selected World cut is the
    certified tip or within four blocks of it (§7.1 step 2). Refuse otherwise.
    Retain the original route, light-client, controller-admission and cut
    observations with the signed burn before dispatch. Recovery reuses that
@@ -5793,8 +5822,14 @@ the control step of step 5.
 - **Committee sync.** Anyone runs `iroha sccp committee-sync --network
   <profile>`, which reads `committeeState()`, walks
   `/v1/sccp/committees/rotations`, submits one `submitCheckpoints` and applies
-  the newest pending control. To keep sends available, target every
-  heartbeat. With on-time rotations, allow at most `committee_validity_ms −
+  the newest pending control. During send preflight, signed maintenance
+  and unsigned export, the CLI requires each rotation page to cover the
+  exact requested generation interval in increasing height order. At each height
+  it reopens the retained Global decision in the independently selected
+  original prefix. Both `QC.block_hash` and `outer_result(X, result_body)`
+  must match. Missing archive evidence stops catch-up. To keep sends
+  available, target every heartbeat. With on-time rotations, allow at most
+  `committee_validity_ms −
   committee_heartbeat_ms − outbound_ttl_ms − 180 000` between completed syncs
   (5 d 23 h 57 min by default). Respect any earlier observed deadline.
   Finalizing wallets also sync. Route operators run it as a funded relayer duty, and the deployment
@@ -5813,14 +5848,21 @@ the control step of step 5.
   alerts three days before both `default_send_until_ms` and `untilMs`,
   and builds forgery evidence on divergence (`iroha
   sccp evidence build|submit`, with `evidence anchor` for the witness). For
-  held revisions it distinguishes proven freeze from reported progress
-  and proposes release only after authenticated freeze (§4.10). The CLI makes one bounded
+  held revisions it reports authenticated installation or freeze separately
+  from observation. It may suggest quarantine on divergence. It never suggests
+  release. Parliament must review all earlier effects since the previous
+  clean review, including pending TON mints (§4.10). The CLI makes one bounded
   read-only pass over at most 64 configured pinned deployments, using the
   independently selected original native cut and configured RPC transports.
   EVM discovery covers at most 2,048 blocks and consumes 16 certificates per
-  pass; its printed exclusive `BLOCK:LOG_INDEX` cursor resumes without
-  dropping additional events. TON discovery consumes one linked page of
-  16 transactions and prints the next older `LT:HASH` cursor. An observation
+  pass. The printed exclusive `BLOCK:LOG_INDEX` cursor resumes a page only
+  when its certificate position is present, except for the end-of-range
+  sentinel `LOG_INDEX = 2^64 − 1`. Removed, reordered, duplicate and
+  conflicting positions invalidate the page. TON discovery consumes one
+  linked page of 16 transactions and prints the next older `LT:HASH` cursor.
+  A rotation observation requires its preceding checkpoint in the same
+  successful transaction. `ton_history_end_reached` records only that this
+  page reached the oldest transaction from its starting cursor. An observation
   or unsigned suggested action never establishes Parliament authority.
   Only a signature verified against the original generation plus an E1–E4
   mismatch becomes a candidate accepted by `evidence submit`, which uses the
@@ -6474,10 +6516,12 @@ For Parliament governance, while `parliament_binding_ballot_available()` is fals
   and panel draws. Endorsements are refused anyway while no route exists
   (§4.14.7 precondition 1).
 
-Proposal admission, attempt creation (including retries from stored proposals)
-and Parliament registration each require a finite, positive qualified attempt
+Proposal admission, both Parliament attempt creators (including retries from
+stored proposals) and Parliament registration each require a finite, positive qualified attempt
 bound no greater than the current `fast_pause_hold_ms`. Absent latency defers
 the parameter floor at genesis. It supplies no authority to start an attempt.
+The anonymous creator must bind the exact open SCCP proposal. Candidate
+testing and runtime-only bootstrap authority cannot occupy a casting slot for it.
 
 A test network whose genesis set `sccp_test_network_operator` (§4.14.8) is the one
 exception: the operator's `ProposeSccpRouteGovernance` is enacted at once,
@@ -7087,8 +7131,8 @@ still missing is named separately from external authority and audit gates.
 
 **Allocation boundary.** Original-pool custody is implemented for the penalty,
 forgery, certified-prefix, BLS and snapshot paths listed above. Settlement
-preflight now retains original-pool owners for its asset identifiers, converted
-and cumulative credit quantities, and checked balance results. Preparation precedes
+preflight holds fixed asset identifiers inline and retains original-pool owners
+for converted and cumulative credit quantities and checked balance results. Preparation precedes
 implicit recipient registration; capacity and allocator refusals from these owners
 propagate without becoming a deterministic pending-credit reason. UID preflight uses the
 same ordered holdings and calendar checks as execution without encoding unused
@@ -7102,9 +7146,9 @@ and scope rules. Native execution admits one shared pair of policy decoder
 controls before opening World and reuses their physical backing with distinct
 attempt identities. Standalone transactions admit their pair after validating
 the frame header. Native UID binding reads retain an original-pool preparation
-bank outside disposable World transactions:
-it owns one admitted raw path/row capture, both decoder controls and the actual
-single-key or multisig account graph. Every retry compares the current State row
+bank outside disposable World transactions. It owns one admitted raw path/row
+capture, both decoder controls and the fixed account commitment. Account key
+hashes stream canonical I105 text directly into the digest on cache misses. Every retry compares the current State row
 and canonical key before returning the fixed UID. Completed and partial read
 occurrences survive rollback. Unfinished metadata appends and exact empty
 path/row backing are retained before the next World acquisition; empty backing
@@ -7116,8 +7160,10 @@ signed genesis; both the header check and pristine schedule capture recheck the
 current State cut, physical source slots and transported context. World control
 admission includes its refund scope in the same atomic concrete demand.
 Standalone callers have no native retry job and retire their one-shot decode.
-Settlement release input construction admits the complete bounded account/key,
-charge-ledger and quantity demand atomically before materializing any prefix.
+Settlement release input construction admits all four possible quantity
+magnitudes atomically before materializing any prefix. Release time reads
+borrow the same lowercase key from a fixed buffer in the current, parent and
+frozen World views.
 Every native attempt admits its own refund control from the original State
 pool. Reservations made on the worker retain that control through partition,
 split and actual deallocation, including World rollback and deferred reclamation
@@ -7126,10 +7172,27 @@ returned. Only that job can spend the credits on retry. Retirement returns its
 balance and routes later refunds to the pool. Independent allocations on
 another thread do not inherit an attempt ([Sumeragi](sumeragi.md) HC983).
 UID roster, usage and enrollment reads use admitted destinations and preserve
-the distinction between malformed input and original resource refusals.
-Complete settlement qualification remains open, including other decoded
-policies, key and encoding storage, and retail scratch. This is distinct from
-generic S8/H3 State custody owned by the Sumeragi workstream.
+the distinction between malformed input and original resource refusals. Issuer
+checks borrow aliases and charge the original pool for matching domains.
+They resolve every alias before evaluating each distinct match in sorted order.
+Metadata, FX and validation-fee parameter lookups borrow the exact key.
+After JSON decoding, the FX reserve check consumes the ordered policy values
+and moves each policy name into its corridor. It writes the same bare Norito V1
+fields into bounded buffers (345 bytes for a corridor and 32 for an asset).
+The SNS data space scan and the SoraFS moderation bond scan borrow their
+lower bounds and stop at the first key outside the same prefix. Retail DAY
+activation, policy, identity, usage and monetary replay lookups use bounded
+path buffers.
+The transaction retains the admitted cap and issuer key with the decoded
+policy. An invalid exception roster still requires complete ordered decoding.
+Retail usage reads and batch rechecks admit the original tuple's amount,
+then retain an inline accumulator. The prepared write owns the new digits
+until it encodes that same tuple. For a valid integer prefix followed by a
+trailing byte, both quantity decoders account for the prefix before rejecting
+the field length. Settlement qualification remains open for decoded JSON
+graphs, SNS resolution, SoraFS manifest checks, retail identity, batch
+collections and encoded write storage. The Sumeragi workstream owns generic
+S8/H3 State custody.
 
 **Order of work.** Qualify the current combined candidate: workspace compilation/tests/lint,
 registered mutations with named causal kills, native four-peer targets and

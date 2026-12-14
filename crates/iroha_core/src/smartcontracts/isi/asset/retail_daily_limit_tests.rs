@@ -322,6 +322,67 @@ fn atomic_batch_rejects_two_accounts_sharing_one_identity() {
 }
 
 #[test]
+fn sccp_retail_batch_rechecks_and_advances_the_original_usage_pair_once() {
+    let (state, definition, source, alternate, carol) = retail_cap_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+    block.admit_fastpq_source_for_testing(Hash::prehashed([0xE4; Hash::LENGTH]));
+    let mut stx = block.transaction();
+    let space = DataSpaceId::new(7);
+    stx.current_dataspace_id = Some(space);
+    stx.world.current_dataspace_id = Some(space);
+    seed_test_call_hash(&mut stx, 0xE4);
+    seed_test_retail_policy(
+        &mut stx,
+        &definition,
+        5,
+        &[
+            (ALICE_ID.clone(), [0xA1; 32]),
+            (carol.clone(), [0xA1; 32]),
+            (BOB_ID.clone(), [0xB1; 32]),
+        ],
+    );
+    stx.world.add_account_permission(
+        &ALICE_ID,
+        Permission::from(
+            iroha_executor_data_model::permission::asset::CanTransferAsset {
+                asset: alternate.clone(),
+            },
+        ),
+    );
+    let key = RetailDailyUsageKeyV1 {
+        asset_definition_id: definition.clone(),
+        physical_dataspace: space,
+        identity: RetailIdentityCommitmentV1 { digest: [0xA1; 32] },
+        utc_day_start_ms: 86_400_000,
+    };
+    stx.world.smart_contract_state.insert(
+        retail_state::usage_key(&key),
+        norito::encode_canonical(&(key.clone(), Quantity::one())).unwrap(),
+    );
+    TransferAssetBatch::new(vec![
+        TransferAssetBatchEntry::with_leg_id(
+            "first",
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            definition.clone(),
+            2_u32,
+        ),
+        TransferAssetBatchEntry::with_leg_id("second", carol, BOB_ID.clone(), definition, 2_u32),
+    ])
+    .execute(&ALICE_ID, &mut stx)
+    .unwrap();
+    assert_eq!(asset_balance_or_zero(&stx, &source), Quantity::from(8_u32));
+    assert_eq!(
+        asset_balance_or_zero(&stx, &alternate),
+        Quantity::from(8_u32)
+    );
+    assert_eq!(
+        retail_state::usage_for_exact(stx.world(), &key).unwrap(),
+        Some(Quantity::from(5_u32))
+    );
+}
+
+#[test]
 fn retail_governed_direct_mint_and_burn_fail_before_mutation() {
     let (state, definition, source, _, _) = retail_cap_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
@@ -367,8 +428,7 @@ fn policy_revision_cannot_be_used_to_reset_the_same_identity_day_usage() {
     )
     .expect("initial debit preflight")
     .expect("installed policy");
-    retail_state::put_usage(&mut stx.world, &first.key, &first.after)
-        .expect("test-only canonical usage write");
+    retail_state::put_usage(&mut stx.world, &first.after).expect("test-only canonical usage write");
 
     // A forged revision, even with a matching rewritten marker and bindings,
     // is rejected because first-release policy installation is immutable.
@@ -384,7 +444,7 @@ fn policy_revision_cannot_be_used_to_reset_the_same_identity_day_usage() {
     .expect_err("revision cannot reset DAY usage");
     assert!(error.to_string().contains("first-release policy revision"));
     assert_eq!(
-        retail_state::usage_for_exact(stx.world(), &first.key).expect("retained usage"),
+        retail_state::usage_for_exact(stx.world(), first.after.key()).expect("retained usage"),
         Some(Quantity::from(3_u32))
     );
 }

@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ToriiClient as SourceToriiClient, TransactionBatchAdmissionAmbiguousError } from "../src/toriiClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
+import { ToriiHttpError } from "../src/toriiErrors.js";
 // Capability authentication is covered by its own suite. This response-parser
 // fixture supplies that prior observation while exercising the actual batch POST.
 class ToriiClient extends SourceToriiClient {
@@ -13,6 +14,7 @@ function canonicalTransactionCodecNative(overrides = {}) {
   return {
     encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
     encodeTransactionPayloadBatch: () => Buffer.from([1]),
+    hashSignedTransaction: (payload) => Buffer.alloc(32, payload[1]),
     ...overrides,
   };
 }
@@ -39,9 +41,7 @@ async function submitPartial(body, count = "1", type = "application/json") {
         headers: { "content-type": type, "x-iroha-transactions-accepted": count },
       });
     },
-    [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative({
-      hashSignedTransaction: (payload) => Buffer.alloc(32, payload[1]),
-    }),
+    [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative(),
   });
   try {
     return await client.submitTransactionBatch(payloads);
@@ -120,5 +120,91 @@ test("a full accepted count cannot override conflicting batch responses", async 
     await assert.rejects(() => client.submitTransactionBatch(payloads), TransactionBatchAdmissionAmbiguousError);
     assert.equal(posts, 1);
   }
+});
+
+test("ambiguous batch replies retain immutable local hashes in input order", async () => {
+  const accepted = { "x-iroha-transactions-accepted": "2" };
+  for (const [label, reply] of [
+    ["lost", () => { throw new Error("disconnected"); }],
+    ["wrong endpoint", () => ({ url: BASE_URL + "/other", status: 202, headers: new Headers(accepted) })],
+    ["missing count", () => new Response(null, { status: 202 })],
+    ["partial 202", () => new Response(null, { status: 202, headers: { "x-iroha-transactions-accepted": "1" } })],
+    ["unexpected body", () => new Response("{}", { status: 202, headers: accepted })],
+    ["unreadable routing header", () => ({
+      status: 202,
+      body: null,
+      headers: { get(name) {
+        if (name === "x-iroha-route-lane-id") throw new Error("unreadable lane");
+        return accepted[name] ?? null;
+      } },
+    })],
+    ["malformed outcomes", () => Response.json([], { status: 207, headers: accepted })],
+    ["unexpected success", () => new Response(null, { status: 204 })],
+    ["conflicting refusal", () => new Response(null, { status: 503, headers: accepted })],
+  ]) {
+    const inputs = payloads.map((bytes) => Buffer.from(bytes));
+    let posts = 0;
+    const client = new ToriiClient(BASE_URL, {
+      maxRetries: 5, retryMethods: ["POST"],
+      [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative(),
+      fetchImpl: async () => {
+        posts += 1;
+        inputs[0].fill(0);
+        inputs.reverse();
+        return reply();
+      },
+    });
+    await assert.rejects(client.submitTransactionBatch(inputs), (error) => {
+      assert.ok(error instanceof TransactionBatchAdmissionAmbiguousError, label);
+      assert.equal(error.retryable, false);
+      assert.equal(error.expectedCount, 2);
+      assert.deepEqual(error.transactionHashes, ["ab".repeat(32), "cd".repeat(32)], label);
+      assert.ok(Object.isFrozen(error.transactionHashes));
+      return true;
+    });
+    assert.equal(posts, 1, label);
+  }
+});
+
+test("explicit batch HTTP refusals without an admission claim still surface as HTTP errors", async () => {
+  for (const status of [308, 400, 429, 503]) {
+    const client = new ToriiClient(BASE_URL, {
+      [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative(),
+      fetchImpl: async () => new Response(null, { status }),
+    });
+    await assert.rejects(client.submitTransactionBatch(payloads),
+      (error) => error instanceof ToriiHttpError && error.status === status);
+  }
+});
+
+test("batch admission rejects missing or unhashable entries before dispatch", async () => {
+  let posts = 0;
+  const client = new ToriiClient(BASE_URL, {
+    [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative(),
+    fetchImpl: async () => {
+      posts += 1;
+      return new Response(null, { status: 202, headers: { "x-iroha-transactions-accepted": "2" } });
+    },
+  });
+  const sparse = [payloads[0]];
+  sparse.length = 2;
+  await assert.rejects(client.submitTransactionBatch(sparse), /payload/u);
+  await assert.rejects(client.submitTransactionBatch([payloads[0], Buffer.from([1, 2])]), /hash/iu);
+  assert.equal(posts, 0);
+});
+
+test("cancellation during batch preparation is known to precede dispatch", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stopped preparing");
+  let posts = 0;
+  const client = new ToriiClient(BASE_URL, {
+    [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative({
+      encodeTransactionPayloadBatch() { controller.abort(reason); return Buffer.from([1]); },
+    }),
+    fetchImpl: async () => { posts += 1; },
+  });
+  await assert.rejects(client.submitTransactionBatch(payloads, { signal: controller.signal }),
+    (error) => error === reason);
+  assert.equal(posts, 0);
 });
 

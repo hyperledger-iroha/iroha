@@ -27,11 +27,13 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn authorize_debit(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn sign<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn dispatch<'a>(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn prepare_dispatch<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn conservative_dispatch(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/iroha/src/workflow/journal.rs::impl TransactionOperationV1 {
 -- Rust: crates/iroha/src/workflow/engine.rs::async fn advance_transaction(
+-- Rust: crates/iroha/src/workflow/engine.rs::async fn dispatch_persisted(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(
 
 namespace Amx.RelayDelivery
@@ -94,8 +96,40 @@ structure Cursor where
   tip : Nat
   deriving DecidableEq, Repr
 
-/-- A selected signature starts without a saved prefix. If the corrected target
-is behind the saved tip, Rust reopens the genesis verifier with zero decisions. -/
+/-- The local checkpoint is inspected first. A missing index entry with a readable
+applied tip supplies a finite search bound. Other failures may still leave a saved
+target. Neither kind of observation certifies a transaction outcome. -/
+inductive Locator where
+  | located (height : Nat)
+  | absent (appliedTip : Nat)
+  | unavailable
+  deriving DecidableEq, Repr
+
+inductive Search where
+  | walk (height : Nat) (retryOnMiss : Bool)
+  | identicalRetry
+  | wait
+  deriving DecidableEq, Repr
+
+def search (c : Cursor) (locator : Locator) : Search :=
+  let resume := if c.tip < c.target then Search.walk c.target false else .wait
+  match locator with
+  | .located h => if c.tip < h then .walk h false else resume
+  | .absent h => if c.tip < h ∧ 2 ≤ h then .walk h true else .identicalRetry
+  | .unavailable => resume
+
+/-- Every new read advances the same identity. A missing status cannot spend a
+retry before the uninspected suffix has been checked, even on the last read. -/
+theorem search_advances {c locator h retry} (walk : search c locator = .walk h retry) :
+    c.tip < h ∧ (retry = true → locator = .absent h ∧ 2 ≤ h) := by
+  cases locator <;> simp only [search] at walk <;> grind
+
+theorem pruned_locator_requires_walk {c : Cursor} {h : Nat} (live : c.tip < h) (nonGenesis : 2 ≤ h) :
+    search c (.absent h) = .walk h true := by
+  simp [search, live, nonGenesis]
+
+/-- The general service model also allows a new walk from genesis for a lower hint.
+The ordinary carrier search above only uses the strictly advancing branch. -/
 def extend (c : Cursor) (h : Nat) : Cursor :=
   ⟨h, if c.tip = h then h else if c.tip < h then c.tip+1 else 1⟩
 
@@ -496,6 +530,13 @@ theorem recovery_controls :
     recover route blocks { s with cursor := ⟨3,3⟩ } = .consult ∧
     recover route blocks { s with id := ⟨1,2⟩ } = .refuse ∧
     recover {route with instruction := 31} blocks s = .refuse := by decide
+
+theorem interrupted_search_controls :
+    search ⟨11,4⟩ (.absent 5) = .walk 5 true ∧
+    search ⟨5,4⟩ .unavailable = .walk 5 false ∧
+    search ⟨5,4⟩ (.located 3) = .walk 5 false ∧
+    search ⟨11,5⟩ (.absent 5) = .identicalRetry ∧
+    search ⟨5,5⟩ .unavailable = .wait := by decide
 
 /-- Mutating either identity word, the authenticated source payload or its execution
 evidence cannot authorize a replacement or delivery. -/

@@ -2715,12 +2715,37 @@ struct TonParsedTransaction {
     description_index: usize,
 }
 
+// An account walk also visits transactions with no outputs, or with an
+// inactive account. Neither can supply a settlement event. Malformed rows
+// must still stop the walk before it advances its cursor.
+struct TonAccountTransaction {
+    previous_hash: H256,
+    previous_lt: u64,
+    active: bool,
+    transaction: TonParsedTransaction,
+}
+
+impl TonAccountTransaction {
+    fn for_event(self) -> Option<TonParsedTransaction> {
+        (self.active && self.transaction.out_message_count != 0).then_some(self.transaction)
+    }
+}
+
 fn ton_parse_transaction(
     boc: &TonBoc,
     transaction_index: usize,
     expected_account: H256,
     expected_lt: u64,
 ) -> Option<TonParsedTransaction> {
+    ton_account_transaction(boc, transaction_index, expected_account, expected_lt)?.for_event()
+}
+
+fn ton_account_transaction(
+    boc: &TonBoc,
+    transaction_index: usize,
+    expected_account: H256,
+    expected_lt: u64,
+) -> Option<TonAccountTransaction> {
     let index = ton_virtual_root_index(boc, transaction_index)?;
     let cell = boc.cells.get(index)?;
     (ton_cell_type(cell)? == TonCellType::Ordinary).then_some(())?;
@@ -2734,21 +2759,18 @@ fn ton_parse_transaction(
     if logical_time != expected_lt || logical_time == 0 {
         return None;
     }
-    reader.read_h256()?; // previous transaction hash
+    let previous_hash = reader.read_h256()?;
     let previous_logical_time = reader.read_u64(64)?;
     if previous_logical_time >= logical_time {
         return None;
     }
     let now = u32::try_from(reader.read_u64(32)?).ok()?;
     let out_message_count = u16::try_from(reader.read_u64(15)?).ok()?;
-    if out_message_count == 0 || out_message_count > 512 {
+    if out_message_count > 512 {
         return None;
     }
     let original_status = u8::try_from(reader.read_u64(2)?).ok()?;
     let end_status = u8::try_from(reader.read_u64(2)?).ok()?;
-    if original_status != 2 || end_status != 2 {
-        return None;
-    }
     let auxiliary_index = reader.read_ref()?;
     ton_skip_currency_collection(&mut reader)?;
     let state_update = reader.read_ref()?;
@@ -2767,11 +2789,16 @@ fn ton_parse_transaction(
     if !update_reader.exhausted() || !nonzero(&old_account_hash) || !nonzero(&new_account_hash) {
         return None;
     }
-    Some(TonParsedTransaction {
-        now,
-        out_message_count,
-        auxiliary_index,
-        description_index,
+    Some(TonAccountTransaction {
+        previous_hash,
+        previous_lt: previous_logical_time,
+        active: original_status == 2 && end_status == 2,
+        transaction: TonParsedTransaction {
+            now,
+            out_message_count,
+            auxiliary_index,
+            description_index,
+        },
     })
 }
 

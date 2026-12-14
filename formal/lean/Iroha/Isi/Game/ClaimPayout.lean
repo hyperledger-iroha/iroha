@@ -14,7 +14,7 @@ structure ClaimArgs where
 
 def claimOf (s : Session) (slot : Nat) : Option Claim := s.claims.find? fun c => c.slot == slot
 
-def claimGuards (s : Session) (who : AccountId) (a : ClaimArgs) : Guards :=
+def claimGuards (ctx : Ctx A) (s : Session) (who : AccountId) (a : ClaimArgs) : Guards :=
   [ ((s.players[a.slot]?).isSome, .notFound),
     ((claimOf s a.slot).isSome, .notFound),
     (s.phase.closed && a.destination != s.custody &&
@@ -22,7 +22,9 @@ def claimGuards (s : Session) (who : AccountId) (a : ClaimArgs) : Guards :=
       a.amount != 0 && (claimOf s a.slot).any (fun c => decide (a.amount ≤ c.remaining)),
       .unauthorized),
     ((claimOf s a.slot).any (fun c => (checkedSub c.remaining a.amount).isSome), .arithmetic),
-    ((checkedSub s.liability a.amount).isSome, .arithmetic) ]
+    ((checkedSub s.liability a.amount).isSome, .arithmetic),
+    (s.profile == s.manifest.profile && ctx.crypto.authority s.profile who &&
+      ctx.crypto.authority s.profile a.destination, .policy) ]
 
 /-- Reduce the first claim of the slot. -/
 def takeFrom (slot q : Nat) : List Claim → List Claim
@@ -38,14 +40,14 @@ def claimLeg (s : Session) (a : ClaimArgs) : List Move :=
 
 def claim (ctx : Ctx A) (who : AccountId) (a : ClaimArgs) : Prog (State A) Unit := do
   let s ← load a.id
-  checkAll (claimGuards s who a)
+  checkAll (claimGuards ctx s who a)
   let _ ← movement ctx (.claim a.slot) who s.id (claimLeg s a)
   save ctx (claimed s a)
 
 theorem claim_ok {ctx : Ctx A} {who : AccountId} {a : ClaimArgs} {w w' : World (State A)}
     {u : Unit} :
     (claim ctx who a).run w = .ok (u, w') ↔
-      ∃ s m, w.fam.sessions a.id = some s ∧ Passed (claimGuards s who a) ∧
+      ∃ s m, w.fam.sessions a.id = some s ∧ Passed (claimGuards ctx s who a) ∧
         Movement ctx (.claim a.slot) who s.id (claimLeg s a) w true m ∧
         Savable ctx m.fam (claimed s a) ∧
         w' = { m with fam := stored m.fam (sealed ctx (claimed s a)) } := by

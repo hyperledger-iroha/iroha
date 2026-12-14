@@ -815,6 +815,26 @@ mod active_dataspace_alias_tests {
     include!("active_dataspace_alias_tests.rs");
 }
 #[test]
+fn sccp_issuer_data_space_scan_allocates_only_the_returned_static_alias() {
+    let catalog = dataspace_catalog();
+    let mut world = World::default();
+    // Adjacent suffixes contain malformed records. Neither is a candidate.
+    for suffix in [DATASPACE_ALIAS_SUFFIX_ID - 1, DATASPACE_ALIAS_SUFFIX_ID + 1] {
+        world.smart_contract_state_mut_for_testing().insert(
+            format!("sns/records/{suffix}/other").parse().unwrap(),
+            vec![0xff],
+        );
+    }
+    let view = world.view();
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let alias = resolve_active_dataspace_alias_by_id(&view, &catalog, DataSpaceId::new(7), 50)
+            .expect("original configured alias");
+        assert_eq!(alias, "banking");
+    });
+    assert_eq!(allocations, 1);
+}
+
+#[test]
 fn active_dataspace_alias_by_id_rejects_static_dynamic_name_collision() {
     let catalog = dataspace_catalog();
     let selector = selector_for_dataspace_alias("banking").expect("selector");

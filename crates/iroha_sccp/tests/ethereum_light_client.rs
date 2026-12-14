@@ -64,6 +64,7 @@ use iroha_sccp::{
             mpt_proof_from_rpc_json, receipt_from_rpc_json, receipt_root_and_proof,
             successful_receipt, transfer_log, update_from_beacon_json, voided_log,
         },
+        taira_account,
         ton::{BitsV1, CellArenaV1, SyntheticTonChainV1, SyntheticTonEventV1},
     },
     v1::{
@@ -92,12 +93,6 @@ fn slot(offset: u64) -> u64 {
 
 fn params() -> SccpLightClientParamsV1 {
     SccpLightClientParamsV1::defaults_for(ETH).expect("external network")
-}
-
-fn taira_recipient() -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
-    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[1]]));
-    bytes
 }
 
 /// A light client bootstrapped at `slot(64)` of the synthetic chain.
@@ -136,7 +131,7 @@ fn inbound_payload(nonce: u64) -> SccpTransferPayloadV1 {
         1,
         1_000_000_000,
         vec![0x5e; 20],
-        taira_recipient(),
+        taira_account(1),
     )
     .expect("valid inbound payload")
 }
@@ -1493,15 +1488,9 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
     let sender = external_sender(network);
     let recipient = if network == SccpNetworkV1::TonTestnet {
         // This row also passes through Core settlement, which opens the recipient's controller.
-        let key =
-            iroha_crypto::KeyPair::try_from_seed(vec![20; 32], iroha_crypto::Algorithm::Ed25519)
-                .expect("fixed recipient key");
-        let account = iroha_data_model::account::AccountId::new(key.public_key().clone());
-        iroha_data_model::account::AccountAddress::from_account_id(&account)
-            .and_then(|address| address.canonical_bytes())
-            .expect("canonical fixture recipient")
+        taira_account(20)
     } else {
-        taira_recipient()
+        taira_account(1)
     };
     let payload =
         SccpTransferPayloadV1::inbound(network, 7, 1, 1_000_000_000, sender.clone(), recipient)

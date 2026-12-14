@@ -953,6 +953,12 @@ bounded decode operation explicitly. Lazy callers must use
 and reapplies it for every `next`/`finish` call. No thread-local guard is moved
 with an iterator.
 
+Streaming sequence and map readers bound counts, length prefixes and bodies
+by the header's declared uncompressed payload length. A truncated prefix
+returns `LengthMismatch` at that boundary. On an uncompressed stream it
+cannot consume bytes from the next frame. Compressed readers apply the bound
+to decompressed bytes and may buffer input ahead of the current read.
+
 Explicitly unbounded low-level decode scopes remain an internal trusted-data
 concern; public byte-slice framed and exact-slice boundaries retain their
 payload-derived defaults. Reader-based decoding cannot derive a budget from a
@@ -1894,10 +1900,17 @@ reconstruction and bounds.
 
 ## NCB Columnar (internal)
 
-NCB payloads are exact and canonical:
+NCB readers enforce the following rules.
 - Alignment padding between NCB columns must be zero-filled.
 - Bitset padding bits (flags and presence) must be zero.
+- Offsets start at zero and never decrease. Every string offset, including
+  those in dictionaries and optional columns, must be a UTF-8 character
+  boundary. Equal adjacent offsets encode an empty field.
 - Trailing bytes after the NCB payload are rejected.
+
+Integer columns use little-endian words. Rust views can borrow fixed-width
+columns directly on suitably aligned little-endian inputs. They reconstruct
+the same values for unaligned inputs, big-endian hosts and delta columns.
 
 For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
 automatic name encoding compares the existing offsets and dictionary layouts.
@@ -1958,8 +1971,13 @@ borrowed payloads directly into the sized output buffer.
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
 length prefix rules and honor the active `COMPACT_LEN` flag, so embedded AoS
 payloads stay consistent with their parent Norito headers.
+The row count precedes a version byte (`0x01`) except in enum bodies, where
+the rows immediately follow the count. Owned decoders require an exact body.
+Borrowed views consume the declared rows from a prefix and validate UTF-8
+when the caller requests a name.
+
 For three- and four-column string or byte rows, the Rust writer sums the active
-length-prefix widths and field sizes before allocating the body. The string
+length-prefix widths and field sizes before allocating the body. The owned string
 decoder checks the complete byte-row structure, then validates UTF-8 while
 reusing each name's allocation.
 Compact field lengths below 128 occupy one byte, which the row writer appends

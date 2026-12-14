@@ -163,6 +163,7 @@ fn settlement_candidate() -> (GameSessionRecordV1, ExecutionProofEnvelopeV1, Gam
     session.phase = GamePhaseV1::AwaitingProof;
     let transcript_root = Hash::new(b"Arena test transcript");
     session.checkpoint = Some(SignedGameCheckpointV1 {
+        replay: Vec::new(),
         checkpoint: GameCheckpointV1 {
             session_id: session.session_id,
             epoch: 0,

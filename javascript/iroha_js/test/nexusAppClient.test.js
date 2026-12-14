@@ -1844,6 +1844,28 @@ test("NexusAppClient rejects Torii hash mismatches and maps submit/status failur
   );
 });
 
+test("NexusAppClient never turns a delegated refusal into a transfer receipt", async () => {
+  let reads = 0;
+  for (const wait of [true, false]) {
+    for (const submission of [
+      false,
+      { accepted: false, hashHex: fixtureSignedTransactionHashHex },
+      { accepted: "false" },
+      { get accepted() { reads += 1; return true; } },
+    ]) {
+      const { client, calls } = finalizationHarness({
+        signedTransaction: fixtureSignedTransaction,
+        hashHex: fixtureSignedTransactionHashHex,
+      }, submission);
+      await assert.rejects(client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, { wait }),
+        (error) => error instanceof NexusAppError && error.code === "invalid_submission_response" &&
+          error.signedTransactionHashHex === fixtureSignedTransactionHashHex && error.submissionState === "submitted");
+      assert.deepEqual(calls, { finalized: 1, submitted: 1, waited: 0 });
+    }
+  }
+  assert.equal(reads, 0);
+});
+
 test("NexusAppClient reconciles all Torii External receipt hash aliases", async () => {
   const canonicalHash = fixtureSignedTransactionHashHex;
   const finalizer = {
@@ -2463,10 +2485,11 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
   );
 });
 
-for (const phase of ["synchronous", "microtask", "zero budget"]) {
+for (const phase of ["synchronous", "microtask", "throw", "rejection", "validation", "zero budget"]) {
   test(`NexusAppClient counts ${phase} waiter time against finality`, async (t) => {
     let now = 1000;
-    t.mock.method(Date, "now", () => now);
+    t.mock.method(performance, "now", () => now);
+    t.mock.method(Date, "now", () => 100_000 - now);
     const { client } = finalizationHarness({
       signedTransaction: fixtureSignedTransaction,
       hashHex: fixtureSignedTransactionHashHex,
@@ -2482,9 +2505,13 @@ for (const phase of ["synchronous", "microtask", "zero budget"]) {
         waits += 1;
         const finish = () => {
           now += 10;
+          if (phase === "throw" || phase === "rejection") throw new Error("late waiter error");
           return authoritativeAppliedStatus();
         };
-        return phase === "microtask" ? Promise.resolve().then(finish) : finish();
+        if (phase === "validation") {
+          return { ...authoritativeAppliedStatus(), get summary() { now += 10; return "Applied"; } };
+        }
+        return phase === "microtask" || phase === "rejection" ? Promise.resolve().then(finish) : finish();
       },
     };
     await assert.rejects(
@@ -2502,6 +2529,30 @@ for (const phase of ["synchronous", "microtask", "zero budget"]) {
     assert.equal(waits, phase === "zero budget" ? 0 : 1);
   });
 }
+
+test("NexusAppClient checks cancellation during the final status snapshot", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stop validating");
+  const { client } = finalizationHarness({
+    signedTransaction: fixtureSignedTransaction,
+    hashHex: fixtureSignedTransactionHashHex,
+  });
+  const toriiClient = {
+    async submitTransaction() {
+      return { hashHex: fixtureSignedTransactionHashHex };
+    },
+    waitForTransactionStatus() {
+      return { ...authoritativeAppliedStatus(), get summary() { controller.abort(reason); return "Applied"; } };
+    },
+  };
+  await assert.rejects(
+    client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, {
+      toriiClient, signal: controller.signal, timeoutMs: null,
+    }),
+    (error) => error.code === "status_wait_aborted" && error.cause === reason &&
+      error.submissionState === "submitted" && error.signedTransactionHashHex === fixtureSignedTransactionHashHex,
+  );
+});
 
 test("NexusAppClient observes waiter rejection after synchronous cancellation", async () => {
   const controller = new AbortController();

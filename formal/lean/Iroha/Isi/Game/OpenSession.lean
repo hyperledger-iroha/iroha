@@ -44,7 +44,7 @@ def openCustody (ctx : Ctx A) (a : OpenArgs) : AccountId :=
 def openGuards (ctx : Ctx A) (f : State A) (l : Ledger) (who : AccountId) (a : OpenArgs) : Guards :=
   [ (rulesOk ctx a, .policy),
     ((f.sessions a.id).isNone, .alreadyExists),
-    ((match a.manifest.access with | .anyone => true | .invite k => k.ed25519), .malformed),
+    (ctx.crypto.authority a.manifest.profile who && ctx.crypto.accessOk a.manifest, .malformed),
     (l.account who, .notFound),
     (ctx.crypto.validManifest a.manifest, .policy),
     ((openScale f l a).isSome, .policy) ]

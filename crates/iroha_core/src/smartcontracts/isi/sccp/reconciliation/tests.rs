@@ -103,8 +103,24 @@ fn pin_source(
     let window = risk::get(&*stx.world, key).proof_window.unwrap();
     assert_eq!(window.source.source_height, 120);
     assert!(!is_reconciled(&*stx.world, ETH, 1));
-    check_cutoff(&*stx.world, key, window.source, now, Some(window.source)).unwrap();
-    assert!(check_cutoff(&*stx.world, key, source(121), now, Some(window.source)).is_err());
+    check_cutoff(
+        &*stx.world,
+        key,
+        window.source,
+        now,
+        &light_clients::WorldLightClientView(&*stx.world),
+    )
+    .unwrap();
+    assert!(
+        check_cutoff(
+            &*stx.world,
+            key,
+            source(121),
+            now,
+            &light_clients::WorldLightClientView(&*stx.world)
+        )
+        .is_err()
+    );
     (record, window)
 }
 
@@ -122,7 +138,7 @@ pub(in crate::smartcontracts::isi::sccp) fn close_with_source(stx: &mut StateTra
             key,
             window.source,
             stx.block_unix_timestamp_ms(),
-            Some(window.source)
+            &light_clients::WorldLightClientView(&*stx.world)
         )
         .is_err()
     );
@@ -138,7 +154,7 @@ fn positioned_empty_close_reserves_exact_backing_or_rolls_back_the_due_item() {
             governance_clock::SccpPassOwnerV1,
             parliament_iface::{NoParliamentV1, run_governance_pass},
             test_support::{
-                assert_escrow_invariant, authority, funded_xor_state, install_value_route,
+                assert_escrow_invariant, authority, funded_route_state, install_value_route,
                 xor_balance,
             },
         },
@@ -148,7 +164,7 @@ fn positioned_empty_close_reserves_exact_backing_or_rolls_back_the_due_item() {
     let key = (ETH, 1);
     let payer = authority(1);
     for stale_count in [false, true] {
-        let state = funded_xor_state(&payer, 100);
+        let state = funded_route_state(&payer, 100);
         let mut block = state.block(header(500_000));
         let mut tx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"empty-close"));
         install_value_route(&mut tx, ETH, 1, SccpRouteActivationV1::InboundOnly, 100);
@@ -202,6 +218,110 @@ fn positioned_empty_close_reserves_exact_backing_or_rolls_back_the_due_item() {
 }
 
 #[test]
+fn ton_epoch_required_for_both_new_exposure_and_the_finalized_source_cut() {
+    use iroha_data_model::sccp::{
+        governance::SccpInitializeLightClientActionV1,
+        light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
+    };
+    use iroha_sccp::{
+        light_client::state::SccpLcConsensusSetRefV1, test_support::ton::SyntheticTonChainV1,
+    };
+    let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let network = SccpNetworkV1::TonMainnet;
+    let key = (network, 1);
+    let t0 = 1_790_000_000_u32;
+    let mut block = state.block(header(u64::from(t0 + 60) / 4));
+    let mut setup = block.transaction();
+    store::parameters::set(&mut setup, Some(SccpParametersV1::taira_default()));
+    light_clients::initialize(
+        &mut setup,
+        &SccpInitializeLightClientActionV1 {
+            network,
+            expected: SccpLcInitExpectationV1::Absent,
+            params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            bootstrap: SyntheticTonChainV1::new([0x51; 32]).bootstrap(100, 0, t0, t0 + 65_536),
+        },
+        [1; 32],
+    )
+    .unwrap();
+    store::set_governance_revision(&mut setup, SccpGovernanceSubjectV1::LightClient(network), 1);
+    let profiles = light_clients::executing_profiles(&mut setup).unwrap();
+    let now = setup.block_unix_timestamp_ms();
+    let due = SccpReconciliationStateV1 {
+        opened_at_ms: u64::from(t0) * 1000 - SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1,
+        closes_at_ms: now,
+        forged_supply: 0,
+        rho: None,
+        settled_face: 0,
+    };
+    records::put(&mut setup, key, due).unwrap();
+    setup.apply();
+
+    for missing in [true, false] {
+        let mut tx = block.transaction();
+        if missing {
+            store::light_client_sets::remove(&mut tx, (network, 100)).unwrap();
+        } else {
+            light_clients::insert_consensus_set(
+                &mut tx,
+                network,
+                SccpLcConsensusSetRefV1 {
+                    set_id: 100,
+                    valid_from_source_height: 101,
+                    superseded_at_source_ms: None,
+                    set_bytes: &[0x07],
+                },
+            )
+            .unwrap();
+        }
+        assert!(!light_clients::is_usable(
+            &*tx.world, &profiles, network, now
+        ));
+        let error = risk::check_new_exposure(&mut tx, network, 1).unwrap_err();
+        assert!(error.to_string().contains("light client is not usable"));
+        assert!(end_one(&mut tx, network, 1).unwrap());
+        assert_eq!(risk::get(&*tx.world, key).proof_window, None);
+        assert_eq!(
+            records::get(&*tx.world, &key).unwrap().closes_at_ms,
+            now + SCCP_MIN_HEARTBEAT_MS_V1
+        );
+        assert!(!tx.is_execution_deferred());
+    }
+
+    // Refusal while reading valid evidence must leave the original due item intact.
+    for exposure in [false, true] {
+        let mut tx = block.transaction();
+        let budget = tx.execution_budget();
+        let limit = budget.limit_bytes();
+        let retained = budget.reserved_bytes();
+        budget.set_limit_bytes(retained);
+        let result = if exposure {
+            risk::check_new_exposure(&mut tx, network, 1)
+        } else {
+            end_one(&mut tx, network, 1).map(drop)
+        };
+        budget.set_limit_bytes(limit);
+        assert!(result.is_err());
+        assert!(tx.is_execution_deferred());
+        assert_eq!(budget.reserved_bytes(), retained);
+        assert_eq!(records::get(&*tx.world, &key), Some(&due));
+        assert_eq!(risk::get(&*tx.world, key).proof_window, None);
+    }
+    let mut retry = block.transaction();
+    assert!(light_clients::is_usable(
+        &*retry.world,
+        &profiles,
+        network,
+        now
+    ));
+    assert!(end_one(&mut retry, network, 1).unwrap());
+    let window = risk::get(&*retry.world, key).proof_window.unwrap();
+    assert_eq!(window.source.source_height, 100);
+    assert_eq!(window.light_client_revision, 1);
+}
+
+#[test]
 fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_client() {
     use iroha_data_model::sccp::light_client::{
         SccpLcHeadV1, SccpLightClientParamsV1, SccpLightClientV1,
@@ -251,18 +371,27 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
         None,
         "the installed client still lags an accepted proof"
     );
-    check_cutoff(&*stx.world, key, source(121), now - 1, Some(point)).unwrap();
+    check_cutoff(
+        &*stx.world,
+        key,
+        source(121),
+        now - 1,
+        &light_clients::WorldLightClientView(&*stx.world),
+    )
+    .unwrap();
+    let client = *store::light_clients::get(&*stx.world, &ETH).unwrap();
+    let mut lagging = client;
+    lagging.head.latest_finalized.source_time_ms = now - 1;
+    store::light_clients::insert(&mut stx, ETH, lagging).unwrap();
     check_cutoff(
         &*stx.world,
         key,
         source(121),
         now,
-        Some(SccpLcPointV1 {
-            source_time_ms: now - 1,
-            ..point
-        }),
+        &light_clients::WorldLightClientView(&*stx.world),
     )
-    .unwrap();
+    .expect("source clock has not reached target");
+    store::light_clients::insert(&mut stx, ETH, client).unwrap();
     accept_proof(&mut stx, key, source(119)).unwrap();
     accept_proof(&mut stx, key, source(120)).unwrap();
     let reason = accept_proof(&mut stx, key, source(121)).unwrap_err();
@@ -349,6 +478,33 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     client.head.latest_finalized.source_height += 1;
     store::light_clients::insert(&mut stx, ETH, client).unwrap();
     store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
+    // The replacement has already moved to 121. Its retained block 120 still
+    // contradicts the original cut, even for a proof from 119.
+    use iroha_data_model::sccp::light_client::{
+        SccpLcCheckpointDataV1, SccpLcCheckpointOriginV1, SccpLcCheckpointV1,
+    };
+    let checkpoint = |point: SccpLcPointV1| SccpLcCheckpointV1 {
+        data: SccpLcCheckpointDataV1 {
+            source_height: point.source_height,
+            block_hash: point.block_hash,
+            state_root: None,
+            receipts_or_tx_root: [7; 32],
+            source_time_ms: point.source_time_ms,
+        },
+        recorded_at_taira_ms: deadline,
+        origin: SccpLcCheckpointOriginV1::Advance,
+    };
+    let cut_key = (ETH, window.source.source_height);
+    for invalid in [conflict, late] {
+        store::light_client_checkpoints::insert(&mut stx, cut_key, checkpoint(invalid)).unwrap();
+        assert!(accept_proof(&mut stx, key, source(119)).is_err());
+        records::put(&mut stx, key, record).unwrap();
+        assert!(end_one(&mut stx, ETH, 1).unwrap());
+        let stalled = risk::get(&*stx.world, key).proof_window.unwrap();
+        assert_eq!(stalled.light_client_revision, window.light_client_revision);
+        assert!(!is_reconciled(&*stx.world, ETH, 1));
+    }
+    store::light_client_checkpoints::insert(&mut stx, cut_key, checkpoint(window.source)).unwrap();
     let resumed = deadline + window.window_ms;
     store::liability_clock::set(&mut stx, resumed);
     records::put(&mut stx, key, record).unwrap();

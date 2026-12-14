@@ -90,6 +90,7 @@ def boundary(monkeypatch):
     client_module.__package__ = PACKAGE
     client_module.__dict__.update(
         Mapping=Mapping, requests=requests, math=math,
+        _require_crypto=lambda: tx,
         _require_exact_non_empty_string=tx._require_exact_non_empty_string,
         _normalize_contract_call_metadata=lambda metadata, **kwargs: dict(metadata or {}),
         _extract_pipeline_status_kind=lambda value: value["kind"],
@@ -98,6 +99,7 @@ def boundary(monkeypatch):
     _load_source(client_module, "client.py", set(), {"ToriiClient": {
         "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft",
         "call_contract_batch_and_wait", "_require_chain_discriminant", "submit_transaction_envelope_and_wait",
+        "submit_transaction_draft_and_wait", "build_and_submit_transaction",
     }})
     client = client_module.ToriiClient()
     client._chain_discriminant = 753
@@ -131,9 +133,19 @@ def boundary(monkeypatch):
 
 
 @pytest.mark.parametrize("options", [
-    {"interval": float("nan")}, {"timeout": -1}, {"max_attempts": 0}, {"on_status": "callback"},
+    {"interval": float("nan")}, {"timeout": -1}, {"timeout": 0}, {"max_attempts": 0},
+    {"on_status": "callback"},
 ])
 def test_invalid_wait_options_stop_before_signing_or_submitting(boundary, options):
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.submit_transaction_draft_and_wait(
+            types.SimpleNamespace(sign=lambda key: pytest.fail("invalid wait reached signing")),
+            private_key=b"\x11" * 32, **options,
+        )
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.build_and_submit_transaction(
+            boundary.network_id, "exact-account", b"\x11" * 32, fee_payment={}, **options,
+        )
     with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
         boundary.client.submit_transaction_envelope_and_wait(boundary.envelope, **options)
     with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):

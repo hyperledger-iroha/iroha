@@ -302,13 +302,13 @@ async fn wrong_terminal_locator_cannot_pin_or_close_a_different_carrier() {
     ledger
         .begin_test_bound_observation(identity.signed_transaction_hash, instruction, None, None)
         .unwrap();
-    assert!(
-        ledger
-            .select_carrier_identity(&identity)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        ledger.select_carrier_identity(&identity).await.unwrap(),
+        CarrierSelection::Pending {
+            inspected: 0,
+            target: 0
+        }
+    ));
     *source.selected.lock().unwrap() = Some(identity.signed_transaction_hash);
     let wrong = ledger.carrier_block(&identity, 2).await.unwrap();
     assert!(ledger.carrier_evidence(&wrong, &identity).is_err());

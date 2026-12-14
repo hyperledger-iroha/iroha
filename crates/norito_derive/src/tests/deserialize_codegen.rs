@@ -344,6 +344,59 @@ fn ordinary_enum_fields_use_counted_length_streaming() {
     assert!(!expansion.contains("write_len_prefixed_exact("));
     assert!(expansion.contains("EncodeValueDepthGuard::enter()"));
 }
+
+#[test]
+fn enum_patterns_and_constructors_keep_skipped_fields_in_place() {
+    let input: DeriveInput = syn::parse_quote! {
+        enum Message<Cache> {
+            Unit,
+            EmptyTuple(),
+            EmptyNamed {},
+            Tuple(u8, #[norito(skip)] Cache, u16),
+            Named { r#type: u8, #[norito(skip)] cache: Cache, last: u16 },
+        }
+    };
+    let Data::Enum(data) = &input.data else {
+        unreachable!()
+    };
+    let encoded = compact(derive_enum_serialize(
+        &input.ident,
+        &input.generics,
+        data,
+        &input.attrs,
+        false,
+    ));
+    let decoded = compact(derive_enum_deserialize(
+        &input.ident,
+        &input.generics,
+        data,
+        &input.attrs,
+    ));
+    for shape in [
+        "Self::Unit",
+        "Self::EmptyTuple()",
+        "Self::EmptyNamed{}",
+        "Self::Tuple(field0,field1,field2)",
+        "Self::Named{r#type,cache,last}",
+    ] {
+        assert_eq!(encoded.matches(shape).count(), 3, "{shape}");
+        assert_eq!(decoded.matches(shape).count(), 1, "{shape}");
+    }
+    for skipped in ["field1", "cache"] {
+        assert_eq!(encoded.matches(&format!("let_={skipped};")).count(), 3);
+        assert!(decoded.contains(&format!("let{skipped}=Default::default();")));
+    }
+    assert!(!encoded.contains("Cache:"));
+    assert!(decoded.contains("Cache:Default"));
+    assert!(!decoded.contains("Cache:norito::"));
+    assert_eq!(encoded.matches("write_len_prefixed(writer,").count(), 4);
+    assert_eq!(encoded.matches("add_framed_field_len(").count(), 8);
+    assert_eq!(
+        decoded.matches("decode_context_field_canonical::<").count(),
+        4
+    );
+}
+
 #[test]
 fn unit_enum_lengths_and_writes_use_the_declared_wire_indices() {
     let input: DeriveInput = syn::parse_quote! {

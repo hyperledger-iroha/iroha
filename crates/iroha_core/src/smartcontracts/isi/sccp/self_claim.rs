@@ -361,9 +361,11 @@ pub fn preverify(
         (submit.network, submit.revision),
         verified.finality,
         view.committed_time_ms(),
-        overlay
-            .light_client(submit.network)
-            .map(|client| client.head.latest_finalized),
+        &SccpLcOverlayV1::new(
+            &overlay,
+            submit.network,
+            core::slice::from_ref(&verified.checkpoints),
+        ),
     )
     .map_err(|error| reject(error.to_string()))?;
     match &verified.event {

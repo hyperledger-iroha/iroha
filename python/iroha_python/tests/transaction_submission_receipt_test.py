@@ -12,7 +12,7 @@ import requests
 from iroha_torii_client.errors import ToriiError
 
 from iroha_python import ToriiClient
-from iroha_python.nexus_app import NexusAppError, _submission_hash_hex
+from iroha_python.nexus_app import NexusAppError, _snapshot_submission
 
 from .helpers import (
     RecordingSession,
@@ -54,7 +54,7 @@ def test_transaction_submission_decodes_bound_receipt(monkeypatch, norito):
     envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=bytes.fromhex(HASH))
     receipt = client.submit_transaction_envelope(envelope)
     assert receipt == fixture["receipt"]
-    assert _submission_hash_hex(receipt) == HASH
+    assert _snapshot_submission(receipt, HASH) == fixture["receipt"]
     assert [call["data"] for call in session.calls] == [WIRE]
 
 
@@ -296,7 +296,7 @@ def test_transaction_submission_rejects_malformed_receipt(monkeypatch, field, va
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         client.submit_transaction(WIRE)
     with pytest.raises(NexusAppError):
-        _submission_hash_hex(receipt)
+        _snapshot_submission(receipt, HASH)
 
 
 def test_transaction_submission_rejects_zero_signature(monkeypatch):
@@ -306,7 +306,7 @@ def test_transaction_submission_rejects_zero_signature(monkeypatch):
     with pytest.raises(ValueError, match="signature must not be all zero"):
         client.submit_transaction(WIRE)
     with pytest.raises(NexusAppError, match="signature must not be all zero"):
-        _submission_hash_hex(receipt)
+        _snapshot_submission(receipt, HASH)
 
 
 @pytest.mark.parametrize("literal", [OTHER_LITERAL, OTHER_LITERAL.lower(), OTHER_LITERAL[:-1] + "0"])

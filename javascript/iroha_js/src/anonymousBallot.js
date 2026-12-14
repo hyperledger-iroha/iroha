@@ -28,7 +28,8 @@ async function boundedBody(response, maximum) {
           await reader.cancel();
           throw new Error("Anonymous ballot response exceeds its bound");
         }
-        chunks.push(value);
+        // The transport may reuse this byte buffer on the next read.
+        chunks.push(new Uint8Array(value));
       }
     } finally {
       reader.releaseLock();

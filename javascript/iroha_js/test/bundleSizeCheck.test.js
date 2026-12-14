@@ -418,6 +418,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     { target: "./dist/classedRace.js", subpaths: ["./classed-race"] },
     { target: "./dist/gameProofWorker.js", subpaths: ["./game-proof-worker"] },
     { target: "./dist/game.js", subpaths: ["./game"] },
+    { target: "./dist/stockSettlement.js", subpaths: ["./stock-settlement"] },
     { target: "./dist/petal.js", subpaths: ["./petal"] },
   ]);
 });
@@ -572,11 +573,14 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   for (const owner of [
     "dist/anonymousBallot.js",
     "dist/sccpRead.js",
+    "dist/toriiCompatibility.js",
     "dist/toriiErrorEnvelope.js",
+    "dist/transactionSubmissionReceipt.js",
+    "dist/transportGuards.js",
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 172);
+  assert.equal(inputs.length, 176);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -620,12 +624,13 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 200 }],
-    ["transactionCodec.js (browser)", { modules: 110 }],
-    ["nexusApp.js (browser)", { modules: 122 }],
+    ["toriiClient.js", { modules: 203 }],
+    // Game payouts also validate the destination's native account and controller.
+    ["transactionCodec.js (browser)", { modules: 112 }],
+    ["nexusApp.js (browser)", { modules: 126 }],
     // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
     // replaces accountId.js and blake2b.js in the canonical-request graph.
-    ["canonicalRequest.js (browser)", { modules: 54 }],
+    ["canonicalRequest.js (browser)", { modules: 55 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -650,6 +655,17 @@ test("bundle targets retain canonical module ownership and accurate byte invento
     const actual = {
       modules: Object.keys(result.metafile.inputs).length,
     };
+    if (target.label === "toriiClient.js" || target.label === "canonicalRequest.js (browser)") {
+      const root = target.label === "toriiClient.js" ? "src" : "dist";
+      assert.ok(Object.hasOwn(result.metafile.inputs, `${root}/transportGuards.js`),
+        `${target.label} must share the cancellation and timeout helpers`);
+    }
+    if (target.label === "toriiClient.js" || target.label === "nexusApp.js (browser)") {
+      const root = target.label === "toriiClient.js" ? "src" : "dist";
+      for (const name of ["transactionSubmissionReceipt.js", "toriiBoundedResponse.js"]) {
+        assert.ok(Object.hasOwn(result.metafile.inputs, `${root}/${name}`), `${target.label} needs ${name}`);
+      }
+    }
     if ([
       "toriiClient.js",
       "transactionCodec.js (browser)",
@@ -703,6 +719,17 @@ test("bundle targets retain canonical module ownership and accurate byte invento
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
         ["./toriiOptional.js", "./sumeragiTyped.js"],
       );
+    }
+    if (target.label === "transactionCodec.js (browser)") {
+      for (const [owner, dependency] of [
+        ["dist/transactionCodec.js", "dist/nativeAccountInspection.js"],
+        ["dist/nativeAccountInspection.js", "dist/accountControllerRead.js"],
+      ]) {
+        assert.ok(
+          result.metafile.inputs[owner]?.imports.some(({ path }) => path === dependency),
+          `${owner} must use ${dependency} to validate native identities`,
+        );
+      }
     }
     if (target.label === "nexusApp.js (browser)") {
       assert.ok(

@@ -311,6 +311,42 @@ fn payload_stream_reads_zstd_payload() {
     assert_eq!(decoded, payload);
 }
 #[test]
+fn stream_scratch_initializes_new_storage_and_charges_only_replacements() {
+    struct InspectReader;
+    impl std::io::Read for InspectReader {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            // A safe Read implementation can inspect its destination before filling it.
+            assert_eq!(bytes.as_ptr().align_offset(64), 0);
+            if bytes.len() == 2 {
+                assert_eq!(bytes, &[7, 7], "reuse the previous allocation");
+            } else {
+                assert!(bytes.iter().all(|&byte| byte == 0));
+            }
+            bytes.fill(7);
+            Ok(bytes.len())
+        }
+    }
+    let mut scratch = stream::AlignedScratch::default();
+    let mut reader = stream::DigestingReader::new(InspectReader, 16, crc64(&[7; 16]));
+    with_decode_limits_scope(DecodeLimits::new(8, 16, 8, 12, 4), || {
+        for len in [0, 4, 2, 8] {
+            let bytes = scratch
+                .read_exact(&mut reader, len, 64)
+                .expect("read element");
+            assert_eq!(bytes, &[7; 8][..len]);
+        }
+        assert!(matches!(
+            scratch.read_exact(&mut reader, 9, 64),
+            Err(Error::TotalAllocationExceeded {
+                attempted: 21,
+                limit: 12
+            })
+        ));
+        assert_eq!(scratch.read_exact(&mut reader, 2, 64).unwrap(), &[7, 7]);
+    });
+    reader.verify().expect("only successful reads count");
+}
+#[test]
 fn decode_field_canonical_reports_scalar_consumed() {
     reset_decode_state();
     let mut buf = Vec::new();

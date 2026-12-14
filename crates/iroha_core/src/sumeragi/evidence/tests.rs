@@ -383,6 +383,90 @@ fn observer_pool_is_charged_and_refusal_preserves_original_source() {
 }
 
 #[test]
+fn pending_evidence_refunds_wait_for_prune_and_capture_unlock() {
+    use iroha_allocation::AllocationRefusal;
+    use std::{
+        sync::{Arc, OnceLock, Weak},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Probe {
+        state: Weak<State>,
+        observed: OnceLock<Option<usize>>,
+    }
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let state = self.state.upgrade().unwrap();
+            // Try once so a callback under its own mutex fails without blocking.
+            let seen = state
+                .native_pending_evidence
+                .try_lock()
+                .map(|pool| pool.bytes);
+            self.observed.set(seen).unwrap();
+        }
+    }
+
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let proof = conflict(&chain, 2);
+    assert!(observe(chain.state(), &proof).unwrap());
+    let bytes = Evidence::from_native(&proof).unwrap().native_frame().len();
+    for committed in [false, true] {
+        if committed {
+            chain.commit(Vec::new());
+        }
+        let state = chain.state();
+        let budget = state.evidence_preparation_budget();
+        let retained = budget.reserved_bytes();
+        assert_eq!(state.native_pending_evidence.lock().bytes, bytes);
+        let mut registration = crate::unit_test_support::release_registration(budget);
+        // Before commitment only the descriptor fits. Failure to copy the frame
+        // refunds that descriptor and leaves the signed source in the queue.
+        let blocker = (!committed).then(|| {
+            let descriptor = std::mem::size_of::<ChargedBuffer<u8>>();
+            budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes() - descriptor)
+                .unwrap()
+        });
+        let AllocationRefusal::Capacity { release, .. } =
+            budget.try_reserve_bytes(budget.limit_bytes()).unwrap_err()
+        else {
+            panic!("the pending proof must occupy its original finite pool");
+        };
+        let probe = Arc::new(Probe {
+            state: Arc::downgrade(state),
+            observed: OnceLock::new(),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(registration.poll_wait(&release, &mut cx), Poll::Pending);
+        let carrier = if committed { 4 } else { 3 };
+        let result = pending_evidence_admissions(state, carrier, state.state_view_generation());
+        let remaining = if committed {
+            assert!(result.unwrap().as_slice().is_empty());
+            0
+        } else {
+            assert!(matches!(
+                result,
+                Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(
+                    AllocationRefusal::Capacity { requested_bytes, .. }
+                ))) if requested_bytes == bytes
+            ));
+            bytes
+        };
+        assert_eq!(
+            probe.observed.get(),
+            Some(&Some(remaining)),
+            "HC995 original evidence refunds must wait for pending unlock"
+        );
+        assert_eq!(registration.poll_wait(&release, &mut cx), Poll::Ready(()));
+        drop(registration);
+        drop(blocker);
+        assert_eq!(budget.reserved_bytes(), retained - (bytes - remaining));
+    }
+}
+
+#[test]
 fn proposal_preserves_original_evidence_backing_and_refunds_after_last_clone() {
     use iroha_data_model::consensus::{NposConsensusEffects, NposEvidenceAdmissions};
     use norito::codec::{DecodeAll, Encode};

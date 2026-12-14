@@ -90,6 +90,15 @@ over a missing or changed status response and suppresses another dispatch. A tip
 that lacks this identity permits a corrected locator. A matching input with an
 invalid payload or execution proof fails closed.
 
+A pruned status can also precede the first proof read or interrupt a partial walk.
+On canonical absence the relay reads the destination's applied height and inspects
+the unexamined suffix through that tip, within the same proof budget. This caps a
+previously inflated target on an idle root. An unavailable locator can still leave
+an unfinished saved target to inspect. Neither a lower hint nor an interrupted
+read discards the verified prefix. An exact miss permits only retransmission of
+the retained bytes, and only after canonical absence. A transport failure alone
+cannot authorize that retry. Read-only recovery uses the same evidence rules.
+
 A status response supplies a destination height hint only. If the walk finds
 the exact input earlier, the same publication saves its proof and actual height,
 including on the last permitted read. Each pending obligation's
@@ -140,8 +149,8 @@ uses the digest of the exact stored envelope. Recovery bounds decompression befo
 verifying the local signature and importing the checkpoint.
 Publication precedes installing progress;
 restart reauthenticates the signed record and imports its native checkpoint under
-the original independently selected genesis. A corrected locator can restart only
-that pending walk; it cannot lower the separately retained live approval floor.
+the original independently selected genesis. A corrected locator advances only
+that pending walk and cannot lower the separately retained live approval floor.
 Terminal retirement requires the exact carrier's authenticated outcome (or an
 identity-free reservation), even if another carrier already delivered the business
 effect. This is pending-obligation restart custody, with no historical restoration,
@@ -187,11 +196,17 @@ permission to the configured relay (an explicit self-grant is also valid). The p
 binds parent and child genesis, child instance, dataspace, exact debited asset, and the
 canonical transaction digest including every leg, height deadline and signed expiry.
 Role grants, holder redelegation and implicit consent from the carrier's key are refused.
+The private root checks the executing account against the debit owner on Grant
+and Revoke, including native boxed execution and installed executors. Deferred
+multisig instructions use the account of the proposal. A Global or genesis
+permission cannot bootstrap private debit consent.
 Native Prepare rechecks the current grant before escrow; later revocation does not block
 settlement or release of an existing Yes escrow.
 
-Before a fresh signature and before dispatching retained signed bytes, the service verifies
-the exact grant in a complete authenticated private World cut. Its account-authenticated
+Before a fresh signature and again after the SDK's asynchronous transport preflight,
+the service verifies the exact grant in a complete authenticated private World cut.
+The prepared request remains unsent through this check and the durable publication
+of dispatch intent. The account-authenticated
 bounded proof route and async SDK reader bind the requested relay, terms, schema and
 independently verified block. The selected height cannot move below the route's separately
 retained live approval prefix. An earlier pending carrier's replay cannot lower that
@@ -287,8 +302,11 @@ synthetic execution outputs, including rejected execution, substituted history,
 source-intent and resumed-payload substitution before signing or dispatch,
 proof-read refusal, no successor block, and durable
 ambiguous-submit restart with one signature and identical retransmission.
-The file-backed interruption test reopens the workflow at ten publication
-boundaries, from planning through the last outcome write. The checkpoint controls
+The file-backed interruption test covers ten publication boundaries, from
+planning through the last outcome write. At each boundary it exercises both
+an uncertain write and a test process exiting without running destructors.
+The next runner reopens the journal and pending custody. Separate signer and
+transport receipts detect a second signature or admission. The checkpoint controls
 cover a pruned locator, an incorrect target and both terminal execution results.
 The handoff catch-up control additionally executes real native Global boundaries, delivers
 them through different funded participant accounts, replays the participant from signed

@@ -1952,16 +1952,12 @@ mod tests {
                 .public_key()
                 .clone(),
         );
-        let nested_key_bytes = |account: &AccountId| {
-            let mut bytes = 0_usize;
+        // The share-key and group arrays already own all eight inline IDs.
+        for account in [&first, &second, &delegator] {
             account
-                .for_each_admission_clone_layout(|layout| bytes += layout.size())
-                .expect("fixture account has canonical key material");
-            bytes
-        };
-        let expected_nested_key_bytes = 4 * nested_key_bytes(&first)
-            + 3 * nested_key_bytes(&second)
-            + nested_key_bytes(&delegator);
+                .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
+                .expect("fixture account has a canonical identity");
+        }
         let pending_id = Hash::new(b"indexed pending unbond");
         {
             let key = (LaneId::SINGLE, first.clone(), first.clone());
@@ -2085,9 +2081,8 @@ mod tests {
                     Quantity,
                     Option<Quantity>,
                 )>()
-                + expected_nested_key_bytes
-                // Eight account-key charges and four aggregate charges per group.
-                + 16 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
+                // Four aggregate charges per group, including zero magnitudes.
+                + 8 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
                 // Both groups retain their bonded, self and exposure limbs;
                 // only the first group has a nonzero pending magnitude.
                 + 7 * std::mem::size_of::<usize>()
@@ -2110,10 +2105,9 @@ mod tests {
             .cloned()
             .expect("accepted source share");
         let budget = state.stake_index_budget();
-        let mut validator_key_bytes = 0_usize;
         validator
-            .for_each_admission_clone_layout(|layout| validator_key_bytes += layout.size())
-            .expect("fixture validator has canonical key material");
+            .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
+            .expect("fixture validator has a canonical identity");
         let backing = std::mem::size_of::<
             crate::smartcontracts::isi::staking::PublicLaneStakeShareKey,
         >() + std::mem::size_of::<(
@@ -2124,9 +2118,7 @@ mod tests {
             Quantity,
             Quantity,
             Option<Quantity>,
-        )>() + 3
-            * (validator_key_bytes + std::mem::size_of::<iroha_allocation::AllocationCharge>())
-            + 4 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
+        )>() + 4 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
             + 3 * std::mem::size_of::<usize>();
         let exact_held = budget
             .try_reserve_bytes(budget.limit_bytes() - backing)
@@ -2645,14 +2637,12 @@ mod tests {
                 .unwrap();
         let demand = ValidatorMapDemand::from_world(&view).unwrap();
         assert_eq!(demand.rows, 1);
-        // The validator ID is 50 bytes inline and retains no allocation. The
-        // vacuous account ledger is deleted in phase 4 (spec ruling point 12).
+        // The validator ID is inline. Only the peer key owns nested bytes.
         assert_eq!(demand.account_charges, 0);
         let required = demand.retained_bytes().unwrap();
         assert_eq!(
             required,
             std::mem::size_of::<ValidatorLocator>()
-                + std::mem::size_of::<AllocationCharge>()
                 + original
                     .peer_id
                     .public_key()
@@ -2969,10 +2959,6 @@ mod tests {
                 ..ValidatorMapDemand::default()
             },
             ValidatorMapDemand {
-                account_charges: usize::MAX,
-                ..ValidatorMapDemand::default()
-            },
-            ValidatorMapDemand {
                 nested_bytes: usize::MAX,
                 ..ValidatorMapDemand::default()
             },
@@ -2984,16 +2970,25 @@ mod tests {
                 ))
             ));
         }
-        assert!(matches!(
+        // A malformed ledger count overflows at layout admission. Adding an
+        // inline account does not increment the nested charge count.
+        for demand in [
             ValidatorMapDemand {
                 rows: usize::MAX,
                 ..ValidatorMapDemand::default()
-            }
-            .retained_bytes(),
-            Err(EvidencePreparationError::Admission(
-                AllocationRefusal::DemandOverflow
-            ))
-        ));
+            },
+            ValidatorMapDemand {
+                account_charges: usize::MAX,
+                ..ValidatorMapDemand::default()
+            },
+        ] {
+            assert!(matches!(
+                demand.retained_bytes(),
+                Err(EvidencePreparationError::Admission(
+                    AllocationRefusal::DemandOverflow
+                ))
+            ));
+        }
     }
 
     #[test]
@@ -3571,6 +3566,7 @@ mod tests {
     }
     #[test]
     fn penalty_derivation_fails_closed_on_missing_staking_custody_definition() {
+        use crate::execution_attempt::ExecutionAttemptError as Attempt;
         use iroha_data_model::{isi::error::InstructionExecutionError, query::error::FindError};
 
         let state = native_penalty_state();
@@ -3594,11 +3590,13 @@ mod tests {
         )
         .derive_npos_consensus_effects(&penalty_header(2))
         .expect_err("invalid custody must abort rather than silently terminalize evidence");
-        assert_eq!(
-            error.downcast_ref::<InstructionExecutionError>(),
-            Some(&InstructionExecutionError::Find(
-                FindError::AssetDefinition(asset_definition)
-            )),
+        assert!(
+            matches!(
+                error.downcast_ref::<Attempt<InstructionExecutionError>>(),
+                Some(Attempt::Rejected(InstructionExecutionError::Find(
+                    FindError::AssetDefinition(found)
+                ))) if found == &asset_definition
+            ),
             "the canonical XOR check must reject the exact missing custody definition: {error:#}"
         );
         assert_eq!(

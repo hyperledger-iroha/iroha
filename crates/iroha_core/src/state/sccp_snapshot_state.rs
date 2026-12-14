@@ -73,8 +73,13 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
     governance: &mut Storage<SccpGovernanceSubjectV1, u64>,
     records: &mut crate::smartcontracts::isi::sccp::reconciliation_store::Records,
     clock: &Cell<u64, C>,
+    generations: &mut CommitteeStorage,
+    current: &Cell<u64, C>,
 ) -> Result<(), SccpRestoreError> {
     use crate::smartcontracts::isi::sccp::risk::DAY_MS;
+    let generations = generations.history();
+    let current_id = *current.view().get();
+    let parent_id = current.predecessor_view().get().unwrap_or(current_id);
     let records = records.history();
     let risk = risk.history();
     let routes = routes.history();
@@ -104,6 +109,72 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
             .ok_or_else(|| invalid("sccp_risk", "missing deployment for risk accounting"))?;
         let initial = deployment.initial_committee;
         let version = version.copied().unwrap_or(0);
+        if let Some(pin) = row.proven_rotation {
+            let (highest, retained) = if before {
+                (parent_id, generations.get_before_block(&pin.generation))
+            } else {
+                (current_id, generations.current().get(&pin.generation))
+            };
+            // Old pins can outlive a pruned successor. A newly proven pin,
+            // including one reauthenticated after replacement, must have
+            // been available to original_handoff in the original parent.
+            let fresh = !before
+                && risk.get_before_block(&encoded).is_none_or(|old| {
+                    old.proven_rotation != Some(pin)
+                        || old.rotation_client_revision != row.rotation_client_revision
+                });
+            let outgoing = pin.generation.saturating_sub(1);
+            let conflicts = |record: &RetainedSccpGeneration, prior: bool| {
+                let previous = if prior {
+                    generations.get_before_block(&outgoing)
+                } else {
+                    generations.current().get(&outgoing)
+                };
+                !record.matches_rotation_pin(&pin, previous)
+            };
+            if pin.generation > highest
+                || (pin.generation == highest && retained.is_none())
+                || retained.is_some_and(|record| conflicts(record, before))
+                || (fresh
+                    && (pin.generation > parent_id
+                        || generations
+                            .get_before_block(&pin.generation)
+                            .is_none_or(|record| conflicts(record, true))))
+            {
+                return Err(invalid(
+                    "sccp_risk",
+                    "rotation pin differs from original native generation",
+                )
+                .into());
+            }
+        }
+        if before
+            && (row.rotation_client_revision != 0 || row.frozen_void_client_revision != 0)
+            && routes
+                .current()
+                .get(&network)
+                .is_some_and(|r| r.revisions.contains_key(&revision))
+        {
+            // Only removing an unused staged revision can discard its evidence.
+            // A verifier change permits reproof, never a rollback of provenance.
+            let next = risk.current().get(&encoded).copied().unwrap_or_default();
+            if next.frozen_void_client_revision < row.frozen_void_client_revision
+                || next.rotation_client_revision < row.rotation_client_revision
+                || (next.rotation_client_revision == row.rotation_client_revision
+                    && row
+                        .proven_rotation
+                        .zip(next.proven_rotation)
+                        .is_some_and(|(old, new)| {
+                            old != new
+                                && (new.generation <= old.generation
+                                    || new.start_height <= old.start_height)
+                        }))
+            {
+                return Err(
+                    invalid("sccp_risk", "deployment progress regressed across restore").into(),
+                );
+            }
+        }
         if row.proven_rotation.is_some() != (row.rotation_client_revision != 0)
             || row.rotation_client_revision > version
             || row.frozen_void_client_revision > version
@@ -668,9 +739,17 @@ fn validate_light_client_recovery(
     sets: &mut crate::smartcontracts::isi::sccp::light_client_set::Storage,
     checkpoints: &mut Storage<(SccpNetworkV1, u64), SccpLcCheckpointV1>,
     strides: &mut Storage<(SccpNetworkV1, u64), u64>,
+    profiles: &mut Storage<(SccpNetworkV1, u32), SccpLcProfileActivationV1>,
+    budget: &AllocationBudget,
 ) -> Result<(), SccpRestoreError> {
-    use iroha_data_model::sccp::light_client::{SccpLcCheckpointOriginV1, SccpLcFreezeReasonV1};
-    use iroha_sccp::light_client::{profile::SCCP_LC_PROFILE_NETWORKS_V1, state::state_hash};
+    use iroha_data_model::sccp::light_client::{
+        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcCheckpointOriginV1, SccpLcFreezeReasonV1,
+    };
+    use iroha_sccp::light_client::{
+        profile::{SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1},
+        recovery_deadline_ms_admitted,
+        state::state_hash,
+    };
     fn mismatch() -> SccpRestoreError {
         invalid(
             "sccp_light_client_stride_index",
@@ -682,6 +761,8 @@ fn validate_light_client_recovery(
     let sets = sets.history();
     let checkpoints = checkpoints.history();
     let strides = strides.history();
+    let profiles = profiles.history();
+    let catalog = SccpLcProfileCatalogV1::compiled();
     for before in [false, true] {
         macro_rules! lookup {
             ($history:ident, $key:expr) => {
@@ -707,6 +788,7 @@ fn validate_light_client_recovery(
             };
             let client = lookup!(clients, network).ok_or_else(mismatch)?;
             let current = client.head.latest_set_id;
+            let set = lookup!(sets, (network, current)).ok_or_else(mismatch)?;
             let point = client.head.latest_finalized;
             let cursor = lookup!(strides, store::prune_cursor_key(network, true)).copied();
             if !matches!(client.frozen, Some(SccpLcFreezeReasonV1::Parliament(_)))
@@ -717,11 +799,48 @@ fn validate_light_client_recovery(
                 || (until > 0 && client.head.last_progress_taira_ms >= until)
                 || (until == 0 && cursor.is_some())
                 || lookup!(strides, store::prune_cursor_key(network, false)).is_some()
-                || lookup!(sets, (network, current)).is_none_or(|set| {
-                    set.set_id != current || set.superseded_at_source_ms.is_some()
-                })
+                || set.set_id != current
+                || set.superseded_at_source_ms.is_some()
             {
                 return Err(mismatch());
+            }
+            if until != 0 {
+                // Neither a pending profile switch nor a subsequent activation
+                // may overlap unfinished cleanup. The newest recorded profile
+                // in this cut therefore owns the original exclusive deadline.
+                let latest = if before {
+                    profiles
+                        .iter_before_block()
+                        .filter(|((chain, _), _)| *chain == network)
+                        .max_by_key(|((_, version), _)| *version)
+                } else {
+                    profiles
+                        .current()
+                        .range((network, 0)..=(network, u32::MAX))
+                        .next_back()
+                };
+                let mut active = catalog.genesis();
+                if let Some(((_, version), activation)) = latest {
+                    active = active.with(
+                        network,
+                        SccpLcProfileRefV1 {
+                            version: *version,
+                            profile_hash: activation.profile_hash,
+                        },
+                    );
+                }
+                let compiled = catalog.resolve(&active).map_err(|_| mismatch())?;
+                if until
+                    != recovery_deadline_ms_admitted(
+                        &compiled,
+                        client,
+                        set.as_ref(),
+                        budget,
+                        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1,
+                    )?
+                {
+                    return Err(mismatch());
+                }
             }
             if !network.is_ton()
                 && lookup!(checkpoints, (network, point.source_height)).is_none_or(|pin| {
@@ -874,14 +993,17 @@ fn validate_pending_settlements(
 }
 
 /// A retired revision cannot receive proofs or hold unsettled obligations.
-/// Match the revision key and cap in each image before trusting its liabilities.
+/// Match the revision key, reviewed floor and cap in each image before trusting
+/// its liabilities. Iterate deployments so a missing proof row cannot escape the join.
 fn validate_revision_obligations(
     routes: &mut Storage<SccpNetworkV1, SccpRouteV1>,
     counts: &mut Storage<(SccpNetworkV1, u32), (u64, u64)>,
+    risk: Option<&mut Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>>,
 ) -> Result<(), SccpRestoreError> {
-    use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    use iroha_data_model::sccp::{registry::SccpRouteActivationV1, risk::risk_key};
     let routes = routes.history();
     let counts = counts.history();
+    let risk = risk.map(|table| table.history());
     let current = routes
         .current()
         .iter()
@@ -900,6 +1022,48 @@ fn validate_revision_obligations(
             }
             .is_some();
             matched += usize::from(pending);
+            let initial = revision.initial_committee;
+            let floor = revision.forgery_floor;
+            if !initial.is_well_formed()
+                || floor < initial.generation
+                || (!before
+                    && routes
+                        .get_before_block(&network)
+                        .and_then(|prior| prior.revisions.get(&id))
+                        .is_some_and(|prior| {
+                            prior.initial_committee != initial
+                                || prior.deployment != revision.deployment
+                                || prior.forgery_floor > floor
+                                || (prior.destination_frozen && !revision.destination_frozen)
+                        }))
+            {
+                return Err(
+                    invalid("sccp_routes", "changed deployment or regressed review").into(),
+                );
+            }
+            if floor > initial.generation
+                && let Some(risk) = &risk
+            {
+                let encoded = risk_key(network, id);
+                let evidence = if before {
+                    risk.get_before_block(&encoded)
+                } else {
+                    risk.current().get(&encoded)
+                };
+                // Later client changes do not cancel a completed review. MAX can
+                // also be a real installed successor of generation MAX - 1.
+                if !evidence.is_some_and(|row| {
+                    (row.rotation_client_revision != 0
+                        && row
+                            .proven_rotation
+                            .is_some_and(|pin| pin.generation >= floor))
+                        || (floor == u64::MAX
+                            && revision.destination_frozen
+                            && row.frozen_void_client_revision != 0)
+                }) {
+                    return Err(invalid("sccp_routes", "unbacked deployment review").into());
+                }
+            }
             if id == 0
                 || id != revision.revision
                 || revision.liability > revision.max_wrapped_supply
@@ -1466,7 +1630,8 @@ impl SnapshotSccpState {
                 Err("invalid panel structure".to_owned())
             }
         })?;
-        let committee_generations = self.sccp_committee_generations.decode_generations(budget)?;
+        let mut committee_generations =
+            self.sccp_committee_generations.decode_generations(budget)?;
         let forgery_offences = self.sccp_forgery_offences.decode_forgery_offences(budget)?;
         let max_current = *self.sccp_forgery_max_generation.view().get();
         let max_previous = *self.sccp_forgery_max_generation.predecessor_view().get();
@@ -1724,11 +1889,11 @@ impl SnapshotSccpState {
             }
             .into());
         }
-        if crate::smartcontracts::isi::sccp::risk::selection_status(
+        let risk_selected = crate::smartcontracts::isi::sccp::risk::selection_status(
             world.runtime_selection.view().get(),
         )
-        .ok_or_else(|| invalid("sccp_risk", "incomplete monetary selection"))?
-        {
+        .ok_or_else(|| invalid("sccp_risk", "incomplete monetary selection"))?;
+        if risk_selected {
             let world: &mut WorldData = world;
             validate_risk_windows(
                 &mut reconciliations,
@@ -1742,6 +1907,8 @@ impl SnapshotSccpState {
                 &mut governance_revisions,
                 &mut reconciliations,
                 &self.sccp_liability_clock,
+                &mut committee_generations,
+                &self.sccp_committee_current,
             )?;
             validate_release_history(
                 &mut inbound_messages,
@@ -1768,7 +1935,11 @@ impl SnapshotSccpState {
             budget,
         )?;
         validate_reconciliation_routes(&mut reconciliations, &mut routes)?;
-        validate_revision_obligations(&mut routes, &mut pending_counts)?;
+        validate_revision_obligations(
+            &mut routes,
+            &mut pending_counts,
+            risk_selected.then_some(&mut world.sccp_risk),
+        )?;
         let mut light_clients = self
             .sccp_light_clients
             .decode::<SccpNetworkV1, SccpLightClientV1>("sccp_light_clients", |_, _| true)?;
@@ -1787,18 +1958,20 @@ impl SnapshotSccpState {
                     "sccp_light_client_stride_index",
                     store::light_client_stride_index::valid_entry,
                 )?;
-        validate_light_client_recovery(
-            &mut light_clients,
-            &mut light_client_sets,
-            &mut light_client_checkpoints,
-            &mut light_client_stride_index,
-        )?;
-        let light_client_profiles = self
+        let mut light_client_profiles = self
             .sccp_light_client_profiles
             .decode::<(SccpNetworkV1, u32), SccpLcProfileActivationV1>(
                 "sccp_light_client_profiles",
                 store::light_client_profiles::valid_entry,
             )?;
+        validate_light_client_recovery(
+            &mut light_clients,
+            &mut light_client_sets,
+            &mut light_client_checkpoints,
+            &mut light_client_stride_index,
+            &mut light_client_profiles,
+            budget,
+        )?;
         // Every structural check and graph admission precedes the first World publication.
         let bytes = snapshot_graph_demand(
             &self.sccp_anchor_open,

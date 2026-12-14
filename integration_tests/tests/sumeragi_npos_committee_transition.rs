@@ -2910,7 +2910,7 @@ async fn run_custody_or_activation_scenario(
         second.target.len() == 4 && second.prepared.len() == 4,
         "return attempt must prove all four target custodians"
     );
-    lifecycle.verify_retained_after_restart().await?;
+    Box::pin(lifecycle.verify_retained_after_restart(network, &offence)).await?;
     let second_cutoff = TARGET_LAST;
     advance_to_height(network, &first.target, second_cutoff).await?;
     let (_, return_chain) = read_on_dedicated_thread({
@@ -3031,6 +3031,7 @@ async fn run_custody_or_activation_scenario(
     );
     Box::pin(lifecycle.complete_withdrawal(
         network,
+        admin,
         &second.target,
         &return_target,
         nomination,

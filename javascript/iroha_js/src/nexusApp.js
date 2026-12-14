@@ -1086,7 +1086,14 @@ function snapshotSubmission(submission, includePayload = true) {
 }
 
 function submissionHashHex(submission, expectedHash) {
+  if (submission === false) throw new TypeError("Torii submitter refused the transaction");
   if (submission === null || typeof submission !== "object") return null;
+  // Delegated submitters may acknowledge a dispatch without a receipt.
+  // An explicit refusal must never produce a successful transfer result.
+  const accepted = ownDataDescriptor(submission, "accepted", "Torii submission", "invalid_submission_response");
+  if (accepted && accepted.value !== true) {
+    throw new TypeError("Torii submission.accepted must be true when supplied");
+  }
   if (Object.hasOwn(submission, "signature")) {
     // The Node client attaches routing metadata outside the signed wire record.
     const { route: _route, ...receipt } = snapshotDataFields(
@@ -1309,6 +1316,53 @@ function normalizeTransactionStatusOptions(options = {}) {
   });
 }
 
+function normalizeFinalizeOptions(rawOptions) {
+  const options = snapshotDataFields(
+    rawOptions,
+    FINALIZE_OPTION_FIELDS,
+    "finalize options",
+    "invalid_finalize_options",
+  );
+  if (options.wait !== undefined && typeof options.wait !== "boolean") {
+    throw new NexusAppError(
+      "invalid_finalize_options",
+      "finalize options.wait must be a boolean",
+    );
+  }
+  const shouldWait = options.wait !== false;
+  let statusOptions = null;
+  if (shouldWait) {
+    try {
+      const waitOptions = Object.fromEntries(
+        STATUS_WAIT_OPTION_FIELDS.map((field) => [field, options[field]]),
+      );
+      statusOptions = normalizeTransactionStatusOptions(waitOptions);
+    } catch (error) {
+      throw new NexusAppError(
+        "invalid_finalize_options",
+        "transaction status options are invalid",
+        error,
+      );
+    }
+  } else {
+    for (const field of STATUS_WAIT_OPTION_FIELDS) {
+      if (ownDataDescriptor(
+        options,
+        field,
+        "finalize options",
+        "invalid_finalize_options",
+      )) {
+        throw new NexusAppError(
+          "invalid_finalize_options",
+          `finalize options.${field} is not allowed when wait is false`,
+        );
+      }
+    }
+  }
+  throwIfStatusWaitAborted(statusOptions, shouldWait);
+  return { options, shouldWait, statusOptions };
+}
+
 function throwIfStatusWaitAborted(statusOptions, shouldWait, context = {}) {
   if (!shouldWait || statusOptions.signal === null) return;
   const { aborted, reason } = abortSignalState(statusOptions.signal);
@@ -1491,7 +1545,8 @@ function normalizePublicPipelineStatus(payload, context) {
     throw new TypeError(`${context}.status.kind is missing or unsupported`);
   }
   const status = { kind: payload.status.kind };
-  if (payload.status.block_height !== undefined) {
+  if (payload.status.block_height !== undefined ||
+      (status.kind === "Applied" && payload.resolved_from === "state")) {
     if (
       !Number.isSafeInteger(payload.status.block_height) ||
       payload.status.block_height <= 0
@@ -1544,7 +1599,7 @@ function classifyPipelineStatus(payload, expectedHash, context) {
   if (!PIPELINE_STATUS_SOURCES.has(resolvedFrom)) {
     throw new TypeError(`${context}.resolved_from is unsupported`);
   }
-  if (kind === "Applied") {
+  if (kind === "Applied" && (resolvedFrom === "state" || payload.status.block_height !== undefined)) {
     if (
       !Number.isSafeInteger(payload.status.block_height) ||
       payload.status.block_height <= 0
@@ -1580,7 +1635,7 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timeout = null;
-    const deadline = timeoutMs === null ? null : (startedAt ?? Date.now()) + timeoutMs;
+    const deadline = timeoutMs === null ? null : (startedAt ?? performance.now()) + timeoutMs;
     const cleanup = () => {
       if (timeout !== null) clearTimeout(timeout);
       if (signal !== null) {
@@ -1612,7 +1667,7 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
     Promise.resolve(value).then(
       (result) => {
         // A fulfilled promise can run before an overdue timer.
-        if (deadline !== null && Date.now() >= deadline) expire();
+        if (deadline !== null && performance.now() >= deadline) expire();
         else finish(resolve, result);
       },
       (error) => finish(reject, error),
@@ -1628,7 +1683,7 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
     }
     const scheduleTimeout = () => {
       if (deadline === null || settled) return;
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0) expire();
       else timeout = setTimeout(scheduleTimeout, Math.min(remaining, 2_147_483_647));
     };
@@ -2564,50 +2619,8 @@ export class NexusAppClient {
     return validateTransactionSignature(canonicalSignable, normalizeSignature(signature, canonicalSignable.signatureAlgorithm));
   }
 
-  async finalizeAndSubmit(signable, signature, options = {}) {
-    options = snapshotDataFields(
-      options,
-      FINALIZE_OPTION_FIELDS,
-      "finalize options",
-      "invalid_finalize_options",
-    );
-    if (options.wait !== undefined && typeof options.wait !== "boolean") {
-      throw new NexusAppError(
-        "invalid_finalize_options",
-        "finalize options.wait must be a boolean",
-      );
-    }
-    const shouldWait = options.wait !== false;
-    let statusOptions = null;
-    if (shouldWait) {
-      try {
-        const waitOptions = Object.fromEntries(
-          STATUS_WAIT_OPTION_FIELDS.map((field) => [field, options[field]]),
-        );
-        statusOptions = normalizeTransactionStatusOptions(waitOptions);
-      } catch (error) {
-        throw new NexusAppError(
-          "invalid_finalize_options",
-          "transaction status options are invalid",
-          error,
-        );
-      }
-    } else {
-      for (const field of STATUS_WAIT_OPTION_FIELDS) {
-        if (ownDataDescriptor(
-          options,
-          field,
-          "finalize options",
-          "invalid_finalize_options",
-        )) {
-          throw new NexusAppError(
-            "invalid_finalize_options",
-            `finalize options.${field} is not allowed when wait is false`,
-          );
-        }
-      }
-    }
-    throwIfStatusWaitAborted(statusOptions, shouldWait);
+  async finalizeAndSubmit(signable, signature, rawOptions = {}) {
+    const { options, shouldWait, statusOptions } = normalizeFinalizeOptions(rawOptions);
     signable = snapshotDataFields(
       signable,
       SIGNABLE_FIELDS,
@@ -2844,12 +2857,23 @@ export class NexusAppClient {
         signedTransactionHashHex: finalized.hashHex,
         submission,
       };
-      throwIfStatusWaitAborted(statusOptions, true, waitContext);
-      try {
-        if (statusOptions.timeoutMs === 0) {
-          throw BrowserTransactionStatusTimeoutError.elapsed(0);
+      const startedAt = performance.now();
+      const { timeoutMs } = statusOptions;
+      // The waiter can run synchronously. Snapshotting and validating its
+      // result also count against the original budget.
+      const checkWait = () => {
+        throwIfStatusWaitAborted(statusOptions, true, waitContext);
+        if (timeoutMs !== null && performance.now() - startedAt >= timeoutMs) {
+          throw new NexusAppError(
+            "status_wait_timeout",
+            "transaction status wait timed out",
+            BrowserTransactionStatusTimeoutError.elapsed(timeoutMs),
+            waitContext,
+          );
         }
-        const startedAt = Date.now();
+      };
+      checkWait();
+      try {
         const pendingStatus = Reflect.apply(waitForTransactionStatus, toriiClient, [
           finalized.hashHex,
           statusOptions,
@@ -2877,6 +2901,8 @@ export class NexusAppClient {
         } catch {
           // Hostile rejection values remain opaque causes.
         }
+        // Keep the original timeout payload when the poller supplied one.
+        if (code !== "status_wait_timeout") checkWait();
         throw new NexusAppError(
           code,
           message,
@@ -2889,6 +2915,7 @@ export class NexusAppClient {
           },
         );
       }
+      checkWait();
       try {
         status = requireAuthoritativeAppliedStatus(
           status,
@@ -2896,16 +2923,15 @@ export class NexusAppClient {
           "Torii status waiter response",
         );
       } catch (error) {
+        checkWait();
         throw new NexusAppError(
           "status_wait_non_applied",
           "Torii status waiter returned before exact Applied execution finality",
           error,
-          {
-            ...waitContext,
-            status,
-          },
+          { ...waitContext, status },
         );
       }
+      checkWait();
     }
     return {
       signedTransaction: finalized.signedTransaction,
@@ -2915,7 +2941,8 @@ export class NexusAppClient {
     };
   }
 
-  async transferWithWallet(session, input, options = {}) {
+  async transferWithWallet(session, input, rawOptions = {}) {
+    const { options, shouldWait, statusOptions } = normalizeFinalizeOptions(rawOptions);
     const chainDiscriminant = this.requireAccountChainDiscriminant();
     input = snapshotDataFields(
       input,
@@ -2989,6 +3016,7 @@ export class NexusAppClient {
       authority,
       signingPublicKey,
     });
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
     const signature = await this.requestSignature(normalizedSession, draft.signable);
     return this.finalizeAndSubmit(draft.signable, signature, options);
   }
