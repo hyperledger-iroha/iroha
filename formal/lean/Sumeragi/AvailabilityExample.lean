@@ -20,6 +20,7 @@ def parity : Chunk := ⟨11, 3, 71, 0, 1, rowBytes⟩
 private def ctx : Context := ⟨11, 12, 3, 2, 71, 47⟩
 
 def p : Primitives where
+  suite _ := .blsNormal
   headerHash h := if h = header then 71 else 72
   contentHash hs := if hs = [13, 13] then 47 else 48
   rowHash bs := if bs = rowBytes then 13 else 14

@@ -84,7 +84,7 @@ def test_check_rejects_changed_entry_view(gate, sumeragi_reducer_mir, monkeypatc
                  id="restore-view-comparison"),
     pytest.param("restore_round", "_35 = &(_2.10: std::option::Option<message::Qc>);",
                  "_35 = &(_2.4: std::option::Option<message::Qc>);", id="restore-parent-as-lock"),
-    pytest.param("restore_round", "0: bb64, otherwise: bb63", "0: bb63, otherwise: bb64",
+    pytest.param("restore_round", "0: bb66, otherwise: bb65", "0: bb65, otherwise: bb66",
                  id="commit-after-height-change"),
 ])
 def test_changed_controls_do_not_reproduce_program(gate, sumeragi_reducer_mir, method, before, after):

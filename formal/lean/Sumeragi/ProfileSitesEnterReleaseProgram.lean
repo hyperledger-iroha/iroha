@@ -277,12 +277,12 @@ def restoreRemainder (r : RestoreSignals) : List Op :=
   let s29 : List Op := if r.signedPrepare then s25 else s28
   let s30 : List Op := if (r.prepare.isSome && (decide ((r.prepare.getD 0) = resolved))) then s29 else []
   let s31 : List Op := [.call "signer_keys"]
-  let s32 : List Op := [.call "read_height_restore_round_bb48__98"]
+  let s32 : List Op := [.call "read_height_restore_round_bb49__99"]
   let s33 : List Op := [.call "want_lock"]
   let s34 : List Op := s32 ++ s33
   let s35 : List Op := [.call "capture_height"]
   let s36 : List Op := [.write "resend_recorded" "some(proposal.block_hash)"]
-  let s37 : List Op := [.call "read_height_restore_round_bb52__107"]
+  let s37 : List Op := [.call "read_height_restore_round_bb53__108"]
   let s38 : List Op := s36 ++ s37
   let s39 : List Op := [.call "want_proposal"]
   let s40 : List Op := [.call "same_height_vote"]

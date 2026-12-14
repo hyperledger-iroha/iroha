@@ -178,7 +178,7 @@ def item_of(gate, mir, header):
 
 
 DERIVED = r"^fn api::<impl at crates/iroha_sumeragi/src/api\.rs:18:61: 18:75>::deserialize\(_1: &Archived<ApplicationControlContext>\)"
-GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:568:1: 568:17>::availability_frames\("
+GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:631:1: 631:17>::availability_frames\("
 
 
 def test_sourceless_panic_must_be_decided_by_a_match(gate, sumeragi_reducer_mir):

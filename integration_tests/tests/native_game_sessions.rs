@@ -1,8 +1,8 @@
 //! Four-validator game-session release gates for generic `RaceV1` and native Stock replay.
 //!
 //! This starts real peers and never substitutes a verifier or marks a profile qualified.
-//! Zero-stake sessions exercise retained inputs, disputes, restart, and genuine native proof
-//! settlement while qualification is pending. Every convergence check authenticates the
+//! Stock sessions deposit two real test stakes and check direct or deferred delivery.
+//! Generic RaceV1 uses free play. Every convergence check authenticates the
 //! complete original native carrier prefix from the locally signed genesis, including exact
 //! quorum certificates, application attestations and witnessed execution commitments. Complete
 //! game records are compared independently across every live peer. Consensus fault scenarios
@@ -572,7 +572,7 @@ fn game_network_builder(accounts: &[AccountId]) -> Result<NetworkBuilder> {
                 );
         });
     // The generated bootstrap registers the fee asset. Give custom accounts
-    // standard fee balances only, with no game permissions or stake.
+    // standard balances to pay fees and any signed entry. No game privileges.
     let mut balances = Vec::new();
     for account in accounts {
         builder =

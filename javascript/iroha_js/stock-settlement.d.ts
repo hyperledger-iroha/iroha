@@ -245,3 +245,34 @@ export function verifyNativeStockReceiptV1(input:
     readonly transactionHashHex: string;
   }
 ): ReturnType<typeof verifyNativeStockFinalityV1>;
+
+/** Verify the wallet-selected transaction in the first block with the new lobby. */
+export function verifyNativeStockOpenReceiptV1(input:
+  Parameters<typeof verifyNativeStockFinalityV1>[0] & { readonly transactionHashHex: string }
+): ReturnType<typeof verifyNativeStockFinalityV1>;
+
+/** Decode a single fee-bound entry instruction. Wallet policy must approve all returned terms. */
+export function inspectStockEntryPayloadV1(
+  signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
+  assetDefinitionId: string, maxAmount: string,
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1",
+): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
+
+/** Validate and project a paid public lobby or initial playing state. Does not establish finality. */
+export function inspectNativeStockLobbyV1(sessionRecordBytes: Uint8Array, networkPrefix: number): {
+  readonly networkId: string;
+  readonly sessionId: string;
+  readonly manifestHash: string;
+  readonly manifest: import("./game.js").GameManifestV1;
+  readonly assetDefinitionId: string;
+  readonly stake: string;
+  readonly revision: string;
+  readonly deadlineHeight: string;
+  readonly phase: "lobby" | "playing";
+  readonly entrants: ReadonlyArray<{ readonly account: string; readonly inputKeyHex: string; readonly car: number }>;
+};
+
+/** Replay the cooperative terminal checkpoint and verify every registered ML-DSA-65 signature. */
+export function verifyNativeStockCheckpointV1(
+  sessionRecordBytes: Uint8Array, checkpointBytes: Uint8Array, networkPrefix: number,
+): { readonly terminalTick: number; readonly winnerSlots: readonly number[] };

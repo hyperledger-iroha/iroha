@@ -134,11 +134,12 @@ pub fn validate_sumeragi_lane_state(
             return Err("invalid pinned lane committee order or size".into());
         }
         for member in &lane.committee {
-            if member.peer.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal
-                || iroha_crypto::bls_normal_pop_verify(member.peer.public_key(), &member.pop)
+            if member.peer.public_key().try_algorithm().ok()
+                != lane.committee[0].peer.public_key().try_algorithm().ok()
+                || iroha_crypto::consensus_pop_verify(member.peer.public_key(), &member.pop)
                     .is_err()
             {
-                return Err("invalid pinned lane BLS possession proof".into());
+                return Err("invalid pinned lane possession proof".into());
             }
         }
         crate::sumeragi::schedule::ChainParamsRecord::from_parameters(&lane.params)

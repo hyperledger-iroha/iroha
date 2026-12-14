@@ -428,7 +428,7 @@ def rustRules : List (String × String) := [
   ("poolSameValue", "fn same_value(a: &Vote, b: &Vote) -> bool { a.value() == b.value() }"),
   ("poolSameHeight", "fn same_height(&self, h0: u64) -> bool { self.height == h0 && !self.awaiting && self.halted.is_none() }"),
   ("poolInsert", "pub(super) fn pool_insert(&mut self, x: &Vote) {
-    if self.votes.get(x.kind, x.view, x.signer).is_some() { return; } self.votes.insert(*x);
+    if self.votes.get(x.kind, x.view, x.signer).is_some() { return; } self.votes.insert(x.clone());
     let h0 = self.height; let f = self.cfg.committee.f();
     if x.view == self.view && self.stage < 2 && self.my_index() != Some(self.rnd.proxy_tail())
     && self.votes.signers_in_view(self.view, self.my_index()) > f && !cfg!(sumeragi_mutation = \"ML4\") {
@@ -450,7 +450,7 @@ def rustRules : List (String × String) := [
     let mut signers = Bitmap::new(n); for vote in &sorted { reject_if(" ++
     String.intercalate " || " (signedFields.map mismatchRust) ++ ", FormError::Mismatch,)?;
     reject_if(signers.get(vote.signer) || !signers.set(vote.signer) || !signers.is_well_formed(n),
-    FormError::BadSigner,)?; } let sigs: Vec<Signature> = sorted.iter().map(|vote| vote.sig).collect();
+    FormError::BadSigner,)?; } let sigs: Vec<Signature> = sorted.iter().map(|vote| vote.sig.clone()).collect();
     Ok(Qc {" ++ String.join (signedFields.map qcFieldRust) ++ "signers, agg_sig: aggregate_certificate(crypto, &sigs)?, }) }"),
   ("poolAggregate", "fn aggregate_certificate(crypto: &dyn Crypto, sigs: &[Signature],) -> Result<AggregateSignature, FormError> {
     match crypto.aggregate(sigs) { Ok(signature) => Ok(signature), Err(error) => {

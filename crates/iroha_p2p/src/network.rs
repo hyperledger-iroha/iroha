@@ -486,10 +486,10 @@ const NETWORK_HIGH_ACTOR_DRAIN_SATURATED: usize = 2_048;
 /// Domain separating end-to-end relay-origin signatures from every other use
 /// of a node's application key.
 const RELAY_ORIGIN_SIGNATURE_DOMAIN: &[u8] = b"iroha:p2p:relay-origin:v1\n";
-/// Exact first-release BLS-normal node public-key payload size.
-const RELAY_NODE_PUBLIC_KEY_BYTES: usize = 48;
-/// Exact first-release relay-origin signature size for BLS-normal node identities.
-const RELAY_ORIGIN_SIGNATURE_BYTES: usize = Algorithm::BlsNormal.signature_payload_len();
+/// Maximum validator node public-key payload size.
+const RELAY_NODE_PUBLIC_KEY_BYTES: usize = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES;
+/// Maximum relay-origin signature size for validator node identities.
+const RELAY_ORIGIN_SIGNATURE_BYTES: usize = Algorithm::MlDsa.signature_payload_len();
 /// Default hop limit for relay forwarding (origin hub hop + spoke hop).
 #[cfg(test)]
 const DEFAULT_RELAY_TTL: u8 = 8;
@@ -520,7 +520,7 @@ pub(crate) enum RelayTarget {
 /// One P2P data frame.
 ///
 /// Every frame crosses exactly one authenticated, encrypted connection per
-/// hop. That link already binds the sender: the remote's BLS-normal identity
+/// hop. That link already binds the sender: the remote's validator identity
 /// signature covers the session-key hash derived from the post-quantum
 /// `SoraNet` handshake together with the mandatory TLS channel binding, and
 /// every receive-credit record authenticates its direction-specific binding
@@ -529,10 +529,10 @@ pub(crate) enum RelayTarget {
 /// link whose `origin` equals the authenticated sender therefore needs no
 /// second, end-to-end proof.
 ///
-/// The end-to-end BLS-normal `origin_signature` exists only for frames that a
+/// The end-to-end `origin_signature` exists only for frames that a
 /// relay hub forwards to a third party, which cannot observe the original
 /// link. It is either absent (empty, a *link-local* frame) or exactly
-/// [`RELAY_ORIGIN_SIGNATURE_BYTES`] long (a *relayable* frame):
+/// the origin's signature width (a *relayable* frame):
 ///
 /// - A link-local frame is accepted only when `origin` equals the
 ///   authenticated sender and it targets the receiver or is a broadcast; it is
@@ -638,11 +638,13 @@ impl<T: Encode> RelayMessage<T> {
     }
     #[cfg(test)]
     fn new(origin: PeerId, target: RelayTarget, ttl: u8, payload: T) -> Self {
-        ensure_relay_node_identity(&origin).expect("test relay origin must be BLS-normal");
+        ensure_relay_node_identity(&origin)
+            .expect("test relay origin must be ML-DSA-65 or BLS-normal");
         if let RelayTarget::Direct(target) = &target {
-            ensure_relay_node_identity(target).expect("test relay target must be BLS-normal");
+            ensure_relay_node_identity(target)
+                .expect("test relay target must be ML-DSA-65 or BLS-normal");
         }
-        let origin_signature = vec![0xA5; RELAY_ORIGIN_SIGNATURE_BYTES];
+        let origin_signature = vec![0xA5; origin.public_key().algorithm().signature_payload_len()];
         Self {
             origin,
             target,
@@ -652,13 +654,14 @@ impl<T: Encode> RelayMessage<T> {
         }
     }
     pub(crate) fn verify_origin_signature(&self) -> Result<(), iroha_crypto::error::Error> {
-        ensure_relay_node_identity(&self.origin)?;
+        let (algorithm, _) = ensure_relay_node_identity(&self.origin)?;
         if let RelayTarget::Direct(target) = &self.target {
             ensure_relay_node_identity(target)?;
         }
-        if self.origin_signature.len() != RELAY_ORIGIN_SIGNATURE_BYTES {
+        let expected = algorithm.signature_payload_len();
+        if self.origin_signature.len() != expected {
             return Err(iroha_crypto::error::Error::Other(format!(
-                "P2P relay BLS-normal signature is {} bytes; expected {RELAY_ORIGIN_SIGNATURE_BYTES}",
+                "P2P relay signature is {} bytes; expected {expected}",
                 self.origin_signature.len()
             )));
         }
@@ -693,17 +696,19 @@ fn hop_requires_origin_signature(
         RelayTarget::Broadcast => matches!(next_hop_role, RelayRole::Hub),
     }
 }
-fn ensure_relay_node_identity(origin: &PeerId) -> Result<(), iroha_crypto::error::Error> {
-    let algorithm = origin
+fn ensure_relay_node_identity(
+    origin: &PeerId,
+) -> Result<(Algorithm, usize), iroha_crypto::error::Error> {
+    let (algorithm, key) = origin
         .public_key()
-        .try_algorithm()
+        .try_to_bytes()
         .map_err(iroha_crypto::error::Error::from)?;
-    if algorithm != Algorithm::BlsNormal {
+    if !matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
         return Err(iroha_crypto::error::Error::Other(format!(
-            "P2P relay node identity must be BLS-normal, found {algorithm:?}"
+            "P2P relay node identity must be ML-DSA-65 or BLS-normal, found {algorithm:?}"
         )));
     }
-    Ok(())
+    Ok((algorithm, key.len()))
 }
 /// Digest signed by a relay origin:
 /// `domain || len(origin) || origin || len(target) || target || len(payload) || payload`
@@ -905,11 +910,17 @@ fn relay_target_wire_len(target_raw_key_bytes: Option<usize>, flags: u8) -> Opti
         flags,
     )?)
 }
-fn relay_message_wire_payload_len(direct: bool, payload_len: usize, flags: u8) -> Option<usize> {
-    let origin_len = peer_id_wire_len_from_raw_key_bytes(RELAY_NODE_PUBLIC_KEY_BYTES, flags)?;
-    let target_len = relay_target_wire_len(direct.then_some(RELAY_NODE_PUBLIC_KEY_BYTES), flags)?;
+fn relay_message_wire_payload_len(
+    origin_key_bytes: usize,
+    target_key_bytes: Option<usize>,
+    signature_bytes: usize,
+    payload_len: usize,
+    flags: u8,
+) -> Option<usize> {
+    let origin_len = peer_id_wire_len_from_raw_key_bytes(origin_key_bytes, flags)?;
+    let target_len = relay_target_wire_len(target_key_bytes, flags)?;
     let ttl_len = core::mem::size_of::<u8>();
-    let origin_signature_len = byte_sequence_wire_len(RELAY_ORIGIN_SIGNATURE_BYTES)?;
+    let origin_signature_len = byte_sequence_wire_len(signature_bytes)?;
     let field_lens = [
         origin_len,
         target_len,
@@ -921,31 +932,50 @@ fn relay_message_wire_payload_len(direct: bool, payload_len: usize, flags: u8) -
         total.checked_add(checked_len_prefixed(field_len, flags)?)
     })
 }
-/// Return the plaintext wire length of a canonical direct P2P data frame from
-/// an application payload length.
+fn relay_data_frame_wire_len<T>(
+    origin_key_bytes: usize,
+    target_key_bytes: Option<usize>,
+    signature_bytes: usize,
+    payload_len: usize,
+) -> usize {
+    let Some(relay_len) = relay_message_wire_payload_len(
+        origin_key_bytes,
+        target_key_bytes,
+        signature_bytes,
+        payload_len,
+        ncore::default_encode_flags(),
+    ) else {
+        return usize::MAX;
+    };
+    crate::peer::data_message_wire_len_from_payload_len::<RelayMessage<T>>(relay_len)
+}
+/// Return the largest canonical direct plaintext P2P data frame for a payload
+/// when the validator identities are not yet known.
 ///
 /// `T` must be the real application payload type whose serialization produced
 /// `payload_len`; it is used only to preserve the outer Norito frame alignment.
 /// Arithmetic overflow fails closed as `usize::MAX`.
 pub fn direct_data_frame_wire_len_from_payload_len<T>(payload_len: usize) -> usize {
-    let flags = ncore::default_encode_flags();
-    let Some(relay_len) = relay_message_wire_payload_len(true, payload_len, flags) else {
-        return usize::MAX;
-    };
-    crate::peer::data_message_wire_len_from_payload_len::<RelayMessage<T>>(relay_len)
+    relay_data_frame_wire_len::<T>(
+        RELAY_NODE_PUBLIC_KEY_BYTES,
+        Some(RELAY_NODE_PUBLIC_KEY_BYTES),
+        RELAY_ORIGIN_SIGNATURE_BYTES,
+        payload_len,
+    )
 }
-/// Return the plaintext wire length of a canonical broadcast P2P data frame
-/// from an application payload length.
+/// Return the largest canonical broadcast plaintext P2P data frame for a
+/// payload when the validator identity is not yet known.
 ///
 /// `T` must be the real application payload type whose serialization produced
 /// `payload_len`; it is used only to preserve the outer Norito frame alignment.
 /// Arithmetic overflow fails closed as `usize::MAX`.
 pub fn broadcast_data_frame_wire_len_from_payload_len<T>(payload_len: usize) -> usize {
-    let flags = ncore::default_encode_flags();
-    let Some(relay_len) = relay_message_wire_payload_len(false, payload_len, flags) else {
-        return usize::MAX;
-    };
-    crate::peer::data_message_wire_len_from_payload_len::<RelayMessage<T>>(relay_len)
+    relay_data_frame_wire_len::<T>(
+        RELAY_NODE_PUBLIC_KEY_BYTES,
+        None,
+        RELAY_ORIGIN_SIGNATURE_BYTES,
+        payload_len,
+    )
 }
 /// Return the plaintext wire length of a P2P data frame from the canonical
 /// bare encoded length of its application payload, without allocating or
@@ -962,15 +992,17 @@ pub fn data_frame_wire_len_from_payload_len<T>(
     target: Option<&PeerId>,
     payload_len: usize,
 ) -> usize {
-    if ensure_relay_node_identity(origin).is_err() {
+    let Ok((algorithm, origin_len)) = ensure_relay_node_identity(origin) else {
         return usize::MAX;
-    }
-    if target.is_some_and(|target| ensure_relay_node_identity(target).is_err()) {
+    };
+    let Ok(target) = target.map(ensure_relay_node_identity).transpose() else {
         return usize::MAX;
-    }
-    target.map_or_else(
-        || broadcast_data_frame_wire_len_from_payload_len::<T>(payload_len),
-        |_| direct_data_frame_wire_len_from_payload_len::<T>(payload_len),
+    };
+    relay_data_frame_wire_len::<T>(
+        origin_len,
+        target.map(|(_, len)| len),
+        algorithm.signature_payload_len(),
+        payload_len,
     )
 }
 type WireMessage<T> = RelayMessage<T>;
@@ -10046,6 +10078,40 @@ mod accept_stream_tests {
             )
             .expect("default progress charge")
         );
+        // Single-frame admission alone cannot prove that all independent
+        // receive pools and the plaintext/encrypted writer copies fit.
+        let maximum = topic_caps
+            .admission_maxima(crate::frame_plaintext_cap_for::<ChaCha20Poly1305>(
+                defaults::MAX_FRAME_BYTES.get(),
+            ))
+            .unwrap();
+        let high = defaults::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES.get();
+        let low = defaults::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES.get();
+        let connections = defaults::lane_profile::CORE_MAX_TOTAL_CONNECTIONS;
+        let frames = crate::peer::InboundFrameByteBudgets::new(
+            high,
+            low,
+            geometry.progress_reserve_bytes,
+            connections,
+        )
+        .unwrap();
+        let dispatch =
+            crate::peer::InboundDispatchByteBudgets::new(high, low, geometry.safety_reserve_bytes)
+                .unwrap();
+        let capacity =
+            inbound_source_credit_capacity(defaults::P2P_SUBSCRIBER_QUEUE_CAP.get(), connections)
+                .unwrap();
+        crate::peer::receive_credit::Pool::new(frames, dispatch, capacity, maximum)
+            .expect("the shipped receive partitions must admit each topic maximum");
+        let limits = OutboundFrameQueueLimits::new_with_progress_reserve(
+            high,
+            low,
+            geometry.progress_reserve_bytes,
+            defaults::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES.get(),
+            defaults::P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_FRAMES.get(),
+        );
+        crate::peer::receive_credit::writer_partitions(maximum, limits)
+            .expect("the shipped writer must fund separate copies in every class");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn start_rejects_frame_cap_above_runtime_limit_before_binding() {
@@ -10097,8 +10163,10 @@ mod accept_stream_tests {
         cfg.max_frame_bytes = defaults::MAX_FRAME_BYTES.get();
         cfg.max_frame_bytes_tx_gossip = defaults::MAX_FRAME_BYTES_TX_GOSSIP.get();
         cfg.max_frame_bytes_block_sync = defaults::MAX_FRAME_BYTES_BLOCK_SYNC.get();
+        // Each receive class fits a 32 MiB frame plus its envelope. The two
+        // writer partitions together still need more than 72 MiB.
         cfg.p2p_outbound_frame_queue_max_low_bytes =
-            core::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap();
+            core::num::NonZeroUsize::new(72 * 1024 * 1024).unwrap();
         let started = start_test_network(
             test_node_key_pair(),
             cfg,
@@ -10107,7 +10175,7 @@ mod accept_stream_tests {
         .await;
         assert!(matches!(
             started, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
-                && error.to_string().contains("network.p2p_outbound_frame_queue_max_low_bytes (67108864)")
+                && error.to_string().contains("network.p2p_outbound_frame_queue_max_low_bytes (75497472)")
                 && error.to_string().contains("separate plaintext/encryption copies")
         ));
     }

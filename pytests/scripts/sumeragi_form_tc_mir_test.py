@@ -34,7 +34,7 @@ def replace_in_item(mir, header, old, new):
     return mir[:start] + body.replace(old, new) + mir[end:]
 
 
-FORM_TC = "fn form_tc(_1: &dyn Crypto, _2: usize, _3: &[&TimeoutVote])"
+FORM_TC = "fn form_tc(_1: &dyn crypto::Crypto, _2: usize, _3: &[&TimeoutVote])"
 SR11 = "fn form_tc::{closure#0}("
 TRY_FORM = "::try_form_tc(_1: &mut Core, _2: u64)"
 HIGH_TC = "::try_form_tc::{closure#0}(_1:"
@@ -86,8 +86,8 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # The hq check reports a different error (a dropped or merged check).
     (SIGNATURE, "_36 = CertError::HqAboveView;", "_36 = CertError::HighQcMismatch;"),
     # verify_timeout no longer verifies the carried QC.
-    (VERIFY_TIMEOUT, "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:395:50: 395:54}>(move _7, move _9, move _10)",
-     "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:395:50: 395:54}>(move _7, move _9, move _9)"),
+    (VERIFY_TIMEOUT, "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:397:50: 397:54}>(move _7, move _9, move _10)",
+     "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:397:50: 397:54}>(move _7, move _9, move _9)"),
     # The formed TC is entered as a justify TC.
     (TRY_FORM, "on_verified_tc(copy _1, move _36, const false)", "on_verified_tc(copy _1, move _36, const true)"),
     # A changed verify_qc (reviewed by sumeragi_verifier_mir.py).
@@ -112,3 +112,16 @@ def test_unknown_shapes_are_unsupported(gate, reducer_mir, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+@pytest.mark.parametrize(("header", "old", "new"), [
+    ("::clone(_1: &IndividualWire)", "IndividualWire(move _2)", "IndividualWire(move _3)"),
+    ("::clone(_1: &AggregateWire)", "_3 = &((*_1).0: types::signatures::SignatureBytes<102579>);",
+     "_3 = &((*_1).0: types::signatures::SignatureBytes<3309>);"),
+    ("::clone(_1: &signatures::Storage)", "Storage::Pq(move _6)", "Storage::Pq(move _4)"),
+    ("::clone(_1: &SharedBytes<D>)", "Owner::Admitted(move _9)", "Owner::Admitted(move _6)"),
+])
+def test_signature_clone_keeps_original_authenticated_material(gate, reducer_mir, header, old, new):
+    mutated = replace_in_item(reducer_mir, header, old, new)
+    with pytest.raises(gate.Unsupported, match="signature clone"):
+        gate.reader.check_signature_clones(mutated)

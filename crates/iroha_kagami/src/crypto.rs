@@ -23,8 +23,7 @@ pub struct Args {
     /// private key never passes through standard output.
     #[clap(long, value_name = "DIR")]
     out_dir: PathBuf,
-    /// Also output a BLS Proof-of-Possession (PoP) for this key (BLS-normal only).
-    /// Written as `pop.hex` in the custody directory.
+    /// Write a native Sumeragi proof of possession for bls_normal or ml-dsa to `pop.hex`.
     #[clap(long)]
     pop: bool,
 }
@@ -81,13 +80,13 @@ impl<T: Write> RunArgs<T> for Args {
                 .public_key()
                 .try_algorithm()
                 .wrap_err("generated public key is malformed")?;
-            if public_algorithm != Algorithm::BlsNormal {
+            if !matches!(public_algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
                 color_eyre::eyre::bail!(
-                    "--pop requires --algorithm bls_normal (validator consensus key)"
+                    "--pop requires --algorithm bls_normal or ml-dsa (validator consensus key)"
                 );
             }
-            let pop = iroha_crypto::bls_normal_pop_prove(key_pair.private_key())
-                .wrap_err("failed to construct PoP for BLS-normal key")?;
+            let pop = iroha_crypto::consensus_pop_prove(key_pair.private_key())
+                .wrap_err("failed to construct validator proof of possession")?;
             Some(hex::encode(pop))
         } else {
             None
@@ -383,27 +382,59 @@ mod tests {
     #[test]
     fn validator_key_and_pop_publish_together_and_verify() {
         let root = tempfile::tempdir().unwrap();
-        let custody = root.path().join("custody");
-        Args {
-            algorithm: AlgorithmArg(Algorithm::BlsNormal),
-            seed: Some("42".repeat(32)),
-            out_dir: custody.clone(),
-            pop: true,
-        }
-        .run(&mut BufWriter::new(Vec::new()))
-        .unwrap();
-        let public = iroha_fs::read_regular(custody.join(super::PUBLIC_KEY_FILE), 4096).unwrap();
-        let pop = iroha_fs::read_regular(custody.join(super::POP_FILE), 4096).unwrap();
-        let public = std::str::from_utf8(&public)
-            .unwrap()
-            .trim_end()
-            .parse()
+        for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+            let custody = root.path().join(algorithm.as_static_str());
+            Args {
+                algorithm: AlgorithmArg(algorithm),
+                seed: Some("42".repeat(32)),
+                out_dir: custody.clone(),
+                pop: true,
+            }
+            .run(&mut BufWriter::new(Vec::new()))
             .unwrap();
-        let pop = hex::decode(std::str::from_utf8(&pop).unwrap().trim_end()).unwrap();
-        iroha_crypto::bls_normal_pop_verify(&public, &pop).unwrap();
-        assert!(iroha_fs::read_private(custody.join(super::PRIVATE_KEY_FILE), 4096).is_ok());
-        assert_eq!(std::fs::read_dir(custody).unwrap().count(), 3);
+            let public =
+                iroha_fs::read_regular(custody.join(super::PUBLIC_KEY_FILE), 4096).unwrap();
+            let pop = iroha_fs::read_regular(
+                custody.join(super::POP_FILE),
+                2 * algorithm.signature_payload_len() + 1,
+            )
+            .unwrap();
+            let public = std::str::from_utf8(&public)
+                .unwrap()
+                .trim_end()
+                .parse::<iroha_crypto::PublicKey>()
+                .unwrap();
+            assert_eq!(public.try_algorithm().unwrap(), algorithm);
+            let pop = hex::decode(std::str::from_utf8(&pop).unwrap().trim_end()).unwrap();
+            iroha_crypto::consensus_pop_verify(&public, &pop).unwrap();
+            assert!(
+                iroha_fs::read_private(
+                    custody.join(super::PRIVATE_KEY_FILE),
+                    iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES
+                )
+                .is_ok()
+            );
+            assert_eq!(std::fs::read_dir(custody).unwrap().count(), 3);
+        }
     }
+
+    #[test]
+    fn validator_key_and_pop_reject_other_algorithms_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa87] {
+            let custody = root.path().join(algorithm.as_static_str());
+            let result = Args {
+                algorithm: AlgorithmArg(algorithm),
+                seed: Some("42".repeat(32)),
+                out_dir: custody.clone(),
+                pop: true,
+            }
+            .run(&mut BufWriter::new(Vec::new()));
+            assert!(result.is_err());
+            assert!(!custody.exists());
+        }
+    }
+
     #[test]
     fn key_pair_random_path_uses_checked_generation() {
         let key_pair =

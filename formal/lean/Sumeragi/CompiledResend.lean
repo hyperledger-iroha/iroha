@@ -13,7 +13,7 @@ below discharge `held` for each of them and build the resend stretches.
 What the translator (`scripts/formal/sumeragi_resend_mir.py`) checks, and this module
 assumes:
 
-* `route(&vote)` releases `WireMessage::Vote(*vote)`, and `rebroadcast` broadcasts the
+* `route(&vote)` releases `WireMessage::Vote(vote.clone())`, and `rebroadcast` broadcasts the
   cloned timeout.
 * `route`, `members_except_me` and `has_pqc_of_view` reach no signer-state writer and no
   `sign_timeout`, `on_qc`, `on_verified_tc` or `commit_height`. So `Core.mine` at the

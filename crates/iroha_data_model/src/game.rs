@@ -651,7 +651,10 @@ impl GameAdmissionBodyV1 {
                 let gameplay_id = crate::account::AccountIdBytes::single_key(algorithm, input)
                     .map_err(|_| "invalid Stock input key commitment")?;
                 if p.account.single_key_algorithm() != Ok(algorithm)
-                    || p.account.id_bytes() == &gameplay_id
+                    || self
+                        .participants
+                        .iter()
+                        .any(|player| player.account.id_bytes() == &gameplay_id)
                 {
                     return Err("Stock requires distinct ML-DSA-65 wallet and gameplay keys".into());
                 }

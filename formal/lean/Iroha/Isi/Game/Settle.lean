@@ -134,6 +134,12 @@ theorem settle_stock {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : 
   simp [Ctx.mayRelay, Crypto.authority, hp] at hr
   exact ⟨hr.2, by simpa [verifiedHistory, hp] using hv⟩
 
+/-- Changing the entry asset cannot change a settlement or its rejection. -/
+theorem settle_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
+    (p : Proof) (o : Outcome) (w : World (State A)) :
+    (settle { ctx with entryAsset := asset } id p o).run w = (settle ctx id p o).run w := by
+  with_unfolding_all rfl
+
 isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
@@ -154,7 +160,7 @@ isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   model := settle
   characterization := [settle_ok]
   effects := [settle_within]
-  authority := [settle_authority, settle_stock]
+  authority := [settle_authority, settle_stock, settle_entry_asset]
   conservation := [settle_conserves]
 
 /-! ## Lobby expiry -/
@@ -268,13 +274,19 @@ theorem expire_permissionless (ctx : Ctx A) (id : Nat) (w m : World (State A)) {
     ∃ w', (expire ctx id).run w = .ok ((), w') :=
   ⟨_, expire_ok.2 ⟨s, t, m, hs, hg, hr, ha, hv, rfl⟩⟩
 
+/-- Refunds use the recorded stake asset even if the entry policy has changed. -/
+theorem expire_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (id : Nat)
+    (w : World (State A)) :
+    (expire { ctx with entryAsset := asset } id).run w = (expire ctx id).run w := by
+  with_unfolding_all rfl
+
 isi "iroha.instruction.v1::game::ExpireGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for ExpireGameSessionV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn refund_amounts"]
   model := expire
   characterization := [expire_ok]
   effects := [expire_within]
-  authority := [expire_permissionless]
+  authority := [expire_permissionless, expire_entry_asset]
   conservation := [expire_conserves]
   invariant := [expire_unstartable]
 

@@ -4809,8 +4809,12 @@ impl Iroha {
         } else {
             None
         };
-        let (private_settlement_availability_signer, private_settlement_phase_signer) =
-            private_settlement_signers_from_node_key(&config.common.key_pair)?;
+        // Atomic private sidecars have their own BLS-only certificate protocol.
+        // Never derive a BLS identity or offer those routes on an ML-DSA node.
+        let private_signers = match config.common.key_pair.algorithm() {
+            Algorithm::MlDsa => None,
+            _ => Some(private_settlement_signers_from_node_key(&config.common.key_pair)?),
+        };
         // Keep the late by-value builder scratch in a separate synchronous call frame
         // instead of the activation poll; no State observation or startup stage moves.
         #[allow(clippy::redundant_closure_call)]
@@ -4835,9 +4839,12 @@ impl Iroha {
         } else {
             runtime_deps
         };
-        let runtime_deps = runtime_deps
-            .with_private_settlement_availability_signer(private_settlement_availability_signer)
-            .with_private_settlement_phase_signer(private_settlement_phase_signer);
+        let runtime_deps = match private_signers {
+            Some((availability, phase)) => runtime_deps
+                .with_private_settlement_availability_signer(availability)
+                .with_private_settlement_phase_signer(phase),
+            None => runtime_deps.with_ml_dsa_consensus(),
+        };
         let runtime_deps = if let Some(inventory) = native_provider_attestation_inventory.as_ref() {
             runtime_deps.with_sorafs_provider_attestation_inventory(Arc::clone(inventory))
         } else {
@@ -9905,12 +9912,13 @@ fn verify_genesis_metadata(
                     "genesis lacks RegisterPeerWithPop for validator {peer_id}"
                 ))
             })?;
-        let bls_pk = peer_id.public_key();
-        match bls_pk.try_algorithm() {
-            Ok(Algorithm::BlsNormal) => {}
+        let key = peer_id.public_key();
+        match key.try_algorithm() {
+            Ok(algorithm @ (Algorithm::BlsNormal | Algorithm::MlDsa))
+                if algorithm == config.common.key_pair.algorithm() => {}
             Ok(_) => {
                 return Err(Report::new(MainError::Config)
-                    .attach(format!("trusted peer {peer_id} must use a BLS-normal key")));
+                    .attach(format!("trusted peer {peer_id} must match the node consensus suite")));
             }
             Err(err) => {
                 return Err(Report::new(MainError::Config).attach(format!(
@@ -9918,7 +9926,7 @@ fn verify_genesis_metadata(
                 )));
             }
         }
-        if let Some(expected_pop) = trusted.pops.get(bls_pk) {
+        if let Some(expected_pop) = trusted.pops.get(key) {
             if &entry.pop != expected_pop {
                 return Err(Report::new(MainError::Config).attach(format!(
                     "genesis PoP for peer {peer_id} does not match configuration"
@@ -9929,7 +9937,7 @@ fn verify_genesis_metadata(
                 "trusted peer {peer_id} missing PoP in configuration"
             )));
         }
-        if let Err(err) = iroha_crypto::bls_normal_pop_verify(bls_pk, &entry.pop) {
+        if let Err(err) = iroha_crypto::consensus_pop_verify(key, &entry.pop) {
             return Err(Report::new(MainError::Config).attach(format!(
                 "genesis PoP for peer {peer_id} failed verification: {err}"
             )));

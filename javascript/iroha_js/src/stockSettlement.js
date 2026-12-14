@@ -25,13 +25,22 @@ import {
 export { STOCK_APPLICATION_ID_V1, STOCK_REPLAY_PROFILE_ID_V1 } from "./noritoGameRegistry.js";
 export { stockCheckpointDigestV1, stockReplayProofBytesV1 } from "./stockReplay.js";
 export { canonicalStockSessionV1 } from "./stockSession.js";
-export { deriveStockSettlementV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockClaimV1, verifyNativeStockSettlementV1 } from "./stockSettlementNative.js";
+export { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockClaimV1, verifyNativeStockSettlementV1 } from "./stockSettlementNative.js";
 
 const APPLICATION = gameHashLiteralV1(Buffer.from(STOCK_APPLICATION_ID_V1, "hex"));
 const MAX_WALLET_PAYLOAD = 524_288 - CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1;
 const MAX_TTL_MS = 120_000n;
 const MAX_TICKS = 8100;
 const BATCH_TICKS = 6;
+
+/** Decode a wallet-validated signable with exactly one authority-paid entry operation. */
+export function inspectStockEntryPayloadV1(signable, assetDefinitionId, maxAmount, operation) {
+  requireStock(["OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1"].includes(operation),
+    "unsupported entry operation");
+  const verified = validateBrowserInstructionTransactionSignable(signable);
+  requireStock(verified.signatureAlgorithm === "ml-dsa", "entry requires ML-DSA-65");
+  return _inspectStockWalletPayloadV1(verified, assetDefinitionId, maxAmount, operation);
+}
 
 function quantity(value) {
   requireStock(typeof value === "string" && value.length <= 160, "requires a bounded quantity");

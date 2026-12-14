@@ -18,6 +18,7 @@ struct HeaderDestination<'a> {
 }
 struct QcDestination<'a> {
     value: Qc,
+    budget: &'a AllocationBudget,
     ledger: Option<ChargedBuffer<AllocationCharge>>,
     reservation: Option<&'a mut AllocationReservation>,
     valid: bool,
@@ -212,8 +213,28 @@ impl ncore::DecodeField<8, AggregateSignature> for QcDestination<'_> {
         &mut self,
         field: ncore::CanonicalField<'_, AggregateSignature>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
-        self.value.agg_sig = field.with_payload(|bytes| {
-            AggregateSignature::decode(bytes).map_err(DecodeIntoError::Codec)
+        field.with_payload(|bytes| {
+            let (raw, used) = <&[u8] as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
+            if used != bytes.len()
+                || (raw.len() != iroha_sumeragi::types::SIGNATURE_LEN
+                    && (raw.is_empty()
+                        || raw.len() > iroha_sumeragi::types::MAX_SIGNATURE_BUNDLE_BYTES
+                        || !raw
+                            .len()
+                            .is_multiple_of(iroha_sumeragi::types::ML_DSA_SIGNATURE_LEN)))
+            {
+                return Err(norito::Error::LengthMismatch.into());
+            }
+            if raw.len() != iroha_sumeragi::types::SIGNATURE_LEN {
+                ncore::reserve_decode_allocation(raw.len())?;
+            }
+            if self.ledger.is_some() {
+                self.value.agg_sig =
+                    AggregateSignature::funded(raw, self.budget).map_err(|error| {
+                        DecodeIntoError::Destination(CertificateReadError::Admission(error))
+                    })?;
+            }
+            Ok(())
         })?;
         self.valid = self.ledger.is_some();
         Ok(())
@@ -343,6 +364,7 @@ pub(super) fn qc(
         let mut work = workspace(budget, &mut reservation)?;
         let mut probe = QcDestination {
             value: blank_qc(),
+            budget,
             ledger: None,
             reservation: None,
             valid: false,
@@ -361,13 +383,15 @@ pub(super) fn qc(
     let ledger = ChargedBuffer::from_reservation(1, &mut reservation).map_err(prepaid)?;
     let mut destination = QcDestination {
         value: blank_qc(),
+        budget,
         ledger: Some(ledger),
         reservation: Some(&mut reservation),
         valid: false,
     };
     fill::<Qc, _>(&mut work, raw, &mut destination)?;
     let QcDestination { value, ledger, .. } = destination;
-    // SAFETY: value owns exactly the prepaid bitmap recorded in this original ledger.
+    // SAFETY: the bitmap stays in the original ledger. An ML-DSA bundle
+    // independently retains its charged shared backing from the same pool.
     let retained = match unsafe {
         RetainedPayload::try_new(value, ledger.expect("completed bitmap ledger"), budget)
     } {

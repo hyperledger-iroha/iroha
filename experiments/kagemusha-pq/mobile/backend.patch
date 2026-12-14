@@ -1,0 +1,521 @@
+--- a/src/fri/mod.rs
++++ b/src/fri/mod.rs
+@@ -19,6 +19,7 @@
+ pub mod prover;
+ pub mod recursive_verifier;
+ pub mod structure;
++mod striped;
+ pub(crate) mod validate_shape;
+ pub mod verifier;
+ pub mod witness_util;
+--- a/src/fri/oracle.rs
++++ b/src/fri/oracle.rs
+@@ -37,6 +37,9 @@
+     pub degree_log: usize,
+     pub rate_bits: usize,
+     pub blinding: bool,
++    /// None for dense storage. Some retains only the leaf salts and
++    /// requires open_row for Merkle queries, even for unsalted batches.
++    pub(crate) compact_salts: Option<Vec<F>>,
+ }
+ 
+ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize> Default
+@@ -49,6 +52,7 @@
+             degree_log: 0,
+             rate_bits: 0,
+             blinding: false,
++            compact_salts: None,
+         }
+     }
+ }
+@@ -216,6 +220,7 @@
+         Self {
+             polynomials,
+             merkle_tree,
++            compact_salts: None,
+             degree_log: log2_strict(degree),
+             rate_bits,
+             blinding,
+@@ -284,6 +289,10 @@
+ 
+     /// Fetches LDE values at the `index * step`th point.
+     pub fn get_lde_values(&self, index: usize, step: usize) -> &[F] {
++        assert!(
++            self.compact_salts.is_none(),
++            "use stripe on a retained commitment"
++        );
+         let index = index * step;
+         let index = reverse_bits(index, self.degree_log + self.rate_bits);
+         let slice = &self.merkle_tree.leaves[index];
+@@ -343,10 +352,7 @@
+         );
+ 
+         fri_proof::<F, C, D>(
+-            &oracles
+-                .par_iter()
+-                .map(|c| &c.merkle_tree)
+-                .collect::<Vec<_>>(),
++            oracles,
+             lde_coeffs,
+             lde_values,
+             challenger,
+--- a/src/fri/prover.rs
++++ b/src/fri/prover.rs
+@@ -8,6 +8,7 @@
+ 
+ use crate::field::extension::{flatten, unflatten, Extendable};
+ use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
++use crate::fri::oracle::PolynomialBatch;
+ use crate::fri::proof::{FriInitialTreeProof, FriProof, FriQueryRound, FriQueryStep};
+ use crate::fri::{FriConfig, FriParams};
+ use crate::hash::hash_types::{RichField, NUM_HASH_OUT_ELTS};
+@@ -22,7 +23,7 @@
+ 
+ /// Builds a FRI proof.
+ pub fn fri_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     // Coefficients of the polynomial on which the LDT is performed. Only the first `1/rate` coefficients are non-zero.
+     lde_polynomial_coeffs: PolynomialCoeffs<F::Extension>,
+     // Evaluation of the polynomial on the large domain.
+@@ -60,7 +61,7 @@
+ 
+     // Query phase
+     let (_query_indices, query_round_proofs) =
+-        fri_prover_query_rounds::<F, C, D>(initial_merkle_trees, &trees, challenger, n, fri_params);
++        fri_prover_query_rounds::<F, C, D>(initial_oracles, &trees, challenger, n, fri_params);
+ 
+     FriProof {
+         commit_phase_merkle_caps: trees.iter().map(|t| t.cap.clone()).collect(),
+@@ -212,7 +213,7 @@
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+ >(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     trees: &[MerkleTree<F, C::Hasher>],
+     challenger: &mut Challenger<F, C::Hasher>,
+     n: usize,
+@@ -226,7 +227,7 @@
+     let query_round_proofs = query_indices
+         .par_iter()
+         .map(|&x_index| {
+-            fri_prover_query_round::<F, C, D>(initial_merkle_trees, trees, x_index, fri_params)
++            fri_prover_query_round::<F, C, D>(initial_oracles, trees, x_index, fri_params)
+         })
+         .collect();
+     (query_indices, query_round_proofs)
+@@ -237,15 +238,15 @@
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+ >(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     trees: &[MerkleTree<F, C::Hasher>],
+     mut x_index: usize,
+     fri_params: &FriParams,
+ ) -> FriQueryRound<F, C::Hasher, D> {
+     let mut query_steps = Vec::new();
+-    let initial_proof = initial_merkle_trees
++    let initial_proof = initial_oracles
+         .iter()
+-        .map(|t| (t.get(x_index).to_vec(), t.prove(x_index)))
++        .map(|t| t.open_row(x_index))
+         .collect::<Vec<_>>();
+     for (i, tree) in trees.iter().enumerate() {
+         let arity_bits = fri_params.reduction_arity_bits[i];
+--- a/src/plonk/circuit_builder.rs
++++ b/src/plonk/circuit_builder.rs
+@@ -1254,13 +1254,11 @@
+                     coeffs
+                 })
+                 .collect::<Vec<_>>();
+-            PolynomialBatch::<F, C, D>::from_coeffs(
++            PolynomialBatch::<F, C, D>::from_stripes(
+                 constants_sigmas_coeffs,
+                 rate_bits,
+                 PlonkOracle::CONSTANTS_SIGMAS.blinding,
+                 cap_height,
+-                &mut timing,
+-                None,
+             )
+         } else {
+             PolynomialBatch::<F, C, D>::default()
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -204,13 +204,11 @@
+     let wires_commitment = timed!(
+         timing,
+         "compute wires commitment",
+-        PolynomialBatch::<F, C, D>::from_values(
+-            wires_values,
++        PolynomialBatch::<F, C, D>::from_stripes(
++            wires_values.into_par_iter().map(|v| v.ifft()).collect(),
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::WIRES.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            prover_data.fft_root_table.as_ref(),
+         )
+     );
+ 
+@@ -255,32 +253,31 @@
+     );
+ 
+     // Z is expected at the front of our batch; see `zs_range` and `partial_products_range`.
+-    let plonk_z_vecs = partial_products_and_zs
++    let mut zs_partial_products_lookups: Vec<_> = partial_products_and_zs
+         .iter_mut()
+         .map(|partial_products_and_z| partial_products_and_z.pop().unwrap())
+         .collect();
+-    let zs_partial_products = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
+-
+-    // All lookup polys: RE and partial SLDCs.
+-    let lookup_polys =
+-        compute_all_lookup_polys(&witness, &deltas, prover_data, common_data, has_lookup);
+-
+-    let zs_partial_products_lookups = if has_lookup {
+-        [zs_partial_products, lookup_polys].concat()
+-    } else {
+-        zs_partial_products
+-    };
++    zs_partial_products_lookups.extend(partial_products_and_zs.into_iter().flatten());
++    zs_partial_products_lookups.extend(compute_all_lookup_polys(
++        &witness,
++        &deltas,
++        prover_data,
++        common_data,
++        has_lookup,
++    ));
++    drop(witness);
+ 
+     let partial_products_zs_and_lookup_commitment = timed!(
+         timing,
+         "commit to partial products, Z's and, if any, lookup polynomials",
+-        PolynomialBatch::<F, C, D>::from_values(
+-            zs_partial_products_lookups,
++        PolynomialBatch::<F, C, D>::from_stripes(
++            zs_partial_products_lookups
++                .into_par_iter()
++                .map(|v| v.ifft())
++                .collect(),
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            prover_data.fft_root_table.as_ref(),
+         )
+     );
+ 
+@@ -322,13 +319,11 @@
+     let quotient_polys_commitment = timed!(
+         timing,
+         "commit to quotient polys",
+-        PolynomialBatch::<F, C, D>::from_coeffs(
++        PolynomialBatch::<F, C, D>::from_stripes(
+             all_quotient_poly_chunks,
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            None,
+         )
+     );
+ 
+@@ -668,8 +663,11 @@
+     // error instead of panicking when we eagerly expand the two-adic subgroup below.
+     let z_h_on_coset = ZeroPolyOnCoset::try_new(common_data.degree_bits(), quotient_degree_bits)?;
+ 
+-    // We reuse the LDE computed in `PolynomialBatch` and extract every `step` points to get
+-    // an LDE matching `max_filtered_constraint_degree`.
++    // The mobile profile evaluates stripes on the trace-sized subgroup.
++    ensure!(
++        common_data.public_initial_degree_bits() == common_data.degree_bits(),
++        "mobile quotient requires equal trace and public degree"
++    );
+     let step = 1
+         << (common_data.public_initial_degree_bits() - common_data.degree_bits()
+             + common_data.config.fri_config.rate_bits
+@@ -717,148 +715,120 @@
+     let lut_re_poly_evals_refs: Vec<&[F]> =
+         lut_re_poly_evals.iter().map(|v| v.as_slice()).collect();
+ 
+-    let points_batches = points.par_chunks(BATCH_SIZE);
+-    let num_batches = points.len().div_ceil(BATCH_SIZE);
+-
+-    let quotient_values: Vec<Vec<F>> = points_batches
+-        .enumerate()
+-        .flat_map(|(batch_i, xs_batch)| {
+-            // Each batch must be the same size, except the last one, which may be smaller.
+-            debug_assert!(
+-                xs_batch.len() == BATCH_SIZE
+-                    || (batch_i == num_batches - 1 && xs_batch.len() <= BATCH_SIZE)
+-            );
+-
+-            let indices_batch: Vec<usize> =
+-                (BATCH_SIZE * batch_i..BATCH_SIZE * batch_i + xs_batch.len()).collect();
+-
+-            let mut shifted_xs_batch = Vec::with_capacity(xs_batch.len());
+-            let mut local_zs_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut next_zs_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut local_lookup_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut next_lookup_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut partial_products_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut s_sigmas_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut local_constants_batch_refs = Vec::with_capacity(xs_batch.len());
+-            let mut local_wires_batch_refs = Vec::with_capacity(xs_batch.len());
+-
+-            for (&i, &x) in indices_batch.iter().zip(xs_batch) {
+-                let shifted_x = F::coset_shift() * x;
+-                let i_next = (i + next_step) % lde_size;
+-                let local_constants_sigmas = prover_data
+-                    .constants_sigmas_commitment
+-                    .get_lde_values(i, step);
+-                let local_constants = &local_constants_sigmas[common_data.constants_range()];
+-                let s_sigmas = &local_constants_sigmas[common_data.sigmas_range()];
+-                let local_wires = wires_commitment.get_lde_values(i, step);
+-                let local_zs_partial_and_lookup =
+-                    zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+-                let next_zs_partial_and_lookup =
+-                    zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+-
+-                let local_zs = &local_zs_partial_and_lookup[common_data.zs_range()];
+-
+-                let next_zs = &next_zs_partial_and_lookup[common_data.zs_range()];
+-
+-                let partial_products =
+-                    &local_zs_partial_and_lookup[common_data.partial_products_range()];
+-
+-                if has_lookup {
+-                    let local_lookup_zs = &local_zs_partial_and_lookup[common_data.lookup_range()];
+-
+-                    let next_lookup_zs = &next_zs_partial_and_lookup[common_data.lookup_range()];
+-                    debug_assert_eq!(local_lookup_zs.len(), common_data.num_all_lookup_polys());
+-
+-                    local_lookup_batch.push(local_lookup_zs.to_vec());
+-                    next_lookup_batch.push(next_lookup_zs.to_vec());
++    // i = residue + next_step*j. PLONK's next row remains in this stripe
++    // even at the subgroup boundary. Restore natural order before the IFFT.
++    let degree = common_data.degree();
++    let mut quotient_columns = vec![vec![F::ZERO; lde_size]; num_challenges];
++    for residue in 0..next_step {
++        let constants = prover_data
++            .constants_sigmas_commitment
++            .stripe(residue * step);
++        let wires = wires_commitment.stripe(residue * step);
++        let partials = zs_partial_products_and_lookup_commitment.stripe(residue * step);
++        let batches = (0..degree.div_ceil(BATCH_SIZE))
++            .into_par_iter()
++            .map(|batch_i| {
++                let start = BATCH_SIZE * batch_i;
++                let end = min(start + BATCH_SIZE, degree);
++                let indices_batch: Vec<_> =
++                    (start..end).map(|row| residue + row * next_step).collect();
++                let shifted_xs_batch: Vec<_> = indices_batch
++                    .iter()
++                    .map(|&i| F::coset_shift() * points[i])
++                    .collect();
++                let rows = |columns: &[Vec<F>], offset: usize| -> Vec<Vec<F>> {
++                    (start..end)
++                        .map(|row| {
++                            columns
++                                .iter()
++                                .map(|col| col[(row + offset) % degree])
++                                .collect()
++                        })
++                        .collect()
++                };
++                let local_zs_batch = rows(&partials[common_data.zs_range()], 0);
++                let next_zs_batch = rows(&partials[common_data.zs_range()], 1);
++                let partial_products_batch =
++                    rows(&partials[common_data.partial_products_range()], 0);
++                let s_sigmas_batch = rows(&constants[common_data.sigmas_range()], 0);
++                let (local_lookup_batch, next_lookup_batch) = if has_lookup {
++                    let lookups = &partials[common_data.lookup_range()];
++                    (rows(lookups, 0), rows(lookups, 1))
++                } else {
++                    (vec![], vec![])
++                };
++                let flatten = |columns: &[Vec<F>]| {
++                    let mut result = Vec::with_capacity(columns.len() * (end - start));
++                    for col in columns {
++                        result.extend_from_slice(&col[start..end]);
++                    }
++                    result
++                };
++                let local_constants_batch = flatten(&constants[common_data.constants_range()]);
++                let local_wires_batch = flatten(&wires);
++                let vars_batch = EvaluationVarsBaseBatch::new(
++                    end - start,
++                    &local_constants_batch,
++                    &local_wires_batch,
++                    public_inputs_hash,
++                );
++                let local_zs_batch_refs =
++                    local_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++                let next_zs_batch_refs =
++                    next_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++                let local_lookup_batch_refs = local_lookup_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let next_lookup_batch_refs = next_lookup_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let partial_products_batch_refs = partial_products_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let s_sigmas_batch_refs =
++                    s_sigmas_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++
++                let mut quotient_values_batch = eval_vanishing_poly_base_batch::<F, D>(
++                    common_data,
++                    &indices_batch,
++                    &shifted_xs_batch,
++                    vars_batch,
++                    &local_zs_batch_refs,
++                    &next_zs_batch_refs,
++                    &local_lookup_batch_refs,
++                    &next_lookup_batch_refs,
++                    &partial_products_batch_refs,
++                    &s_sigmas_batch_refs,
++                    betas,
++                    gammas,
++                    deltas,
++                    alphas,
++                    &z_h_on_coset,
++                    &lut_re_poly_evals_refs,
++                );
++
++                for (&i, quotient_values) in
++                    indices_batch.iter().zip(quotient_values_batch.iter_mut())
++                {
++                    let denominator_inv = z_h_on_coset.eval_inverse(i);
++                    quotient_values
++                        .iter_mut()
++                        .for_each(|v| *v *= denominator_inv);
+                 }
+-
+-                debug_assert_eq!(local_wires.len(), common_data.config.num_wires);
+-                debug_assert_eq!(local_zs.len(), num_challenges);
+-
+-                local_constants_batch_refs.push(local_constants);
+-                local_wires_batch_refs.push(local_wires);
+-
+-                shifted_xs_batch.push(shifted_x);
+-                local_zs_batch.push(local_zs.to_vec());
+-                next_zs_batch.push(next_zs.to_vec());
+-                partial_products_batch.push(partial_products.to_vec());
+-                s_sigmas_batch.push(s_sigmas.to_vec());
++                quotient_values_batch
++            })
++            .collect::<Vec<_>>();
++        for (row, values) in batches.into_iter().flatten().enumerate() {
++            let i = residue + next_step * row;
++            for (column, value) in quotient_columns.iter_mut().zip(values) {
++                column[i] = value;
+             }
+-
+-            // NB (JN): I'm not sure how (in)efficient the below is. It needs measuring.
+-            let mut local_constants_batch =
+-                vec![F::ZERO; xs_batch.len() * local_constants_batch_refs[0].len()];
+-            for i in 0..local_constants_batch_refs[0].len() {
+-                for (j, constants) in local_constants_batch_refs.iter().enumerate() {
+-                    local_constants_batch[i * xs_batch.len() + j] = constants[i];
+-                }
+-            }
+-
+-            let mut local_wires_batch =
+-                vec![F::ZERO; xs_batch.len() * local_wires_batch_refs[0].len()];
+-            for i in 0..local_wires_batch_refs[0].len() {
+-                for (j, wires) in local_wires_batch_refs.iter().enumerate() {
+-                    local_wires_batch[i * xs_batch.len() + j] = wires[i];
+-                }
+-            }
+-
+-            let vars_batch = EvaluationVarsBaseBatch::new(
+-                xs_batch.len(),
+-                &local_constants_batch,
+-                &local_wires_batch,
+-                public_inputs_hash,
+-            );
+-            let local_zs_batch_refs = local_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-            let next_zs_batch_refs = next_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-            let local_lookup_batch_refs = local_lookup_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let next_lookup_batch_refs = next_lookup_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let partial_products_batch_refs = partial_products_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let s_sigmas_batch_refs = s_sigmas_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-
+-            let mut quotient_values_batch = eval_vanishing_poly_base_batch::<F, D>(
+-                common_data,
+-                &indices_batch,
+-                &shifted_xs_batch,
+-                vars_batch,
+-                &local_zs_batch_refs,
+-                &next_zs_batch_refs,
+-                &local_lookup_batch_refs,
+-                &next_lookup_batch_refs,
+-                &partial_products_batch_refs,
+-                &s_sigmas_batch_refs,
+-                betas,
+-                gammas,
+-                deltas,
+-                alphas,
+-                &z_h_on_coset,
+-                &lut_re_poly_evals_refs,
+-            );
+-
+-            for (&i, quotient_values) in indices_batch.iter().zip(quotient_values_batch.iter_mut())
+-            {
+-                let denominator_inv = z_h_on_coset.eval_inverse(i);
+-                quotient_values
+-                    .iter_mut()
+-                    .for_each(|v| *v *= denominator_inv);
+-            }
+-            quotient_values_batch
+-        })
+-        .collect();
+-
+-    Ok(transpose(&quotient_values)
++        }
++    }
++    Ok(quotient_columns
+         .into_par_iter()
+         .map(PolynomialValues::new)
+         .map(|values| values.coset_ifft(F::coset_shift()))
+--- a/src/util/serialization/mod.rs
++++ b/src/util/serialization/mod.rs
+@@ -775,6 +775,7 @@
+         let blinding = self.read_bool()?;
+ 
+         Ok(PolynomialBatch {
++            compact_salts: None,
+             polynomials,
+             merkle_tree,
+             degree_log,
+@@ -1815,6 +1816,11 @@
+         &mut self,
+         poly_batch: &PolynomialBatch<F, C, D>,
+     ) -> IoResult<()> {
++        // A mobile commitment contains no dense leaves. Never persist it
++        // as an ordinary prover parameter set.
++        if poly_batch.compact_salts.is_some() {
++            return Err(IoError);
++        }
+         self.write_usize(poly_batch.polynomials.len())?;
+         for i in 0..poly_batch.polynomials.len() {
+             self.write_usize(poly_batch.polynomials[i].coeffs.len())?;

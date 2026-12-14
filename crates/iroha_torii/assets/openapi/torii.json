@@ -13902,6 +13902,38 @@
       "GameCapabilitiesV1": {
         "additionalProperties": false,
         "properties": {
+          "connect_transport": {
+            "additionalProperties": false,
+            "description": "Public Connect transport capacity at this endpoint. These limits convey no ledger or proof authentication.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "policy": {
+                "additionalProperties": false,
+                "properties": {
+                  "frame_max_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "session_buffer_max_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "frame_max_bytes",
+                  "session_buffer_max_bytes"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "enabled",
+              "policy"
+            ],
+            "type": "object"
+          },
           "current_height": {
             "description": "Canonical decimal block height emitted from the native unsigned height.",
             "maxLength": 20,
@@ -14002,6 +14034,7 @@
         },
         "required": [
           "version",
+          "connect_transport",
           "current_height",
           "network_id",
           "fee_asset_id",

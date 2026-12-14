@@ -104,8 +104,8 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (RESTORE_BUILD, "build_timeout(copy _6, move _3, move _4, move _5)",
      "build_timeout(copy _6, move _3, move _4, const Option::<Qc>::None)"),
     # The restored timeout is inserted without the `same_height(h0)` filter.
-    (RESTORE, "_124 = timeout::<impl Core>::timeout_insert(copy _1, copy _123)",
-     "_124 = timeout::<impl Core>::timeout_insert(copy _1, copy _40)"),
+    (RESTORE, "_126 = timeout::<impl Core>::timeout_insert(copy _1, copy _125)",
+     "_126 = timeout::<impl Core>::timeout_insert(copy _1, copy _40)"),
     (RESTORE_SAME, "_0 = Core::same_height(copy _4, move _3)", "_0 = Core::same_height(copy _4, const 0_u64)"),
     # The reset pool is not of committee size.
     (ENTER, "from_elem::<std::option::Option<TimeoutVote>>(move _58, move _59)",

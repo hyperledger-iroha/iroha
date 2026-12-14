@@ -36,7 +36,7 @@ network and dataspace deployment and recovery so the client matches the worker a
 The CLI package requires no Mochi desktop;
 `cargo xtask mochi-bundle` remains the separate desktop application packager.
 
-Kagami always includes the BLS validator tooling required by Sumeragi.
+Kagami supports BLS-normal and ML-DSA-65 validator keys for fixed Sumeragi committees.
 Optional crypto features come from `iroha_crypto`:
 
 - `--features gost` enables the TC26 GOST R 34.10-2012 parameter sets
@@ -162,15 +162,17 @@ kagami network create --out-dir ./network \
 iroha3d --config node/config.toml --sumeragi-assert-fresh-key
 ```
 
-`node init` writes the validator (BLS), SoraNet transport and streaming keys to
+`node init` writes the validator, SoraNet transport and streaming keys to
 `node/secrets/` in the layout `iroha3d` reads through `data_dir`, and a starter
 `node/config.toml` that names only this node's key and listeners and includes
 `network.toml` with `extends`. It prints `validator: PUBLIC_KEY@HOST:PORT=POP_HEX` for
 `network create`, and never replaces existing keys or config.
 
-`network create` checks that the roster is an exact `3f + 1` committee of BLS-normal keys
-with valid proofs of possession at distinct addresses, then signs genesis with a fresh
-genesis key. `network.toml` holds the chain, roster, `[genesis]` and every
+For ML-DSA-65, pass `--validator-algorithm ml-dsa` to `node init` on **every**
+validator host. The default is `bls_normal`. Keep the default permissioned mode
+in `network create`. It infers the suite from the public roster, verifies each proof
+of possession, checks for an exact `3f + 1` committee of distinct keys at distinct
+addresses, and signs genesis with a fresh genesis key. `network.toml` holds the chain, roster, `[genesis]` and every
 consensus-bound section the genesis was signed with; with `genesis.signed.nrt` and
 `genesis.expected_hash` it is all a node needs to start. Copy the generated
 `nexus-amx-context.v1.bin` alongside them so `--check-config` can name exact fields
@@ -191,6 +193,25 @@ Direct disposable localnet, permissioned by default:
 ```bash
 kagami localnet generate --peers 4 --out-dir ./localnet
 ```
+
+To generate four native ML-DSA-65 validators for a fixed Global committee, run
+
+```bash
+kagami localnet generate --validator-algorithm ml-dsa --out-dir ./localnet-ml-dsa
+```
+
+Check `validator_algorithm: ml-dsa` in the summary. Start the generated nodes with
+`bash ./localnet-ml-dsa/start.sh`. Docker Compose requires BLS-normal validators.
+The option selects all validator keys and proofs of possession in the signed
+genesis roster. The bundle also generates independent ML-DSA-65 keys for the
+genesis authority and funded client. HTTP operator, transport and streaming
+identities use Ed25519. The chain's consensus key registration policy admits both
+native suites. Registering a key cannot change the fixed committee. Narrowing
+`sumeragi.keys.allowed_algorithms` locally causes the daemon to reject the
+configuration after replay. Stock clients still require a separately provisioned
+finality policy, execution and witness quorums, and an evidence service.
+NPoS and the public Taira generator use a BLS threshold beacon. Generators
+reject an ML-DSA committee with `--consensus-mode npos`.
 
 Direct NPoS localnet:
 
@@ -233,6 +254,7 @@ New signing keys default to ML-DSA-65. Select the algorithm explicitly for strea
 kagami keys --out-dir ./account-custody
 kagami keys --algorithm ed25519 --out-dir ./streaming-custody
 kagami keys --algorithm bls_normal --pop --out-dir ./validator-custody
+kagami keys --algorithm ml-dsa --pop --out-dir ./ml-dsa-validator-custody
 ```
 
 `--out-dir` is required and must name a fresh directory. The generator atomically
@@ -288,11 +310,11 @@ into the output directory.
 
 `kagami network create`
 - Takes one `--validator` per genesis validator and refuses anything but an exact
-  `3f + 1` committee of distinct BLS-normal keys with valid proofs of possession at
+  `3f + 1` committee of distinct keys from one suite with valid proofs of possession at
   distinct, dialable addresses, before creating any output
 - Composes genesis with the localnet genesis helpers, signs it with a fresh genesis key,
   and binds it to the shared `network.toml` (chain, `trusted_peers`, `trusted_peers_pop`,
-  `[genesis]`, `[nexus]`), which it validates as a node reads it
+  `[genesis]`, `[sumeragi.keys]`, `[nexus]`), which it validates as a node reads it
 - Writes `genesis.signed.nrt`, `genesis.expected_hash`, `genesis.public_key`,
   `nexus-amx-context.v1.bin`,
   `genesis.json` and an operator `client.toml` into a fresh owner-only directory; the
@@ -449,6 +471,15 @@ See [specs/kagami_profiles.md](../../specs/kagami_profiles.md) for
 the profile-specific defaults.
 
 ## Validator PoP and Genesis Signing
+
+For an independently held ML-DSA-65 key and native proof of possession, run
+
+```bash
+target/debug/kagami keys --algorithm ml-dsa --pop --out-dir ./validator-ml
+```
+
+Use `node init --validator-algorithm ml-dsa` when the host also needs its
+transport and streaming identities and a starter configuration.
 
 Generate BLS validator keys and PoPs:
 

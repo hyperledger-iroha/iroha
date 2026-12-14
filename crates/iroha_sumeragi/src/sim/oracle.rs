@@ -1343,8 +1343,8 @@ impl World {
                 self.own_in_proposal(r, proposal, &mut own);
             }
             Evidence::VoteEquivocation(a, b) => {
-                self.own_in_msg(r, &WireMessage::Vote(*a), &mut own);
-                self.own_in_msg(r, &WireMessage::Vote(*b), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(a.clone()), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(b.clone()), &mut own);
             }
             Evidence::TimeoutEquivocation(a, b) => {
                 self.own_in_msg(r, &WireMessage::Timeout(a.clone()), &mut own);

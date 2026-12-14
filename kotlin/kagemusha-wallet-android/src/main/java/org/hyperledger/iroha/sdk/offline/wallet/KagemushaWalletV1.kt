@@ -491,6 +491,8 @@ class KagemushaWalletV1 internal constructor(handle: Long) : Closeable, Kagemush
 /** JNI declarations share the current authenticated native library loader. */
 internal object KagemushaWalletNativeV1 {
     @JvmStatic external fun revision(): Int
+    /** Native intake ceilings in bytes, epoch certificate in the high u32 and ledger finality in the low u32. */
+    @JvmStatic external fun finalityBounds(): Long
     /** [accountPublicKey] is the account's 32-byte Ed25519 key; Native checks it against [account]. */
     @JvmStatic external fun openBeginWithAccountKey(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray): KagemushaWalletCallV1?
     /** Native refuses a key other than the one begin retained before verifying [signature]. */

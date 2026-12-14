@@ -502,13 +502,16 @@ fn project_original(
             signers,
         };
         deadline_check(control)?;
-        let data = SccpCertificateV1 {
-            height: height.get(),
-            qc: fixed.encode(),
-            aggregate_signature: qc.agg_sig.0,
-            header: *x.as_bytes(),
-            committee: copy_slice(&generation.keys)?,
-        };
+        let data =
+            SccpCertificateV1 {
+                height: height.get(),
+                qc: fixed.encode(),
+                aggregate_signature: qc.agg_sig.bls().copied().ok_or(
+                    SccpNativeReadError::Invalid("SCCP V1 requires a BLS commit certificate"),
+                )?,
+                header: *x.as_bytes(),
+                committee: copy_slice(&generation.keys)?,
+            };
         data.check_shape()
             .map_err(|_| SccpNativeReadError::Invalid("native certificate shape"))?;
         deadline_check(control)?;

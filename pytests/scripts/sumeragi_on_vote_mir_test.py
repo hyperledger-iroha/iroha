@@ -62,22 +62,22 @@ def test_guards(gate, reducer_mir):
 
 @pytest.mark.parametrize(("old", "new"), [
     # Remove the height guard: a share of another height would reach the insert.
-    ("switchInt(move _10) -> [0: bb6, otherwise: bb42];", "switchInt(move _10) -> [0: bb6, otherwise: bb6];"),
+    ("switchInt(move _10) -> [0: bb6, otherwise: bb44];", "switchInt(move _10) -> [0: bb6, otherwise: bb6];"),
     # Remove the verification guard.
-    ("switchInt(move _69) -> [0: bb39, otherwise: bb42];", "switchInt(move _69) -> [0: bb39, otherwise: bb39];"),
+    ("switchInt(move _69) -> [0: bb39, otherwise: bb49];", "switchInt(move _69) -> [0: bb39, otherwise: bb39];"),
     # Remove the signer-range guard.
-    ("switchInt(move _14) -> [0: bb10, otherwise: bb42];", "switchInt(move _14) -> [0: bb10, otherwise: bb10];"),
+    ("switchInt(move _14) -> [0: bb10, otherwise: bb44];", "switchInt(move _14) -> [0: bb10, otherwise: bb10];"),
     # Swap the verification guard's polarity: a refused share would be inserted.
-    ("switchInt(move _69) -> [0: bb39, otherwise: bb42];", "switchInt(move _69) -> [0: bb42, otherwise: bb39];"),
+    ("switchInt(move _69) -> [0: bb39, otherwise: bb49];", "switchInt(move _69) -> [0: bb49, otherwise: bb39];"),
     # Accept any height except the current one.
     ("_10 = Ne(move _11, move _12);", "_10 = Eq(move _11, move _12);"),
     # Pool a different vote than the one verified.
-    ("_86 = &_2;", "_86 = &_78;"),
+    ("_87 = &_2;", "_87 = &_78;"),
     # Verify under a different configuration field.
     ("_75 = &((*_1).22: types::HeightConfig);", "_75 = &((*_1).23: types::HeightConfig);"),
     # A second insert on the equivocation path.
-    ("_79 = Core::report(copy _1, move _80, move _84) -> [return: bb42, unwind continue];",
-     "_79 = votes::<impl Core>::pool_insert(copy _1, copy _86) -> [return: bb42, unwind continue];"),
+    ("_79 = Core::report(copy _1, move _80, move _84) -> [return: bb59, unwind: bb53];",
+     "_79 = votes::<impl Core>::pool_insert(copy _1, copy _87) -> [return: bb59, unwind: bb53];"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, old, new):
     mutated = replace_in_item(reducer_mir, ON_VOTE, old, new)
@@ -86,8 +86,8 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, old, ne
 
 
 def test_swapped_verification_reaches_lean(gate, reducer_mir):
-    mutated = replace_in_item(reducer_mir, ON_VOTE, "switchInt(move _69) -> [0: bb39, otherwise: bb42];",
-                              "switchInt(move _69) -> [0: bb42, otherwise: bb39];")
+    mutated = replace_in_item(reducer_mir, ON_VOTE, "switchInt(move _69) -> [0: bb39, otherwise: bb49];",
+                              "switchInt(move _69) -> [0: bb49, otherwise: bb39];")
     text = gate.generate(mutated)
     insert = text.split("def reachesInsert", 1)[1]
     assert "((!(verify x)) &&" in insert
@@ -95,7 +95,7 @@ def test_swapped_verification_reaches_lean(gate, reducer_mir):
 
 @pytest.mark.parametrize(("old", "new"), [
     ("        resume;", "        opaque_pool_write();\n        resume;"),
-    ("    bb46: {", "    bb900: {\n        return;\n    }\n\n    bb46: {"),
+    ("    bb58: {", "    bb900: {\n        return;\n    }\n\n    bb58: {"),
 ])
 def test_unknown_statement_or_block_is_unsupported(gate, reducer_mir, old, new):
     mutated = replace_in_item(reducer_mir, ON_VOTE, old, new)
@@ -108,7 +108,7 @@ def test_unique_calls(gate, reducer_mir):
     assert gate.check_calls(reducer_mir, blocks) == (36, 40)
     doubled = dict(blocks)
     cleanup, body = doubled[41]
-    doubled[41] = (cleanup, body[:-1] + ["_79 = votes::<impl Core>::pool_insert(copy _1, copy _86) -> "
-                                         "[return: bb42, unwind continue];"])
+    doubled[41] = (cleanup, body[:-1] + ["_79 = votes::<impl Core>::pool_insert(copy _1, copy _87) -> "
+                                         "[return: bb59, unwind: bb53];"])
     with pytest.raises(gate.Unsupported, match="exactly one pool_insert"):
         gate.check_calls(reducer_mir, doubled)

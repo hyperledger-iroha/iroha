@@ -5613,6 +5613,7 @@ name = "iroha_sumeragi"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "iroha_allocation",
+ "iroha_crypto",
  "iroha_primitives",
  "iroha_schema",
  "norito",

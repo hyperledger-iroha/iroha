@@ -1,10 +1,10 @@
 # Stock replay formal review
 
-**The focused Lean check passed for 14 game instructions and 77 catalog
+**The focused Lean check passed for 14 game instructions and 82 catalog
 obligations.** The review used Lean 4.30.0 at commit
-`d024af099ca4bf2c86f649261ebf59565dc8c622`. It covered 49 Rust source
-items, including 14 new references. The full repository catalog was outside
-this check. Stock stake qualification remains disabled.
+`d024af099ca4bf2c86f649261ebf59565dc8c622`. It covered 51 Rust source
+items, including the paid Stock entry guards. The full repository catalog
+was outside this check.
 
 The following 22 [previously pinned Rust items](../../formal/lean/anchors.json)
 changed during the Stock implementation. Each instruction name stands for its
@@ -23,6 +23,21 @@ changed during the Stock implementation. Each instruction name stands for its
   suite by profile. The model requires Stock signatures to have 3,309 bytes
   and a matching ML-DSA-65 gameplay key. It separates spending authority from
   gameplay authority, checks invitations and excludes equipment and NFT wagers.
+* [Open](../../formal/lean/Iroha/Isi/Game/OpenSession.lean) and
+  [Join](../../formal/lean/Iroha/Isi/Game/Join.lean) check the original fee
+  asset for each paid Stock entry. The two additional Rust anchors are
+  `check_stock_asset` and `check_stock_admission`. For every successful paid
+  Stock entry, `openSession_stock` and `joinSession_stock` prove that the
+  selected root asset matches and the payout rule is equal winners or refund.
+  The join theorem also establishes the existing liability and prospective
+  roster check. Concrete examples admit two funded players with the standalone
+  proof flag off and reject missing and different root assets.
+* The reachability proof permits a different entry asset at every step.
+  `settle_entry_asset`, `expire_entry_asset` and `claim_entry_asset` prove
+  that changing only that field leaves each modeled instruction's entire
+  result unchanged, including any rejection. These equalities hold with
+  the same ledger, transfer controls and asset kernel. Transaction fees
+  and network admission are outside those equalities.
 * [Play](../../formal/lean/Iroha/Isi/Game/Play.lean) requires every original
   participant to approve the checkpoint. `commitCheckpoint_stock` requires a
   bounded, nonempty replay, an accepted prefix and no outstanding frontier.

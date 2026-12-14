@@ -280,10 +280,10 @@ theorem commitFromQC {c : Committee} (history : History c) (s : CommitSite) (r :
 
 def routeRust := "pub(super) fn route(&mut self, vote: &Vote) {
   if self.stage >= " ++ toString broadcastStage ++ " { let to = self.members_except_me();
-    self.broadcast(to, WireMessage::Vote(*vote)); return; }
+    self.broadcast(to, WireMessage::Vote(vote.clone())); return; }
   let tail = self.rnd.proxy_tail();
   if Some(tail) != self.my_index() && let Some(to) = self.member_key(tail) {
-    self.send(to, WireMessage::Vote(*vote)); } }"
+    self.send(to, WireMessage::Vote(vote.clone())); } }"
 
 def castRust := "pub(super) fn cast_vote(&mut self, me: super::Me, kind: VoteKind,
   (bh, result): (Hash32, Hash32),) { if let Some(vote) = self.record_vote(me, kind, (bh, result)) { " ++
@@ -313,7 +313,7 @@ def rustRules : List (String × String) := [
   ("commitSign", "else { self.sign(me.slot, signing_kind, self.height, self.view, &preimage)? };"),
   ("voteFooter", "let vote = Vote { kind, instance: self.instance, epoch: self.cfg.epoch.id,
     height: self.height, view: self.view, block_hash: bh, result, signer: me.index, sig, };
-    match kind { VoteKind::Prepare => self.mine.prepare = Some(vote), VoteKind::Commit => self.mine.commit = Some(vote), }
+    match kind { VoteKind::Prepare => self.mine.prepare = Some(vote.clone()), VoteKind::Commit => self.mine.commit = Some(vote.clone()), }
     self.t_lastvote = Some(self.now); let t_retx = self.pm.t_retx(self.view);
     self.retx[usize::from(kind == VoteKind::Commit)] = Some(Retx { next: self.now.saturating_add(
     retransmit_spacing(1, t_retx, self.local.rebroadcast_interval, )), k: 1, sent: self.now, }); Some(vote)")]

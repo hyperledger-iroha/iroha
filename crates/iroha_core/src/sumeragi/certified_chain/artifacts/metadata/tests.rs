@@ -968,3 +968,33 @@ fn intrinsic_quorum_kind_rejection_never_allocates_an_owned_enum_diagnostic() {
         }
     }
 }
+
+#[test]
+fn metadata_round_trips_bounded_detached_certificates_and_funds_their_last_owner() {
+    use crate::sumeragi::durable_qc_codec;
+    use iroha_sumeragi::types::{MAX_ML_DSA_SIGNATURES, ML_DSA_SIGNATURE_LEN};
+    let (_, mut expected) = values();
+    for count in [3, MAX_ML_DSA_SIGNATURES] {
+        let width = count * ML_DSA_SIGNATURE_LEN;
+        expected.agg_sig = AggregateSignature::from_mldsa(&vec![0x5a; width]).unwrap();
+        let frame = norito::encode_canonical(&expected).unwrap();
+        assert_eq!(
+            durable_qc_codec::parse_frame(&frame).unwrap().finish(),
+            expected
+        );
+        assert_eq!(decoded_qc(&frame).unwrap(), expected);
+        let budget = AllocationBudget::new(1 << 20);
+        let retained = qc(&frame, &budget).unwrap();
+        assert_eq!(*retained, expected);
+        assert_eq!(retained.allocation_bytes(), budget.reserved_bytes());
+        let last_bundle = retained.agg_sig.clone();
+        drop(retained);
+        assert_eq!(
+            budget.reserved_bytes(),
+            width + ChargedShared::<ChargedBuffer<u8>>::allocation_layout().size()
+        );
+        assert_eq!(last_bundle, expected.agg_sig);
+        drop(last_bundle);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}

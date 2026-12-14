@@ -62,12 +62,12 @@ pub(crate) mod sampler {
 pub type NetworkHandle<T> = network::NetworkBaseHandle<T, ChaCha20Poly1305>;
 /// Cryptographic identities with separate, validated protocol roles.
 ///
-/// The node identity is the BLS-normal consensus identity advertised as the
+/// The node identity is the BLS-normal or ML-DSA-65 consensus identity advertised as the
 /// [`iroha_model_base::peer::PeerId`]. The `SoraNet` transport identity is an
 /// independently scoped Ed25519 key used only by the post-quantum transport
 /// handshake. Network startup consumes that configured identity unchanged,
 /// creates a process-lifetime ML-DSA-65 online-authentication key, and authorizes
-/// both once with a cached chain-bound BLS certificate. Cheap per-connection
+/// both once with a cached chain-bound validator certificate. Cheap per-connection
 /// Ed25519 proofs then bind each fresh challenge and the mandatory TLS/QUIC
 /// channel before any admission puzzle or KEM work begins; the online relay
 /// response requires both authorized identities.
@@ -84,10 +84,10 @@ impl P2pIdentityKeys {
     ///
     /// # Errors
     ///
-    /// Returns an error unless `node` is BLS-normal and
+    /// Returns an error unless `node` is BLS-normal or ML-DSA-65 and
     /// `soranet_transport` is Ed25519.
     pub fn new(node: KeyPair, soranet_transport: KeyPair) -> Result<Self> {
-        if node.algorithm() != Algorithm::BlsNormal {
+        if !matches!(node.algorithm(), Algorithm::BlsNormal | Algorithm::MlDsa) {
             return Err(
                 SoranetTransportDelegationError::LocalNodeAlgorithmMismatch {
                     found: node.algorithm(),
@@ -108,7 +108,7 @@ impl P2pIdentityKeys {
             soranet_transport,
         })
     }
-    /// Return the BLS-normal node identity.
+    /// Return the BLS-normal or ML-DSA-65 node identity.
     #[must_use]
     pub fn node(&self) -> &KeyPair {
         &self.node
@@ -119,11 +119,11 @@ impl P2pIdentityKeys {
         &self.soranet_transport
     }
 }
-/// Fail-closed errors for the BLS-authorized `SoraNet` transport identity.
+/// Fail-closed errors for the validator-authorized `SoraNet` transport identity.
 #[derive(Debug, Error)]
 pub enum SoranetTransportDelegationError {
-    /// The local node identity must be BLS-normal, but `{found:?}` was supplied.
-    #[error("local node identity must be BLS-normal, found {found:?}")]
+    /// The local node identity must be BLS-normal or ML-DSA-65, but `{found:?}` was supplied.
+    #[error("local node identity must be BLS-normal or ML-DSA-65, found {found:?}")]
     LocalNodeAlgorithmMismatch {
         /// Algorithm supplied for the node role.
         found: Algorithm,
@@ -180,8 +180,8 @@ pub enum SoranetTransportDelegationError {
         /// Node identity authenticated by the delegation.
         found: iroha_model_base::peer::PeerId,
     },
-    /// The delegated node identity was not BLS-normal.
-    #[error("delegated node identity must be BLS-normal, found {found:?}")]
+    /// The delegated node identity was not BLS-normal or ML-DSA-65.
+    #[error("delegated node identity must be BLS-normal or ML-DSA-65, found {found:?}")]
     NodeAlgorithmMismatch {
         /// Algorithm authenticated for the remote node.
         found: Algorithm,
@@ -200,19 +200,19 @@ pub enum SoranetTransportDelegationError {
         /// Authenticated public-key payload length.
         found: usize,
     },
-    /// The BLS-normal authorization signature had the wrong payload length.
-    #[error("delegation BLS signature is {found} bytes; expected {expected}")]
+    /// The BLS-normal or ML-DSA-65 authorization signature had the wrong payload length.
+    #[error("delegation validator signature is {found} bytes; expected {expected}")]
     NodeSignatureLength {
-        /// Required BLS-normal signature payload length.
+        /// Required BLS-normal or ML-DSA-65 signature payload length.
         expected: usize,
         /// Received signature payload length.
         found: usize,
     },
-    /// The BLS authorization signature was not structurally valid.
-    #[error("delegation BLS signature is malformed")]
+    /// The validator authorization signature was not structurally valid.
+    #[error("delegation validator signature is malformed")]
     MalformedNodeSignature,
-    /// The BLS authorization signature did not authenticate the statement.
-    #[error("delegation BLS signature verification failed")]
+    /// The validator authorization signature did not authenticate the statement.
+    #[error("delegation validator signature verification failed")]
     InvalidNodeSignature,
     /// A validated local node key failed to sign the delegation.
     #[error("failed to sign SoraNet transport delegation: {0}")]
@@ -388,8 +388,10 @@ pub enum Error {
         /// Peer identifier actually authenticated by the signed handshake.
         found: iroha_model_base::peer::PeerId,
     },
-    /// Node identity handshakes require BLS-normal, but `{found:?}` was supplied locally
-    #[error("Node identity handshakes require BLS-normal, but `{found:?}` was supplied locally")]
+    /// Node identity handshakes require BLS-normal or ML-DSA-65, but `{found:?}` was supplied locally
+    #[error(
+        "Node identity handshakes require BLS-normal or ML-DSA-65, but `{found:?}` was supplied locally"
+    )]
     HandshakeNodeAlgorithmMismatch {
         /// Algorithm supplied for the node identity role.
         found: Algorithm,

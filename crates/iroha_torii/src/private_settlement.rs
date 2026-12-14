@@ -342,19 +342,19 @@ impl PrivateSettlementToriiRuntimeV1 {
     /// This retains the supplied node signers and validates local store custody;
     /// it does not authorize a settlement request. Request admission separately
     /// checks the selected native profile and the exact committed resource policy.
-    /// Emergency Fast startup withholds both store and signer capabilities until
-    /// a Strict restart, even when callers supply signers.
+    /// Emergency Fast startup and native ML-DSA consensus both withhold
+    /// this BLS-only protocol's store and signers, even if supplied.
     pub(crate) fn open(
         state: &iroha_core::state::State,
         kura_root: &std::path::Path,
-        emergency_fast: bool,
+        withhold_capabilities: bool,
         availability_signer: Option<Arc<PrivateSettlementAvailabilitySignerV1>>,
         phase_signer: Option<Arc<PrivateSettlementPhaseSignerV1>>,
     ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
         let nexus = state.nexus_snapshot();
         let config = nexus.atomic_private_settlement;
         let admission = PrivateSettlementRequestAdmissionV1::new(&config);
-        if emergency_fast {
+        if withhold_capabilities {
             return Ok(Self {
                 store: None,
                 availability_signer: None,

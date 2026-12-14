@@ -348,7 +348,7 @@ bb15: goto -> bb11;""",
     'staleTc': """bool
 bb0: _3 = copy TimeoutCert.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5); _0 = @tcStale(move _3, move _4); return;""",
     'checkJustify': """@Option<Defect>
-bb0: _3 = copy Core.height; _4 = {closure check_justify::{closure#0}} { self: copy _1 }; _0 = Proposal::justify_defect::<{closure check_justify::{closure#0}}>(copy _2, move _3, move _4) => bb1;
+bb0: _3 = copy Core.height; _4 = {closure check_justify::{closure#0}} { self: copy _1 }; _0 = message::Proposal::justify_defect::<{closure check_justify::{closure#0}}>(copy _2, move _3, move _4) => bb1;
 bb1: _6 = &_0; _5 = @Option::<Defect>::is_none(move _6) => bb2;
 bb2: switchInt(move _5) -> [0: bb6, otherwise: bb3];
 bb3: _7 = &Proposal.justify; _8 = discriminant((*_7)); switchInt(move _8) -> [1: bb4, 0: bb6, otherwise: bb7];

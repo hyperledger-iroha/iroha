@@ -35,7 +35,7 @@ use crate::{
     },
 };
 use color_eyre::eyre::{Result, WrapErr as _, ensure, eyre};
-use iroha_crypto::{ExposedPrivateKey, Hash, HashOf, KeyPair};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard, parameter::system::SumeragiConsensusMode, prelude::*,
 };
@@ -77,7 +77,7 @@ const REFERENCE_TORII_ADDRESS: &str = "127.0.0.1:8080";
 
 /// One genesis validator as `kagami node init` prints it: `PUBLIC_KEY@HOST:PORT=POP_HEX`.
 ///
-/// Parsing accepts only a BLS-normal key with a valid proof of possession and an address
+/// Parsing accepts a native consensus key with a valid proof of possession and an address
 /// other peers can dial, so a malformed roster entry fails before any output exists.
 #[derive(Debug, Clone)]
 pub struct NetworkValidator {
@@ -87,9 +87,15 @@ pub struct NetworkValidator {
 }
 
 impl NetworkValidator {
-    /// BLS-normal consensus key, which is also the validator's peer identity.
+    /// Native consensus key, which is also the validator's peer identity.
     pub fn public_key(&self) -> &iroha_crypto::PublicKey {
         &self.public_key
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        self.public_key
+            .try_algorithm()
+            .expect("verified validator key")
     }
 
     /// P2P address the other validators dial.
@@ -136,8 +142,11 @@ impl FromStr for NetworkValidator {
             .map_err(|error| eyre!("validator `{value}`: {error}"))?;
         let public_key = peer.id().public_key().clone();
         ensure!(
-            public_key.try_algorithm().ok() == Some(iroha_crypto::Algorithm::BlsNormal),
-            "validator {public_key} must use a bls_normal consensus key"
+            matches!(
+                public_key.try_algorithm(),
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+            ),
+            "validator {public_key} must use a bls_normal or ml-dsa consensus key"
         );
         let address = peer
             .address()
@@ -159,7 +168,7 @@ impl FromStr for NetworkValidator {
         );
         let pop = hex::decode(pop_hex.strip_prefix("0x").unwrap_or(pop_hex))
             .map_err(|_| eyre!("validator {public_key} proof of possession is not hex"))?;
-        iroha_crypto::bls_normal_pop_verify(&public_key, &pop).map_err(|_| {
+        iroha_crypto::consensus_pop_verify(&public_key, &pop).map_err(|_| {
             eyre!("validator {public_key} proof of possession does not verify for its key")
         })?;
         Ok(Self {
@@ -206,6 +215,8 @@ pub struct NetworkOptions {
 pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<T>) -> Result<()> {
     init_instruction_registry();
     let peers = validate_network_roster(&opts.validators)?;
+    let validator_algorithm = opts.validators[0].algorithm();
+    crate::localnet::validate_validator_suite(validator_algorithm, opts.consensus_mode)?;
     let chain_id = resolve_network_chain_id(opts.chain_id.as_deref())?;
     let chain_discriminant =
         resolve_localnet_chain_discriminant(&chain_id, opts.chain_discriminant)?;
@@ -241,7 +252,7 @@ pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<
         &genesis_public_key,
     );
     let shared_table = crate::secret_toml::parse_table(&shared, "generated network.toml")?;
-    let reference = ReferenceNode::generate()?;
+    let reference = ReferenceNode::generate(validator_algorithm)?;
     // The signing context is the shared file plus a throwaway node identity: consensus-bound
     // policy comes only from the shared sections, which every validator includes unchanged.
     let signing_config = parse_localnet_peer_config(
@@ -316,6 +327,7 @@ pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<
         consensus_mode_label(opts.consensus_mode)
     )?;
     writeln!(writer, "validators: {}", peers.get())?;
+    writeln!(writer, "validator_algorithm: {validator_algorithm}")?;
     writeln!(writer, "network_config: {}", network_config_path.display())?;
     writeln!(writer, "genesis_signed: {}", genesis_signed_path.display())?;
     writeln!(
@@ -363,7 +375,12 @@ fn validate_network_roster(validators: &[NetworkValidator]) -> Result<NonZeroU16
     );
     let mut keys = BTreeSet::new();
     let mut addresses = BTreeSet::new();
+    let algorithm = validators[0].algorithm();
     for validator in validators {
+        ensure!(
+            validator.algorithm() == algorithm,
+            "every validator must use the same consensus algorithm"
+        );
         ensure!(
             keys.insert(validator.public_key.clone()),
             "validator {} is listed more than once",
@@ -496,7 +513,7 @@ fn compose_network_genesis(
     } else {
         genesis = append_permissioned_support_accounts(genesis, validators, &gas_account_id)?;
     }
-    validate_localnet_crypto_policy(genesis)
+    validate_localnet_crypto_policy(genesis, validators[0].algorithm())
 }
 
 /// Permissioned networks register the Nexus support accounts and every validator account, but
@@ -612,8 +629,8 @@ struct ReferenceNode {
 }
 
 impl ReferenceNode {
-    fn generate() -> Result<Self> {
-        let validator = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::BlsNormal)
+    fn generate(algorithm: Algorithm) -> Result<Self> {
+        let validator = KeyPair::try_random_with_algorithm(algorithm)
             .wrap_err("generate the reference validator key")?;
         let transport = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
             .wrap_err("generate the reference transport key")?;

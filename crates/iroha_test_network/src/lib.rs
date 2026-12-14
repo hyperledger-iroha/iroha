@@ -5273,6 +5273,7 @@ impl ParliamentTestSignerSelection {
 /// ports, which lets startup retries remain isolated from prior durable state.
 #[derive(Clone)]
 pub struct NetworkBuilder {
+    native_pq: bool,
     n_peers: usize,
     max_validator_capacity: Option<usize>,
     committee_validator_p2p_bootstrap: Option<CommitteeValidatorP2pBootstrap>,
@@ -6197,6 +6198,7 @@ impl NetworkBuilder {
         // Default to a fast signed localnet cadence; callers can explicitly use
         // the protocol default when timing fidelity matters more than test speed.
         let mut builder = Self {
+            native_pq: false,
             n_peers: DEFAULT_NETWORK_PEERS,
             max_validator_capacity: None,
             committee_validator_p2p_bootstrap: None,
@@ -6247,6 +6249,13 @@ impl NetworkBuilder {
         builder.config_layers.push(default_layer);
         builder
     }
+    /// Use native ML-DSA-65 keys for all consensus votes and P2P node identities.
+    #[must_use]
+    pub fn with_ml_dsa_validators(mut self) -> Self {
+        self.native_pq = true;
+        self
+    }
+
     /// Set the exact revision-4 `3f + 1` validator count for the network.
     ///
     /// Four by default. Invalid or out-of-range committee sizes panic before
@@ -6977,6 +6986,7 @@ impl NetworkBuilder {
         permit: NetworkPermit,
     ) -> (Network, Option<SecretString>, u16) {
         let NetworkBuilder {
+            native_pq,
             n_peers,
             max_validator_capacity,
             committee_validator_p2p_bootstrap,
@@ -7073,6 +7083,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-peer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .with_parliament_beacon_signer_mode(
                         parliament_beacon_signer_modes
                             .as_ref()
@@ -7088,6 +7099,7 @@ impl NetworkBuilder {
                     .map(|x| format!("{x}-committee-validator-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(&env, validator_program)
             })
             .collect();
@@ -7096,6 +7108,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-observer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(
                         &env,
                         if private_settlement_route_control {
@@ -7118,7 +7131,7 @@ impl NetworkBuilder {
         assert_eq!(
             collected_entries.len(),
             peers.len(),
-            "every network peer must provide a BLS PoP"
+            "every network peer must provide a validator proof of possession"
         );
         let topology_entries: Vec<GenesisTopologyEntry> = collected_entries.clone();
         let committee_validator_entries: Vec<GenesisTopologyEntry> = committee_validators
@@ -7128,7 +7141,7 @@ impl NetworkBuilder {
         assert_eq!(
             committee_validator_entries.len(),
             committee_validators.len(),
-            "every supplementary committee validator must provide a BLS PoP"
+            "every supplementary committee validator must provide a validator proof of possession"
         );
         let observer_entries: Vec<GenesisTopologyEntry> = observers
             .iter()
@@ -7137,7 +7150,7 @@ impl NetworkBuilder {
         assert_eq!(
             observer_entries.len(),
             observers.len(),
-            "every signed observer must provide a BLS PoP"
+            "every signed observer must provide a validator proof of possession"
         );
         let peer_topology: Vec<PeerId> = peer_ids.iter().cloned().collect();
         for build in &topology_genesis_isi {
@@ -9885,6 +9898,21 @@ impl NetworkPeerBuilder {
         self.seed = seed.map(Into::into);
         self
     }
+    fn select_native_pq(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let key = match &self.seed {
+            Some(seed) => checked_key_pair_from_seed(
+                [seed.as_slice(), b":sumeragi-ml-dsa-65"].concat(),
+                Algorithm::MlDsa,
+            ),
+            None => KeyPair::try_random_with_algorithm(Algorithm::MlDsa)
+                .expect("generate ML-DSA-65 validator"),
+        };
+        self.with_validator_key(key)
+    }
+
     fn with_validator_key(mut self, key: KeyPair) -> Self {
         self.validator_key = Some(key);
         self
@@ -9940,8 +9968,8 @@ impl NetworkPeerBuilder {
             KeyPair::try_random_with_algorithm(Algorithm::BlsNormal)
                 .expect("generate checked random BLS keypair")
         };
-        let pop =
-            iroha_crypto::bls_normal_pop_prove(bls_key.private_key()).expect("BLS PoP generation");
+        let pop = iroha_crypto::consensus_pop_prove(bls_key.private_key())
+            .expect("validator proof of possession");
         let key_pair = bls_key.clone();
         let bls_key_pair = Some(bls_key);
         let bls_pop = Some(pop);

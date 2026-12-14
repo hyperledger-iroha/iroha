@@ -5,25 +5,26 @@
   "network_id": "hash:B8133AA4563578943322CA6D368C5D8E088A9957DBE02FDEC5187E04983915F1#115A",
   "generator": {
     "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
-    "source_sha256": "7a57dfd424401591f7538505bb405fa7bbdcfb9085aaf8fd66e9bd521b247c74",
+    "source_sha256": "c8fcea7790d903c93dd9a7baa34341e857373bc965149e9ebfab6dc8535038dc",
     "test": "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
     "command": [
       "cargo",
       "test",
       "--locked",
+      "--offline",
       "-p",
       "iroha_data_model",
       "--lib",
       "--features",
-      "http"
+      "pqc,transparent_api"
     ],
-    "compiled_harness_path": "target/debug/deps/iroha_data_model-764bb6bceeaf3363",
-    "compiled_harness_sha256": "95f52c55b57ced855652d54263507ef1b93a79bdc5c00c973bdbd19ce90b9f1d",
-    "source_commit": "73a872cd097603cd3663a4b41d405bcd0ef6bc61",
+    "compiled_harness_path": "target/stock-public-wallet/debug/deps/iroha_data_model-f10fa48aeb866d2d",
+    "compiled_harness_sha256": "8a57a3de0a7daf89d4b0b7ef0cb8192b54e1efa0f054a293a09764ef770bce91",
+    "source_commit": "9974344734fad623aacf98dbe6de32f0399c258c",
     "result_codec_sources": [
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality/commitment.rs",
-        "sha256": "38906a7488b1c2e1a6859f86ffc0e319e5b20dfb2cb3c400a540a0af200a8c44"
+        "sha256": "84b6e4542a719752a49bd4358d266788bd5ce417636905fe7162b66803b830ea"
       },
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality/commitment/wire.rs",
@@ -39,7 +40,7 @@
       },
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs",
-        "sha256": "d8a511b261b4e76aa0ce1384762583147cf5dcbae7af26875fe4ea7adcf51de9"
+        "sha256": "f8226ed018e7c8ab1592743760e88d905b5a72b5a502a4c78aeb6d3ef67eadf0"
       }
     ],
     "source_tree_clean": false,
@@ -50,28 +51,32 @@
     "consensus_codec_sources": [
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality.rs",
-        "sha256": "12f03d0c73ac3a272c50247792eb9f19d9ea11e05c0ca7d67c9819ba48d8bae1"
+        "sha256": "6df62dc831c5c882aef2ce589ce875fed2dd0f2c3a19fbc93f57df8b7a8b6665"
       },
       {
         "path": "crates/iroha_sumeragi/src/types.rs",
-        "sha256": "0edda7e647ca4f63b6137b47afd3c9b3af66d7d8cfe33408729a04b4cedd86cc"
+        "sha256": "a23d793ffc5c0afe768e0f224bfb22ec944806f5a64b48e06c922f188ab8e262"
       },
       {
         "path": "crates/iroha_sumeragi/src/crypto.rs",
-        "sha256": "8648c5d9086d761f0026495ba3ac5e07e1953e0ab89df63c73ee30a83ff837ff"
+        "sha256": "40c8cd4f6e00a1bc17ab4472f3bb3a63cd377d2e4ca81107a85e26b7cdf3b1e9"
       },
       {
         "path": "crates/iroha_crypto/src/signature/bls/consensus.rs",
-        "sha256": "08966d9b5e0d97a295579b63212cab3af2085f373c4a010b183c20f297b87654"
+        "sha256": "acb4fb06b05b4d205c32280dcf86e7dc04be38a9fad02050d83934db6acf52fe"
+      },
+      {
+        "path": "crates/iroha_sumeragi/src/types/signatures.rs",
+        "sha256": "f7d5a9c71c9b1ed9b0e368b4acc641edb55e5fe67dcf7d728eb84b03f83ab8e5"
       }
     ]
   },
   "captures": [
     {
       "stdout_lines": "NATIVE_CHECKPOINT_*",
-      "sha256": "49cf5c38360968e8ae84b445eab0ed7b1e9cdcec66043098689c964866cacdf4",
+      "sha256": "1ce8ae068eff782616553d3ef2415f66894f731288c591c3f29648bd673e5d5b",
       "command": [
-        "target/debug/deps/iroha_data_model-764bb6bceeaf3363",
+        "target/stock-public-wallet/debug/deps/iroha_data_model-f10fa48aeb866d2d",
         "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
         "--exact",
         "--ignored",
@@ -82,9 +87,9 @@
     },
     {
       "stdout_lines": "NATIVE_CHECKPOINT_*",
-      "sha256": "49cf5c38360968e8ae84b445eab0ed7b1e9cdcec66043098689c964866cacdf4",
+      "sha256": "1ce8ae068eff782616553d3ef2415f66894f731288c591c3f29648bd673e5d5b",
       "command": [
-        "target/debug/deps/iroha_data_model-764bb6bceeaf3363",
+        "target/stock-public-wallet/debug/deps/iroha_data_model-f10fa48aeb866d2d",
         "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
         "--exact",
         "--ignored",
@@ -105,10 +110,10 @@
     {
       "path": "fixtures/sumeragi/native-finality/height-2-checkpoint.nrt",
       "height": 2,
-      "bytes": 25219,
-      "sha256": "78b57a507345678836d943b1252f3f8078c32f55657ab6078b7e4347aabb6a6e"
+      "bytes": 25226,
+      "sha256": "77c8bfa2db99641d22fbb3ffcb0d4753addbd96f51c62257e1f1a42da0594983"
     }
   ],
-  "scope": "Deterministic first-release protocol fixtures for the sole CertifiedResultV1 X || body result envelope: exact signed genesis and genuine native three-of-four BLS H2 CommitQC plus signed RS16 availability over synthetic outputs. Consensus QC and availability signatures use the sole SHA-256 allowlisted-preimage/DST_SIG suite; generic genesis signing and proofs of possession retain their distinct protocol roles. Inactive fixed headers bind the original block height and creation time. Canonical roundtrip and contiguous checkpoint page verified by the exporter. This incompatible execution-root layout and consensus suite require fresh genesis; no replay claim for previous history. No World execution, monetary effect, production custody, network liveness or release qualification claim.",
-  "captured_at_utc": "2026-12-13T00:41:05.941021+00:00"
+  "scope": "Deterministic first-release protocol fixtures for the sole CertifiedResultV1 X || body result envelope: exact signed genesis and genuine native three-of-four BLS H2 CommitQC plus signed RS16 availability over synthetic outputs. Consensus QC and availability signatures in this BLS reference cohort use the SHA-256 allowlisted-preimage/DST_SIG suite with the first-release signature codec, and generic genesis signing and proofs of possession retain their distinct protocol roles. Inactive fixed headers bind the original block height and creation time. Canonical roundtrip and contiguous checkpoint page verified by the exporter. This incompatible execution-root layout and consensus suite require fresh genesis; no replay claim for previous history. No World execution, monetary effect, production custody, network liveness or release qualification claim.",
+  "captured_at_utc": "2026-12-14T12:48:21.001349+00:00"
 }

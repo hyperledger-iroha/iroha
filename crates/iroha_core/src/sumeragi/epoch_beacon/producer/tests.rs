@@ -270,7 +270,7 @@ fn seeded(chain: CertifiedTestChain) -> Fixture {
         .map(|((key, signer), count)| {
             NativeBeaconProducer::new(
                 chain.instance(),
-                Some(key.as_bytes().try_into().unwrap()),
+                Some(key.clone()),
                 Some(Arc::new(CountedSigner {
                     inner: signer,
                     count: count.clone(),
@@ -1212,14 +1212,7 @@ fn readiness_no_demand_does_not_require_a_beacon_session() {
     let context = context(&chain);
     let state = chain.state();
     let generation = state.state_view_generation();
-    let key: [u8; 48] = chain.validators()[0]
-        .0
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&chain.validators()[0].0).unwrap();
     let mut producer = NativeBeaconProducer::new(chain.instance(), Some(key), None);
     let report = producer
         .attach_readiness(&state.ivm_execution_budget())
@@ -1345,13 +1338,7 @@ fn readiness_horizon_is_native_only_with_pending_parliament_slots() {
         .iter()
         .map(|(peer, _)| peer.clone())
         .collect::<Vec<_>>();
-    let key: [u8; 48] = roster[0]
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&roster[0]).unwrap();
     // The attempt froze another epoch length, so its slot 7 is an ordinary height here, as a
     // timed-OVN release height is.
     let (attempt_id, _, attempt) =
@@ -1426,13 +1413,7 @@ fn readiness_horizon_is_native_only_with_pending_parliament_slots() {
         .iter()
         .map(|(peer, _)| peer.clone())
         .collect::<Vec<_>>();
-    let key: [u8; 48] = roster[0]
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&roster[0]).unwrap();
     let (attempt_id, _, attempt) =
         crate::beacon::tests::pending_batched_sortition_attempt(&chain.network_id(), &roster, 9);
     chain.setup_world_at(2_000, |transaction| {

@@ -200,11 +200,13 @@ impl NativeBeaconProducer {
                     .public_key()
                     .try_to_bytes()
                     .is_ok_and(|(algorithm, bytes)| {
-                        algorithm == iroha_crypto::Algorithm::BlsNormal
-                            && self
-                                .local_bls
-                                .as_ref()
-                                .is_some_and(|key| key.as_slice() == bytes)
+                        matches!(
+                            algorithm,
+                            iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+                        ) && self
+                            .local_validator
+                            .as_ref()
+                            .is_some_and(|key| key.as_bytes() == bytes)
                     })
             })
             .and_then(|index| u16::try_from(index + 1).ok());

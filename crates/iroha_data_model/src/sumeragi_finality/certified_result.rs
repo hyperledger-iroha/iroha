@@ -58,7 +58,7 @@ pub const MAX_HISTORY_SIZE: u64 = 1 << 32;
 pub const RESULT_BODY_TAG: &[u8] = b"iroha/sumeragi/result-body/v1";
 /// Largest canonical body: the stored preimage `X ‖ body` is bounded by
 /// [`MAX_RESULT_PREIMAGE_BYTES`].
-pub const MAX_RESULT_BODY_BYTES: usize = 65_315;
+pub const MAX_RESULT_BODY_BYTES: usize = MAX_RESULT_PREIMAGE_BYTES - X_LEN;
 /// Domain tag of [`committee_root`].
 pub const COMMITTEE_TAG: &[u8] = b"SCCP/COMMITTEE/V1";
 
@@ -495,7 +495,7 @@ pub fn committee_root(keys: &[[u8; 48]]) -> Option<[u8; 32]> {
 
 /// [`committee_root`] of an epoch context's committee, in the context's own canonical order.
 ///
-/// Borrow each checked BLS-normal payload directly from the original context. No key graph
+/// Borrow each checked validator payload directly from the original context. No key graph
 /// or preimage buffer is allocated. A validated context has 4, 7, …, 31 members; this root
 /// function accepts only the same nonempty u8-sized domain as [`committee_root`].
 #[must_use]
@@ -510,7 +510,16 @@ pub fn context_committee_root(context: &ValidatorEpochContextV1) -> Option<[u8; 
             .public_key()
             .try_to_bytes()
             .map_err(|_| ())?;
-        if algorithm != Algorithm::BlsNormal || key.len() != 48 {
+        if !matches!(
+            (algorithm, key.len()),
+            (Algorithm::BlsNormal, 48) | (Algorithm::MlDsa, 1952)
+        ) || context.committee[0]
+            .validator
+            .public_key()
+            .try_algorithm()
+            .ok()
+            != Some(algorithm)
+        {
             return Err(());
         }
         Ok(key)

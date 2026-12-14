@@ -33,8 +33,15 @@ pub(super) fn provision(
     network: NetworkId,
     identity: &NodeIdentity,
 ) -> io::Result<Enrollment> {
-    let node = identity.node_id.public_key().to_bytes().1;
-    let name = format!("keys-{}.norito", hex::encode(node));
+    // Only the path component is shortened. Commissioning still checks
+    // the complete validator key against the signed genesis and slot.
+    let key = identity.node_id.public_key();
+    if key.try_algorithm().ok() != Some(Algorithm::MlDsa) {
+        return Err(refused("Stock requires an ML-DSA validator"));
+    }
+    let node = key.to_bytes().1;
+    let digest = iroha_crypto::Hash::new(node);
+    let name = format!("keys-{}.norito", hex::encode(digest.as_ref()));
     let published = root.read_optional(&name, PIN_LIMIT)?;
     if published.is_none() && root.read_optional("start.norito", START_LIMIT)?.is_some() {
         return Err(refused("missing original Stock validator enrollment"));
@@ -117,7 +124,7 @@ mod tests {
         let root = cwd.create_private_child("public")?;
         let identity = NodeIdentity {
             node_id: PeerId::new(
-                KeyPair::random_with_algorithm(Algorithm::BlsNormal)
+                KeyPair::random_with_algorithm(Algorithm::MlDsa)
                     .public_key()
                     .clone(),
             ),

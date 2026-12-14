@@ -8,10 +8,10 @@ fn network_defaults_carry_maximal_sumeragi_frames() {
     // which startup keeps at most this limit minus one allowance.
     let chain_frame_limit =
         usize::try_from(iroha_data_model::sumeragi_finality::CHAIN_TRANSPORT_FRAME_LIMIT).unwrap();
-    assert_eq!(chain_frame_limit, 17_305_664);
+    assert_eq!(chain_frame_limit, 16 * 1024 * 1024 + 2 * 5_970_122);
     assert_eq!(
         defaults::network::MAX_FRAME_BYTES.get(),
-        17 * 1024 * 1024 + defaults::network::DEFAULT_AEAD_FRAME_OVERHEAD_BYTES
+        32 * 1024 * 1024 + defaults::network::DEFAULT_AEAD_FRAME_OVERHEAD_BYTES
     );
     assert_eq!(
         defaults::network::MAX_FRAME_BYTES_CONSENSUS,

@@ -59,7 +59,7 @@ impl Worker<'_> {
     pub(super) fn attach_beacon(
         &mut self,
         instance: Hash32,
-        local_bls: Option<[u8; 48]>,
+        local_validator: Option<iroha_sumeragi::types::PublicKey>,
         signer: Option<Arc<dyn crate::beacon::GlobalThresholdBeaconPartialSignerV1>>,
     ) -> Result<NativeBeaconReadiness, PublicationError> {
         if self.beacon.is_some() {
@@ -71,7 +71,7 @@ impl Worker<'_> {
         if let Some(reason) = &self.recovery {
             return Err(PublicationError::RecoveryRequired(reason.clone()));
         }
-        let mut producer = NativeBeaconProducer::new(instance, local_bls, signer);
+        let mut producer = NativeBeaconProducer::new(instance, local_validator, signer);
         let reporting = producer
             .attach_readiness(&self.state.ivm_execution_budget())
             .map_err(readiness_failure)?;

@@ -865,9 +865,9 @@ pub struct Root {
         default = "defaults::common::chain_discriminant()"
     )]
     chain_discriminant: WithOrigin<u16>,
-    /// BLS Proof-of-Possession entries for validator trusted peers.
-    /// These entries define the BLS trusted-peer subset that participates in
-    /// consensus; an empty list defines no validators. Trusted peers without
+    /// Proofs of possession for trusted validators using the configured
+    /// ML-DSA-65 or BLS-normal consensus suite. An empty list defines no
+    /// validators. Trusted peers without
     /// `PoPs` remain network-trusted observers. Invalid, duplicate, or extraneous
     /// `PoP` entries are rejected.
     #[config(env = "TRUSTED_PEERS_POP", default)]
@@ -1093,11 +1093,12 @@ impl Root {
         for entry in entries {
             let pk = &entry.public_key;
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {}
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {}
                 Ok(_) => {
                     emitter.emit(
-                        Report::new(ParseError::InvalidSumeragiConfig)
-                            .attach(format!("trusted_peers_pop entry uses non-BLS key: {pk}")),
+                        Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
+                            "trusted_peers_pop entry uses unsupported key: {pk}"
+                        )),
                     );
                     continue;
                 }
@@ -1120,7 +1121,7 @@ impl Root {
                         continue;
                     }
                 };
-            if let Err(err) = iroha_crypto::bls_normal_pop_verify(pk, &pop_bytes) {
+            if let Err(err) = iroha_crypto::consensus_pop_verify(pk, &pop_bytes) {
                 emitter.emit(
                     Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
                         "trusted_peers_pop entry has invalid PoP for {pk}: {err}"
@@ -1142,21 +1143,29 @@ impl Root {
         emitter: &mut Emitter<ParseError>,
     ) {
         let mut roster_keys: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut non_bls: Vec<String> = Vec::new();
+        let mut unsupported_keys: Vec<String> = Vec::new();
         for peer in std::iter::once(&trusted.myself).chain(trusted.others.iter()) {
             let pk = peer.id().public_key();
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {
                     roster_keys.insert(pk.clone());
                 }
-                Ok(_) => non_bls.push(pk.to_string()),
-                Err(err) => non_bls.push(format!("{pk} (malformed: {err})")),
+                Ok(_) => unsupported_keys.push(pk.to_string()),
+                Err(err) => unsupported_keys.push(format!("{pk} (malformed: {err})")),
             }
         }
-        if !non_bls.is_empty() {
+        if roster_keys.iter().any(|key| {
+            key.try_algorithm().ok() != trusted.myself.id().public_key().try_algorithm().ok()
+        }) {
+            emitter.emit(
+                Report::new(ParseError::InvalidSumeragiConfig)
+                    .attach("trusted_peers must use one consensus signature suite"),
+            );
+        }
+        if !unsupported_keys.is_empty() {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
-                    "trusted_peers contains non-BLS validator keys: {non_bls:?}"
+                    "trusted_peers contains unsupported validator keys: {unsupported_keys:?}"
                 )),
             );
         }
@@ -1252,13 +1261,13 @@ impl Root {
         if let Some(key_pair) = key_pair.as_ref()
             && !matches!(
                 key_pair.public_key().try_algorithm(),
-                Ok(Algorithm::BlsNormal)
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
             )
         {
-            emitter.emit(
-                Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("public_key/private_key must be BLS-normal for consensus"),
-            );
+            emitter
+                .emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
+                    "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus",
+                ));
         }
         let soranet_transport_private_key = resolve_private_key_source(
             self.soranet_transport_private_key,
@@ -6136,10 +6145,12 @@ impl Sumeragi {
             valid = false;
         }
         let key_algorithms: BTreeSet<Algorithm> = keys.allowed_algorithms.iter().copied().collect();
-        if !key_algorithms.contains(&Algorithm::BlsNormal) {
+        if !key_algorithms.contains(&Algorithm::BlsNormal)
+            && !key_algorithms.contains(&Algorithm::MlDsa)
+        {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("sumeragi.keys.allowed_algorithms must include BlsNormal"),
+                    .attach("sumeragi.keys.allowed_algorithms must include MlDsa or BlsNormal"),
             );
             valid = false;
         }
@@ -15304,7 +15315,7 @@ impl Torii {
 mod torii_receipt_signer_tests {
     use super::*;
     #[test]
-    fn torii_receipt_signer_accepts_checked_non_bls_key_pair() {
+    fn torii_receipt_signer_accepts_checked_ed25519_key_pair() {
         let key_pair = KeyPair::try_from_seed(
             b"iroha:config:test:torii-receipt-signer".to_vec(),
             Algorithm::Ed25519,

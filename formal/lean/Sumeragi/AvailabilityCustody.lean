@@ -142,7 +142,7 @@ private def authoredArtifact (p : Primitives) (req : Request) (g : Shape) (rows 
   let hashes := rowHashes p g rows
   let n := g.stripes*g.width
   let header := {req.template with availabilityDigest := p.contentHash hashes}
-  let frame : Frame := ⟨n, 4+96+n*(32+96), hashes, sigs.headD 0, sigs.drop 1⟩
+  let frame : Frame := ⟨n, (p.suite req.signer).frameLen n, hashes, sigs.headD 0, sigs.drop 1⟩
   ⟨header, ⟨frame, frameOwner, pool⟩, req.payload⟩
 
 /-- Successful author polling. The only variable input during signing is an

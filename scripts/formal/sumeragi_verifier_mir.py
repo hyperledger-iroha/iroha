@@ -192,16 +192,16 @@ bb8: _12 = <std::result::Result<(), CertError> as Try>::branch(move _13) => bb9;
 bb9: _19 = discriminant(_12); switchInt(move _19) -> [0: bb10, 1: bb11, otherwise: bb4];
 bb10: _58 = no_retag copy ((*_1).3: &types::Committee); _25 = &Qc.signers; _24 = Committee::keys_of(copy _58, copy _25) => bb12;
 bb11: _20 = copy ((_12 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _20) => bb40;
-bb12: _26 = CertError::MalformedBitmap; _23 = @Option::<@Vec<&PublicKey>>::ok_or::<CertError>(move _24, move _26) => bb13;
-bb13: _22 = <std::result::Result<@Vec<&PublicKey>, CertError> as Try>::branch(move _23) => bb14;
+bb12: _26 = CertError::MalformedBitmap; _23 = @Option::<@Vec<&types::PublicKey>>::ok_or::<CertError>(move _24, move _26) => bb13;
+bb13: _22 = <std::result::Result<@Vec<&types::PublicKey>, CertError> as Try>::branch(move _23) => bb14;
 bb14: _27 = discriminant(_22); switchInt(move _27) -> [0: bb15, 1: bb16, otherwise: bb4];
 bb15: _29 = move ((_22 as Continue).0: @Vec<&types::PublicKey>); _21 = move _29; _59 = no_retag copy ((*_1).3: &types::Committee); _30 = Committee::q(copy _59) => bb17;
 bb16: _28 = copy ((_22 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _28) => bb40;
-bb17: _35 = &_21; _34 = @Vec::<&PublicKey>::len(move _35) => bb18;
+bb17: _35 = &_21; _34 = @Vec::<&types::PublicKey>::len(move _35) => bb18;
 bb18: _33 = @qcFew(move _34, copy _30); _36 = CertError::TooFewSigners; _32 = reject_if::<CertError>(move _33, move _36) => bb19;
 bb19: _31 = <std::result::Result<(), CertError> as Try>::branch(move _32) => bb20;
 bb20: _37 = discriminant(_31); switchInt(move _37) -> [0: bb21, 1: bb22, otherwise: bb4];
-bb21: _44 = &_21; _43 = @Vec::<&PublicKey>::len(move _44) => bb23;
+bb21: _44 = &_21; _43 = @Vec::<&types::PublicKey>::len(move _44) => bb23;
 bb22: _38 = copy ((_31 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _38) => bb44;
 bb23: _60 = no_retag copy ((*_1).3: &types::Committee); _45 = Committee::q(copy _60) => bb24;
 bb24: _42 = @qcMany(move _43, move _45); switchInt(move _42) -> [0: bb26, otherwise: bb25];
@@ -210,11 +210,11 @@ bb26: _41 = const false; goto -> bb27;
 bb27: _46 = CertError::TooManySigners; _40 = reject_if::<CertError>(move _41, move _46) => bb28;
 bb28: _39 = <std::result::Result<(), CertError> as Try>::branch(move _40) => bb29;
 bb29: _47 = discriminant(_39); switchInt(move _47) -> [0: bb30, 1: bb31, otherwise: bb4];
-bb30: _61 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _52 = &_21; _51 = <@Vec<&PublicKey> as Deref>::deref(copy _52) => bb32;
+bb30: _61 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _52 = &_21; _51 = <@Vec<&types::PublicKey> as Deref>::deref(copy _52) => bb32;
 bb31: _48 = copy ((_39 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _48) => bb45;
 bb32: _55 = Qc::preimage(copy _2) => bb33;
 bb33: _54 = &_55; _53 = <@Vec<u8> as Deref>::deref(copy _54) => bb34;
-bb34: _56 = &Qc.agg_sig; _50 = <dyn Crypto as Crypto>::verify_aggregate(copy _61, copy _51, copy _53, copy _56) => bb35;
+bb34: _56 = &Qc.agg_sig; _50 = <dyn crypto::Crypto as crypto::Crypto>::verify_aggregate(copy _61, copy _51, copy _53, copy _56) => bb35;
 bb35: _49 = core::bool::<impl bool>::then_some::<()>(move _50, const ()) => bb36;
 bb36: _57 = CertError::BadSignature; _0 = @Option::<()>::ok_or::<CertError>(move _49, move _57) => bb37;
 bb37: drop(_55) => bb38;
@@ -223,20 +223,20 @@ bb39: drop(_21) => bb40;
 bb40: return;
 bb44: goto -> bb39;
 bb45: goto -> bb39;""",
-    'key': """std::result::Result<&PublicKey, CertError>
+    'key': """std::result::Result<&types::PublicKey, CertError>
 bb0: _8 = &_2; _9 = &((*_1).1: &types::Hash32); _7 = <&Hash32 as PartialEq>::ne(move _8, move _9) => bb1;
 bb1: _10 = CertError::WrongInstance; _6 = reject_if::<CertError>(move _7, move _10) => bb2;
 bb2: _5 = <std::result::Result<(), CertError> as Try>::branch(move _6) => bb3;
 bb3: _11 = discriminant(_5); switchInt(move _11) -> [0: bb5, 1: bb6, otherwise: bb4];
 bb4: unreachable;
 bb5: _16 = &_3; _17 = &((*_1).2: &types::EpochId); _15 = <&EpochId as PartialEq>::ne(move _16, move _17) => bb7;
-bb6: _12 = copy ((_5 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<&PublicKey, CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _12) => bb13;
+bb6: _12 = copy ((_5 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<&types::PublicKey, CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _12) => bb13;
 bb7: _18 = CertError::WrongEpoch; _14 = reject_if::<CertError>(move _15, move _18) => bb8;
 bb8: _13 = <std::result::Result<(), CertError> as Try>::branch(move _14) => bb9;
 bb9: _19 = discriminant(_13); switchInt(move _19) -> [0: bb10, 1: bb11, otherwise: bb4];
 bb10: _23 = no_retag copy ((*_1).3: &types::Committee); _21 = Committee::get(copy _23, copy _4) => bb12;
-bb11: _20 = copy ((_13 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<&PublicKey, CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _20) => bb13;
-bb12: _22 = CertError::SignerOutOfRange; _0 = @Option::<&PublicKey>::ok_or::<CertError>(move _21, move _22) => bb13;
+bb11: _20 = copy ((_13 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<&types::PublicKey, CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _20) => bb13;
+bb12: _22 = CertError::SignerOutOfRange; _0 = @Option::<&types::PublicKey>::ok_or::<CertError>(move _21, move _22) => bb13;
 bb13: return;""",
     'verifyCommitQc': """bool
 bb0: _11 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _12 = no_retag copy ((*_1).2: &types::EpochId); _5 = {closure verify_commit_qc::{closure#0}} { self: copy _11, qc: copy _12 }; _4 = @Option::<&BlockHeader>::is_none_or::<{closure verify_commit_qc::{closure#0}}>(copy _3, move _5) => bb1;
@@ -299,7 +299,7 @@ bb21: _33 = const false; goto -> bb22;
 bb22: _38 = CertError::TooManySigners; _32 = reject_if::<CertError>(move _33, move _38) => bb23;
 bb23: _31 = <std::result::Result<(), CertError> as Try>::branch(move _32) => bb24;
 bb24: _39 = discriminant(_31); switchInt(move _39) -> [0: bb25, 1: bb26, otherwise: bb4];
-bb25: _136 = const true; _41 = BTreeMap::<@Option<u64>, @Vec<&PublicKey>>::new() => bb27;
+bb25: _136 = const true; _41 = BTreeMap::<@Option<u64>, @Vec<&types::PublicKey>>::new() => bb27;
 bb26: _40 = copy ((_31 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _40) => bb88;
 bb27: _42 = @Option::<u32>::None; _44 = &TimeoutCert.entries; _43 = <&@Vec<TcEntry> as IntoIterator>::into_iter(move _44) => bb28;
 bb28: _45 = move _43; goto -> bb29;
@@ -312,18 +312,18 @@ bb34: _50 = <std::result::Result<(), CertError> as Try>::branch(move _51) => bb3
 bb35: _56 = discriminant(_50); switchInt(move _56) -> [0: bb36, 1: bb37, otherwise: bb4];
 bb36: _59 = copy TcEntry.signer; _58 = @Option::<u32>::Some(move _59); _42 = move _58; _131 = no_retag copy ((*_1).3: &types::Committee); _63 = copy TcEntry.signer; _62 = Committee::get(copy _131, move _63) => bb38;
 bb37: _57 = copy ((_50 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _57) => bb93;
-bb38: _64 = CertError::SignerOutOfRange; _61 = @Option::<&PublicKey>::ok_or::<CertError>(move _62, move _64) => bb39;
-bb39: _60 = <std::result::Result<&PublicKey, CertError> as Try>::branch(move _61) => bb40;
+bb38: _64 = CertError::SignerOutOfRange; _61 = @Option::<&types::PublicKey>::ok_or::<CertError>(move _62, move _64) => bb39;
+bb39: _60 = <std::result::Result<&types::PublicKey, CertError> as Try>::branch(move _61) => bb40;
 bb40: _65 = discriminant(_60); switchInt(move _65) -> [0: bb41, 1: bb42, otherwise: bb4];
 bb41: _67 = copy ((_60 as Continue).0: &types::PublicKey); _71 = copy TcEntry.hq; _72 = {closure verify_tc_inner::{closure#1}} { tc: copy _2 }; _70 = @Option::<u64>::is_some_and::<{closure verify_tc_inner::{closure#1}}>(move _71, move _72) => bb43;
 bb42: _66 = copy ((_60 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _66) => bb94;
 bb43: _73 = CertError::HqAboveView; _69 = reject_if::<CertError>(move _70, move _73) => bb44;
 bb44: _68 = <std::result::Result<(), CertError> as Try>::branch(move _69) => bb45;
 bb45: _74 = discriminant(_68); switchInt(move _74) -> [0: bb46, 1: bb47, otherwise: bb4];
-bb46: _79 = &mut _41; _80 = copy TcEntry.hq; _78 = BTreeMap::<@Option<u64>, @Vec<&PublicKey>>::entry(move _79, move _80) => bb48;
+bb46: _79 = &mut _41; _80 = copy TcEntry.hq; _78 = BTreeMap::<@Option<u64>, @Vec<&types::PublicKey>>::entry(move _79, move _80) => bb48;
 bb47: _75 = copy ((_68 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _75) => bb95;
-bb48: _77 = std::collections::btree_map::Entry::<'_, @Option<u64>, @Vec<&PublicKey>>::or_default(move _78) => bb49;
-bb49: _76 = @Vec::<&PublicKey>::push(copy _77, copy _67) => bb96;
+bb48: _77 = std::collections::btree_map::Entry::<'_, @Option<u64>, @Vec<&types::PublicKey>>::or_default(move _78) => bb49;
+bb49: _76 = @Vec::<&types::PublicKey>::push(copy _77, copy _67) => bb96;
 bb50: _83 = &TimeoutCert.high_pqc; _81 = (move _82, move _83); _86 = discriminant((_81.0: @Option<u64>)); switchInt(move _86) -> [0: bb52, 1: bb53, otherwise: bb4];
 bb51: _117 = CertError::HighQcPresence; _0 = std::result::Result::<(), CertError>::Err(move _117); goto -> bb86;
 bb52: _132 = no_retag copy (_81.1: &@Option<message::Qc>); _84 = discriminant((*_132)); switchInt(move _84) -> [0: bb77, 1: bb51, otherwise: bb4];
@@ -351,11 +351,11 @@ bb73: _114 = CertError::HighQcInvalid; _110 = reject_if::<CertError>(move _111, 
 bb74: _109 = <std::result::Result<(), CertError> as Try>::branch(move _110) => bb75;
 bb75: _115 = discriminant(_109); switchInt(move _115) -> [0: bb77, 1: bb76, otherwise: bb4];
 bb76: _116 = copy ((_109 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _116) => bb99;
-bb77: _136 = const false; _121 = move _41; _120 = <BTreeMap<@Option<u64>, @Vec<&PublicKey>> as IntoIterator>::into_iter(move _121) => bb78;
-bb78: _122 = {closure verify_tc_inner::{closure#2}} { tc: copy _2 }; _119 = <std::collections::btree_map::IntoIter<@Option<u64>, @Vec<&PublicKey>> as Iterator>::map::<(@Vec<&PublicKey>, @Vec<u8>), {closure verify_tc_inner::{closure#2}}>(move _120, move _122) => bb79;
-bb79: _118 = <std::iter::Map<std::collections::btree_map::IntoIter<@Option<u64>, @Vec<&PublicKey>>, {closure verify_tc_inner::{closure#2}}> as Iterator>::collect::<@Vec<(@Vec<&PublicKey>, @Vec<u8>)>>(move _119) => bb80;
-bb80: _135 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _126 = &_118; _125 = <@Vec<(@Vec<&PublicKey>, @Vec<u8>)> as Deref>::deref(copy _126) => bb81;
-bb81: _127 = &TimeoutCert.agg_sig; _124 = <dyn Crypto as Crypto>::verify_aggregate_multi(copy _135, copy _125, copy _127) => bb82;
+bb77: _136 = const false; _121 = move _41; _120 = <BTreeMap<@Option<u64>, @Vec<&types::PublicKey>> as IntoIterator>::into_iter(move _121) => bb78;
+bb78: _122 = {closure verify_tc_inner::{closure#2}} { tc: copy _2 }; _119 = <std::collections::btree_map::IntoIter<@Option<u64>, @Vec<&types::PublicKey>> as Iterator>::map::<(@Vec<&types::PublicKey>, @Vec<u8>), {closure verify_tc_inner::{closure#2}}>(move _120, move _122) => bb79;
+bb79: _118 = <std::iter::Map<std::collections::btree_map::IntoIter<@Option<u64>, @Vec<&types::PublicKey>>, {closure verify_tc_inner::{closure#2}}> as Iterator>::collect::<@Vec<(@Vec<&types::PublicKey>, @Vec<u8>)>>(move _119) => bb80;
+bb80: _135 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _126 = &_118; _125 = <@Vec<(@Vec<&types::PublicKey>, @Vec<u8>)> as Deref>::deref(copy _126) => bb81;
+bb81: _127 = &TimeoutCert.agg_sig; _124 = <dyn crypto::Crypto as crypto::Crypto>::verify_aggregate_multi(copy _135, copy _125, copy _127) => bb82;
 bb82: _123 = core::bool::<impl bool>::then_some::<()>(move _124, const ()) => bb83;
 bb83: _128 = CertError::BadSignature; _0 = @Option::<()>::ok_or::<CertError>(move _123, move _128) => bb84;
 bb84: drop(_118) => bb85;
@@ -374,7 +374,7 @@ bb99: goto -> bb86;""",
 bb0: _4 = no_retag copy (_1.0: &message::TcEntry); _3 = copy TcEntry.signer; _0 = @unordered(move _3, copy _2); return;""",
     'hqAbove': """bool
 bb0: _4 = no_retag copy (_1.0: &message::TimeoutCert); _3 = copy TimeoutCert.view; _0 = @hqAbove(copy _2, move _3); return;""",
-    'group': """(@Vec<&PublicKey>, @Vec<u8>)
+    'group': """(@Vec<&types::PublicKey>, @Vec<u8>)
 bb0: _3 = copy (_2.0: @Option<u64>); _4 = move (_2.1: @Vec<&types::PublicKey>); _5 = move _4; _11 = no_retag copy ((*_1).0: &message::TimeoutCert); _7 = &TimeoutCert.instance; _12 = no_retag copy ((*_1).0: &message::TimeoutCert); _8 = &TimeoutCert.epoch; _13 = no_retag copy ((*_1).0: &message::TimeoutCert); _9 = copy TimeoutCert.height; _14 = no_retag copy ((*_1).0: &message::TimeoutCert); _10 = copy TimeoutCert.view; _6 = tmo_preimage(copy _7, copy _8, move _9, move _10, copy _3) => bb1;
 bb1: _0 = (move _5, move _6); return;""",
     'maxHq': """@Option<u64>

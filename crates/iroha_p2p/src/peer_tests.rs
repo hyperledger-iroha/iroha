@@ -97,8 +97,8 @@ mod tests {
         );
         assert_eq!(
             second.canonical_signed_frame.len(),
-            super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES,
-            "the current signed V5 layout and present channel binding define the exact cap"
+            4_525,
+            "BLS V5 layout with a channel binding"
         );
         let first_decoded = decode_delegation(&first.canonical_signed_frame);
         let second_decoded = decode_delegation(&second.canonical_signed_frame);
@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(verified.binding, second.binding);
 
         let mut oversized = second.canonical_signed_frame.clone();
-        oversized.push(0);
+        oversized.resize(super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1, 0);
         assert!(matches!(
             super::verify_soranet_transport_delegation_v5(
                 &oversized,
@@ -141,8 +141,8 @@ mod tests {
             )
             .map_err(unwrap_delegation_error),
             Err(crate::SoranetTransportDelegationError::FrameTooLarge {
-                found: 4_526,
-                max: 4_525,
+                found: 12_289,
+                max: 12_288,
             })
         ));
     }
@@ -442,11 +442,18 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn soranet_handshake_accepts_bls_delegated_dual_online_authentication() {
+        delegated_handshake(Algorithm::BlsNormal).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn soranet_handshake_accepts_mldsa_delegated_dual_online_authentication() {
+        delegated_handshake(Algorithm::MlDsa).await;
+    }
+    async fn delegated_handshake(suite: Algorithm) {
         let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-        let outbound_keys = KeyPair::try_from_seed(vec![0x81; 32], Algorithm::BlsNormal)
-            .expect("derive outbound BLS peer identity");
-        let inbound_keys = KeyPair::try_from_seed(vec![0x82; 32], Algorithm::BlsNormal)
-            .expect("derive inbound BLS peer identity");
+        let outbound_keys = KeyPair::try_from_seed(vec![0x81; 32], suite)
+            .expect("derive outbound validator identity");
+        let inbound_keys = KeyPair::try_from_seed(vec![0x82; 32], suite)
+            .expect("derive inbound validator identity");
         let inbound_transport_keys = Arc::new(
             KeyPair::try_from_seed(vec![0x83; 32], Algorithm::Ed25519)
                 .expect("derive inbound Ed25519 SoraNet transport identity"),
@@ -506,8 +513,8 @@ mod tests {
             ConnectedTo::send_client_hello::<ChaCha20Poly1305>(outbound),
             ConnectedFrom::read_client_hello::<ChaCha20Poly1305>(inbound),
         );
-        outbound_result.expect("outbound BLS SoraNet handshake");
-        inbound_result.expect("inbound BLS SoraNet handshake");
+        outbound_result.expect("outbound SoraNet handshake");
+        inbound_result.expect("inbound SoraNet handshake");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn soranet_admission_rejects_plain_unbound_transport_before_ticket() {
@@ -1421,7 +1428,7 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn outbound_handshake_rejects_non_bls_node_identity() {
+    async fn outbound_handshake_rejects_ed25519_node_identity() {
         let key_pair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
             our_public_address: "127.0.0.1:1337".parse().expect("address"),
@@ -1440,7 +1447,7 @@ mod tests {
             trust_gossip: true,
         });
         let error = match SendKey::send_our_public_key(send_key).await {
-            Ok(_) => panic!("only BLS-normal node identities may initiate a handshake"),
+            Ok(_) => panic!("Ed25519 is not a validator identity"),
             Err(error) => error,
         };
         assert!(matches!(
@@ -1581,7 +1588,7 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_non_bls_node_identity() {
+    async fn bls_handshake_rejects_other_validator_suites() {
         for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
             let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
             let key_pair = KeyPair::random_with_algorithm(algorithm);
@@ -1595,11 +1602,11 @@ mod tests {
                 None,
             );
             hello.signature = Signature::try_new(key_pair.private_key(), &payload)
-                .expect("sign non-BLS rejection fixture")
+                .expect("sign mismatched identity fixture")
                 .payload()
                 .to_vec();
             let err = match read_crafted_handshake_hello(hello, cryptographer).await {
-                Ok(_) => panic!("only BLS-normal node identities are admitted"),
+                Ok(_) => panic!("the handshake must enforce the local validator suite"),
                 Err(error) => error,
             };
             assert!(
@@ -1610,8 +1617,14 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_accepts_matching_transport_binding() {
+        matching_transport_binding(Algorithm::BlsNormal).await;
+        matching_transport_binding(Algorithm::MlDsa).await;
+    }
+    async fn matching_transport_binding(suite: Algorithm) {
         let addr: SocketAddr = "127.0.0.1:1444".parse().unwrap();
-        let key_pair = random_node_key_pair();
+        let key_pair = delegation_test_key(0xb1, suite);
+        let local = delegation_test_key(0xb2, suite);
+        let expected_peer = super::PeerId::from(key_pair.public_key().clone());
         let cryptographer =
             Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
         let transport_binding = [0x5Au8; iroha_crypto::Hash::LENGTH];
@@ -1639,14 +1652,14 @@ mod tests {
             trust_gossip: true,
         });
         let get_key = GetKey::<ChaCha20Poly1305> {
-            local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
+            local_peer_id: super::PeerId::from(local.public_key().clone()),
             connection: Connection::from_split_with_binding(
                 12,
                 receiver_read,
                 receiver_write,
                 transport_binding,
             ),
-            expected_peer_id: None,
+            expected_peer_id: Some(expected_peer),
             cryptographer,
             network_id: test_network_id("test-chain"),
             soranet_transport_binding: TEST_SORANET_TRANSPORT_BINDING,

@@ -48,7 +48,7 @@ PUT_BODY = "::put_body(_1: &mut Core, _2: Hash32, _3: AvailableBody) -> ()"
 WANTED = "::wanted_body_hash(_1: &Core, _2: &AvailableBody)"
 BLANK = "::blank(_1: LocalParams, _2: Init,"
 MATCHES_TIP = "::record_matches_tip(_1: &Core, _2: &SafetyRecord) -> bool"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 
 
 def test_regenerates(gate, reducer_mir):

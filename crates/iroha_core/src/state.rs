@@ -37087,11 +37087,15 @@ fn validate_autoscale_lane_committee_shape(
         || committee
             .validator_set
             .iter()
-            .any(|peer| peer.public_key().algorithm() != Algorithm::BlsNormal)
-        || committee
-            .validator_pops
-            .iter()
-            .any(|pop| pop.len() != iroha_crypto::BlsNormal::signature_len())
+            .zip(&committee.validator_pops)
+            .any(|(peer, pop)| {
+                let Ok(suite) = peer.public_key().try_algorithm() else {
+                    return true;
+                };
+                !matches!(suite, Algorithm::BlsNormal | Algorithm::MlDsa)
+                    || committee.validator_set[0].public_key().try_algorithm().ok() != Some(suite)
+                    || pop.len() != suite.signature_payload_len()
+            })
         || usize::try_from(committee.min_quorum).ok() != Some(expected_quorum)
     {
         return Err("autoscale committee shape, hash, ordering, algorithm, or quorum is invalid");
@@ -37105,9 +37109,9 @@ fn validate_autoscale_lane_committee_pops(
         .validator_set
         .iter()
         .zip(&committee.validator_pops)
-        .any(|(peer, pop)| iroha_crypto::bls_normal_pop_verify(peer.public_key(), pop).is_err())
+        .any(|(peer, pop)| iroha_crypto::consensus_pop_verify(peer.public_key(), pop).is_err())
     {
-        return Err("autoscale committee contains an invalid BLS proof-of-possession");
+        return Err("autoscale committee contains an invalid validator proof-of-possession");
     }
     Ok(())
 }

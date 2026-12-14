@@ -26,7 +26,8 @@ def replace_in_item(mir, header, old, new, count=1):
 
 RETRY = "::retry_certificates(_1: &mut Core"
 ROW = "::retry_certificates::{closure#0}(_1:"
-PICK = "::retry_certificates::{closure#0}::{closure#0}(_1:"
+INITIAL = "::retry_certificates::{closure#0}::{closure#0}(_1:"
+PICK = "::retry_certificates::{closure#0}::{closure#1}(_1:"
 TIMEOUT = "::retry_certificates::{closure#1}(_1:"
 SAME = "::same_height(_1: &Core"
 FAULT = "::local_fault(_1: &mut Core"
@@ -47,12 +48,12 @@ SEMANTIC = [
     # A value with exactly q votes is no longer a candidate.
     (PICK, "_5 = Ge(copy _3, move _6);", "_5 = Gt(copy _3, move _6);", 1),
     # The candidate loop stops while still at the same height and runs on after leaving it.
-    (RETRY, "switchInt(move _19) -> [0: bb13, otherwise: bb6];",
-     "switchInt(move _19) -> [0: bb6, otherwise: bb13];", 1),
+    (RETRY, "switchInt(move _19) -> [0: bb14, otherwise: bb13];",
+     "switchInt(move _19) -> [0: bb13, otherwise: bb14];", 1),
     # Every vote counts twice.
     (ROW, "const 1_usize", "const 2_usize", 2),
     # A value's first vote counts twice.
-    (ROW, "_17 = (const 0_usize, move _18);", "_17 = (const 1_usize, move _18);", 1),
+    (INITIAL, "_0 = (const 0_usize, move _2);", "_0 = (const 1_usize, move _2);", 1),
     # same_height holds exactly when the height changed.
     (SAME, "_3 = Eq(move _4, copy _2);", "_3 = Ne(move _4, copy _2);", 1),
     # Values keyed by block hash twice: distinct results would merge.
@@ -69,11 +70,11 @@ def test_check_rejects_changed_semantics(gate, sumeragi_reducer_mir, monkeypatch
 
 @pytest.mark.parametrize(("header", "old", "new", "count", "text"), [
     (PICK, "_5 = Ge(copy _3, move _6);", "_5 = Gt(copy _3, move _6);", 1, "(decide (entry.1 > q))"),
-    (RETRY, "switchInt(move _19) -> [0: bb13, otherwise: bb6];",
-     "switchInt(move _19) -> [0: bb6, otherwise: bb13];", 1,
+    (RETRY, "switchInt(move _19) -> [0: bb14, otherwise: bb13];",
+     "switchInt(move _19) -> [0: bb13, otherwise: bb14];", 1,
      "(if stay (attempt s v) then [] else retryCalls attempt stay (attempt s v) rest)"),
     (ROW, "const 1_usize", "const 2_usize", 2, "(e.1, e.2.1 + 2, e.2.2)"),
-    (ROW, "_17 = (const 0_usize, move _18);", "_17 = (const 1_usize, move _18);", 1,
+    (INITIAL, "_0 = (const 0_usize, move _2);", "_0 = (const 1_usize, move _2);", 1,
      "[(v.fields.value, 1 + 1, v)]"),
     (SAME, "_3 = Eq(move _4, copy _2);", "_3 = Ne(move _4, copy _2);", 1, "(decide (s.height ≠ h0))"),
 ])

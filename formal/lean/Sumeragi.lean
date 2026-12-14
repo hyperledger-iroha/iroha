@@ -3,6 +3,7 @@ import Sumeragi.Chain
 import Sumeragi.ChainGrowth
 import Sumeragi.CommitSelection
 import Sumeragi.ViewDeadline
+import Sumeragi.DetachedSignatures
 import Sumeragi.Durability
 import Sumeragi.DriverCommitPublication
 import Sumeragi.DriverPreparePublication

@@ -88,6 +88,81 @@ fn check_authority(manifest: &GameManifestV1, authority: &AccountId) -> Result<(
     }
     Ok(())
 }
+/// Stock uses the exact state-dependent replay relation at settlement. No
+/// standalone proof, resource reservation or NFT wager is authorized here.
+/// Resolve the fee asset from the original consensus policy only on entry.
+/// Changes to later fee policy must never obstruct settlement or refunds.
+fn check_stock_asset(
+    st: &StateTransaction<'_, '_>,
+    manifest: &GameManifestV1,
+    asset: &AssetDefinitionId,
+) -> Result<(), Error> {
+    if manifest.profile_id == stock_replay_profile_id_v1()
+        && (manifest.payout_policy != GamePayoutPolicyV1::EqualWinnersOrRefund
+            || &crate::executor::root_fees::execution_custody_policy(st)?.fee_asset_id != asset)
+    {
+        return Err(invalid(
+            "Stock stakes require the ledger fee asset and equal winners or refund",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the prospective Stock roster before any debit. In particular a
+/// controller reused as a gameplay key must not leave an unstartable lobby.
+fn check_stock_admission(
+    session: &GameSessionRecordV1,
+    entrant: &GameParticipantV1,
+) -> Result<(), Error> {
+    crate::execution_proofs::validate_game_manifest_v1(&session.manifest)
+        .map_err(|e| invalid(format!("compiled Stock manifest rejected: {e}")))?;
+    if session.profile_id != stock_replay_profile_id_v1()
+        || session.manifest.profile_id != session.profile_id
+        || session.manifest_hash
+            != game_message_hash_v1(&session.network_id, "session-manifest", &session.manifest)
+        || session.custody
+            != game_custody_account_v1(
+                &session.network_id,
+                &session.session_id,
+                &session.asset_definition,
+            )
+        || session.participants.len() >= usize::from(session.manifest.max_participants)
+        || !session.payout_claims.is_empty()
+    {
+        return Err(invalid(
+            "Stock funding terms differ from the original lobby",
+        ));
+    }
+    let mut admission = GameAdmissionBodyV1::from_session(session);
+    admission.participants.push(GameAdmissionParticipantV1 {
+        account: entrant.account.clone(),
+        input_key: entrant.input_key.clone(),
+        application_data: entrant.application_data.clone(),
+    });
+    admission
+        .validate_for_manifest(&session.manifest)
+        .map_err(invalid)?;
+    let mut pool = Quantity::zero();
+    for player in &admission.participants {
+        crate::execution_proofs::validate_game_participant_v1(
+            &session.manifest,
+            &player.application_data,
+        )
+        .map_err(|e| invalid(format!("compiled Stock participant rejected: {e}")))?;
+    }
+    for _ in &session.participants {
+        pool = pool
+            .checked_add(&session.stake)
+            .map_err(|_| invalid("Stock pool overflow"))?;
+    }
+    if pool != session.liability {
+        return Err(invalid(
+            "Stock lobby liability differs from admitted stakes",
+        ));
+    }
+    Ok(())
+}
+
 fn next_deadline(st: &StateTransaction<'_, '_>, blocks: u64) -> Result<u64, Error> {
     st.block_height()
         .checked_add(blocks)
@@ -538,6 +613,7 @@ impl Execute for OpenGameSessionV1 {
         let payout_scale = if self.stake.is_zero() {
             0
         } else {
+            check_stock_asset(st, &self.manifest, &self.asset_definition)?;
             if st
                 .world
                 .asset_definition(&self.asset_definition)?
@@ -637,7 +713,14 @@ impl Execute for JoinGameSessionV1 {
         let profile =
             crate::execution_proofs::compiled_execution_profile_v1(&session.profile_id)
                 .ok_or_else(|| invalid("execution profile is not compiled in this runtime"))?;
-        if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
+        if profile.profile_id == stock_replay_profile_id_v1() {
+            if !self.resources.is_empty() || session.network_id != *st.network_id() {
+                return Err(invalid("Stock requires local fungible-only admission"));
+            }
+            if !session.stake.is_zero() {
+                check_stock_asset(st, &session.manifest, &session.asset_definition)?;
+            }
+        } else if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
             return Err(invalid(
                 "execution proof profile has not passed qualification; funding disabled",
             ));
@@ -674,6 +757,9 @@ impl Execute for JoinGameSessionV1 {
             application_data: self.application_data,
             dnf_at_tick: None,
         };
+        if profile.profile_id == stock_replay_profile_id_v1() {
+            check_stock_admission(&session, &participant)?;
+        }
         let equipment = resources::prepare_admission(st, &session, &participant, &self.resources)?;
         let liability = session
             .liability
@@ -2256,6 +2342,34 @@ mod tests {
         }
         refresh_fixture_admission(&mut session);
         session
+    }
+
+    #[test]
+    fn stock_admission_checks_pool_and_separate_controller_before_debit() {
+        let mut lobby = stock_session();
+        lobby.phase = GamePhaseV1::Lobby;
+        let entrant = lobby.participants.pop().unwrap();
+        lobby.liability = lobby.stake.clone();
+        lobby.manifest_hash =
+            game_message_hash_v1(&lobby.network_id, "session-manifest", &lobby.manifest);
+        check_stock_admission(&lobby, &entrant).unwrap();
+        let mut shared = entrant.clone();
+        shared.account = AccountId::new(shared.input_key.clone());
+        assert!(check_stock_admission(&lobby, &shared).is_err());
+        let mut wrong = lobby.clone();
+        wrong.custody = entrant.account.clone();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby.clone();
+        wrong.liability = Quantity::zero();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby.clone();
+        wrong.manifest.application_id = Hash::new(b"different application");
+        wrong.manifest_hash =
+            game_message_hash_v1(&wrong.network_id, "session-manifest", &wrong.manifest);
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby;
+        wrong.profile_id = crate::execution_proofs::race_profile_id_v1();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
     }
 
     #[test]

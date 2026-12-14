@@ -1638,7 +1638,7 @@ mod defaults {
         pub const fn key_expiry_grace_blocks() -> u64 {
             0
         }
-        pub const KEY_ALLOWED_ALGORITHMS: &[Algorithm] = &[Algorithm::BlsNormal];
+        pub const KEY_ALLOWED_ALGORITHMS: &[Algorithm] = &[Algorithm::BlsNormal, Algorithm::MlDsa];
         pub fn key_allowed_algorithms() -> Vec<Algorithm> {
             KEY_ALLOWED_ALGORITHMS.to_vec()
         }
