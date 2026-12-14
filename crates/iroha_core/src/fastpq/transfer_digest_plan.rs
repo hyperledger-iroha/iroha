@@ -29,38 +29,72 @@ struct PaymentDigest {
 impl PaymentDigest {
     // A 32-byte call hash and the byte delimiter occupy the last five words.
     // Rounding down to a whole sponge block also works for unaligned fields.
-    fn prefix(&self) -> &[u64] {
-        let end = self.len.saturating_sub(5) & !1;
-        &self.words[..end]
+    fn prefix(&self) -> &[[u64; 2]] {
+        self.words[..self.len.saturating_sub(5)].as_chunks::<2>().0
     }
 }
 
-// In lexicographic order all rows sharing a prefix are contiguous. Keep the
-// sponge states down the previous row's path; only the new branch needs work.
-fn hash_payment_chunk(rows: &mut [PaymentDigest]) {
+// Walk a compressed radix tree over sorted pairs, without allocating nodes.
+// The first and last rows determine the common prefix of the entire slice.
+// Absorb it once before distributing branches, even across worker boundaries.
+fn hash_payment_chunk(
+    rows: &mut [PaymentDigest],
+    state: halo2_poseidon::PoseidonWordPrefix,
+    depth: usize,
+    grain: usize,
+) {
+    // A singleton has no more shared work. Finish directly from the
+    // inherited state without comparing its remaining pairs to themselves.
     if let [row] = rows {
-        row.digest = Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
-            &row.words[..row.len],
-        )));
+        row.digest = Some(Hash::prehashed(
+            state.hash_suffix(&row.words[2 * depth..row.len]),
+        ));
         return;
     }
-    let mut previous = &[][..];
-    let mut states = [halo2_poseidon::PoseidonWordPrefix::new(&[]); MAX_WORDS / 2 + 1];
-    for row in rows {
-        let prefix_len = row.prefix().len();
-        let (pairs, _) = row.words[..prefix_len].as_chunks::<2>();
-        let shared = pairs
-            .iter()
-            .zip(previous)
-            .take_while(|(a, b)| a == b)
-            .count();
-        for i in shared..pairs.len() {
-            states[i + 1] = states[i].extend(std::slice::from_ref(&pairs[i]));
+    let Some((first, last)) = rows.first().zip(rows.last()) else {
+        return;
+    };
+    let first = &first.prefix()[depth..];
+    let last = &last.prefix()[depth..];
+    let common = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+    let state = state.extend(&first[..common]);
+    let shared = depth + common;
+    if common == first.len() && common == last.len() {
+        let start = 2 * shared;
+        let finish = |row: &mut PaymentDigest| {
+            row.digest = Some(Hash::prehashed(
+                state.hash_suffix(&row.words[start..row.len]),
+            ));
+        };
+        if rows.len() > grain {
+            rows.par_chunks_mut(grain)
+                .for_each(|chunk| chunk.iter_mut().for_each(finish));
+        } else {
+            rows.iter_mut().for_each(finish);
         }
-        row.digest = Some(Hash::prehashed(
-            states[pairs.len()].hash_suffix(&row.words[prefix_len..row.len]),
-        ));
-        previous = pairs;
+        return;
+    }
+    // None groups the rows that end here. Every other child shares at least
+    // one more pair, so recursion is bounded by the packed preimage width.
+    let same_branch =
+        |a: &PaymentDigest, b: &PaymentDigest| a.prefix().get(shared) == b.prefix().get(shared);
+    let branch = |chunk: &mut [PaymentDigest]| hash_payment_chunk(chunk, state, shared, grain);
+    if rows.len() > grain {
+        rows.par_chunk_by_mut(same_branch).for_each(branch);
+    } else {
+        rows.chunk_by_mut(same_branch).for_each(branch);
+    }
+}
+
+fn hash_payments(rows: &mut [PaymentDigest], pool: Option<&ThreadPool>) {
+    rows.sort_unstable_by(|left, right| left.prefix().cmp(right.prefix()));
+    let initial = halo2_poseidon::PoseidonWordPrefix::new(&[]);
+    match pool {
+        Some(pool) if rows.len() > 1 && pool.current_num_threads() > 1 => {
+            let grain = rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32);
+            pool.install(|| hash_payment_chunk(rows, initial, 0, grain));
+        }
+        _ => hash_payment_chunk(rows, initial, 0, usize::MAX),
     }
 }
 
@@ -149,22 +183,7 @@ impl PreparedTransferDigests {
                 break;
             }
         }
-        let rows_slice = rows.as_mut_slice();
-        rows_slice.sort_unstable_by(|left, right| left.prefix().cmp(right.prefix()));
-        match pool {
-            Some(pool) if rows_slice.len() > 1 => {
-                let chunk_len = rows_slice
-                    .len()
-                    .div_ceil(pool.current_num_threads())
-                    .clamp(1, 32);
-                pool.install(|| {
-                    rows_slice
-                        .par_chunks_mut(chunk_len)
-                        .for_each(hash_payment_chunk)
-                });
-            }
-            _ => hash_payment_chunk(rows_slice),
-        }
+        hash_payments(rows.as_mut_slice(), pool);
         rows.as_mut_slice().sort_unstable_by_key(|row| row.call);
         Self(Some(rows))
     }
@@ -326,8 +345,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        rows.sort_unstable_by(|a, b| a.prefix().cmp(b.prefix()));
-        hash_payment_chunk(&mut rows);
+        hash_payments(&mut rows, None);
         for row in rows {
             assert_eq!(
                 row.digest,
@@ -335,6 +353,48 @@ mod tests {
                     &row.words[..row.len]
                 )))
             );
+        }
+    }
+
+    #[test]
+    fn nested_ragged_and_repeated_prefixes_match_scalar_across_workers() {
+        // One prefix ends at each possible depth. The largest sibling group
+        // spans several worker chunks and differs only in its private suffix.
+        let mut rows = (0..97_usize)
+            .rev()
+            .map(|index| {
+                let mut words = [7; MAX_WORDS];
+                let len = 5 + index.min(MAX_WORDS - 5);
+                words[len - 1] = index as u64;
+                if index >= 80 {
+                    words[21] = (index % 3) as u64;
+                }
+                PaymentDigest {
+                    call: Hash::new(index.to_le_bytes()),
+                    words,
+                    len,
+                    digest: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        for workers in [1, 2, 5] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            hash_payments(&mut [], Some(&pool));
+            rows.rotate_left(37);
+            hash_payments(&mut rows, Some(&pool));
+            for row in &mut rows {
+                assert_eq!(
+                    row.digest.take(),
+                    Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
+                        &row.words[..row.len]
+                    ))),
+                    "length {} on {workers} workers",
+                    row.len
+                );
+            }
         }
     }
 

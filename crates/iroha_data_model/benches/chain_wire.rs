@@ -5,8 +5,9 @@ use iroha_data_model::{
     Level, NetworkId,
     account::{AccountController, AccountId, NewAccount},
     asset::{AssetDefinitionId, AssetId},
-    block::{BlockHeader, SignedBlock, decode_framed_signed_block},
+    block::{BlockHeader, SharedSignedBlock, SignedBlock, decode_framed_signed_block},
     isi::{InstructionBox, Log, Register, Transfer},
+    sumeragi_finality::MeasuredBlockWire,
     transaction::signed::{SignedTransaction, TransactionBuilder, TransactionEntrypoint},
 };
 use iroha_model_base::domain::DomainId;
@@ -410,6 +411,38 @@ fn bench_block_identity(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Bytes(expected.0));
         group.bench_function(format!("{kind}/original_traversals"), |b| b.iter(reference));
         group.bench_function(format!("{kind}/measured_lengths"), |b| b.iter(identity));
+    }
+    if block.commit_certificate().is_some() && block.lane_merge().is_none() {
+        // Include the original strict decode and the same prepaid shared shell on
+        // both sides. Both receipt comparisons require the length as well as the hash.
+        let pool =
+            iroha_allocation::AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
+        let ordinary = || {
+            let shell = SharedSignedBlock::reserve(&pool).unwrap();
+            let block = shell.initialize(decode_framed_signed_block(black_box(&wire)).unwrap());
+            let len = block.resultless_proposal_wire_len().unwrap();
+            let hash = Hash::new_from_writer(|writer| {
+                writer.write_all(iroha_sumeragi::preimage::TAG_PAY)?;
+                block
+                    .write_resultless_proposal_wire(writer)
+                    .map_err(std::io::Error::other)
+            })
+            .unwrap();
+            ((len, hash), block.executed_block_wire_identity().unwrap())
+        };
+        let projected = || {
+            let shell = SharedSignedBlock::reserve(&pool).unwrap();
+            let measured = MeasuredBlockWire::decode(shell, black_box(&wire)).unwrap();
+            (
+                measured.proposal_identity().unwrap(),
+                measured.executed_identity().unwrap(),
+            )
+        };
+        assert_eq!(ordinary(), projected());
+        assert_eq!(pool.reserved_bytes(), 0);
+        group.throughput(criterion::Throughput::Bytes(wire.len() as u64));
+        group.bench_function("receipt/ordinary", |b| b.iter(ordinary));
+        group.bench_function("receipt/projected", |b| b.iter(projected));
     }
     group.finish();
 }

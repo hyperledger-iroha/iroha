@@ -70,6 +70,17 @@ def test_classify_prefers_the_deepest_matching_frame():
     assert profile.classify(["nothing"], families) is None
 
 
+def test_payment_digest_workers_belong_to_fastpq():
+    families = profile.compile_families(profile.OWNER_FAMILIES)
+    for frame in (
+        "hash_payment_chunk",
+        "hash_payments",
+        "iroha_core::fastpq::transfer_digest_plan::hash_payment_chunk",
+    ):
+        assert profile.classify([frame], families) == "fastpq_transcripts"
+    assert profile.classify(["PayloadChunk"], families) == "availability_rs16"
+
+
 def test_leaf_family_uses_leaf_and_image():
     families = profile.compile_families(profile.LEAF_FAMILIES)
     stack = profile.Stack("t", ["a", "_xzm_free"], ["", "libsystem_malloc.dylib"], 1)

@@ -3934,10 +3934,16 @@ with caller-owned scratch; those borrowed checks cannot manufacture native custo
    recovery, never a new execution or fabricated successful apply.
 6. `DisseminatePayload` and `ServePayload` derive rows from the original retained codeword or
    exact restored payload and reuse all original authorizations. No post-commit signing occurs.
-   The worker sends the manifest, then the systematic rows of every stripe, then all parity
-   rows. Each row keeps its canonical signed index. In the absence of loss, custody can be
-   reconstructed immediately after `d × stripe_count` rows. The author worker retains its
-   verified table and the exact codeword it signed across the durable-body barrier. The
+   The worker sends the manifest, then all systematic columns, then all parity columns.
+   With `S` stripes of width `d + p`, it sends the row at signed index
+   `s × (d + p) + j` at zero-based row ordinal `j × S + s` for each recipient.
+   Only admission advances that recipient's cursor. Lossless reconstruction still needs
+   `d × S` rows. Any one burst of up to `p × S` missing row messages removes at most
+   `p` rows per stripe, so the other rows suffice without a second request. This bound
+   counts whole row messages. Interleaving can delay a second repair in the same stripe.
+   More than `p` losses in one stripe still require another request.
+   The author worker retains its verified table and the exact codeword it signed
+   across the durable-body barrier. The
    released body must share both original byte owners to reuse this stream. The sender advances
    at most four recipients per worker turn. A backpressured recipient keeps its original send
    ticket while ready recipients continue. When all remaining recipients are blocked, the

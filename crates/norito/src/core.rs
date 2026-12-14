@@ -7142,10 +7142,10 @@ impl ByteSink {
     /// Reuse an existing buffer while reserving headroom and payload capacity.
     fn with_headroom_from(mut buf: Vec<u8>, payload_capacity: usize, headroom: usize) -> Self {
         buf.clear();
-        let min_capacity = headroom + payload_capacity.max(1024);
-        if buf.capacity() < min_capacity {
-            buf.reserve(min_capacity - buf.capacity());
-        }
+        // Keep an exact caller reservation even for small transport records.
+        // After clear(), reserve takes the full size needed from length zero.
+        let initial = if buf.capacity() == 0 { 1024 } else { 0 };
+        buf.reserve(headroom + payload_capacity.max(initial));
         buf.resize(headroom, 0);
         Self { buf, headroom }
     }
@@ -7432,7 +7432,14 @@ pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(
     to_bytes_in_with_prefix(value, out, &[])
 }
 
-pub(crate) fn to_bytes_in_with_prefix<T: NoritoSerialize>(
+/// Overwrite `out` with `prefix` followed by the frame produced by [`to_bytes_in`].
+/// The prefix is outside the frame's alignment, length and checksum. Callers
+/// can preallocate space for both parts and any later transport trailer.
+///
+/// # Errors
+/// Returns the serialization error or a length overflow. Discard the output
+/// on error.
+pub fn to_bytes_in_with_prefix<T: NoritoSerialize>(
     value: &T,
     out: &mut Vec<u8>,
     prefix: &[u8],

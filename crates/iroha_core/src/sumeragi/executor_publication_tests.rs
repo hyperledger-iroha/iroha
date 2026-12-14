@@ -4753,13 +4753,7 @@ fn original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publica
         assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(qc.result));
         blocks.append(&block, &qc).unwrap();
         let layout = completion_observer::control_layout();
-        let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
-            worker.commit(&block, &qc)
-        });
-        assert!(
-            denied,
-            "the actual publisher requested the final shell allocation"
-        );
+        let result = completion_observer::refuse_control_during(|| worker.commit(&block, &qc));
         let Err(PublicationError::Deferred(reason)) = result else {
             panic!("actual physical refusal remains retryable publication")
         };

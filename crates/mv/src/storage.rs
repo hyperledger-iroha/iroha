@@ -787,6 +787,7 @@ mod publication_tests;
 
 /// Module for [`Block`] and it's related impls
 mod block {
+    use super::admitted_transaction::ParentFailure;
     use super::*;
     /// Batched update to the storage that can be reverted later
     pub struct Block<'store, K: Key, V: Value, M: StorageMode<K, V> = Untracked> {
@@ -946,15 +947,12 @@ mod block {
             Ok(Transaction {
                 blocks: Some(blocks),
                 revert: Some(revert),
-                touched: TransactionTouches::Untracked(BTreeSet::new()),
                 dirty: self.dirty,
                 parent_dirty: &mut self.dirty,
                 parent_applied_transactions: &mut self.applied_transactions,
                 failed: false,
                 allocation: None,
-                parent_failure: Some(super::admitted_transaction::ParentFailure::new(
-                    &mut self.failed,
-                )),
+                changes: TransactionChanges::Unopened(Some(&mut self.failed)),
             })
         }
         /// Apply aggregated changes to the storage
@@ -1092,16 +1090,14 @@ mod block {
     pub struct Transaction<'block, K: Key, V: Value, M: StorageMode<K, V> = Untracked> {
         pub(super) blocks: Option<BptreeMapCheckpoint<'block, K, V, M>>,
         pub(super) revert: Option<BptreeMapCheckpoint<'block, K, Option<V>, M>>,
-        // Constructors bind this one touch owner to the original map mode.
-        pub(super) touched: TransactionTouches<K>,
         pub(super) parent_dirty: &'block mut bool,
         pub(super) parent_applied_transactions: &'block mut u64,
         pub(super) dirty: bool,
         pub(super) failed: bool,
         pub(super) allocation: Option<&'block iroha_allocation::AllocationBudget>,
-        // LAST: both original checkpoints and all local touch keys/buffers must
-        // finish rollback/apply cleanup before this parent-failure guard drops.
-        pub(super) parent_failure: Option<super::admitted_transaction::ParentFailure<'block>>,
+        // LAST: the failure guard in an edited child must outlive both checkpoints
+        // and every owned touch key, including during rollback.
+        pub(super) changes: TransactionChanges<'block, K>,
     }
 
     impl<K: Key, V: Value, M: StorageMode<K, V>> Drop for Transaction<'_, K, V, M> {
@@ -1110,48 +1106,70 @@ mod block {
             // Existing unwind, including refusal to apply a failed ordinary
             // child, can roll back under both checkpoints. New cleanup failures
             // must poison the parent; already armed failures remain sticky.
-            if let Some(parent) = self.parent_failure.as_mut() {
+            if let TransactionChanges::Untracked(_, parent)
+            | TransactionChanges::Admitted(_, parent) = &mut self.changes
+            {
                 parent.begin_cleanup();
             }
         }
     }
 
-    pub(super) enum TransactionTouches<K: Key> {
-        Untracked(BTreeSet<K>),
-        Admitted(super::touches::SortedTouches<K>),
+    // A read-only ordinary child holds only a borrow here. The first attempted
+    // edit installs its guard before a key clone or map edit can unwind. Each
+    // owning variant drops its keys before the parent guard, in field order.
+    pub(super) enum TransactionChanges<'block, K: Key> {
+        Unopened(Option<&'block mut bool>),
+        Untracked(BTreeSet<K>, ParentFailure<'block>),
+        Admitted(super::touches::SortedTouches<K>, ParentFailure<'block>),
     }
-    impl<K: Key> TransactionTouches<K> {
-        fn untracked(&self) -> &BTreeSet<K> {
+    impl<'block, K: Key> TransactionChanges<'block, K> {
+        pub(super) fn parent_failed(&self) -> bool {
             match self {
-                Self::Untracked(touches) => touches,
-                Self::Admitted(_) => {
-                    panic!("Untracked transaction requires its original touch mode")
+                Self::Unopened(parent) => *parent.as_deref().expect("original parent"),
+                Self::Untracked(_, parent) | Self::Admitted(_, parent) => parent.is_failed(),
+            }
+        }
+
+        fn untracked_iter(&self) -> std::collections::btree_set::Iter<'_, K> {
+            match self {
+                Self::Unopened(_) => Default::default(),
+                Self::Untracked(touches, _) => touches.iter(),
+                Self::Admitted(..) => {
+                    panic!("untracked transaction requires its original touch mode")
                 }
             }
         }
+
         fn untracked_mut(&mut self) -> &mut BTreeSet<K> {
-            match self {
-                Self::Untracked(touches) => touches,
-                Self::Admitted(_) => {
-                    panic!("Untracked transaction requires its original touch mode")
-                }
+            if let Self::Unopened(parent) = self {
+                let parent = parent.take().expect("original parent");
+                *self = Self::Untracked(BTreeSet::new(), ParentFailure::new(parent));
             }
+            let Self::Untracked(touches, _) = self else {
+                panic!("untracked transaction requires its original touch mode")
+            };
+            touches
         }
+
         pub(super) fn admitted(&self) -> &super::touches::SortedTouches<K> {
-            match self {
-                Self::Admitted(touches) => touches,
-                Self::Untracked(_) => {
-                    panic!("admitted transaction requires its original touch mode")
-                }
-            }
+            let Self::Admitted(touches, _) = self else {
+                panic!("admitted transaction requires its original touch mode")
+            };
+            touches
         }
+
         pub(super) fn admitted_mut(&mut self) -> &mut super::touches::SortedTouches<K> {
-            match self {
-                Self::Admitted(touches) => touches,
-                Self::Untracked(_) => {
-                    panic!("admitted transaction requires its original touch mode")
-                }
-            }
+            let Self::Admitted(touches, _) = self else {
+                panic!("admitted transaction requires its original touch mode")
+            };
+            touches
+        }
+
+        pub(super) fn admitted_parent_mut(&mut self) -> &mut ParentFailure<'block> {
+            let Self::Admitted(_, parent) = self else {
+                panic!("admitted transaction requires its original parent")
+            };
+            parent
         }
     }
     impl<K: Key, V: Value, M: StorageMode<K, V>> Transaction<'_, K, V, M> {
@@ -1160,13 +1178,7 @@ mod block {
                 !self.failed,
                 "transaction edit unwound; abort the transaction"
             );
-            assert!(
-                !self
-                    .parent_failure
-                    .as_ref()
-                    .is_some_and(|parent| parent.is_failed()),
-                "parent block is unusable"
-            );
+            assert!(!self.changes.parent_failed(), "parent block is unusable");
         }
 
         pub(super) fn current(&self) -> &BptreeMapCheckpoint<'_, K, V, M> {
@@ -1193,7 +1205,7 @@ mod block {
     }
     impl<K: Key, V: Value> Transaction<'_, K, V> {
         fn record_touch(&mut self, key: &K) {
-            self.touched.untracked_mut().insert(key.clone());
+            self.changes.untracked_mut().insert(key.clone());
             let revert = self.revert.as_mut().expect("live transaction undo root");
             if revert.get(key).is_none() {
                 let before = self
@@ -1242,7 +1254,7 @@ mod block {
             &self,
         ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
             self.assert_operable();
-            self.touched.untracked().iter().map(|key| TouchedEntry {
+            self.changes.untracked_iter().map(|key| TouchedEntry {
                 key,
                 before: self.current().get_before(key),
                 after: self.current().get(key),
@@ -1250,35 +1262,56 @@ mod block {
         }
 
         /// Keep both private successors and their first preimages in the block.
+        // Keep the unopened continuation in the caller. A wide aggregate applies
+        // hundreds of these fields in turn. Even an out-of-line empty drop can
+        // force it to save the whole partial-move cleanup state at every field.
+        #[inline(always)]
         pub fn apply(mut self) {
             self.assert_operable();
-            // Every destructor runs while rollback is available or aggregate
-            // failure remains armed. Neither retained apply transfers nor
-            // updating parent metadata runs user destruction.
             let current = self.blocks.as_ref().expect("live transaction current root");
-            current.len();
             let undo = self.revert.as_ref().expect("live transaction undo root");
+            current.len();
             undo.len();
-            if current.is_unopened() && undo.is_unopened() && self.touched.untracked().is_empty() {
-                // Neither checkpoint was opened, so no edit, touch key or displaced
-                // buffer exists: nothing moves and no destructor can run. Record the
-                // applied child exactly as the general path does, which leaves the
-                // parent armed when the count is exhausted.
-                let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
-                    self.parent_failure.as_mut().expect("original parent").arm();
-                    panic!("applied transaction count exceeds the finite block domain");
-                };
-                *self.parent_dirty = self.dirty;
-                *self.parent_applied_transactions = applied;
-                return;
-            }
+            let TransactionChanges::Unopened(parent) = &mut self.changes else {
+                return self.apply_edited();
+            };
+
+            // The first attempted edit installs its touch owner before either
+            // checkpoint can open. Check both guards here too, while rollback
+            // remains armed, before advancing the application lineage.
+            assert!(current.is_unopened() && undo.is_unopened());
+            let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
+                **parent.as_mut().expect("original parent") = true;
+                panic!("applied transaction count exceeds the finite block domain");
+            };
+            *self.parent_applied_transactions = applied;
+
+            // No touch set, parent failure guard, saved roots, or retirement
+            // buffers exist here. Only borrows and scalars remain, and both
+            // checkpoint destructors would return immediately. Keep this list
+            // exhaustive so adding an owner requires revisiting the elision.
+            let Self {
+                blocks: _,
+                revert: _,
+                parent_dirty: _,
+                parent_applied_transactions: _,
+                dirty: _,
+                failed: _,
+                allocation: _,
+                changes: _,
+            } = &self;
+            core::mem::forget(self);
+        }
+
+        #[inline(never)]
+        fn apply_edited(mut self) {
+            let TransactionChanges::Untracked(touches, parent) = &mut self.changes else {
+                unreachable!("ordinary edit owns its original touch set")
+            };
             // Arm the aggregate before any touched-key destructor can unwind.
             // Both rollback guards still retain the original parent roots.
-            self.parent_failure.as_mut().expect("original parent").arm();
-            drop(core::mem::replace(
-                &mut self.touched,
-                TransactionTouches::Untracked(BTreeSet::new()),
-            ));
+            parent.arm();
+            drop(core::mem::take(touches));
             {
                 let current_retirement = self
                     .blocks
@@ -1300,10 +1333,7 @@ mod block {
                 .parent_applied_transactions
                 .checked_add(1)
                 .expect("applied transaction count exceeds the finite block domain");
-            self.parent_failure
-                .as_mut()
-                .expect("original parent")
-                .resolve();
+            parent.resolve();
         }
         /// Mutably borrow a present value while retaining its original preimages.
         pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
@@ -2033,7 +2063,7 @@ pub use publication_slot::BlockPublicationSlot;
 
 #[cfg(test)]
 mod quantity_write_observation_tests {
-    use super::{Storage, StorageReadOnly};
+    use super::{Storage, StorageReadOnly, block::TransactionChanges};
 
     #[test]
     fn direct_mutation_leases_and_restored_writes_remain_visible() {
@@ -2136,7 +2166,8 @@ mod quantity_write_observation_tests {
         let mut block = storage.block();
         block.insert(3, 30);
         for apply in [false, true] {
-            let child = block.transaction();
+            let mut child = block.transaction();
+            assert!(child.get_mut(&9).is_none());
             assert_eq!(child.get(&1), Some(&10));
             assert_eq!(child.get(&3), Some(&30));
             assert_eq!(child.get_before_transaction(&3), Some(&30));
@@ -2154,6 +2185,12 @@ mod quantity_write_observation_tests {
             assert_eq!(child.iter_before_block().count(), 2);
             assert_eq!(child.view().get(&2), Some(&20));
             assert_eq!(child.len(), 3);
+            assert!(matches!(
+                &child.changes,
+                TransactionChanges::Unopened(Some(_))
+            ));
+            assert!(child.blocks.as_ref().unwrap().is_unopened());
+            assert!(child.revert.as_ref().unwrap().is_unopened());
             if apply {
                 child.apply();
             } else {
@@ -2169,6 +2206,73 @@ mod quantity_write_observation_tests {
             view.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
             [(1, 10), (2, 20), (3, 30)]
         );
+    }
+
+    #[test]
+    fn an_open_checkpoint_cannot_be_discarded_as_untouched() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        for current in [true, false] {
+            let mut child = block.transaction();
+            // Exercise the guard independently of the normal first-touch
+            // transition. Neither checkpoint may silently lose its rollback.
+            if current {
+                child.blocks.as_mut().unwrap().insert(1, 11);
+            } else {
+                child.revert.as_mut().unwrap().insert(1, Some(11));
+            }
+            assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+            assert_eq!(block.write_observation(), (false, 0));
+            assert_eq!(block.get(&1), Some(&10));
+            assert!(block.revert_map().is_empty());
+            assert!(!block.is_dirty());
+        }
+        block.transaction().apply();
+        assert_eq!(block.write_observation(), (false, 1));
+    }
+
+    #[test]
+    fn edited_child_at_exhausted_lineage_keeps_the_parent_poisoned() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        block.applied_transactions = u64::MAX;
+        let mut child = block.transaction();
+        child.insert(1, 11);
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| block.write_observation())).is_err());
+        drop(block);
+        assert_eq!(storage.view().get(&1), Some(&10));
+    }
+
+    #[test]
+    fn failed_first_touch_cannot_apply_as_an_unopened_child() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+        struct FailingKey;
+        impl Clone for FailingKey {
+            fn clone(&self) -> Self {
+                panic!("first touch clone failed")
+            }
+        }
+
+        let storage = Storage::<FailingKey, u64>::new();
+        let mut block = storage.block();
+        let mut child = block.transaction();
+        assert!(catch_unwind(AssertUnwindSafe(|| child.insert(FailingKey, 1))).is_err());
+        // Failure preceded both tree edits, but already installed the cleanup guard.
+        assert!(
+            matches!(&child.changes, TransactionChanges::Untracked(keys, _) if keys.is_empty())
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert_eq!(block.write_observation(), (false, 0));
+        assert!(!block.is_dirty());
+        assert!(block.is_empty());
+        block.transaction().apply();
+        assert_eq!(block.write_observation(), (false, 1));
     }
 
     #[test]

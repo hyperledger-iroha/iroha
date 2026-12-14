@@ -458,6 +458,48 @@ fn presigned_block_with_creation_after_txs(
     );
     SignedBlock::presigned(sig, header, txs)
 }
+#[test]
+fn ragged_entrypoint_root_preserves_order_in_serial_and_pooled_validation() {
+    let (state, authority, network, signer) = setup_world_with_account(Algorithm::Ed25519);
+    let transactions = (0..257)
+        .map(|index| {
+            let tx = TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("entrypoint {index}"))])
+            .sign(signer.private_key());
+            crate::tx::AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(tx))
+        })
+        .collect();
+    let parent = HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"parent"));
+    let block = crate::block::BlockBuilder::new(transactions)
+        .chain_with_parent_hash(0, 1, parent)
+        .into_unsigned_proposal();
+    assert_eq!(
+        block.header().merkle_root(),
+        block.network_input_merkle_tree().root()
+    );
+
+    // Swap leaves across the last subtree boundary and keep the original header.
+    let mut changed: Vec<_> = block.external_transactions().cloned().collect();
+    changed.swap(255, 256);
+    let header = block.header();
+    let signature = BlockSignature::new(
+        0,
+        checked_signature_from_hash(signer.private_key(), header.hash()),
+    );
+    let reordered = SignedBlock::presigned(signature, header, changed);
+    for workers in [Some(1), Some(4)] {
+        validate_admission_with_workers(&block, &state, &authority, false, workers)
+            .expect("canonical entrypoint order");
+        assert!(matches!(
+            validate_admission_with_workers(&reordered, &state, &authority, false, workers),
+            Err(BlockValidationError::MerkleRootMismatch)
+        ));
+    }
+}
 #[cfg(feature = "bls")]
 fn enable_bls_batching(state: &mut iroha_core::state::State) {
     let mut cfg = state.view().pipeline().clone();

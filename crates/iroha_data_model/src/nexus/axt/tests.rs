@@ -18,6 +18,159 @@ fn ordered_set_entry(seed: u8) -> TransactionEntrypoint {
     TransactionEntrypoint::External(builder.try_sign(signer.private_key()).expect("sign entry"))
 }
 
+fn ordered_transfer(seed: u8, count: usize) -> TransactionEntrypoint {
+    use crate::{
+        AccountId, AssetId,
+        isi::Transfer,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let signer = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+    let recipient = KeyPair::from_seed(vec![0xEF; 32], Algorithm::Ed25519);
+    let authority = AccountId::new(signer.public_key().clone());
+    let instruction = Transfer::asset_quantity(
+        AssetId::of(test_asset_definition_id(), authority.clone()),
+        7_u32,
+        AccountId::new(recipient.public_key().clone()),
+    );
+    let mut builder = TransactionBuilder::new(
+        test_network_id(b"ordered-axt-set"),
+        authority,
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(std::iter::repeat_n(instruction, count));
+    builder.set_creation_time(std::time::Duration::from_millis(1_000));
+    TransactionEntrypoint::External(
+        builder
+            .try_sign(signer.private_key())
+            .expect("sign transfer"),
+    )
+}
+
+#[test]
+fn axt_ordered_transaction_slice_matches_each_exact_transfer_wire_and_cap() {
+    let first = ordered_transfer(68, 1);
+    let entries = [first.clone(), ordered_transfer(69, 2), first];
+    for count in 0..=entries.len() {
+        let prefix = &entries[..count];
+        let mut preimage = AXT_ORDERED_TRANSACTION_SET_DOMAIN_V1.to_vec();
+        preimage.extend_from_slice(&(count as u64).to_le_bytes());
+        let mut bytes = 0;
+        for entry in prefix {
+            let wire = entry.encode_wire_v1().unwrap();
+            bytes += wire.len() as u64;
+            preimage.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+            preimage.extend_from_slice(&wire);
+        }
+        let expected = Hash::new(preimage);
+        let _alternate = norito::core::DecodeFlagsGuard::enter(
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+        );
+        assert_eq!(try_axt_transfer_digest(prefix, bytes), Some(expected));
+        if bytes > 0 {
+            assert_eq!(try_axt_transfer_digest(prefix, bytes - 1), None);
+        }
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(prefix).unwrap(),
+            expected
+        );
+        assert_eq!(
+            axt_ordered_transaction_set_digest_v1(prefix).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn axt_ordered_transaction_slice_discards_partial_hash_on_oversize_transfer() {
+    let entries = [
+        ordered_transfer(70, 1),
+        ordered_transfer(71, 32),
+        ordered_transfer(72, 1),
+    ];
+    assert!(entries[1].encode_wire_v1().unwrap().len() > 2048);
+    assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+        axt_ordered_transaction_set_digest_v1(&entries).unwrap()
+    );
+}
+
+#[test]
+fn axt_ordered_transaction_slice_uses_original_passes_for_mixed_inputs() {
+    use crate::{
+        AccountId, Level,
+        prelude::Log,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let signer = KeyPair::from_seed(vec![74; 32], Algorithm::Ed25519);
+    let mut builder = TransactionBuilder::new(
+        test_network_id(b"ordered-axt-set"),
+        AccountId::new(signer.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "mixed".into())]);
+    builder.set_creation_time(std::time::Duration::from_millis(1_000));
+    let mut entries = [
+        ordered_transfer(75, 1),
+        TransactionEntrypoint::External(builder.try_sign(signer.private_key()).unwrap()),
+    ];
+    for _ in 0..2 {
+        assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+            axt_ordered_transaction_set_digest_v1(&entries).unwrap(),
+        );
+        entries.reverse();
+    }
+}
+
+#[test]
+fn axt_ordered_transaction_slice_preserves_metered_traversals() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let entries = [ordered_transfer(73, 1)];
+    let measure = |slice: bool| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 128,
+        };
+        let digest = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+                Ok(if slice {
+                    axt_ordered_transaction_slice_digest_v1(&entries).unwrap()
+                } else {
+                    axt_ordered_transaction_set_digest_v1(&entries).unwrap()
+                })
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (
+            digest,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let original = measure(false);
+    assert!(original.1 < usize::MAX && original.2 < usize::MAX);
+    assert_eq!(measure(true), original);
+    norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+            original.0
+        );
+    });
+}
+
 #[test]
 fn axt_ordered_transaction_set_matches_exact_wires_and_order() {
     let entries = [ordered_set_entry(61), ordered_set_entry(62)];
@@ -71,9 +224,16 @@ fn axt_ordered_transaction_set_retains_authorization_proofs() {
         original.execution_call_hash(),
         changed.execution_call_hash()
     );
-    assert_ne!(
-        axt_ordered_transaction_set_digest_v1([&original]).unwrap(),
-        axt_ordered_transaction_set_digest_v1([&changed]).unwrap(),
+    let original_digest = axt_ordered_transaction_set_digest_v1([&original]).unwrap();
+    let changed_digest = axt_ordered_transaction_set_digest_v1([&changed]).unwrap();
+    assert_ne!(original_digest, changed_digest);
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&[original]).unwrap(),
+        original_digest
+    );
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&[changed]).unwrap(),
+        changed_digest
     );
 }
 
@@ -1311,7 +1471,7 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
     );
     assert_eq!(
         hex::encode(expected),
-        "95d9bb334cb47eab805b80f1b18c94747c49b1d6bb51ec1e01c6cde688cca281",
+        "ed0363f4a1fa5c55eda20051470207419f05879c6d96b497a2940ace720a3dc1",
         "V1 remote-spend commitment wire preimage changed"
     );
     assert_eq!(

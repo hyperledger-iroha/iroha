@@ -1115,3 +1115,95 @@ fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn scratch_matches_bare_compact_at_prefix_boundaries_and_restores_the_layout() {
+    use crate::codec::{encode_adaptive, encode_adaptive_into_scratch};
+    let _layout = WireLayoutGuard::enter(WireLayout::Dense);
+    let _context = EncodeContextGuard::enter();
+    for size in [0, 1, 116, 117, 118, 119, 120, 127, 128, 2048, 16376] {
+        let rows = vec![vec![vec![7u8; size]]];
+        let expected = encode_adaptive(&rows);
+        let mut bytes = vec![0xa5; expected.len() + 1];
+        for n in [0, expected.len() - 1, expected.len(), expected.len() + 1] {
+            bytes.fill(0xa5);
+            let used = encode_adaptive_into_scratch(&rows, &mut bytes[..n]).unwrap();
+            assert_eq!(used, (n >= expected.len()).then_some(expected.len()));
+            if let Some(len) = used {
+                assert_eq!(&bytes[..len], &expected);
+                assert_eq!(bytes[len], 0xa5);
+            }
+            assert_eq!(effective_layout(), WireLayout::Dense);
+            assert!(!compact_len_used());
+        }
+    }
+    assert_eq!(
+        encode_adaptive_into_scratch(&Bytes(&[]), &mut []).unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
+fn scratch_rejects_suppressed_overflow_and_propagates_codec_errors() {
+    use crate::codec::encode_adaptive_into_scratch;
+    struct Suppress;
+    impl SerializePayload for Suppress {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            let _ = write_len_prefixed(encoder, &Bytes(&[0; 128]));
+            Ok(())
+        }
+    }
+    // 129 fits the complete body and the initial one-byte reservation only.
+    for n in [0, 1, 128, 129] {
+        assert_eq!(
+            encode_adaptive_into_scratch(&Suppress, &mut vec![0; n]).unwrap(),
+            None
+        );
+    }
+    struct Failure;
+    impl SerializePayload for Failure {
+        fn serialize(&self, _: &mut Encoder<'_>) -> Result<(), Error> {
+            Err(Error::NonCanonicalEncoding)
+        }
+    }
+    assert!(matches!(
+        encode_adaptive_into_scratch(&Failure, &mut [0; 16]),
+        Err(Error::NonCanonicalEncoding)
+    ));
+}
+
+#[test]
+fn scratch_declines_metered_work_before_touching_the_source_or_destination() {
+    struct Unvisited;
+    impl SerializePayload for Unvisited {
+        fn serialize(&self, _: &mut Encoder<'_>) -> Result<(), Error> {
+            panic!("bounded scopes must skip speculative encoding")
+        }
+    }
+    let attempt = || {
+        let mut bytes = [0xaa; 4];
+        assert_eq!(
+            crate::codec::encode_adaptive_into_scratch(&Unvisited, &mut bytes).unwrap(),
+            None
+        );
+        assert_eq!(bytes, [0xaa; 4]);
+    };
+    with_decode_limits_scope(crate::canonical_decode_limits(1024), attempt);
+    let mut budget = EncodeWorkBudget::new(1024, 1024);
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: 1024,
+        max_byte_visits: 1024,
+        max_operations: 1024,
+        max_depth: 16,
+    };
+    with_cumulative_encode_work(&mut budget, || {
+        with_bounded_encode_work(limits, || {
+            attempt();
+            Ok(())
+        })
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(budget.remaining_byte_visits(), 1024);
+    assert_eq!(budget.remaining_operations(), 1024);
+}

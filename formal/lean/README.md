@@ -841,6 +841,12 @@ retry, successful primitive operations and delivery to a receptive Core.
   the frozen wire limit. `bound_complete` derives the complete verdict.
   `verified_exact`, `verifyWitness_exact` and `sealAfterAttach_exact` prove each
   Rust order returns exactly the original result, refusals included.
+  `fromValid_measures` proves that the original attachment measurement
+  satisfies the measurement law under the current archive cap, including
+  when the cap has changed. The Rust correspondence assumes the same
+  immutable block. Clones and mutable borrows discard the measurement.
+  Witness verification keeps its separate identity across certificate
+  attachment and still checks the State seal, World and captured witness.
   `validatedSealWith_receipt` covers the append-receipt revalidation.
   `verifyWitness_nodes` supplies `PreparedIdentity.nodes` on either route. The
   laws assume a single seal mint after `set_execution_outputs` accepted the value
@@ -1026,6 +1032,7 @@ The results below use the namespace `Sumeragi.Availability`.
 | `Encoder.fits_shape`, `packed`, `codeword`, `rows_eq` | For every positive payload that fits the checked protocol geometry and funded buffers, the producer packs contiguous systematic bytes and fills the terminal suffix with zeros. Each symbol column of the resulting data and parity rows lies on a polynomial of degree below `k`. Scalar, NEON and AVX2 produce identical rows. |
 | `Backend.last_row_recovery` | If one stripe is one row short and all others suffice, the decoder returns no payload. After admission of one fresh original row in that stripe, its next funded reconstruction returns the original bytes on the scalar, NEON and AVX2 models. |
 | `Backend.totality` | Once any receiver delivers, every peer in a finite group eventually delivers those same bytes when it receives enough authenticated rows and funded worker turns. Each peer can use a different decoder backend and receive a different set of rows. |
+| `Broadcast.interleavedRow`, `Broadcast.burstLossBound`, `Broadcast.boundedLossOfBurst` | Sending each column across all stripes places successive rows of a stripe exactly one stripe count apart. A single burst of up to `parity × stripes` lost row messages fits the per-stripe repair budget. The surviving sends must reach funded receiver turns. |
 | `Broadcast.boundedLossRowService`, `Backend.certifiedRepair` | A CommitQC identifies a live honest historical holder under the Prepare and persistence rules. If such holders retain and successfully reopen the original codeword, each requester may miss up to the parity count of the holder's sends **per stripe**, including systematic rows. With funded worker service, receivers using scalar, NEON or AVX2 each issue the restored payload and all hold it by a common finite cut. The holder re-encodes the retained bytes with its own scalar, NEON or AVX2 backend. |
 | `Neon.combine_eq_scalar`, `Avx2.combine_eq_scalar` | With the modeled intrinsic semantics, vector loads, shuffles, stores and scalar tails return the same whole row as the portable implementation. This includes shorter-than-vector rows, zero coefficients and partially filled final vectors. |
 | `ScalarDecoder.checked_iff`, `ScalarDecoder.eventual_delivery`, `ScalarDecoder.totality` | The two-pass portable model computes each missing systematic row, then regenerates parity from those results. Its successful return is equivalent to the custody output predicate. Eventual delivery uses the concrete decoder and requires authenticated row service and funded worker turns. |

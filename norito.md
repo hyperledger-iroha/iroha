@@ -395,7 +395,10 @@ destination:
   the payload, and nesting depth does not multiply the work.
   For a fixed outer prefix, `encode_canonical_with_prefix` reserves room for
   that prefix and the Norito header before serializing. Kura's signed block
-  version byte uses this path. Only the payload contributes to the frame CRC.
+  version byte uses this path. `core::to_bytes_in_with_prefix` uses the active
+  layout and lets the caller supply the output buffer. The P2P writer reserves
+  the complete record, including the authentication tag, before writing the
+  canonical inner frame. Only the payload contributes to the frame CRC.
 - A length-only destination adds the child's bytes to its own total and then
   the prefix they require, again in one pass.
 - An exact comparison (`decode_canonical`, `verify_exact_frame`,
@@ -425,6 +428,12 @@ destination:
   lengths run out. Each checksum and hash pass owns its
   measurements and scratch. Enclosing decode, count and work limits retain
   the ordinary traversals.
+- For repeatable immutable sources, `codec::encode_adaptive_into_scratch`
+  frames a single bare V1 value directly into caller-owned storage. Only a
+  complete encoding exposes a length. Exhaustion, including a wider prefix
+  that no longer fits, discards the entire attempt. Active decode, count or
+  work scopes decline before visiting the source. Callers use ordinary
+  encoding on a miss, so the scratch size sets no wire limit.
 - Other streaming destinations (a writer or a checksum) must emit the length
   first. It measures the child with a counting pass, then constrains the write
   to that length and fails with a length mismatch if a stateful serializer
@@ -1599,6 +1608,16 @@ checksum digits from `0–9` and `A–F`. The final `#` delimits the checksum,
 so the body may contain `#`. For example, the canonical literal for tag `x`
 and body `6` is `x:6#01FE`. A sign in place of the leading zero is invalid.
 
+## Asset balance identifiers
+
+A compact global `AssetId` has a 97-byte payload. Its three one-byte field
+lengths are 58, 32 and 4. The account starts with an eight-byte little-endian
+byte count followed by the 50-byte account ID. Each of the 16 UUID bytes
+has a one-byte length of 1. The scope is the four-byte global enum tag.
+For both global and data space scopes the unmetered compact writer groups
+the first two fields into one write. Scope framing stays with the standard
+encoder. Other layouts and metered calls use ordinary framing throughout.
+
 ## Numeric and BigInt
 
 `BigInt` encodes as:
@@ -1618,6 +1637,13 @@ outside that signed domain and redundant sign-extension bytes are rejected.
   is embedded in the integer).
 - `scale` is a `u32` count of fractional digits (e.g., `1.88` is mantissa `188`,
   scale `2`).
+
+For a compact `Quantity` with a mantissa that fits in a `u64`, the unmetered
+encoder writes these same two fields together. The signed payload width
+`n` is zero for zero and `1 + floor(bit_length(mantissa) / 8)` otherwise.
+The two one-byte field lengths are `4 + n` and `4`. The largest case uses
+nine signed bytes, including the high zero byte. Other layouts, larger
+values and codec accounting scopes use the general field encoder.
 
 The V1 Kotodama `decimal` profile uses `Numeric` with scale `0..=28`; its
 canonical pointer representation removes fractional trailing zeroes and stores

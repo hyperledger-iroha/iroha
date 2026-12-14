@@ -1427,7 +1427,7 @@ impl World {
         for peer in peers {
             self.net_send(r, peer, Rc::clone(&manifest), at);
         }
-        for index in 0..shape.chunk_count() {
+        for index in std::iter::successors(Some(0), |&i| shape.next_interleaved_chunk(i)) {
             let range = shape.chunk_range(index).unwrap();
             let mut bytes =
                 crate::availability::RowBytes::from_untrusted(encoded.codeword()[range].to_vec())

@@ -30,7 +30,7 @@ impl WitnessedBlock {
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_captured_execution_witness(valid.as_ref(), witness)?;
+        let identity = overlay.verify_valid_execution_witness(valid, witness)?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {

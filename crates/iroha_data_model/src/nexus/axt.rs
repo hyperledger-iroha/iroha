@@ -123,6 +123,84 @@ where
     )
 }
 
+/// Commit an immutable block input slice with the exact V1 ordered wire preimage.
+///
+/// A transfer that fits in the shared stack buffer can supply both its length and
+/// bytes from one serialization. The general iterator path retains its two passes
+/// for metered work, other input types and any unsuccessful scratch attempt.
+///
+/// # Errors
+/// Returns the same count, wire and encoding errors as
+/// [`axt_ordered_transaction_set_digest_v1`].
+pub fn axt_ordered_transaction_slice_digest_v1(
+    transactions: &[TransactionEntrypoint],
+) -> Result<Hash, AxtOrderedTransactionSetErrorV1> {
+    if let Some(digest) =
+        try_axt_transfer_digest(transactions, MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1)
+    {
+        return Ok(digest);
+    }
+    axt_ordered_transaction_set_digest_v1(transactions)
+}
+
+// Only speculate on closed, immutable transfer values. In particular, never
+// visit an arbitrary instruction serializer before the original counting pass.
+// On a miss, discard the partial hash and let that pass report the first error.
+fn try_axt_transfer_digest(
+    transactions: &[TransactionEntrypoint],
+    mut remaining: u64,
+) -> Option<Hash> {
+    use crate::{asset::instructions::TransferAsset, isi::TransferBox, transaction::Executable};
+
+    if transactions.len() as u64 > remaining
+        || norito::core::decode_limits_active()
+        || norito::core::encode_work_accounting_active()
+    {
+        return None;
+    }
+
+    // Check the entire shape first so even a trailing non-transfer uses the
+    // original iterator path without first serializing any of the prefix.
+    // Instruction is sealed. Its blanket implementation exposes the concrete
+    // registered value through as_any, and opaque envelopes expose themselves.
+    for entry in transactions {
+        let TransactionEntrypoint::External(tx) = entry else {
+            return None;
+        };
+        let Executable::Instructions(instructions) = tx.instructions() else {
+            return None;
+        };
+        if !instructions.iter().all(|instruction| {
+            let value = instruction.as_any();
+            value.is::<TransferBox>() || value.is::<TransferAsset>()
+        }) {
+            return None;
+        }
+    }
+
+    let mut wire = [0_u8; 2048];
+    wire[0] = 1;
+    Hash::new_from_writer(|writer| {
+        writer.write_all(AXT_ORDERED_TRANSACTION_SET_DOMAIN_V1)?;
+        writer.write_all(&(transactions.len() as u64).to_le_bytes())?;
+        for entry in transactions {
+            let Ok(Some(bytes)) =
+                norito::codec::encode_adaptive_into_scratch(entry, &mut wire[1..])
+            else {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            };
+            let length = bytes + 1;
+            remaining = remaining
+                .checked_sub(length as u64)
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            writer.write_all(&(length as u64).to_le_bytes())?;
+            writer.write_all(&wire[..length])?;
+        }
+        Ok(())
+    })
+    .ok()
+}
+
 fn axt_ordered_transaction_set_digest_with_limits<I>(
     transactions: I,
     max_count: usize,

@@ -216,6 +216,25 @@ Results
 - Notes:
 ```
 
+## Transaction input roots
+
+The proposer and validator stream ordered entrypoint hashes into a Merkle
+frontier. Each set bit in the running leaf count represents one completed
+subtree. Appending a leaf combines equal-sized subtrees like a binary carry.
+Folding the remaining subtrees from right to left preserves the canonical
+promotion of an unpaired node. Static validation does this on the caller
+after admission workers finish. Merging a lane suffix also streams the
+combined inputs once, computing exactly `n - 1` internal hashes for `n > 0`
+inputs. Commitments still bind the actual leaf count. Inclusion proofs
+retain the full tree.
+
+The output producer validates every proposal commitment before borrowing
+the input root. It retains that root through the same immutable input borrow.
+The execution commitment also reuses the verified root and counts the actual
+inputs after checking the output cache or the exact sealed body. A new
+attachment must pass validation again. Under codec accounting the original
+traversals still run at their original comparison points.
+
 ## Transfer digest work
 
 For an admitted single native Ed25519 payment, the executor can prepare the
@@ -227,16 +246,37 @@ compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
 
-For the one-unit fixture the preimage occupies 30 packed words and costs 16
-rate-two Poseidon permutations. In a worker batch of `g` payments sharing the
-first 24 words, the common 12 permutations run once. Each payment then runs
-four permutations for its own suffix and padding. This gives `12 + 4g`
-permutations for an isolated group. Within each sorted worker batch, complete
-rate-two blocks shared by different payer/payee pairs also reuse their prefix
-state. A transfer with no reusable prefix takes all 16 permutations. The CPU implementation
-uses the sparse partial-round factorization of the selected BN254 permutation.
-The independent reference vectors cover the published constants and hash
-outputs. [Poseidon, supplementary material B](https://eprint.iacr.org/2019/458)
+The planner sorts the eligible prefixes as pairs of words. In each contiguous
+group, the first and last prefix determine the common path in a compressed
+radix tree. The planner absorbs that path once and passes its sponge state
+to the workers for each distinct next pair. Even when a group spans workers,
+each distinct prefix of complete pairs costs one permutation for its last
+pair. The call hash, delimiter and final padding stay in each row's suffix.
+
+A preimage of `w` words costs `floor(w / 2) + 1` rate-two Poseidon
+permutations in isolation. The last five words cover the call hash and byte
+delimiter, leaving `floor((w - 5) / 2)` complete pairs eligible for sharing.
+For example, a 24-word payment costs 13 permutations. If `g` such payments
+share their first nine pairs, the group costs `9 + 4g` permutations regardless
+of worker count. Across groups, count each distinct nonempty prefix of
+eligible pairs once and add each row's suffix and padding cost.
+
+Each width-three permutation evaluates the 57 partial rounds with a
+scaled Cayley–Hamilton recurrence. The two coordinates outside the S-box
+follow a linear system of order two. Eliminating them leaves a four-term
+dot product that can be evaluated independently of the current fifth power.
+Including the final change of coordinates, mixing takes 234 field products
+and 60 Montgomery reductions, down from 289 and 173 with sparse matrix
+multiplication. These counts exclude the unchanged S-boxes and full rounds.
+The constants come from the selected BN254 parameters. Tests compare all
+three coordinates against the dense permutation and check independent
+hash vectors.
+
+Payment authorization streams each canonical frame with its eight-byte
+length delimiter. In ordinary execution the checksum pass measures the
+length before the first write. This removes six counting passes per payment.
+Encode and decode accounting scopes retain the separate length pass and
+the original quota checks.
 
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
@@ -255,6 +295,49 @@ Private roots check the fee definition's ownership and the debit's data space.
 Balance and supply checks borrow the numeric specification and total quantity
 from the stored definition. These checks avoid copying display metadata or
 resolving an alias for each movement and fee burn.
+
+## Transfer execution costs
+
+Ordinary storage children keep both checkpoint borrows from the start.
+A first edit installs the touch set and cleanup guard before cloning a key.
+An untouched child checks the parent and both cursors and confirms both
+checkpoints remain deferred. Only then can it advance the applied count
+without running the two empty rollback paths. Edited children retain
+their cleanup and rollback guards.
+
+The fee evidence check reads the current receipt head and encodes
+the snapshot every time. When there are no records, the fixed sibling
+path and key make the proof length depend only on the snapshot byte count
+in the default layout. Reuse is disabled under codec limits.
+
+Native state keys use account text. The formatter converts each 50-byte ID
+in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a
+`u64` because its maximum is `105^4 × 2^32 − 1`. Four-digit groups preserve
+internal zeros. Leading zero bytes retain their own zero digits. State paths
+made of allowed printable ASCII take one syntax pass before the NFC check.
+
+A single transfer resolves its borrowed balance inputs once for all journal
+and tape passes over the same pre-state. The borrow ends before applying
+the movement. The raw recorder and the resulting ordered witness bundles
+each undergo full public transcript verification. Later checks on the
+same immutable witness and inventory can reuse that result. A different
+inventory, reconstructed wire or active codec budget causes a fresh check.
+Current State, allocation ownership, write order and the D7 manifest remain
+independently checked.
+
+The signed identity calculation frames nested payload fields directly in
+the buffer used for all three hashes. On an immutable slice of transfer
+instructions, the AXT digest can frame each complete V1 entrypoint once
+in 2 KiB of reusable storage. Its domain, count, ordered lengths and
+complete wires include every signature and witness. Any miss discards
+the partial digest and runs the ordinary bounded passes. This also
+preserves the first refusal for mixed inputs and exhausted wire budgets.
+
+Publication frames each event in the World vector. The event Merkle
+tree separately hashes the bare bytes of each leaf. Each traversal
+can stage a small data or time event in one reusable buffer. Larger
+events stream through the original encoder. Neither digest authorizes
+the other. Active work, count or decode limits retain ordinary encoding.
 
 ## Authenticated ordinary asset transfer gate
 
@@ -328,15 +411,45 @@ append and the portable reader check all proposal and output commitments
 before reusing the input root with the observed leaf count. Enclosing codec
 budgets retain their original traversals and refusal order.
 
-When building the native execution commitment, State checks the complete
-output seal and returns its original finality header with an immutable borrow
-of the measured block. The seal check validates the proposal and every output
-Merkle leaf and cached node. The commitment builder rejects certificates and
-reuses both checks on that same borrow. Standalone commitments and calls under
-codec limits validate the tree and stream the full frame.
+Native history and parent-service readers also derive the proposal and
+certificate-free execution identities while the source frame is available.
+The history reader and the prepared parent reader use their strict
+decoders' exact byte comparisons. The prepared reader holds the complete
+charged input through the header and height check and moves the same
+decoded graph into its reserved shell. A separately acquired block must
+match the entire canonical frame, including the certificate, before either
+measurement is used. The proposal retains
+the first two length-prefixed fields and the execution retains the first
+three. Norito emits each absent field and regenerates each header and
+checksum. Only the proposal hash includes the Sumeragi payload domain.
 
-Before certificate attachment, the executor measures the certificate-free frame
-against the State output seal and witness. It moves that same execution through
+These measurements stay with one immutable block. When the successor check
+adopts the parent that the same attempt has already read, it can use both
+measurements on that exact shared body. It still checks the storage owner,
+slot, pool, State cut, root scope and parent linkage. An independent read
+derives its own measurements from its original bytes. The measurements
+confer no certificate or ancestry authority. The reader checks both
+lengths and hashes at their original verification points. A missing or
+different image, a lane merge, codec accounting or a tight archive limit
+uses the ordinary encoder. Requests for the actual proposal still fund and
+capture its bytes. The history walk releases the source buffer before
+reserving the receipt slots and reads every original again on a new walk.
+
+State measures the certificate-free frame while sealing the actual execution
+outputs. Attachment validates the proposal, output leaves and cached Merkle
+nodes. The original validated block carries that length and hash until its
+first mutable borrow. Cloning the block discards the measurement. The recorder
+also hashes the immutable witness during retention and binds that hash to the
+output seal. A separately offered witness is hashed independently.
+
+At commitment and again before certificate attachment, State checks the
+measurement against its own seal and frozen limits. It rechecks the live
+World delta, publication surface and source inventory. The commitment builder
+borrows the verified block and original finality header together and rejects
+certificates. Standalone commitments and calls under codec limits validate
+the tree and stream the full frame.
+
+After checking the captured witness, the executor moves the same execution through
 certificate attachment into an immutable shared block. Kura can reuse the
 measurement for that allocation when it checks the certified result preimage.
 An independently staged block takes the ordinary wire validation path. A
@@ -354,12 +467,14 @@ use that checked header root on the same borrow at the input-root comparison.
 Active codec scopes still charge the separate input traversal.
 
 Run `cargo bench -p iroha_data_model --bench chain_wire -- chain_wire/block_identity`
-to compare the original and revised hash traversals. The benchmark checks both
-identities against materialized canonical bytes before timing. It uses a
-checked-in history block by default. Set the benchmark-only
-`IROHA_BENCH_SIGNED_BLOCK` to the absolute path of a captured signed transfer
-block to measure a particular workload. Report block size and input count
-alongside these component measurements.
+to compare the original and revised hash traversals. The benchmark checks
+the stored and executed identities against materialized canonical bytes
+before timing. For a certified block without a lane merge the `receipt`
+cases include strict decoding and compare both receipt identities with the
+ordinary encoders. The default input is a checked-in history block. Set
+the benchmark-only `IROHA_BENCH_SIGNED_BLOCK` to the absolute path of a
+captured signed transfer block to measure a particular workload. Report
+block size and input count alongside these component measurements.
 
 For single submissions and ordered queue batches, State prepares the reader
 notification records before taking the lane lifecycle lock. It acquires the

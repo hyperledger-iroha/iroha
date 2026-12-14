@@ -49,6 +49,7 @@ def test_live_driver_correspondence(gate, live, lean):
     ("executorCommitInner", "!certificate.admitted_to(&self.state.ivm_execution_budget())", "false"),
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
     ("kuraWrite", "original_qc != *qc", "false"),
+    ("kuraWitnessedFrame", "overlay.verify_valid_execution_witness(valid, witness)?", "unchecked_identity(valid)"),
     ("kuraCompareProposal", "compare.position == compare.expected.len()", "true"),
     ("kuraValidateExecuted", "validate_with(block, root_scope, || None)", "validate_with(block, root_scope, || Some(wrong_identity()))"),
     ("kuraValidateIdentity", "result.execution.transaction_input_commitment != input_commitment()", "false"),
@@ -396,6 +397,14 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraSyncMarkerAfter", "if !fresh.is_some_and(", "if fresh.is_some_and("),
     ("kuraWriteMarker", "fresh.as_ref())?;", "None)?;"),
     ("kuraBoundSeal", "attachment.verify_binding(sealed).is_ok()", "true"),
+    ("kuraValidWire", "wire.0 <= norito::core::max_archive_len()", "true"),
+    ("kuraValidWire", "!norito::core::encode_work_accounting_active()", "true"),
+    ("kuraValidMutation", "self.sealed_wire = None;", ""),
+    ("kuraValidSign", "self.block_mut()", "self.block"),
+    ("kuraValidReplace", "self.block_mut().replace_signatures(signatures)", "self.block.replace_signatures(signatures)"),
+    ("kuraValidWitness", "|| Ok(measured)", "|| Ok(stale)"),
+    ("kuraVerifiedAttachment", "self.bound_seal(&attachment)?", "self.unchecked_seal()?"),
+    ("kuraSealAfterAttach", "attachment.block.commit_certificate().is_none()", "true"),
     ("kuraSealBoundMeasurement", "std::ptr::eq(measured.block, block)", "true"),
     ("kuraCheckWitnessWith", "if norito::core::decode_limits_active()", "if false"),
     ("kuraValidateSealWith", "appended_outputs_revalidate(block, &limits, wire_bytes)", "true"),
@@ -437,6 +446,7 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
 
 
 @pytest.mark.parametrize(("key", "old", "new"), [
+    ("kuraValidSign", "pub(crate) mod valid {", "#[cfg(test)] pub(crate) mod valid {"),
     ("qcDigestEntry", "impl Qc {", "#[cfg(test)] impl Qc {"),
     ("wireLimits", "impl WireMessage {", "#[cfg(test)] impl WireMessage {"),
     ("lanePop", "impl Lane {", "#[cfg(any())] impl Lane {"),
@@ -458,6 +468,14 @@ def test_conditional_and_shadow_owners_rejected(gate, key, old, new):
     text = replace_one((ROOT / path).read_text(), old, new)
     with pytest.raises(ValueError):
         gate._item(text, gate._source_code(text), key, path, owner, declaration)
+
+
+def test_valid_block_signer_ignores_builder_and_comment_braces(gate):
+    path, owner, declaration = gate._WIRING["kuraValidSign"]
+    source = (ROOT / path).read_text()
+    text = replace_one(source, "pub(crate) mod valid {", "pub(crate) mod valid /* { */ {")
+    item, _ = gate._item(text, gate._source_code(text), "kuraValidSign", path, owner, declaration)
+    assert "self.block_mut()" in item
 
 
 def test_conditional_module_edges_rejected(gate):

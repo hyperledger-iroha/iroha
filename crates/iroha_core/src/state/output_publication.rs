@@ -51,6 +51,38 @@ std::thread_local! {
     static EXTERNAL_EVENT_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Borrow the actual event sequence for its World value hash. The V1 vector
+/// has a count and one length-prefixed event per element. A small event can
+/// supply its prefix and body in one traversal regardless of nesting depth.
+struct PublicationEvents<'a>(&'a [EventBox]);
+
+impl norito::core::SerializePayload for PublicationEvents<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        use norito::core;
+        if core::effective_layout() != core::WireLayout::Compact
+            || core::encode_work_accounting_active()
+            || core::decode_limits_active()
+        {
+            return core::write_element_slice(writer, self.0);
+        }
+        core::write_seq_len(
+            writer,
+            u64::try_from(self.0.len()).map_err(|_| norito::Error::LengthMismatch)?,
+        )?;
+        let mut scratch = [0; 2048];
+        for event in self.0 {
+            if let Some(bytes) = crate::sumeragi::commitment::small_event_bytes(event, &mut scratch)
+            {
+                core::write_len(writer, bytes.len() as u64)?;
+                writer.write_all(bytes)?;
+            } else {
+                core::write_len_prefixed(writer, event)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Digest of the undelivered external events, plus the immutable payloads it hashed.
 ///
 /// Equality compares only the digest, exactly as before. A first capture retains a
@@ -124,7 +156,7 @@ impl ExternalEventSeal {
         }
         #[cfg(test)]
         EXTERNAL_EVENT_DIGESTS.with(|count| count.set(count.get() + 1));
-        let digest = hash_value(events)?;
+        let digest = hash_value(&PublicationEvents(events))?;
         // Only a first capture becomes a reference seal; comparison captures are discarded.
         let retained = prior
             .is_none()
@@ -732,6 +764,53 @@ mod tests {
         let before = EXTERNAL_EVENT_DIGESTS.with(std::cell::Cell::get);
         check();
         EXTERNAL_EVENT_DIGESTS.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn event_hashes_preserve_bare_leaves_and_framed_elements_across_scratch_misses() {
+        use crate::sumeragi::commitment::{event_commitment, small_event_bytes};
+        use iroha_crypto::{HashOf, MerkleTree};
+        use norito::core::{WireLayout, WireLayoutGuard};
+        let small = data_event("short");
+        let large = data_event(&"x".repeat(4096));
+        let mut bytes = [0; 2048];
+        assert_eq!(
+            small_event_bytes(&small, &mut bytes).unwrap(),
+            norito::codec::encode_adaptive(&small)
+        );
+        assert!(small_event_bytes(&large, &mut bytes).is_none());
+        let events = vec![
+            small.clone(),
+            time_event(1),
+            large,
+            small,
+            BlockEvent {
+                header: header(),
+                status: BlockStatus::Applied,
+            }
+            .into(),
+        ];
+        for n in 0..=events.len() {
+            let rows = events[..n].to_vec();
+            let expected = hash_value(&rows).unwrap();
+            let tree: MerkleTree<EventBox> = rows.iter().map(HashOf::new).collect();
+            let check = || {
+                assert_eq!(hash_value(&PublicationEvents(&rows)).unwrap(), expected);
+                let commitment = event_commitment(&rows).unwrap();
+                assert_eq!(commitment.map(|c| *c.root()), tree.root());
+            };
+            check();
+            norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), check);
+            for layout in [WireLayout::Compact, WireLayout::Dense, WireLayout::Fixed] {
+                let _guard = WireLayoutGuard::enter(layout);
+                check();
+                assert_eq!(
+                    norito::codec::encode_bare_with_layout(&PublicationEvents(&rows), layout)
+                        .unwrap(),
+                    norito::codec::encode_bare_with_layout(&rows, layout).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

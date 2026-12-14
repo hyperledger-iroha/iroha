@@ -108,6 +108,29 @@ impl CapturedExecWitness {
         self.source.leaves.as_slice()
     }
 
+    /// The sole constructor checks every bundle against this exact inventory
+    /// before moving the transcripts unchanged into the immutable wire. Assembly
+    /// edits only writes. A different inventory, reconstructed wire or active
+    /// codec meter must see the full preflight and canonical seal traversal.
+    pub(in crate::state) fn verify_transcripts_for(
+        &self,
+        inventory: &FastpqSourceInventoryV1,
+    ) -> Result<(), String> {
+        let wire = self.wire();
+        if std::ptr::eq(wire, self.wire.get())
+            && std::ptr::eq(inventory, self.source.inventory.as_ref())
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            // The deepest public field (Quantity) enters one value guard.
+            // At the nesting ceiling let the serializer report its original error.
+            && (wire.fastpq_transcripts.is_empty()
+                || norito::core::EncodeValueDepthGuard::enter().is_ok())
+        {
+            return Ok(());
+        }
+        inventory.verify_ordinary_witness_bundles(&wire.fastpq_transcripts)
+    }
+
     /// Compare canonical offered bytes with the exact retained source, without finality claims.
     pub(crate) fn verify_source_binding(&self) -> Result<(), String> {
         #[cfg(test)]
@@ -125,9 +148,7 @@ impl CapturedExecWitness {
                 "captured ordinary witness lost original custody or canonical ordering".into(),
             );
         }
-        self.source
-            .inventory
-            .verify_ordinary_witness_bundles(&self.wire().fastpq_transcripts)?;
+        self.verify_transcripts_for(&self.source.inventory)?;
         let mut family = self
             .wire()
             .writes

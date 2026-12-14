@@ -40827,7 +40827,7 @@ impl<'state> StateBlock<'state> {
                     entry_dataspaces: entry_dsid_bytes,
                     _source_inventory: Some(source_inventory),
                 });
-                state.bind_execution_output_witness(&witness)?;
+                state.bind_captured_execution_output_witness(&witness)?;
                 // Publish only after every fallible preparation and binding check.
                 state
                     .fields
@@ -40907,7 +40907,7 @@ impl<'state> StateBlock<'state> {
             if !witness.fastpq_batches.is_empty() {
                 return Err("ordinary captured witness contains prebuilt FASTPQ batches".into());
             }
-            inventory.verify_ordinary_witness_bundles(&witness.fastpq_transcripts)?;
+            witness.verify_transcripts_for(inventory)?;
             witness.verify_current(self)?;
         }
         Ok(())

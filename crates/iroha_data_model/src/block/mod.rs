@@ -659,11 +659,14 @@ impl SignedBlock {
     }
 
     fn refresh_entrypoint_roots(payload: &mut BlockPayload) {
-        let mut merkle = iroha_crypto::MerkleTree::<TransactionEntrypoint>::default();
-        for entrypoint in &payload.external_entrypoints {
-            merkle.add(entrypoint.hash());
-        }
-        payload.header.merkle_root = merkle.root();
+        // Only the final merged root is observed. Avoid rebuilding the right
+        // spine of a proof tree after every appended entrypoint.
+        payload.header.merkle_root = MerkleTree::root_from_typed_leaves(
+            payload
+                .external_entrypoints
+                .iter()
+                .map(TransactionEntrypoint::hash),
+        );
         payload
             .header
             .set_execution_context_hash(payload.execution_context.as_ref().map(HashOf::new));
@@ -961,19 +964,24 @@ impl SignedBlock {
         block: &dyn norito::core::SerializePayload,
         max_payload_len: u64,
     ) -> Result<(u64, Hash), NoritoFrameError> {
-        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len)
+        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len, &[])
     }
     pub(crate) fn hash_executed_projection(
         candidate: &impl norito::NoritoSerialize,
     ) -> Result<(u64, Hash), NoritoFrameError> {
-        Self::hash_block_projection(candidate, norito::core::max_archive_len())
+        Self::hash_block_projection(candidate, norito::core::max_archive_len(), &[])
     }
-    fn hash_block_projection(
+    pub(crate) fn hash_block_projection(
         candidate: &impl norito::NoritoSerialize,
         max_payload_len: u64,
+        domain: &[u8],
     ) -> Result<(u64, Hash), NoritoFrameError> {
         let mut wire_len = Ok(0);
         let hash = Hash::new_from_writer(|writer| {
+            // The consensus domain separates hashes, but is never part of the wire length.
+            if !domain.is_empty() {
+                writer.write_all(domain)?;
+            }
             wire_len = norito::core::write_canonical_with_checked_prefix(
                 candidate,
                 writer,

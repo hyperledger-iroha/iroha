@@ -623,6 +623,11 @@ impl WorldTransaction<'_, '_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SINGLETON_TRANSFER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl StateTransaction<'_, '_> {
     /// Record an unsupported authenticated owner without changing its business execution.
     pub(crate) fn poison_quantity_candidate_owner(&mut self) {
@@ -1293,7 +1298,15 @@ impl StateTransaction<'_, '_> {
         apply: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let prepared = {
+            // The journal, write plan and optional tape replay clones of this
+            // iterator over one immutable pre-state. Resolve a singleton only
+            // on its first visit, after the raw-write guard. The view borrows
+            // the original leg and expires before the business callback.
+            let singleton = std::cell::Cell::new(None);
             let kinds = legs.iter().map(|(source, destination, delta)| {
+                if let Some(kind) = singleton.get() {
+                    return Ok(kind);
+                }
                 if source.definition() != destination.definition()
                     || source.definition() != &delta.asset_definition
                     || source.account() != &delta.from_account
@@ -1301,7 +1314,7 @@ impl StateTransaction<'_, '_> {
                 {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
-                Ok(QuantityKindInput::Transfer(QuantityTransferInput {
+                let kind = QuantityKindInput::Transfer(QuantityTransferInput {
                     source: self.quantity_balance_input(source)?,
                     destination: self.quantity_balance_input(destination)?,
                     amount: &delta.amount,
@@ -1309,7 +1322,13 @@ impl StateTransaction<'_, '_> {
                     source_after: &delta.from_balance_after,
                     destination_before: &delta.to_balance_before,
                     destination_after: &delta.to_balance_after,
-                }))
+                });
+                if legs.len() == 1 {
+                    #[cfg(test)]
+                    SINGLETON_TRANSFER_RESOLUTIONS.set(SINGLETON_TRANSFER_RESOLUTIONS.get() + 1);
+                    singleton.set(Some(kind));
+                }
+                Ok(kind)
             });
             self.prepare_quantity_candidate_inputs(
                 authority,

@@ -2155,8 +2155,12 @@ impl SignedTransaction {
             identity_probe::note_call(self);
             identity_probe::note_computation(self);
         }
-        let mut payload = Vec::new();
-        norito::codec::encode_adaptive_into(&self.payload, &mut payload)?;
+        // The payload is needed by all three identities. Frame its nested
+        // fields in the owned buffer so an instruction is visited only once.
+        let payload = norito::codec::encode_bare_with_layout(
+            &self.payload,
+            norito::core::WireLayout::Compact,
+        )?;
         let mut signature = Vec::new();
         norito::codec::encode_adaptive_into(&self.signature, &mut signature)?;
         let mut bundle = Vec::new();
@@ -2183,12 +2187,8 @@ impl SignedTransaction {
         let entrypoint = match self.entrypoint_hash.0.get() {
             Some(hash) => *hash,
             None => {
-                let mut intent = Vec::with_capacity(payload.len().saturating_add(16));
-                norito::codec::encode_adaptive_into(
-                    &EncodedExternalEntrypoint(&payload),
-                    &mut intent,
-                )?;
-                HashOf::from_untyped_unchecked(Hash::new(&intent))
+                let intent = HashOf::try_new(&EncodedExternalEntrypoint(&payload))?;
+                HashOf::from_untyped_unchecked(Hash::from(intent))
             }
         };
         Ok(SignedTransactionIdentities {

@@ -87,13 +87,62 @@ let keypair = generate_mldsa_keypair_from_fips_seed(suite, seed.as_bytes()).unwr
 
 ## ML-DSA arithmetic and benchmarks
 
-Key generation and public-key recovery derive each matrix polynomial from
-`rho` immediately before multiplying it. Signing expands the matrix once and
-reuses it across rejection-sampling attempts. Each output coefficient is a dot
-product of at most seven terms. Accumulating the products in a signed 64-bit
-word allows one Montgomery reduction per coefficient. This choice follows the
-use-dependent time and memory trade-off studied for Dilithium.
+Key generation and public-key recovery stream two rows of the public matrix
+at a time. Signing expands the matrix once per call, then shares the matrix
+and `NTT(s1)` between strict secret-key validation and the signing loop.
+Hedged signing draws randomness only after validation. Each attempt
+overwrites the same polynomial buffers, whose coefficients are zeroized
+on drop. No expanded signing state is cached across calls.
+
+On Arm with SHA3 and the `simd` feature, key generation and signing use
+two SHAKE128 streams to expand entries in the same column together. All
+suites have an even row count. Signing pairs consecutive SHAKE256 streams in
+`ExpandMask`. Each lane squeezes exactly 576 or 640 bytes for its nonce.
+An odd final mask column uses the single-stream sampler.
+
+The portable matrix sampler decodes directly from the 21 little-endian
+words of each SHAKE128 rate. Eight candidates fit in three words. A
+maximum over complete groups lets the sampler accept them together.
+On rejection both samplers compact the decoded prefix in place. The
+portable path ORs eight differences `q − 1 − x` and uses the sign bit
+to identify intact groups. On little-endian NEON, each accepted lane
+`j` of four contributes `16 + 2^j` to a sum. Its low four bits select
+a shuffle preserving stream order, and the upper bits give the number
+of survivors. Both vectors of a group are loaded before either store,
+so overlapping writes are safe. Tests compare the resulting stream
+against an independent three-byte-at-a-time SHAKE reader.
+
+Each matrix product accumulates at most seven terms in a signed 64-bit word
+per frequency and uses one Montgomery reduction. For a resident matrix,
+the inner loop computes a complete dot product before storing the result.
+For the streamed matrix it accumulates across columns.
 [Takahashi et al., 2026](https://doi.org/10.1587/transinf.2025ICP0007)
+
+Portable packing and unpacking process the smallest group of fields that
+fills a whole number of bytes. The largest group fits eight 13-bit coefficients
+in 13 bytes. The mask sampler and the signature decoder share the same
+18- or 20-bit unpacking operation.
+
+The challenge polynomial has exactly `τ` signed unit coefficients. In the
+negacyclic product each output is therefore a sum of `τ` signed inputs.
+This bounds `c·s1` and `c·s2` by `τ·η = β`, and `c·t0` by `τ·4096`.
+The inverse transform returns those products in their centered ranges.
+Only ML-DSA-44 can reach the `γ2` rejection threshold for `c·t0`.
+Tests bound all eight inverse stages and check the extreme products
+against direct convolution. [FIPS 204, Algorithm 7](https://doi.org/10.6028/NIST.FIPS.204)
+
+Both transforms use a compile-time table of the bit-reversed powers of
+1753 in Montgomery form. Each root uses its even representative `r` in
+`(−q, q)`. For `R = 2^32`, take the signed low word `k = r·q⁻¹ mod R`
+and write `r = f·R + k·q`. Since `k` is even, Arm NEON can multiply by
+`k/2` with a rounded doubling multiply-high to obtain
+`m = floor((a·k + R/2)/R)`. The signed correction is exactly `a·k − m·R`,
+so the Montgomery product is `a·f + m·q`, including at rounding ties.
+The portable kernel computes the same `m` with a signed 64-bit product.
+Both kernels combine two adjacent butterfly stages at a time. Tests
+compare the results coefficient by coefficient against a radix-two
+transform using ordinary Montgomery reduction.
+[FIPS 204, §7.5](https://doi.org/10.6028/NIST.FIPS.204)
 
 Run `cargo bench -p soranet_pq --bench mldsa` for key generation, public-key
 recovery, signing, verification, and rejection of an incorrectly encoded hint.
@@ -103,56 +152,266 @@ runs.
 
 ### Valid signature verification
 
-`verify_mldsa` expands each public matrix polynomial as it accumulates
-the row product. It recovers the commitment one row at a time from
+`verify_mldsa` streams the public matrix. It recovers the commitment one row at a time from
 `A·NTT(z) − NTT(c)·NTT(2^d t1)`, applies the signature's sparse hints, and
-checks the challenge hash. The one-shot verifier uses fixed-size buffers.
+checks the challenge hash. Verification uses fixed-size scratch. Its
+polynomials contain only public values, so they skip the volatile wipe
+that the same types perform on drop in key generation and signing.
 [FIPS 204, Algorithm 8](https://doi.org/10.6028/NIST.FIPS.204)
 
 With the default `simd` feature on AArch64 CPUs with SHA3 instructions,
-the one-shot verifier computes two independent Keccak states per kernel call.
-One lane can absorb a 136-byte SHAKE256 block of the public key or the
-commitment transcript while the other squeezes a 168-byte block of
+one-shot verification pairs the first public-key block with the first
+challenge squeeze. A prepared key supplies `tr` directly, so the challenge
+can share a call with the first message block instead.
+
+During matrix expansion one lane can absorb a 136-byte SHAKE256 block
+of the public key, message representative input or commitment while
+the other squeezes a 168-byte block of
 `SHAKE128(rho || column || row)`. Each sponge uses its own capacity and
-padding. As each pair of matrix rows finishes, the verifier packs the hinted
-high bits in row order. Complete blocks of `mu || w1Encode(w1)` can then
-share kernel calls with the next row pair. One matrix-product row is reused
-throughout verification. Rejection sampling continues independently until
-each polynomial supplies 256 accepted coefficients. [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202)
+padding. As each matrix row finishes, the verifier packs the hinted
+high bits in row order. It waits until the final matrix row to absorb
+the available blocks of `mu || w1Encode(w1)`. This keeps earlier matrix
+streams independent once the key and message hashes finish. The verifier
+reuses row scratch throughout. Each polynomial continues rejection
+sampling independently until it has 256 accepted coefficients. [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202)
 and [Lee et al., two-way Keccak on Arm, §3.9.2](https://www.mdpi.com/2079-9292/15/7/1456)
 
 For full 168-byte SHAKE blocks on little-endian Arm with NEON, the paired
-sampler unpacks four 23-bit candidates per byte shuffle. If the largest of
-the 56 candidates is below the modulus, it accepts the entire block.
+sampler unpacks four 23-bit candidates per byte shuffle. With SHA3, while
+both matrix entries have room for a full block, their states stay
+interleaved between permutations. For three successive words `a, b, c`
+of either stream, the decoder takes the first 12 bytes of `(a, b)`
+and the last 12 bytes of `(b, c)`. This covers eight candidates without
+writing out both full states. If the largest of the 56 candidates is
+below the modulus, the sampler accepts the entire block.
 After four full blocks at most 224 coefficients have been accepted. When
-32 to 55 places remain, the sampler tests the first 32 candidates together.
-If all pass, decoding resumes at byte 96 for any remaining places. A rejected
-prefix is replayed from byte zero by the portable decoder, which processes
-eight candidates from three 64-bit words and preserves stream order. The 10-bit
-public-key fields and 18- or 20-bit response fields use fixed-width
-little-endian decoding.
+32 to 55 places remain in both streams, the paired sampler reads the
+first 32 candidates directly from the interleaved state. If only one
+more coefficient is needed after compaction, it tests word 12 directly.
+Otherwise the tail reader resumes at byte 96 using just words 12–20.
+An additional squeeze is still possible if those candidates run out.
 
-The verifier reduces the difference of the two products before the inverse
-NTT. An integer-bound regression test checks all eight butterfly stages against
-signed 32-bit limits, including the largest public inputs across the three
-suites. This follows the coefficient-bound approach used to audit ML-DSA
+The little-endian NEON decoder reads 16 public-key fields or eight response
+fields at a time. Both 16-byte loads stay within the same 18- or 20-byte
+group. The verifier decodes directly into the polynomial buffers.
+
+The verifier distributes the factor `2^13` across the public vector and
+the challenge. Since `6109 × 3974149 ≡ 8192 (mod 8380417)`, multiplying
+their scaled transforms gives the required product at every frequency.
+This also works with a prepared public vector. The first two transform
+levels evaluate four coefficients directly. For the public vector, the
+centered residues of `6109 × (1, ζ₁, ζ₂, ζ₃)` are
+`(6109, −104439, −151502, −20497)`. Their absolute values sum to 282,547,
+the minimum across nonzero scales. Negation preserves the sum and any
+larger first coordinate alone exceeds it, so the test only needs to
+search positive scales through 282,547.
+
+Both the 10-bit public fields and the signed unit challenge fit their
+respective four-term sums in signed 32-bit arithmetic. The remaining six
+levels use ordinary Montgomery butterflies. This removes `256 × (K + 1)`
+Montgomery reductions per one-shot verification, including 2,304 for
+ML-DSA-87. For each frequency, the verifier subtracts the challenge product
+from the unreduced matrix dot product in a signed 64-bit accumulator.
+A single reduction gives the inverse NTT input with absolute value at
+most 7,374,362. An integer-bound test checks all eight inverse stages
+against signed 32-bit limits for all three suites. This follows the
+coefficient-bound approach used to audit ML-DSA
 reduction placement. [Lee, Lim and Yoon, 2026](https://eprint.iacr.org/2026/1032)
 
-On AArch64 targets with NEON and the `simd` feature, the forward and inverse
-transforms process four Montgomery products at a time. For a coefficient
-`a`, a twiddle `z` and `R = 2^32`, the signed correction
-`t = a·z·q⁻¹ mod R` makes the low words of `a·z` and `t·q` identical.
-Subtracting their doubled high halves and halving therefore gives exactly
-`(a·z − t·q)/R`, including for negative coefficients. Interleaved loads
-let four independent four-point transforms complete their two shortest
-butterfly stages before storing the results. The verifier also packs the
-hinted commitment directly from byte-sized high bits, four 6-bit fields or
-two 4-bit fields at a time. [Becker et al., Algorithm 12](https://eprint.iacr.org/2021/986)
+Little-endian NEON processes 16 frequencies at a time. Within each group,
+let `P` transpose the 4×4 block of coefficients. For pointwise multiplication,
+`P(x ⊙ y) = P(x) ⊙ P(y)`. The final forward butterflies can therefore leave
+their four vectors in register order for the first inverse butterflies.
+For fresh keys, the matrix and response stay in sampled order. Only the
+completed dot product is transposed before subtracting the challenge
+product. For prepared keys, the matrix is transposed once at setup and the
+response transform produces that same order. Neither path changes the
+order of coefficients presented to hint processing.
 
-For repeated signatures under one public key, prepare the key once and reuse
-it. Preparation retains the expanded matrix, transformed public vector and
-public-key hash. Its heap payload is 20,544 bytes for ML-DSA-44, 36,928 for
-ML-DSA-65 and 65,600 for ML-DSA-87. SoraNet admission-token verifiers share
+The portable verifier folds the inverse scale
+`S = R²/256` into the final butterfly. For the difference `d` and final
+root `T`, `REDC(REDC(d·T)·S) ≡ REDC(d·(T·R/256)) mod q`. The sum branch
+uses `S` directly. This saves 128 Montgomery multiplications and a separate
+scaling pass per row. Both outputs lie in `(−q, q)`. Signing keeps its
+original representatives for the norm checks.
+
+It encodes both the high bits and the hint direction in one
+signed byte. For an inverse-transform coefficient `x`, let `q = 2mγ₂ + 1`
+and `h = (−x · floor(2^47 / γ₂)) >> 47`. The reciprocal error is less than
+one coefficient unit and moves the product toward zero. Consequently
+`h ≡ −ceil((x mod q) / γ₂) mod 2m`. The low part is positive exactly when
+`h` is odd. Flipping bit zero at each hint index and packing
+`floor(−h/2) mod m` implements UseHint without rereading the coefficients.
+Tests compare both hint values against integer division for every signed
+representative in `(−q, q)`.
+
+On NEON the last two inverse levels compute the same code directly as
+`h = floor(−Bx/q) mod B`, where `B = (q − 1)/γ₂`. For a Montgomery
+root `r = Rf + kq`, `R = 2³²` and `x ≡ fy mod q`, form the fixed-point
+word `w ≡ ky − yr/q ≡ −Rx/q mod R`. Rounding the reciprocal and using
+a rounded doubling multiply introduce less than one unit of error.
+At zero the rounded product is exact.
+
+The odd branches before scaling are `eb + od` and `ob + ed`, where
+`e, o` are the ordinary roots represented by `−ζ₃, −ζ₂`. Compute
+`(e + o)(b + d)/2` and `(e − o)(b − d)/2` with the scale folded in,
+then add and subtract. The combined error is less than two units.
+At an exact boundary it is an integer in `{−1, 0, 1}`, so adding one
+unit keeps both results in the correct bin. Since `B` divides `q − 1`,
+every nonzero residue lies at least `R/(Bq) > 5` units from a bin edge,
+enough to tolerate both errors and the bias. This replaces 384 Montgomery
+products per row with 256 fixed-point products. The verifier extracts
+the code bytes from the registers holding the last butterflies.
+
+For ML-DSA-44, `B = 88`. A signed doubling multiply-high by `44·2²⁴`
+places `floor(88w/R)` in the high byte. This gives a signed code from
+−44 to 43. Flipping bit zero at hint indices preserves that interval,
+so only a negative result needs correction after halving `−h`.
+For ML-DSA-65 and ML-DSA-87, `B = 32`. The high byte of `w` is already
+`b = 8h + t`, `0 ≤ t < 8`. Flipping bit three at hint indices and packing
+`floor((7 − b)/16) mod 16` implements UseHint.
+
+`verify_mldsa_pair` checks two signatures with an empty context. Each
+position has its own public key, message, response, hints and commitment.
+On Arm SHA3 with `simd`, the two SHAKE256 states share permutation calls
+for the key hashes, message representatives, challenge seeds and final
+commitments. This also pairs the last commitment blocks after both matrices
+are finished. Challenge rejection sampling refills each state independently.
+
+Both Arm verification paths normally expand two matrix entries at a time
+within one key. With an odd column count, the final column of two successive
+rows is sampled together. The next row uses that entry in place. Keeping
+one whole row available lets NEON accumulate its dot product and subtract
+the challenge product in registers. The paired verifier reuses the row
+scratch for both signatures.
+
+On Apple silicon macOS with SHA3, independent matrix entries can
+run in triples. Each round advances two states using the
+vector SHA3 instructions and a third using integer rotates and Boolean
+operations. The third state has independent capacity, padding and
+rejection sampling. In the three-state kernel, two adjacent vector words
+form a 32-byte table. Byte `j` of stream `h` in the corresponding pair of
+64-bit words is at `j + (j & 8) + 8h` for `0 ≤ j < 16` and `h ∈ {0,1}`.
+One table lookup selects the stream and unpacks four candidates. Indices
+at least 32 zero-fill the high byte.
+
+For short paired checks, write the column count as `L = 3a + b`.
+Each row uses `a` triples. Group the final `b` columns across rows,
+keeping these entries in row order at the end of the nine-polynomial
+scratch buffer. Advance the start of the next row by `b` slots after
+consuming each tail. This samples 12 of 16 entries in triples for
+ML-DSA-44, all 30 for ML-DSA-65 and 54 of 56 for ML-DSA-87. The
+remaining entries run in pairs. With five squeezes per entry, the two
+matrices take 60, 100 and 190 kernel calls respectively. These are
+invocations of different widths and costs.
+
+For individual ML-DSA-44 and ML-DSA-65 checks with at most 69 message
+and context bytes combined, the first public-key block shares a call
+with the challenge. The remaining key and message hash takes 10 or 15
+blocks. Write `L = 3 + b` and sample the last `b` columns of the first
+`K/b` rows in pairs. Each pair takes five squeezes and advances the hash
+by five blocks in the third lane. This covers exactly `5K/2` blocks.
+The first three entries of each row overwrite slots whose previous
+contents have already been consumed. ML-DSA-65 groups the six remaining
+trailing entries in two triples.
+
+Before the final row, four or five complete commitment blocks are ready.
+The verifier interleaves them with the last three matrix entries, then
+finishes each matrix stream independently if rejection sampling needs
+more output. With five squeezes per entry and one for the challenge,
+ML-DSA-44 uses 30 triple, three paired and three single calls. ML-DSA-65
+uses 54 triple, five paired and two single calls. The same kernels serve
+individual verification and whole checks within a batch.
+
+For one ML-DSA-87 signature with at most 69 message and context bytes
+combined, the 66-byte prefix and message fit in a single padded block.
+On Apple silicon the first triple advances the first public-key block,
+the challenge and column 5 of row 7. The verifier saves the entire third
+sponge, including its capacity. Four pairs of matrix streams advance
+alongside the remaining 19 key blocks and one message block. These fill
+row 0 and column 6 of row 1. The next 42 entries run in triples,
+completing rows 1–6 and saving column 6 of row 7.
+
+Call columns 0–5 of row 7 A–F. F has already advanced once. The seven
+available commitment blocks advance with EF twice, AB three times and
+CD twice. ABF then need two more squeezes each and CDE need three each.
+This leaves only the last data block and the padding block to absorb
+sequentially. Extra rejection squeezes advance only the matrix streams.
+
+For 70–1,973 combined bytes, the first and last rows each reserve four
+entries for the transcript. Their remaining three entries form one
+triple per row. Rows 1–3 share a triple for their seventh columns, as
+do rows 4–6. Both schedules keep one complete row and at most two
+future entries. Longer inputs use triples on intermediate rows once
+the key and message no longer need partners.
+
+The three-state kernel keeps three of its four spilled scalar words
+in registers for the next column parity calculation. Round `r` reads a
+four-word window beginning at `2r` and writes its successor beginning at
+`2r + 2` after all input loads. This keeps each pair naturally aligned.
+The 1,536-byte frame holds 52 scratch words and two copies of each round
+constant so both vector lanes can load the same value in one instruction.
+The two-state kernel loads from the same duplicated table directly.
+Four rounds share one pointer advance and branch. The 512-byte alignment
+lets the low nine bits of the pointer count exactly six such groups.
+Each 16-coefficient NEON group of the reusable row also starts on a
+64-byte boundary. On Apple silicon the ordinary verifier prefetches the
+encoded ML-DSA-87 public key and signature at the start of each call.
+It retains no key state between calls.
+
+The paired verifier streams both messages directly from their borrowed
+slices. The first eight words of each sponge carry its 64-byte digest into
+the next input. The verifier clears all other words, absorbs the domain
+prefix and message, then repeats the digest handoff for the packed high
+bits. After the first message block, each challenge can advance one
+excess block of the longer message. If fewer than two excess blocks remain,
+the challenges share a call instead. The two matrices then take the largest
+even number of remaining excess blocks they can accommodate. The common
+message blocks and the commitment hashes run in pairs.
+
+For consecutive full SHAKE256 blocks, the Arm SHA3 kernel keeps corresponding
+state words in the same register across permutations. Each block contributes
+17 new pairs of rate words. The eight capacity words in each state carry
+through unchanged during absorption. Each permutation still processes all
+25 words for 24 rounds. A sequential tail uses the low lane alone.
+
+For a run of five full SHAKE256 blocks, the verifier can instead devote
+the other lane to one matrix entry. The high lane exposes its 21 SHAKE128
+rate words after each permutation. Both sponges retain their full state,
+so a matrix stream can refill independently. Padding and transitions
+between digests use the block-by-block schedule.
+
+Let `T₁` and `T₂` count padded SHAKE256 blocks along the two key → message →
+commitment chains. With five squeezes per matrix entry and one per challenge,
+set `B = 5KL + 1`. The two matrices and challenges supply `2B` independent
+squeezes. For unequal lengths, the longer message can use two of them
+per saved call. In two-state units the pair therefore takes
+`max(T₁, T₂, B + ceil((T₁ + T₂) / 2))` permutation calls. This meets both
+the longest-chain and the two-lane work bounds under these assumptions.
+For 32-byte messages that gives 99, 174 or 311 calls for two signatures in
+ML-DSA-44, -65 or -87. `MlDsaSuite::verification_pair_savings` compares
+this estimate with two optimized individual checks. Two triples count as
+three pairs in this model. The model counts work, and elapsed time also
+depends on instruction throughput and worker availability. Rejection
+sampling continues as needed in each lane.
+
+For recurring signers, prepare each public key once and reuse it across
+batches. Preparation fills the expanded matrix, transformed public vector and
+public-key hash directly in one heap allocation. Its payload is 20,544
+bytes for ML-DSA-44, 36,928 for ML-DSA-65 and 65,600 for ML-DSA-87.
+The allocation holds only public values. Dropping the key frees it without
+individually wiping the public coefficients. Polynomials owned by signing
+and key generation retain their zeroization on drop.
+
+On Arm SHA3, preparation overlaps the public-key hash with sampling matrix
+entries directly into their final rows. For `R` padded public-key blocks and
+five squeezes per entry, the `5KL + R` permutations take
+`ceil((5KL + R) / 2)` calls. The totals are 45, 83 and 150 for ML-DSA-44,
+-65 and -87. Only ML-DSA-65 has an unpaired final block. The test
+`preparation_pairs_the_key_hash_with_matrix_squeezes` counts calls and
+compares every matrix entry and the digest with independent SHAKE readers.
+
+SoraNet admission-token verifiers share
 one prepared issuer key across clones.
 
 ```rust
@@ -170,13 +429,185 @@ fn verify_messages(
 }
 ```
 
+For empty contexts, `MlDsaPreparedVerifyingKey::verify_pair` accepts two
+keys of the same suite. On Arm SHA3 with `simd`, each lane starts with its
+own stored public-key digest. Let `a` and `b` count padded message blocks
+including that digest and the two prefix bytes. Let `c` count padded
+commitment blocks. Assuming one squeeze per challenge, two separate
+prepared verifications take `a + b + 2c` permutation calls, since each
+can pair its challenge with the first message block. A paired verification
+takes `max(a, b, 1 + ceil((a + b) / 2)) + c`. A gap of at least two
+blocks lets both challenges advance the longer message. For two 32-byte
+messages this reduces the count
+from 16 to 9 for ML-DSA-44 and -65, and from 20 to 11 for ML-DSA-87.
+Each lane still computes its own matrix product and verifies its challenge.
+
+`iroha_crypto::pqc_verify_prepared_batch_deterministic` takes a slice of
+borrowed prepared keys in message order. The caller chooses which keys to
+retain. For 64 distinct signers the payloads total about 1.25, 2.25 or
+4.00 MiB respectively. Use the encoded-key API for one-off signers.
+Run `cargo bench -p iroha_crypto --bench signature_verification -- prepared`
+to measure setup and cleanup, individual verification and batched verification
+with 64 distinct prepared keys.
+
 Run `cargo bench -p soranet_pq --bench mldsa_verify` to compare the previous
 RustCrypto one-shot verifier with the streamed and prepared paths. It also
-compares both implementations with a prepared key and measures preparation
-plus drop separately. Each timing is the median of nine passes over 64 valid
-signatures on 128-byte messages with a five-byte context. The benchmark
-alternates measurement order and uses per-thread CPU time on Linux and macOS.
-Key generation and signing happen before timing.
+compares both implementations with a prepared key, measures preparation
+plus drop separately, and times preparing a fresh key for each verification
+against direct one-shot verification. Those results are medians of nine passes over 64
+cases with 128-byte messages and a five-byte context. Additional one-shot
+runs use 32-byte messages with an empty context and 4, 16, 32 and 64 KiB
+messages with the five-byte context. The final comparisons measure the
+optimized individual verifier (A) and paired verifier (B) with 64 distinct
+keys and an empty context, first encoded and then prepared on both sides.
+They cover equal lengths of 32 bytes and 64 KiB, plus a 64 KiB message
+paired with 48 KiB or 32 bytes. Each reports the median of `1 − (B₁ + B₂)/(A₁ + A₂)`
+over 41 alternating ABBA and BAAB quartets. These comparisons use per-thread
+CPU time on Linux and macOS. The 32-byte wall-time measurements report
+p50, p95, p99 and the number of calls strictly below 30 µs. The warmed corpus
+uses 7,744 individual calls over 121 rotations of 64 encoded keys. The
+separate ML-DSA-87 fresh-key run visits 4,096 distinct encoded keys once
+per verifier in a permuted order. On Arm SHA3 with SIMD it compares
+ordinary verification with helper limits from one through four. Key generation, signing and helper
+construction happen before timing. Each call includes any scheduling delays.
+
+For one signature at a time, construct a `MlDsa87Verifier` once and call
+`verify(public_key, context, message, signature)` with the encoded inputs.
+On Arm SHA3 with `simd`, `MlDsa87Verifier::new()?` starts four helpers.
+Use `MlDsa87Verifier::with_helper_limit(n)?` to start up to `min(n, 4)`.
+Zero uses ordinary verification without threads. The caller validates the
+response and computes the transforms in a reusable buffer while helpers
+expand the matrix. The message stays on the caller. This schedule covers
+at most 69 combined context and message bytes. Other inputs and CPUs
+use ordinary verification.
+
+Helpers take row pairs in order of arrival, starting with rows 2–3,
+then 4–5, 6–7 and finally 0–1. The caller counts these arrivals when the
+transforms are ready and publishes the buffer without copying its 8 KiB
+of coefficients. On Apple silicon each pair uses two triples per row
+and pairs the final columns. Other Arm SHA3 CPUs pair all seven columns
+across rows.
+
+| Helpers admitted | Caller | Helpers |
+|---:|---|---|
+| 4 | Hash the public key and message | One row pair each |
+| 3 | Assemble rows 0–1 | Each adds two columns of row 1 to its pair |
+| 2 | Assemble rows 0–1, including the remaining two columns | Each adds two columns of row 1 and one of rows 6–7 |
+| 1 | Assemble rows 0–1 and compute rows 4–5 | Compute rows 2–3, four columns of row 1 and rows 6–7 |
+| 0 | Start the ordinary schedule | Late arrivals can supply rows 6–7 and then 4–5 |
+
+With no initial arrivals, the caller checks for a complete suffix before
+rows 4 and 6. The first late helper starts at the end of the matrix. It
+can claim rows 4–5 if another helper has not already claimed them. The
+caller closes those claims before row 4 and never waits for a suffix.
+It uses only complete packed pairs and absorbs all nine commitment
+blocks locally if it takes a suffix. Some matrix work can overlap.
+
+With one to three helpers, the Apple silicon caller squeezes row 0 and
+column 6 of row 1 alongside the 20 hash blocks remaining through `mu`.
+With one helper, the caller computes columns 4–5 of row 1 and all of
+rows 4–5 before it needs the helper’s columns. If rows 2–3 are still
+missing, the caller computes rows 6–7 while the helper catches up.
+The caller recomputes missing columns when assembling row 1.
+After six rows, `mu` and the packed rows supply 832 bytes. If the last rows are pending,
+the caller absorbs six complete 136-byte blocks, carrying the last 16
+bytes forward. The final hash always covers the same ordered transcript.
+Both helper and caller waits are bounded. The caller recomputes missing
+results locally and checks the commitment.
+
+Each worker can hold one active request and one queued request. Including
+the caller, at most nine buffers can retain public verification data.
+The caller reuses a buffer only after every worker has released it,
+replaces its key and hints and resets all publications before dispatch.
+No verification depends on an earlier key or result. Helpers briefly
+poll between calls, sleep when idle and join on drop. This trades CPU
+time for latency and can be slower under contention.
+Ordinary `verify_mldsa` never starts helpers.
+The [helper-limit measurements](benches/results/mldsa-limited-87-m2-ultra.md)
+include short fresh-key calls under load. The
+[earlier four-helper comparison](benches/results/mldsa-fresh-87-m2-ultra.md)
+also measures pool setup separately.
+
+Run `cargo bench -p iroha_crypto --bench signature_verification -- batch`
+to measure elapsed time. The distinct-key cases cover 2–2,048 signatures over
+32-byte messages, a mix of 0–69 bytes, staggered lengths, 64 KiB messages and batches at
+or above the parallel work limit. All encoded matrix expansions are timed.
+With `rayon`, the parallel controls use one or two optimized individual
+checks per job with the same eight-worker limit. For one short window,
+`individual_balanced` also matches the batch job sizes and the choice of
+schedule at two keys. The same-key cases include
+preparation and cleanup. Key generation and signing precede the timer.
+
+A window of fresh keys can contain up to 1,024 messages when each is
+shorter than 70 bytes. Each message then needs a single SHAKE256 block
+including the empty-context prefix and padding. For `w` workers, each
+complete group of `2w` signatures yields `w` pairs. Of the remaining
+`r` signatures, form `max(0, r − w)` pairs and leave the rest single.
+Issue the pairs first. For equal-cost checks this keeps worker loads
+within one signature and maximizes pairing under that constraint.
+Other windows take the longest prefix of at most 128 signatures
+and 8 MiB of messages. An oversized message runs alone. Parallel CPU work
+normally starts at three fresh keys or 16 prepared keys. Inside an
+installed multi-worker Rayon pool, two short fresh-key checks can use
+`rayon::join` directly. Otherwise two keys share a single paired check.
+The [small-batch CPU measurements](benches/results/mldsa-cpu-small-m2-ultra.md)
+compare all three individual schedules with the same worker limit.
+
+With the `rayon` feature, `verify_mldsa_batch_split` uses an installed
+multi-worker Rayon pool with Arm SHA3 and `simd` when every message is
+at most 69 bytes. This opt-in helper splits batches by signer. Each signer
+has its own matrix and final commitment comparison. While one worker owns
+both halves of a join, adjacent leaves can finish their commitments in two
+SIMD lanes. Each leaf supplies its full Keccak state and its own padded
+blocks. A second worker taking a key signals that the remaining checks can
+finish independently. The flag changes only which worker finishes a hash.
+Errors still follow input order, including when a later signature has a
+malformed encoding. Other inputs and CPUs use individual checks on the
+caller. No pool is created.
+
+For a single signature the same helper instead partitions the output
+rows of the equation. A worker borrows the transformed
+response and challenge and computes complete rows through the inverse NTT,
+hint and packing steps. The workers write disjoint slices in row order.
+ML-DSA-44 uses two groups of two rows, ML-DSA-65 uses three groups of two
+and ML-DSA-87 uses two groups of four. Keeping adjacent rows together lets
+the sampler pair the last column when the column count is odd.
+
+The measurements did not justify automatic selection in `iroha_crypto`.
+Run `cargo bench --locked -p iroha_crypto --bench mldsa_cpu` to compare
+the helper with whole-signature and row-parallel individual checks and
+the default batch API. See the [matched CPU measurements](benches/results/mldsa-cpu-streams-m2-ultra.md)
+and the [earlier row projection trial](benches/results/mldsa-cpu-rows-m2-ultra.md).
+
+On Apple silicon macOS, `iroha_crypto/mldsa-metal` (included in the daemon's
+`accel-metal` feature) enables a separate schedule for large short-message
+windows. Each key has an independent SHAKE128 matrix. The GPU can expand
+these matrices concurrently with sampling the challenges and hashing
+each key and message. A group of 128 threads transforms each polynomial,
+then one group per row computes the dot product, subtracts the public-key
+correction, inverts the transform and packs the hinted high bits. The host
+compares every recomputed commitment with its original signature.
+
+The minimum GPU window sizes are 1,024, 768 and 512 for ML-DSA-44, -65
+and -87 respectively. One process-wide workspace holds at most 1,024
+signatures and 87,292,936 bytes of Metal buffers. First use compiles
+the kernels. Busy or unavailable hardware, incomplete rejection sampling
+or a failed check leaves the unverified suffix for the CPU. No verification
+result or expanded key is reused. See the [short-message measurements](benches/results/mldsa-short-m2-ultra.md)
+for controls and hardware costs.
+
+For the remaining mixed lengths the scheduler sorts indices by descending message length
+and maximizes estimated permutation savings in linear time after sorting.
+It tracks the parity of padded block counts because two excess blocks can
+share two independent squeezes, saving one call. One unmatched block
+cannot do that. Only indices move, so each signature stays bound to its
+own key and message. The scheduler tests compare the total savings to an
+exhaustive search over all pairings of small batches.
+
+See the [batch window measurements](benches/results/mldsa-window-m2-ultra.md)
+for comparisons against optimized individual verification on one worker
+and at equal worker limits. The [transform measurements](benches/results/mldsa-distinct-batch-m2-ultra.md)
+cover the previous schedule and the cost of preparing distinct keys.
 
 Before paired matrix expansion and fixed-width decoding, three optimized
 benchmark runs on an Apple M3 Max (macOS arm64, Rust 1.99.1) gave the
@@ -240,11 +671,11 @@ respectively. Both versions in this comparison used the portable transforms
 and matrix sampler. Each timing includes decoding a public key and its
 signature. [Paired CPU samples for both configurations](benches/results/mldsa-distinct-m3-max.csv)
 
-### Pairing public-key hashing with matrix expansion
+### Public-key hashing and matrix expansion on the M3 Max
 
 SHAKE128 and SHAKE256 use the same 24-round Keccak-f[1600] permutation.
 The Arm kernel evaluates `(P(s), P(t))` in a single call even when the two
-states have different rates. The 64-key benchmark corpus required five
+states have different rates. In this earlier experiment, the 64-key benchmark corpus required five
 squeezes for every matrix polynomial. Sharing kernel calls between
 SHAKE256(pk) and matrix expansion reduced the combined invocation counts
 from 50 to 45 for ML-DSA-44, 90 to 85 for ML-DSA-65, and 160 to 150 for
@@ -273,13 +704,13 @@ and 48.7% of main-thread samples, respectively. The corresponding shares
 for the saved binary in this session were 44.7%, 51.7% and 53.4%.
 [Raw paired measurements for both pass lengths](benches/results/mldsa-distinct-keccak-m3-max.csv)
 
-### Scheduling commitment hashing across row pairs
+### Scheduling commitment hashing in the row-pair benchmark
 
 For two matrix polynomials requiring five squeezes each, let `h ≤ 10` be
 the number of ready SHAKE256 blocks. Pairing `⌊h/2⌋` blocks with one
 polynomial and `⌈h/2⌉` with the other gives `5 + ⌈h/2⌉` kernel calls
 instead of `5 + h`. The hash blocks stay in input order. While hashing
-the commitment, the verifier carries an odd block into the next row pair.
+the commitment, this benchmark carried an odd block into the next row pair.
 This uses the stream regrouping principle studied by Zhang et al.
 [Efficient SIMD SHAKE through Cost-Aware Permutation Scheduling](https://opencryptology.org/2026/2666)
 
@@ -329,39 +760,98 @@ valid keys per suite, the depths were 24,648 → 24,328 bytes for ML-DSA-44,
 30,360 → 26,472 for ML-DSA-65 and 44,064 → 30,616 for ML-DSA-87.
 These figures cover this compiler, target and input corpus.
 
-### Scheduling the message representative
+### One-shot permutation bound in two-state units
 
-For one-shot verification on Arm SHA3, a message representative whose padded
-input occupies two SHAKE256 blocks can share permutation calls with matrix
-expansion. The input is `tr || 0x00 || ctx_len || ctx || message`.
-With the five-byte benchmark context, messages of 64, 128 and 201 bytes
-exercise one, two and three blocks respectively. The 128-byte workload takes
-the new path. In a subsequent shared M3 Max run, median paired verification latency
-at 128 bytes fell by 0.88%, 0.41% and 0.48% for ML-DSA-44, -65 and -87.
-[Paired timing results and method](benches/results/mldsa-distinct-shared-m3-max.md)
+The Arm SHA3 verifier processes the public key, message representative
+and commitment in order. At each SHAKE256 boundary it retains the
+64-byte digest (`tr` or `mu`) and clears every other lane. The next
+input has 64 zero bytes in that position, so XOR leaves the digest in
+place. Complete message blocks are borrowed. The prefix and padding
+need at most four blocks of scratch, independent of message length.
 
-For the 64 distinct keys and 128-byte messages in that comparison, the
-scheduled verifier takes 53, 90 and 158 Keccak kernel calls for ML-DSA-44,
--65 and -87 respectively in the verification model, including the challenge.
-The current row-pair layout leaves room to remove at most **one, one and
-zero** more calls by changing their order. These are counts for this corpus.
+Each matrix pair can supply ten partners for those dependent hash
+blocks, five per entry. The verifier schedules the largest available
+even number up to ten. It can pack rows independently of `mu`, so a
+lone message block may wait for the final row. On ML-DSA-87 with a
+128-byte message and five-byte context, this block and seven available
+commitment blocks use four partners from each of two matrix streams.
+The padded commitment suffix is absorbed directly from the row buffer.
 
-To obtain the bound, count each useful permutation of one state once. The
-matrix streams take five squeezes each, the challenge takes one, and the
-public key, message representative and commitment take their padded SHAKE256
-block counts. This gives `U = 100, 175, 312` useful permutations. Before
-the last pair of rows is ready, only `64 + (K − 2) × packed_row_bytes`
-commitment input bytes are available. The last `S = 4, 3, 3` commitment
-blocks must therefore run in sequence after all matrix work. A two-state
-kernel needs at least `S + ceil((U − S) / 2)` calls, or 52, 89 and 158.
-The bound assumes one verification at a time and both rows of a pair
-becoming available together. Reducing the cost of a call or decoding its
-output can still reduce verification time at the bound.
+For one signature, assume five squeezes per matrix entry and one
+challenge squeeze. Let `T` count all padded blocks on the sequential
+key → message → commitment path. Total useful single-state permutations
+are `U = 5KL + T + 1`, including the challenge. Until the last row is
+available, at most `floor((64 + (K − 1) × packed_row_bytes) / 136)`
+commitment blocks are ready. If `S` blocks remain, the last `S` calls
+must be sequential. The two-state lower bound is therefore
+`max(T, S + ceil((U − S) / 2))`.
 
-### Selecting the paired Arm permutation
+To compare schedules, count two triple calls as three paired calls.
+An odd triple contributes one pair and one single. Apply the conversion
+separately to each independent verification.
+The challenge shares a call with the first key block. In the general
+schedule, before the final row, each expansion either uses
+every partner or leaves at most one key or message block pending.
+The final row supplies at least 20 partners, while at most seven
+commitment blocks are ready. If earlier partners went unused, the
+final row therefore has room for the entire remaining even prefix.
+If all earlier partners were used, the last row simply takes as many
+more as fit. Thus `X = min(5KL, 2 × floor((T − 1 − S) / 2))`
+matrix squeezes overlap the chain. The remaining squeezes pair with
+each other, giving `T + (5KL − X) / 2` calls, equal to the bound.
 
-The Arm SHA3 verifier uses the Keccak library’s two-state permutation and
-the 32-coefficient NEON tail decoder. On a shared M3 Max, a six-round
+| Suite, 128-byte message and five-byte context | U | S | Paired calls | Single calls | Total and bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 100 | 3 | 48 | 4 | 52 |
+| ML-DSA-65 | 175 | 2 | 86 | 3 | 89 |
+| ML-DSA-87 | 312 | 2 | 155 | 2 | 157 |
+
+For ML-DSA-87 inputs of 70–1,973 combined bytes the eight reserved entries provide 40
+partners. After the first key block, up to 34 key and message blocks
+and seven early commitment blocks can use these partners. Rounding 41
+down to an even number gives 40. At 1,974 combined bytes there are
+42 blocks, so the verifier switches to the general schedule.
+
+On Apple silicon macOS with SHA3, ML-DSA-87 with 0–69 combined bytes
+uses 103 triples and two singles for the ordinary one-shot check.
+The 56 matrix entries account for 280 permutations. The public key,
+challenge, message and commitment add 20, 1, 1 and 9, giving 311.
+With whole-row packing, at most seven complete commitment blocks are
+ready before the final row. The eighth depends on that row and the
+padding block depends on the eighth. At width three the minimum is
+`ceil((311 − 2) / 3) + 2 = 105` calls, attained by this schedule.
+At 70 bytes the schedule uses 80 triples, 35 pairs and two singles,
+or 117 calls.
+Both schedules take 157 calls in the two-state model.
+
+The sequential chain determines the bound once `T − S ≥ 5KL + 1`.
+Let `R` count padded key blocks and `E` count the complete commitment
+blocks available before the last row. For a context of `C` bytes and a
+message of `n` bytes, `T − S = R + floor((66 + C + n) / 136) + 1 + E`.
+The first such message length is `136 × (5KL − R − E) − 66 − C`.
+With the five-byte context above, this is 8,905 bytes for ML-DSA-44,
+17,609 for ML-DSA-65 and 34,337 for ML-DSA-87. Beyond that point every
+additional message block costs one more call.
+
+`one_shot_reaches_the_bound_in_two_state_units` checks actual kernel
+widths on Arm SHA3 and the normalized totals, including lengths where
+`T` starts to dominate. Longer rejection streams can require additional squeezes.
+The bound concerns permutation calls. Wall time also depends on
+sampling, transforms, packing and the CPU.
+
+### Arm SHA3 permutation
+
+`mldsa_keccak_neon.rs` uses Rust intrinsics for the full 24 rounds of
+Keccak-f[1600]. Each vector carries one word from each of two independent
+states. For a sequential tail, only the low lane carries input and the
+kernel writes back only that result. The round computes column
+parities with two three-input XORs per column, combines the column
+correction with each rotation, and starts the nonlinear row step as soon
+as its three inputs are available. A runtime SHA3 check guards the kernel.
+The portable path uses the `keccak` crate. Tests compare both widths with
+independent permutations on walking bits, dense inputs and constant states.
+
+In earlier experiments on a shared M3 Max, a six-round
 register-renaming kernel removed 160 instructions from the 24-round loop
 but increased median verification latency in every tested suite and message
 length. A second experiment kept two matrix states in registers across five
@@ -373,7 +863,11 @@ message lengths and showed mixed results for ML-DSA-65 and -87.
 
 The FIPS 204 `SampleInBall` implementation reads one 136-byte SHAKE256 rate
 block, takes the first eight bytes for signs, then consumes rejection samples
-in order. It refills the block on demand. The unit tests compare against a
+in order. It rotates the sign word once so the current coefficient
+index selects the next sign modulo 64. A rejected index exceeds the
+current index, so both slots are still zero. Writing zeros preserves
+the polynomial and the sign position. The sampler refills on demand.
+The unit tests compare against a
 bytewise reader for all three parameter sets and force rejections across
 block boundaries. Against the two-block scheduling implementation, the shared M3 Max
 comparison found changes between a 0.19% latency increase and a 0.45%

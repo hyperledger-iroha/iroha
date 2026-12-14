@@ -200,6 +200,32 @@ impl<'a> Encoder<'a> {
         Self::with_sink(EncoderSink::Counting(counter))
     }
 
+    /// A failed append or compact-prefix expansion poisons the scratch even
+    /// if the serializer suppresses the write error. Never return a prefix.
+    pub(crate) fn try_scratch(
+        value: &dyn super::SerializePayload,
+        bytes: &'a mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        if super::encode_work::thread_accounting_active() || super::decode_limits_active() {
+            return Ok(None);
+        }
+        let _context = super::EncodeContextGuard::enter();
+        let _layout = super::DecodeFlagsGuard::enter(super::default_encode_flags());
+        let mut encoder = Self::with_sink(EncoderSink::Scratch(FieldScratch { bytes, used: 0 }));
+        let result = value.serialize(&mut encoder);
+        let EncoderSink::Scratch(field) = encoder.sink else {
+            return Err(Error::LengthMismatch);
+        };
+        if field.used == usize::MAX {
+            return Ok(None);
+        }
+        result?;
+        if encoder.rejected_write {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(Some(field.used))
+    }
+
     /// Stream a deterministic immutable source with a fixed stack allowance for
     /// nested lengths. The source must emit the same field traversal on every pass.
     /// General serializers, non-stream destinations and metered work keep their

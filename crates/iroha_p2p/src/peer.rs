@@ -4556,10 +4556,15 @@ mod run {
     pub fn data_message_wire_len_from_payload_len<T>(payload_len: usize) -> usize {
         checked_data_message_wire_len_from_payload_len::<T>(payload_len).unwrap_or(usize::MAX)
     }
-    fn encode_wire_message<T: Pload>(msg: &T, out: &mut Vec<u8>) -> Result<(), ncore::Error> {
+    /// Write the canonical message after the transport header and nonce slot.
+    pub(super) fn receive_credit_encode_with_prefix<T: Pload>(
+        msg: &T,
+        out: &mut Vec<u8>,
+        prefix: &[u8],
+    ) -> Result<(), Error> {
         let flags = ncore::default_encode_flags();
         let _guard = ncore::DecodeFlagsGuard::enter(flags);
-        ncore::to_bytes_in(msg, out)
+        ncore::to_bytes_in_with_prefix(msg, out, prefix).map_err(Error::NoritoCodec)
     }
     pub(super) fn receive_credit_encoded_len<T: Pload, E: Enc>(
         message: &T,
@@ -4568,11 +4573,12 @@ mod run {
         let max_encrypted = super::receive_credit::record::encrypted_len::<E>(max_plaintext)?;
         checked_encoded_frame_len::<T, E>(message, max_encrypted)
     }
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn receive_credit_encode<T: Pload>(
         message: &T,
         output: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        encode_wire_message(message, output).map_err(Error::NoritoCodec)
+        receive_credit_encode_with_prefix(message, output, &[])
     }
     fn copy_to_aligned_scratch<'a>(scratch: &'a mut Vec<u8>, src: &[u8], align: usize) -> &'a [u8] {
         debug_assert!(align.is_power_of_two());
@@ -4602,6 +4608,7 @@ mod run {
         frame: &[u8],
         admitted: crate::TransportAdmissionClass,
         caps: crate::network::TopicFrameCaps,
+        required_topic: Option<Topic>,
     ) -> Result<T, Error> {
         let alignment = ncore::archived_payload_align::<T>();
         if !alignment.is_power_of_two() || alignment > super::receive_credit::ENVELOPE_BYTES {
@@ -4624,6 +4631,9 @@ mod run {
         let raw_topic = T::inbound_topic(payload, flags)
             .map_err(Error::NoritoCodec)?
             .ok_or(Error::Format)?;
+        if required_topic.is_some_and(|expected| expected != raw_topic) {
+            return Err(Error::Format);
+        }
         let limits = inbound_frame_decode_limits::<T>(frame, padding, caps).map_err(|error| {
             iroha_logger::debug!(%error, "Rejected grant-framed peer payload");
             Error::Format
@@ -5709,7 +5719,7 @@ mod run {
         #[test]
         fn data_envelope_applies_nested_decode_limits_before_sequence_allocation() {
             let mut frame = Vec::new();
-            encode_wire_message(&Message::Data(GuardedBlob(vec![7; 64])), &mut frame)
+            receive_credit_encode(&Message::Data(GuardedBlob(vec![7; 64])), &mut frame)
                 .expect("encode guarded data envelope");
             let error = decode_inbound_frame::<Message<GuardedBlob>>(
                 &frame,
@@ -5728,7 +5738,7 @@ mod run {
         #[test]
         fn payload_without_inbound_policy_retains_large_message_compatibility() {
             let mut frame = Vec::new();
-            encode_wire_message(&Message::Data(Blob(vec![9; 64 * 1024])), &mut frame)
+            receive_credit_encode(&Message::Data(Blob(vec![9; 64 * 1024])), &mut frame)
                 .expect("encode unrestricted data envelope");
             let decoded = decode_inbound_frame::<Message<Blob>>(
                 &frame,
@@ -8442,7 +8452,7 @@ mod cryptographer {
         pub fn new_with_raw_key_bytes(key_bytes: &[u8]) -> Result<Self, Error> {
             let session_binding = Self::session_binding(key_bytes);
             let disambiguator = Self::disambiguator(&session_binding);
-            let encryptor = SymmetricEncryptor::<E>::new_with_key(key_bytes)?;
+            let encryptor = SymmetricEncryptor::<E>::new_for_transport(key_bytes)?;
             Ok(Self {
                 disambiguator,
                 session_binding,
@@ -8472,7 +8482,7 @@ mod cryptographer {
         pub fn new(shared_key: &SessionKey) -> Result<Self, Error> {
             let session_binding = Self::session_binding(shared_key.payload());
             let disambiguator = Self::disambiguator(&session_binding);
-            let encryptor = SymmetricEncryptor::<E>::new_from_session_key(shared_key)?;
+            let encryptor = SymmetricEncryptor::<E>::new_for_transport(shared_key.payload())?;
             Ok(Self {
                 disambiguator,
                 session_binding,

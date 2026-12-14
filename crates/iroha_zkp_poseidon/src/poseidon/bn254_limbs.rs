@@ -6,8 +6,8 @@
 //! Multiplication is the CIOS method without the extra carry word, which is
 //! valid because the modulus's top limb is below `(2^64 - 1) / 2 - 1`
 //! (Koç et al. 1996; the bound is from the gnark-crypto field generator).
-//! Linear layers add at most three unreduced 512-bit products and reduce
-//! once: `3q^2 < qR`, so a single Montgomery reduction leaves a value below
+//! Linear layers add at most four unreduced 512-bit products and reduce
+//! once: `4q^2 < qR`, so a single Montgomery reduction leaves a value below
 //! `2q` and one conditional subtraction makes it canonical. All operations
 //! use only integer arithmetic, so every platform computes identical limbs.
 
@@ -81,7 +81,7 @@ fn add_wide(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
     for ((limb, a_limb), b_limb) in sum.iter_mut().zip(a).zip(b) {
         (*limb, carry) = adc(a_limb, b_limb, carry);
     }
-    debug_assert_eq!(carry, 0, "sums of at most three products fit 512 bits");
+    debug_assert_eq!(carry, 0, "sums of at most four products fit 512 bits");
     sum
 }
 
@@ -201,20 +201,16 @@ impl Fe {
 
     /// `row · column` with one reduction for the whole sum.
     #[inline(always)]
-    pub(super) fn dot2(row: [Self; 2], column: [Self; 2]) -> Self {
-        reduce_wide(add_wide(
-            mul_wide(row[0], column[0]),
-            mul_wide(row[1], column[1]),
-        ))
-    }
-
-    /// `row · column` with one reduction for the whole sum.
-    #[inline(always)]
-    pub(super) fn dot3(row: [Self; 3], column: [Self; 3]) -> Self {
-        reduce_wide(add_wide(
-            add_wide(mul_wide(row[0], column[0]), mul_wide(row[1], column[1])),
-            mul_wide(row[2], column[2]),
-        ))
+    pub(super) fn dot<const N: usize>(row: [Self; N], column: [Self; N]) -> Self {
+        const {
+            assert!(N >= 2 && N <= 4);
+            assert!(MODULUS[3] < 1 << 62); // 4q < R
+        }
+        let mut sum = mul_wide(row[0], column[0]);
+        for i in 1..N {
+            sum = add_wide(sum, mul_wide(row[i], column[i]));
+        }
+        reduce_wide(sum)
     }
 }
 
@@ -311,22 +307,30 @@ mod tests {
             assert_eq!(fa.add(fb).to_fr(), a + b);
             assert_eq!(fa.mul(fb).to_fr(), a * b);
             assert_eq!(fa.pow5().to_fr(), a.square().square() * a);
-            assert_eq!(Fe::dot2([fa, fb], [fb, fc]).to_fr(), a * b + b * c);
+            assert_eq!(Fe::dot([fa, fb], [fb, fc]).to_fr(), a * b + b * c);
             assert_eq!(
-                Fe::dot3([fa, fb, fc], [fc, fa, fb]).to_fr(),
+                Fe::dot([fa, fb, fc], [fc, fa, fb]).to_fr(),
                 a * c + b * a + c * b
+            );
+            assert_eq!(
+                Fe::dot([fa, fb, fc, fa], [fc, fa, fb, fa]).to_fr(),
+                a * c + b * a + c * b + a.square()
             );
             let mut sum = fa;
             sum += fc;
             assert_eq!(sum.to_fr(), a + c);
         }
-        // Extreme dot products exercise the widest unreduced sums.
-        let top = Fe::from_fr(-Fr::ONE);
-        assert_eq!(
-            Fe::dot3([top; 3], [top; 3]).to_fr(),
-            Fr::from(3),
-            "3(q-1)^2 = 3 mod q"
-        );
-        assert_eq!(Fe::dot2([top; 2], [top; 2]).to_fr(), Fr::from(2));
+    }
+
+    #[test]
+    fn dot_accumulates_maximum_montgomery_residues_without_overflow() {
+        // q-1 in the raw limbs represents -1/R in the field.
+        let mut top = MODULUS;
+        top[0] -= 1;
+        let top = Fe(top);
+        let square = Fr::from(2).pow_vartime([512]).invert().unwrap();
+        assert_eq!(Fe::dot([top; 2], [top; 2]).to_fr(), Fr::from(2) * square);
+        assert_eq!(Fe::dot([top; 3], [top; 3]).to_fr(), Fr::from(3) * square);
+        assert_eq!(Fe::dot([top; 4], [top; 4]).to_fr(), Fr::from(4) * square);
     }
 }

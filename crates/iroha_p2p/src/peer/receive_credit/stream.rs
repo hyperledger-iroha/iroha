@@ -5,27 +5,66 @@ use bytes::BufMut;
 use record::Binding;
 use tokio::time::Instant;
 
+mod path_delay;
+
 #[cfg(feature = "bench")]
 #[path = "benchmark.rs"]
 pub mod benchmark;
 
-struct Queued {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Requested,
+    Granted,
+    GrantedRun,
+}
+
+impl Phase {
+    fn granted(self) -> bool {
+        matches!(self, Self::Granted | Self::GrantedRun)
+    }
+}
+
+// Give a later real write first chance to expose a missing TCP segment.
+// The deadline never holds up Data, its flush acknowledgement or delivery.
+const TAIL_DELAY: Duration = Duration::from_millis(20);
+
+/// A tail marker is bound to one run Data record in this direction.
+/// The record parser independently checks class, binding, version and raw layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Tail {
+    sequence: u64,
+    plaintext: u64,
+}
+impl From<Header> for Tail {
+    fn from(header: Header) -> Self {
+        Self {
+            sequence: header.sequence,
+            plaintext: header.plaintext,
+        }
+    }
+}
+
+/// Only the head may occupy the class's one encoded writer partition.
+/// Later requests keep their original posts and admission leases.
+enum Body<T> {
+    // Keep the fixed ring cells independent of application message size.
+    Retained(Box<T>),
+    Prepared(record::PreparedRecord, SharedByteLease),
+}
+
+struct Queued<T> {
     header: Header,
-    /// Canonical encoded payload. It is sealed into its single wire buffer
-    /// only when the grant arrives, so encoding and sealing a large post never
-    /// block this peer task back to back: the Request record (and any due
-    /// Ping/Pong) leaves in between, keeping the remote idle timer fed.
-    plaintext: Vec<u8>,
+    phase: Phase,
+    body: Body<T>,
     ownership: OutboundPostOwnership,
-    bytes: SharedByteLease,
-    requested: bool,
-    granted: bool,
 }
 /// One complete record being written: `u32 header length || header || sealed body`.
 struct Writing {
     record: Vec<u8>,
     offset: usize,
     class: Option<Class>,
+    tail: Option<Tail>,
     ownership: Option<OutboundPostOwnership>,
     _bytes: Option<SharedByteLease>,
 }
@@ -39,44 +78,53 @@ impl Writing {
             record: record::seal_record(crypto, &header, &[])?,
             offset: 0,
             class: None,
+            tail: None,
             ownership: None,
             _bytes: None,
         })
     }
-    /// A granted Data record, sealed now into one wire buffer. The send charge
-    /// covers the plaintext and this sealed copy while both briefly coexist.
-    fn data<E: Enc>(
+    /// Seal the granted Data record in place, retaining its original charge.
+    fn data<E: Enc, T>(
         crypto: &cryptographer::Cryptographer<E>,
-        queued: Queued,
+        queued: Queued<T>,
         class: Class,
     ) -> Result<Self, Error> {
-        let record = record::seal_record(
-            crypto,
-            &queued.header.with_kind(Kind::Data),
-            &queued.plaintext,
-        )?;
+        let Body::Prepared(prepared, bytes) = queued.body else {
+            return Err(Error::Format);
+        };
+        let record = prepared.seal(crypto)?;
         Ok(Self {
             record,
             offset: 0,
             class: Some(class),
+            tail: (queued.phase == Phase::GrantedRun
+                && queued.header.plaintext >= u64::from(record::GOSSIP_TAIL_MIN))
+            .then(|| Tail::from(queued.header)),
             ownership: Some(queued.ownership),
-            _bytes: Some(queued.bytes),
+            _bytes: Some(bytes),
         })
+    }
+    /// Commit one nonempty prefix. A pending first write has no effect.
+    async fn write_chunk(
+        &mut self,
+        write: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), Error> {
+        // Offer the whole remaining record, including its prefix and header.
+        let written = write.write(&self.record[self.offset..]).await?;
+        if written == 0 {
+            return Err(Error::Io(
+                std::io::Error::from(std::io::ErrorKind::WriteZero).into(),
+            ));
+        }
+        self.offset += written;
+        Ok(())
     }
     async fn advance(
         &mut self,
         write: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<bool, Error> {
         if self.offset < self.record.len() {
-            // One contiguous buffer: the transport sees the whole record at
-            // once instead of separate prefix, header and body writes.
-            let written = write.write(&self.record[self.offset..]).await?;
-            if written == 0 {
-                return Err(Error::Io(
-                    std::io::Error::from(std::io::ErrorKind::WriteZero).into(),
-                ));
-            }
-            self.offset += written;
+            self.write_chunk(write).await?;
         }
         if self.offset != self.record.len() {
             return Ok(false);
@@ -176,7 +224,10 @@ impl Reading {
                 return Ok(false);
             }
             let header = Header::decode(&self.header[..self.header_len])?;
-            let expected = if matches!(header.kind()?, Kind::Grant | Kind::Pong) {
+            let expected = if matches!(
+                header.kind()?,
+                Kind::Grant | Kind::GrantPair | Kind::GrantRun | Kind::Pong
+            ) {
                 &binding.outgoing
             } else {
                 &binding.incoming
@@ -186,10 +237,7 @@ impl Reading {
                 // This exact existing reservation is consumed before allocating
                 // any variable-size payload. No semaphore or byte wait follows.
                 self.reservation = Some(ledger.consume(&header)?);
-                (
-                    usize::try_from(header.plaintext).map_err(|_| Error::Format)?,
-                    self.payload_align,
-                )
+                (header.body_len()?, self.payload_align)
             } else {
                 (0, 1)
             };
@@ -257,7 +305,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     reading: Reading,
     writing: Option<Writing>,
     ledger: Ledger,
-    queued: [Option<Queued>; CLASS_COUNT],
+    queued: [VecDeque<Queued<T>>; CLASS_COUNT],
     send_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
     maximum: [usize; CLASS_COUNT],
     next: [u64; CLASS_COUNT],
@@ -274,7 +322,14 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     next_peer_ping: u64,
     authenticated_records: u64,
     remote_pings: run::InboundPingLimiter,
-    _type: std::marker::PhantomData<T>,
+    path_delay: path_delay::PathDelay,
+    last_gossip_len: usize,
+    /// Next exact successor and number of remaining consecutive grants.
+    advance: Option<(Header, usize)>,
+    /// At most one timer on an otherwise idle delayed stream. No per-step allocation.
+    pending_tail: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, Tail)>,
+    /// Consumed by the very next authenticated inbound record, whatever its kind.
+    expected_tail: Option<Tail>,
 }
 /// Negotiated frame limits and liveness policy installed on one credit stream.
 pub(in crate::peer) struct CreditStreamConfig {
@@ -333,7 +388,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             reading,
             writing: None,
             ledger: Ledger::new(source),
-            queued: std::array::from_fn(|_| None),
+            queued: std::array::from_fn(|_| VecDeque::new()),
             send_bytes: bytes
                 .map(|n| SharedByteBudget::new(n, 0).expect("validated send partition")),
             maximum,
@@ -351,10 +406,14 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             next_peer_ping: 1,
             authenticated_records: 0,
             remote_pings: run::InboundPingLimiter::new(Instant::now(), idle_timeout),
-            _type: std::marker::PhantomData,
+            path_delay: path_delay::PathDelay::default(),
+            last_gossip_len: 0,
+            advance: None,
+            pending_tail: None,
+            expected_tail: None,
         })
     }
-    /// Only fully authenticated, structurally valid inbound records refresh idle time.
+    /// Authenticated progress for idle detection. Tail markers never refresh it.
     pub(in crate::peer) fn authenticated_records(&self) -> u64 {
         self.authenticated_records
     }
@@ -374,9 +433,27 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         Ok(())
     }
     pub(in crate::peer) fn can_enqueue(&self, class: Class) -> bool {
-        !self.failed
-            && self.queued[class.index()].is_none()
-            && self.writing.as_ref().and_then(|w| w.class) != Some(class)
+        let writing = self.writing.as_ref().and_then(|w| w.class) == Some(class);
+        !self.failed && self.queued[class.index()].len() + usize::from(writing) < CREDIT_WINDOW
+    }
+    /// Counted at enqueue, encoded only when this class's writer is free.
+    fn prepare(&self, header: Header, payload: &T) -> Result<Body<T>, Error> {
+        let length = usize::try_from(header.plaintext).map_err(|_| Error::Format)?;
+        let charge = length
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(ENVELOPE_BYTES))
+            .ok_or(Error::FrameTooLarge)?;
+        let bytes = self.send_bytes[header.class()?.index()]
+            .try_reserve(charge, false)
+            .ok_or(Error::Format)?;
+        let record = record::PreparedRecord::data::<E>(
+            header,
+            length,
+            payload,
+            payload.topic(),
+            self.path_delay.path(),
+        )?;
+        Ok(Body::Prepared(record, bytes))
     }
     /// A blocked post is returned intact. Invalid encoding also returns its
     /// actual owner; the caller must preserve/report failure, never retry with
@@ -402,39 +479,60 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if length > self.caps.for_topic(payload.topic()) {
             return Err((Error::InboundTopicCapExceeded, post));
         }
-        let charge = match length
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(ENVELOPE_BYTES))
-        {
-            Some(n) => n,
-            None => return Err((Error::FrameTooLarge, post)),
-        };
-        let Some(bytes) = self.send_bytes[i].try_reserve(charge, false) else {
+        let Some(next) = self.next[i].checked_add(1) else {
             return Err((Error::Format, post));
         };
-        let mut plaintext = Vec::with_capacity(length);
-        if let Err(e) = run::receive_credit_encode(payload, &mut plaintext) {
-            return Err((e, post));
-        }
-        if plaintext.len() != length {
-            return Err((Error::Format, post));
-        }
-        let header = match Header::request(self.binding.outgoing, class, self.next[i], length) {
+        let mut header = match Header::request(self.binding.outgoing, class, self.next[i], length) {
             Ok(h) => h,
             Err(e) => return Err((e, post)),
         };
-        // Sealing waits for the grant (`Writing::data`): the Request leaves
-        // between the two CPU-heavy steps, so a large post never stalls the
-        // remote's liveness view for their combined duration.
-        let (_, ownership) = post.into_parts();
-        self.queued[i] = Some(Queued {
+        let immediate =
+            self.queued[i].is_empty() && self.writing.as_ref().and_then(|w| w.class) != Some(class);
+        let small_gossip = class == Class::Low
+            && length <= record::GOSSIP_ADVANCE_MAX as usize
+            && payload.topic() == crate::network::message::Topic::TxGossip;
+        let (body, ownership) = if immediate {
+            let prepared = match self.prepare(header, payload) {
+                Ok(body) => body,
+                Err(e) => return Err((e, post)),
+            };
+            (prepared, post.into_parts().1)
+        } else {
+            let (message, ownership) = post.into_parts();
+            (Body::Retained(Box::new(message)), ownership)
+        };
+        // Commit only after admission and preparation succeed. A real
+        // Request for this sequence relinquishes any mismatched advance.
+        let mut phase = Phase::Waiting;
+        if class == Class::Low {
+            let advance = self.advance.take();
+            if small_gossip && immediate {
+                if let Some((next_header, remaining)) = advance
+                    && next_header == header
+                {
+                    if remaining > 1 {
+                        let mut successor = header;
+                        successor.sequence = next;
+                        self.advance = Some((successor, remaining - 1));
+                    }
+                    phase = Phase::GrantedRun;
+                } else if self.last_gossip_len == length
+                    && self.path_delay.allows_run()
+                    && next < u64::MAX
+                {
+                    header = header.with_kind(Kind::RequestRun);
+                }
+            }
+            self.last_gossip_len = if small_gossip { length } else { 0 };
+        }
+        self.pending_tail = None;
+        self.queued[i].push_back(Queued {
             header,
-            plaintext,
+            phase,
+            body,
             ownership,
-            bytes,
-            requested: false,
-            granted: false,
         });
+        self.next[i] = next;
         Ok(())
     }
     fn schedule(&mut self, mut check_grants: bool) -> Result<(), Error> {
@@ -455,6 +553,16 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 let Some((header, sent)) = self.ping.as_mut().filter(|(_, sent)| !*sent) else {
                     continue;
                 };
+                if let Some((advance, _)) = self.advance.take() {
+                    // The next heartbeat provides a bounded opportunity to
+                    // return unused capacity without a separate idle timer.
+                    self.pending_tail = None;
+                    self.writing = Some(Writing::control(
+                        &self.crypto,
+                        advance.with_kind(Kind::Return),
+                    )?);
+                    return Ok(());
+                }
                 let writing = Writing::control(&self.crypto, *header)?;
                 *sent = true;
                 writing
@@ -466,18 +574,28 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             } else {
                 match rank % 3 {
                     0 => {
-                        let Some(post) = self.queued[i].as_mut().filter(|p| !p.requested) else {
+                        let backlog = self.queued[i].len() > 1;
+                        let Some(post) = self.queued[i]
+                            .iter_mut()
+                            .find(|p| p.phase == Phase::Waiting)
+                        else {
                             continue;
                         };
+                        if backlog && post.header.kind()? == Kind::RequestRun {
+                            post.header = post.header.with_kind(Kind::Request);
+                        }
                         let record = Writing::control(&self.crypto, post.header)?;
-                        post.requested = true;
+                        post.phase = Phase::Requested;
+                        if i == Class::Low.index() {
+                            self.path_delay.sent(post.header.sequence);
+                        }
                         record
                     }
                     1 => {
-                        if !self.queued[i].as_ref().is_some_and(|p| p.granted) {
+                        if !self.queued[i].front().is_some_and(|p| p.phase.granted()) {
                             continue;
                         }
-                        let post = self.queued[i].take().expect("checked granted post");
+                        let post = self.queued[i].pop_front().expect("checked granted post");
                         let class = post.header.class()?;
                         Writing::data(&self.crypto, post, class)?
                     }
@@ -493,6 +611,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     _ => continue,
                 }
             };
+            self.pending_tail = None;
             self.writing = Some(writing);
             self.cursor = (rank + 1) % RANKS;
             return Ok(());
@@ -525,7 +644,15 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         sealed: &mut [u8],
     ) -> Result<Option<PeerMessage<T>>, Error> {
         let plaintext = record::open(&self.crypto, header_bytes, sealed)?;
+        let expected_tail = self.expected_tail.take();
         let outcome = match header.kind()? {
+            Kind::Tail => {
+                if !plaintext.is_empty() || expected_tail != Some(Tail::from(header)) {
+                    return Err(Error::Format);
+                }
+                // A marker is one-way. It earns no credit and cannot refresh liveness.
+                return Ok(None);
+            }
             Kind::Ping => {
                 if !plaintext.is_empty()
                     || self.pong.is_some()
@@ -553,33 +680,111 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 self.ping = None;
                 None
             }
-            Kind::Request => {
+            Kind::Request | Kind::RequestRun => {
                 if !plaintext.is_empty() {
                     return Err(Error::Format);
+                }
+                // Ordinary Low requests do not identify their topic. A run
+                // commits every record to public gossip before reservation.
+                if header.kind()? == Kind::RequestRun
+                    && header.plaintext
+                        > self
+                            .caps
+                            .for_topic(crate::network::message::Topic::TxGossip)
+                            as u64
+                {
+                    return Err(Error::InboundTopicCapExceeded);
                 }
                 self.ledger.request(header)?;
                 None
             }
-            Kind::Grant => {
+            Kind::Return => {
                 if !plaintext.is_empty() {
                     return Err(Error::Format);
                 }
-                let post = self.queued[header.class()?.index()]
-                    .as_mut()
-                    .ok_or(Error::Format)?;
-                if !post.requested || post.granted || post.header.with_kind(Kind::Grant) != header {
+                self.ledger.return_advance(header)?;
+                None
+            }
+            Kind::Grant | Kind::GrantPair | Kind::GrantRun => {
+                if !plaintext.is_empty() {
                     return Err(Error::Format);
                 }
-                post.granted = true;
+                let class = header.class()?;
+                let queue = &mut self.queued[class.index()];
+                let sole = queue.len() == 1;
+                let post = queue
+                    .iter_mut()
+                    .find(|p| !p.phase.granted())
+                    .ok_or(Error::Format)?;
+                let kind = header.kind()?;
+                if post.phase != Phase::Requested || post.header.with_kind(kind) != header {
+                    return Err(Error::Format);
+                }
+                post.phase = if matches!(kind, Kind::GrantPair | Kind::GrantRun) {
+                    if post.header.kind()? != Kind::RequestRun || self.advance.is_some() {
+                        return Err(Error::Format);
+                    }
+                    // A queued successor already has its own Request. It
+                    // declines the entire advance in stream order.
+                    if sole {
+                        let mut next = header.with_kind(Kind::Request);
+                        next.sequence += 1;
+                        let remaining = if kind == Kind::GrantRun {
+                            record::GOSSIP_RUN - 1
+                        } else {
+                            1
+                        };
+                        self.advance = Some((next, remaining));
+                    }
+                    Phase::GrantedRun
+                } else {
+                    Phase::Granted
+                };
+                if class == Class::Low {
+                    self.path_delay.granted(header.sequence);
+                }
                 None
             }
             Kind::Data => {
                 let reservation = reservation.take().ok_or(Error::Format)?;
-                if plaintext.len() != reservation.plaintext {
+                if plaintext.len() != header.body_len()? {
                     return Err(Error::Format);
                 }
-                let decoded =
-                    run::receive_credit_decode::<T>(plaintext, reservation.class, self.caps)?;
+                let decoded = if header.zstd_len == 0 {
+                    let required = (reservation.scope != GrantScope::Class)
+                        .then_some(crate::network::message::Topic::TxGossip);
+                    run::receive_credit_decode::<T>(
+                        plaintext,
+                        reservation.class,
+                        self.caps,
+                        required,
+                    )?
+                } else {
+                    // The AEAD tag has verified. Expand into the already
+                    // reserved aligned scratch, releasing it before delivery.
+                    let topic = crate::network::message::Topic::TxGossip;
+                    if reservation.plaintext > self.caps.for_topic(topic) {
+                        return Err(Error::InboundTopicCapExceeded);
+                    }
+                    let mut scratch = Vec::new();
+                    let frame = record::expand_gossip(
+                        plaintext,
+                        reservation.plaintext,
+                        self.reading.payload_align,
+                        &mut scratch,
+                    )?;
+                    run::receive_credit_decode::<T>(
+                        frame,
+                        reservation.class,
+                        self.caps,
+                        Some(topic),
+                    )?
+                };
+                if reservation.scope == GrantScope::Run
+                    && header.plaintext >= u64::from(record::GOSSIP_TAIL_MIN)
+                {
+                    self.expected_tail = Some(Tail::from(header));
+                }
                 Some(reservation.delivered(self.peer.clone(), decoded, self.connection))
             }
         };
@@ -612,7 +817,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let pool = Arc::clone(&self.ledger.source.pool);
         let changed = pool.changed.notified();
         tokio::pin!(changed);
-        let awaiting_capacity = self.ledger.has_ungranted_request();
+        let awaiting_capacity = self.ledger.has_grant_candidate();
         let _registration =
             awaiting_capacity.then(|| super::BlockedOnRelease::register(pool.as_ref()));
         if awaiting_capacity {
@@ -624,12 +829,51 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 if complete? { self.receive() } else { Ok(None) }
             }
             done = async {
-                match &mut self.writing { Some(w) => w.advance(&mut *self.write).await, None => std::future::pending().await }
+                if self.writing.is_none() {
+                    let Some((timer, key)) = &mut self.pending_tail else {
+                        return std::future::pending().await;
+                    };
+                    timer.await;
+                    let header = Header::request(
+                        self.binding.outgoing,
+                        Class::Low,
+                        key.sequence,
+                        usize::try_from(key.plaintext).map_err(|_| Error::Format)?,
+                    )?.with_kind(Kind::Tail);
+                    // Cancellation while the socket is blocked must leave
+                    // the writer free for a real post, grant or heartbeat.
+                    let mut marker = Writing::control(&self.crypto, header)?;
+                    marker.write_chunk(&mut *self.write).await?;
+                    self.pending_tail = None;
+                    // From the first byte through flush, preserve the offset
+                    // across every select, just as for an application record.
+                    let partial = marker.offset < marker.record.len();
+                    self.writing = Some(marker);
+                    if partial {
+                        return Ok(false);
+                    }
+                }
+                self.writing.as_mut().expect("scheduled writer").advance(&mut *self.write).await
             } => {
                 if done? {
-                    let completed = self.writing.take().expect("completed writer");
-                    if let Some(class) = completed.class {
-                        self.next[class.index()] = self.next[class.index()].checked_add(1).ok_or(Error::Format)?;
+                    // Drop the flushed record and its lease before promoting
+                    // the next head. Its grant may already have arrived.
+                    let Writing { class, tail, .. } = self.writing.take().expect("completed writer");
+                    if let Some(key) = tail
+                        && self.path_delay.path() == record::GossipPath::Delayed
+                        && self.queued.iter().all(VecDeque::is_empty)
+                    {
+                        self.pending_tail = Some((Box::pin(tokio::time::sleep(TAIL_DELAY)), key));
+                    }
+                    if let Some(class) = class {
+                        let queue = &self.queued[class.index()];
+                        if let Some(head) = queue.front() {
+                            let Body::Retained(payload) = &head.body else {
+                                return Err(Error::Format);
+                            };
+                            let prepared = self.prepare(head.header, payload)?;
+                            self.queued[class.index()][0].body = prepared;
+                        }
                     }
                 }
                 Ok(None)
@@ -793,20 +1037,33 @@ async fn data_record_is_sealed_when_granted_not_when_enqueued() {
     let (post, _flush_ack) = super::tests::post(Fixture::Payload(7));
     assert!(stream.enqueue(post).is_ok());
     let queued = stream.queued[Class::Payload.index()]
-        .as_mut()
+        .front_mut()
         .expect("enqueued post");
+    let Body::Prepared(record, _) = &queued.body else {
+        panic!("head must be prepared")
+    };
+    let prepared = record.bytes();
+    let allocation = prepared.as_ptr();
+    let start = 4
+        + queued.header.with_kind(Kind::Data).bytes().unwrap().len()
+        + core::mem::size_of::<aead::Nonce<ChaCha20Poly1305>>();
     assert_eq!(
-        queued.plaintext, expected,
+        &prepared[start..start + expected.len()],
+        expected.as_slice(),
         "enqueue keeps the canonical plaintext; sealing waits for the grant"
     );
-    queued.requested = true;
-    queued.granted = true;
+    queued.phase = Phase::Granted;
     stream
-        .schedule(stream.ledger.has_ungranted_request())
+        .schedule(stream.ledger.has_grant_candidate())
         .unwrap();
     let writing = stream.writing.as_ref().expect("granted data is scheduled");
     assert_eq!(writing.class, Some(Class::Payload));
     let record = &writing.record;
+    assert_eq!(
+        record.as_ptr(),
+        allocation,
+        "grant keeps the queued allocation"
+    );
     let header_len = u32::from_be_bytes(record[..4].try_into().unwrap()) as usize;
     let header_bytes = &record[4..4 + header_len];
     assert_eq!(

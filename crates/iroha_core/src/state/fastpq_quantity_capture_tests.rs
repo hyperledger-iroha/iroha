@@ -495,6 +495,60 @@ fn actual_signed_interleaving_keeps_scoped_lifecycle_and_complete_order_without_
 }
 
 #[test]
+fn singleton_and_atomic_transfers_keep_distinct_before_and_after_balances() {
+    use iroha_data_model::isi::transfer::{TransferAssetBatch, TransferAssetBatchEntry};
+
+    let (state, alice, bob) = fixture();
+    let entry = |amount: u32| {
+        TransferAssetBatchEntry::with_leg_id(
+            format!("leg-{amount}"),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            alice.definition().clone(),
+            amount,
+        )
+    };
+    let (source, call) = source(
+        &state,
+        vec![
+            Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
+            TransferAssetBatch::new(vec![entry(2), entry(3)]).into(),
+            Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
+        ],
+    );
+    let (mut block, _recording) = state
+        .block_with_recorded_pristine_carrier_stage(
+            &source,
+            |_| Ok::<(), String>(()),
+            |error| error,
+        )
+        .unwrap();
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let before = SINGLETON_TRANSFER_RESOLUTIONS.get();
+    block.execute_ordinary_output_plan(&source, None).unwrap();
+    assert_eq!(SINGLETON_TRANSFER_RESOLUTIONS.get() - before, 2);
+    let archive = &block.fastpq_quantity_candidate;
+    assert_eq!(archive.issue, None);
+    assert_exact_applied_measurement(archive);
+    let effects = &archive.entries[&call].effects;
+    assert_eq!(effects.len(), 4);
+    let mut paid = 0_u32;
+    for (effect, amount) in effects.iter().zip([1_u32, 2, 3, 1]) {
+        let FastpqExecutionEffectKindV1::Transfer(leg) = &effect.kind else {
+            panic!("expected a transfer");
+        };
+        assert_eq!(leg.source.account, *alice.account());
+        assert_eq!(leg.destination.account, *bob.account());
+        assert_eq!(leg.amount, Quantity::from(amount));
+        assert_eq!(leg.source_before, Quantity::from(10 - paid));
+        assert_eq!(leg.destination_before, Quantity::from(paid));
+        paid += amount;
+        assert_eq!(leg.source_after, Quantity::from(10 - paid));
+        assert_eq!(leg.destination_after, Quantity::from(paid));
+    }
+}
+
+#[test]
 fn rejected_signed_body_drops_captured_facts_and_unsupported_mutation_observation() {
     let (state, alice, _) = fixture();
     let (source, _) = source(
@@ -797,9 +851,17 @@ fn body_and_real_pipeline_fee_replace_one_complete_entry_counter() {
         Mint::asset_quantity(2_u32, alice.clone()).into(),
         Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
     ];
-    let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
+    let instruction_gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
         .expect("gas quote must complete for this fixture");
-    assert!(gas > 0 && gas < 1_000_000_000);
+    // The first signed input also records Alice's account controller.
+    assert!(state.view().world().account_controller(&ALICE_ID).is_none());
+    let gas = instruction_gas
+        + crate::gas::account_controller_record_gas(
+            &iroha_data_model::account::AccountController::single(
+                ALICE_KEYPAIR.public_key().clone(),
+            ),
+        );
+    assert!(instruction_gas > 0 && gas < 1_000_000_000);
     let fee = Quantity::from(gas);
     let (source, call) = source_with_fee(
         &state,

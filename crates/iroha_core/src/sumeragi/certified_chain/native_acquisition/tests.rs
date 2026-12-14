@@ -379,6 +379,11 @@ fn native_late_certificate_capacity_retains_same_decoder_children_and_original_r
         unreachable!()
     };
     assert_eq!(again.allocation_refusal(), cause.allocation_refusal());
+    let Err(ExecutionAttemptError::Deferred(measured)) = acquisition.complete_measured() else {
+        panic!("receipt acquisition must preserve the same original certificate refusal")
+    };
+    assert_eq!(measured.allocation_refusal(), cause.allocation_refusal());
+    assert!(!acquisition.delivered && acquisition.shell.is_some());
     assert!(registration.poll_wait(release, &mut context).is_pending());
     let source = acquisition.bytes.as_ref().unwrap().charged_source();
     assert!(BlockSignatures::ptr_eq(
@@ -491,7 +496,18 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
         donor.adopt_delivered(usize::MAX).is_none(),
         "an undelivered acquisition lends nothing"
     );
-    let body = donor.complete().unwrap();
+    let body = donor.complete_measured().unwrap();
+    assert!(body.proposal_identity().is_some());
+    assert_eq!(
+        body.executed_identity().unwrap(),
+        body.block().executed_block_wire_identity().unwrap()
+    );
+    assert!(matches!(
+        donor.complete_measured(),
+        Err(ExecutionAttemptError::Rejected(ChainReadError::NotInView {
+            height: 2
+        }))
+    ));
     let adopted = donor.adopt_delivered(usize::MAX).unwrap();
     assert!(adopted.delivered, "the adopter owns a delivered body");
     assert!(
@@ -509,6 +525,9 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
         NativeCarrierAcquisition::new(chain.kura(), index, expected, budget.clone(), usize::MAX);
     let borrowed_body = borrowed.complete().unwrap();
     assert_eq!(borrowed_body.hash(), expected);
+    let compared =
+        MeasuredBlockWire::measure(borrowed_body.clone(), borrowed.original_bytes().unwrap());
+    assert_eq!(compared.proposal_identity(), body.proposal_identity());
     assert!(
         borrowed.adopt_delivered(usize::MAX).is_none(),
         "a borrowed storage owner cannot back an owned adopter"

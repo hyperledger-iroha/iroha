@@ -3014,6 +3014,9 @@ fn canonical_identities_equal_their_independent_derivations() {
         let envelope_len =
             norito::codec::encode_adaptive_into(&signed, &mut envelope).expect("envelope encodes");
         assert_eq!(envelope.len(), envelope_len);
+        // Bare transaction identities always use compact V1, even when the
+        // surrounding operation is encoding an explicitly dense value.
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
         let cold = signed.clone();
         let identities = cold.canonical_identities().expect("derive identities");
         assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
@@ -3036,6 +3039,10 @@ fn canonical_identities_equal_their_independent_derivations() {
         assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
         assert_eq!(warm.envelope_hash, identities.envelope_hash);
         assert_eq!(warm.payload_hash, identities.payload_hash);
+        assert_eq!(
+            norito::core::effective_layout(),
+            norito::core::WireLayout::Dense
+        );
     }
 }
 

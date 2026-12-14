@@ -1230,6 +1230,24 @@ fn to_bytes_in_matches_to_bytes() {
     assert!(out.capacity() >= cap);
 }
 #[test]
+fn prefixed_frame_preserves_exact_transport_reservation() {
+    let prefix = [0x35; 113];
+    for len in [1, 127, 128, 1024, 256 * 1024] {
+        let value = vec![0x42_u8; len];
+        let frame = to_bytes(&value).unwrap();
+        let total = prefix.len() + frame.len() + 16;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"prior contents");
+        let allocation = out.as_ptr();
+        to_bytes_in_with_prefix(&value, &mut out, &prefix).unwrap();
+        assert_eq!(&out[..prefix.len()], &prefix);
+        assert_eq!(&out[prefix.len()..], frame);
+        out.extend_from_slice(&[0; 16]);
+        assert_eq!(out.as_ptr(), allocation);
+        assert_eq!(out.capacity(), total);
+    }
+}
+#[test]
 fn byte_sink_with_headroom_from_preserves_capacity() {
     let mut buf = Vec::with_capacity(2048);
     buf.extend_from_slice(&[1u8, 2, 3, 4]);

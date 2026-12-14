@@ -347,6 +347,12 @@ fn merged_lane_entrypoints_are_an_execution_suffix_of_the_proposal() {
         "successful expansion moves the original proposal graph"
     );
     assert_eq!(executed.payload.external_entrypoints.len(), 3);
+    let tree = executed.network_input_merkle_tree();
+    assert_eq!(executed.header().merkle_root(), tree.root());
+    assert_eq!(
+        executed.network_input_merkle_commitment(),
+        tree.commitment()
+    );
     assert_ne!(
         executed.header().merkle_root(),
         original_header.merkle_root(),
@@ -381,6 +387,26 @@ fn merged_lane_entrypoints_are_an_execution_suffix_of_the_proposal() {
     assert_eq!(merged.as_ptr(), merged_pointer);
     assert_eq!(merged.len(), 1);
     assert!(contexts.is_empty());
+}
+#[test]
+fn replacing_entrypoints_streams_the_same_root_and_count_as_a_proof_tree() {
+    let mut block = plain_block_at(2);
+    let key = checked_random_keypair();
+    let tx = TransactionBuilder::new(
+        test_network_id(),
+        crate::account::AccountId::new(key.public_key().clone()),
+        crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(key.private_key());
+    let input = TransactionEntrypoint::External(tx);
+    for count in [0, 1, 7, 8, 9] {
+        block.set_external_entrypoints(vec![input.clone(); count]);
+        let tree = block.network_input_merkle_tree();
+        assert_eq!(block.header().merkle_root(), tree.root());
+        // Even when the header is wrong, the commitment must come from the inputs.
+        block.payload.header.merkle_root = None;
+        assert_eq!(block.network_input_merkle_commitment(), tree.commitment());
+    }
 }
 #[test]
 fn block_payload_ordering_includes_execution_context() {

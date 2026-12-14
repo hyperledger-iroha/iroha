@@ -605,6 +605,11 @@ discharged in Rust:
 * `Measures`: an unmetered `executed_block_wire_identity` encodes the frame (the Merkle
   view rechecks every cached internal node) and refuses a payload above the current
   archive cap. An admitted append receipt (`Receipt`) gives the same facts.
+  The original `ValidBlock` can also lend the exact measurement from attachment
+  (`fromValid_measures`). The Rust ownership assumption is that the measured
+  graph is unchanged. Cloning drops the measurement and every mutable borrow
+  clears it first, including the certificate-only write. Witness verification
+  retains its own identity across that write (`PreparedIdentity.afterCertificate`).
 * `Binds`: equal length and Blake2b-256 of the executed wire mean the same wire, the
   collision-resistance assumption finalize already makes for its binding. -/
 
@@ -859,6 +864,43 @@ theorem sealAfterAttach_exact (c : Call m lim) (p : P) (x : Nat × Nat)
   cases hs : boundSeal c p x with
   | none => rfl
   | some s => simp [boundSeal_validated measured binds hs none]
+
+/-- After `sealAfterAttach` succeeds, State only returns a bound, certificate-free
+measurement for the original validation owner. -/
+def retainWire (c : Call m lim) (p : P) (x : Nat × Nat) (certified : Bool) : Option (Nat × Nat) :=
+  if (boundSeal c p x).isSome && !certified then some x else none
+
+/-- `ValidBlock::measured_execution_wire` applies the current cap and both codec
+meters. A missing measurement always goes through the original verifier. -/
+def fromValid (cap : Nat) (metered : Bool) (saved : Option (Nat × Nat)) : Option (Nat × Nat) :=
+  saved.bind fun x => if x.1 ≤ cap ∧ metered = false then some x else none
+
+/-- On the unchanged graph, the retained measurement satisfies `Call.measure_sound`
+even if the archive cap has changed since execution. The seal, World and witness
+checks are still performed by `verified` and `verifyWitness`. -/
+theorem fromValid_measures (c : Call m lim) (p : P) (x y : Nat × Nat)
+    (certified metered : Bool) (cap : Nat)
+    (measured : c.metered = false → m.Measures c.cap p x)
+    (hit : fromValid cap metered (retainWire c p x certified) = some y) :
+    certified = false ∧ metered = false ∧ m.Measures cap p y := by
+  cases hc : certified with
+  | true => simp [fromValid, retainWire, hc] at hit
+  | false =>
+    cases hm : c.metered with
+    | true => simp [fromValid, retainWire, hc, boundSeal, hm] at hit
+    | false =>
+      cases hb : boundSeal c p x with
+      | none => simp [fromValid, retainWire, hc, hb] at hit
+      | some s =>
+        by_cases eligible : x.1 ≤ cap ∧ metered = false
+        · have same : x = y := by simpa [fromValid, retainWire, hc, hb, eligible] using hit
+          subst y
+          obtain ⟨hx, enc, parents, _⟩ := measured hm
+          refine ⟨rfl, eligible.2, hx, enc, parents, ?_⟩
+          have len : (m.wire p).length = x.1 := by rw [hx]; rfl
+          simp only [Model.payloadLen, len]
+          exact Nat.le_trans (Nat.sub_le _ _) eligible.1
+        · simp [fromValid, retainWire, hc, hb, eligible] at hit
 
 /-- Original order of `verify_publication_witness_with`. -/
 def verifyWitnessOriginal (c : Call m lim) (p : P) (appended : Option Nat) (w : Nat) :
@@ -1158,7 +1200,7 @@ def rustRules : List (String × String) := [
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_captured_execution_witness(valid.as_ref(), witness)?;
+        let identity = overlay.verify_valid_execution_witness(valid, witness)?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {

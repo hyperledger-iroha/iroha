@@ -96,7 +96,7 @@ fn full_round3(state: &mut [Fe; 3], rc: &[Fe; 3], mds: &[[Fe; 3]; 3]) {
         state[1].add(rc[1]).pow5(),
         state[2].add(rc[2]).pow5(),
     ];
-    *state = mds.map(|row| Fe::dot3(row, mixed));
+    *state = mds.map(|row| Fe::dot(row, mixed));
 }
 // Use the fixed four-limb constructor: generic integer conversion in the
 // selected field implementation collects its limbs into a temporary Vec.

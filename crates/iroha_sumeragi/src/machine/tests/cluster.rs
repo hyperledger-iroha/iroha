@@ -507,7 +507,7 @@ impl Cluster {
         for peer in peers {
             self.send(i, peer, &manifest);
         }
-        for index in 0..shape.chunk_count() {
+        for index in std::iter::successors(Some(0), |&i| shape.next_interleaved_chunk(i)) {
             let mut bytes = RowBytes::from_untrusted(
                 encoded.codeword()[shape.chunk_range(index).unwrap()].to_vec(),
             )

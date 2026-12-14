@@ -31,11 +31,18 @@ pub mod kex;
 mod merkle;
 mod merkle_map;
 #[cfg(feature = "pqc")]
+mod mldsa_batch;
+#[cfg(feature = "pqc")]
 mod mldsa_seed;
 pub use soranet_pq::MlDsaSuite;
-/// ML-DSA-65 typed-key operations with the shared portable `AArch64` fallback.
+/// CPU verification split by signer or, for one short message, by matrix rows.
+#[cfg(all(feature = "pqc", feature = "rayon"))]
+pub use soranet_pq::verify_mldsa_batch_split;
+/// Cooperative ML-DSA-87 verification, prepared keys and typed ML-DSA-65 operations.
 #[cfg(feature = "pqc")]
-pub use soranet_pq::{sign_mldsa65_detached, verify_mldsa65_detached};
+pub use soranet_pq::{
+    MlDsa87Verifier, MlDsaPreparedVerifyingKey, sign_mldsa65_detached, verify_mldsa65_detached,
+};
 mod multihash;
 /// Canonical native commitment framing and its frozen semantic profile.
 pub mod native_commitment;
@@ -460,8 +467,7 @@ impl KeyPair {
             #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => mldsa_seed::derivation::random_keypair(
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
-            )
-            .and_then(|(public_key, private_key)| KeyPair::new(public_key, private_key)),
+            ),
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
             | Algorithm::Gost3410_2012_256ParamSetB
@@ -591,9 +597,7 @@ impl KeyPair {
                 let parameters =
                     MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
                 let seed = Zeroizing::new(seed);
-                let (public, private) =
-                    mldsa_seed::derivation::keypair_from_seed(parameters, seed.as_slice())?;
-                KeyPair::new(public, private)
+                mldsa_seed::derivation::keypair_from_seed(parameters, seed.as_slice())
             }
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
@@ -1448,6 +1452,24 @@ pub fn secp256k1_verify_batch_deterministic(
 /// Verify a nonempty batch of detached FIPS 204 signatures for the selected suite.
 /// Select [`MlDsaSuite::MlDsa44`], [`MlDsaSuite::MlDsa65`], or [`MlDsaSuite::MlDsa87`].
 /// Each signature is checked against its corresponding message and key with an empty context.
+/// Runs of two or more byte-identical keys share one prepared public matrix
+/// for the duration of that run (at most 65,600 bytes of heap storage).
+/// Singletons can be paired by message length for SHAKE calls while retaining
+/// independent public matrices, challenge checks and fixed-size scratch.
+/// Up to 1,024 singleton keys can share a window when every message is
+/// shorter than 70 bytes. Other windows hold up to 128 signatures and
+/// 8 MiB of messages. A larger message runs alone. With the `rayon` feature,
+/// up to eight participants can start at three singleton keys or 16
+/// signatures under a prepared key. An installed multi-worker Rayon pool
+/// can also split two short messages under different keys. Larger batches
+/// of short messages mix pairs and single checks to balance worker loads.
+/// On Apple silicon macOS, `mldsa-metal` can dispatch large short-message
+/// windows to the GPU. The host checks each recomputed commitment. A busy
+/// or unavailable accelerator, incomplete sampling or a failed check sends
+/// the unverified suffix through the CPU verifier.
+/// Work in flight can finish after another pair fails.
+/// For recurring signers, `pqc_verify_prepared_batch_deterministic` also
+/// reuses each signer's public matrix across batches.
 ///
 /// # Errors
 /// Returns [`Error::BadSignature`] for empty or mismatched inputs, malformed keys, or
@@ -1477,11 +1499,7 @@ pub fn pqc_verify_batch_deterministic(
     }
     #[cfg(feature = "pqc")]
     {
-        for ((message, signature), key) in messages.iter().zip(signatures).zip(public_keys) {
-            soranet_pq::verify_mldsa(suite, key, &[], message, signature)
-                .map_err(|_| Error::BadSignature)?;
-        }
-        Ok(())
+        mldsa_batch::verify(suite, messages, signatures, public_keys)
     }
 
     #[cfg(not(feature = "pqc"))]
@@ -1499,6 +1517,38 @@ pub fn pqc_verify_batch_deterministic(
         ))
     }
 }
+
+/// Verify detached ML-DSA signatures with caller-owned prepared public keys.
+///
+/// Every position binds one message, signature and key with an empty context.
+/// Keys may all be different. Keep the immutable keys across batches and
+/// borrow them in the order of the current signers. Preparation is useful
+/// when a signer returns. For one-off keys use [`pqc_verify_batch_deterministic`].
+///
+/// # Errors
+/// Returns [`Error::BadSignature`] for an empty batch, mismatched lengths,
+/// a key from another suite or any malformed or invalid signature.
+#[cfg(feature = "pqc")]
+pub fn pqc_verify_prepared_batch_deterministic(
+    suite: MlDsaSuite,
+    messages: &[&[u8]],
+    signatures: &[&[u8]],
+    public_keys: &[&MlDsaPreparedVerifyingKey],
+) -> Result<(), Error> {
+    if messages.is_empty()
+        || messages.len() != signatures.len()
+        || messages.len() != public_keys.len()
+        || public_keys.iter().zip(signatures).any(|(key, signature)| {
+            key.suite() != suite
+                || signature.len() != suite.signature_len()
+                || signature.iter().all(|&byte| byte == 0)
+        })
+    {
+        return Err(Error::BadSignature);
+    }
+    mldsa_batch::verify_prepared(messages, signatures, |i| public_keys[i])
+}
+
 /// Deterministic BLS (normal) batch verification wrapper.
 /// Verifies each signature independently using `w3f_bls` (public key in G1, signature in G2).
 ///
@@ -2137,7 +2187,8 @@ mod bls_retained_relation_tests {
 /// certificate: its signers grouped by the view of the certificate they carried).
 ///
 /// The keys of each group are aggregated and one multi-pairing checks
-/// `e(σ, g) = Π_i e(Σ_{pk ∈ group_i} pk, H(m_i))` (cost: one Miller loop per group plus one).
+/// `e(σ, g) = Π_i e(Σ_{pk ∈ group_i} pk, H(m_i))`.
+/// One pairing term per group and one signature term share Miller-loop squarings.
 /// Every key carries a verified `PoP` ([`BlsNormalPopVerifiedKey`]), which makes the
 /// per-group (same-message) aggregation rogue-key safe; distinct messages across groups need
 /// no further precondition.
@@ -2894,8 +2945,16 @@ impl<const N: usize> MlDsaSecretKeyInner<N> {
 #[cfg(feature = "pqc")]
 impl MlDsaSecretKey {
     fn from_bytes(parameters: MlDsaParameters, bytes: &[u8]) -> Result<Self, ParseError> {
-        soranet_pq::validate_mldsa_secret_key(parameters.backend(), bytes)
+        // Recovery includes strict secret validation. Check Iroha's public
+        // envelope on the same result, without retaining a second key.
+        let public = soranet_pq::mldsa_public_key_from_secret_key(parameters.backend(), bytes)
             .map_err(|err| ParseError::Invalid(err.to_string()))?;
+        parse_public_key_material(parameters.algorithm(), &public)
+            .map_err(|err| ParseError::Invalid(Error::KeyGen(err.to_string()).to_string()))?;
+        Self::copy_validated(parameters, bytes)
+    }
+    // Only after strict import above or directly from the checked backend generator.
+    fn copy_validated(parameters: MlDsaParameters, bytes: &[u8]) -> Result<Self, ParseError> {
         match parameters {
             MlDsaParameters::Dsa65 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa65),
             MlDsaParameters::Dsa87 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa87),
@@ -2940,17 +2999,9 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        self.public_key()
-            .map_err(|err| Error::Signing(err.to_string()))?;
-        soranet_pq::sign_mldsa_from_rng(
-            self.parameters().backend(),
-            self.as_secret(),
-            context,
-            payload,
-            rng,
-        )
-        .map(soranet_pq::MlDsaSignature::into_bytes)
-        .map_err(|err| Error::Signing(err.to_string()))
+        self.sign_with(context, |suite, secret| {
+            soranet_pq::sign_mldsa_from_rng(suite, secret, context, payload, rng)
+        })
     }
     fn try_sign_with_context_and_hedged_rng(
         &self,
@@ -2958,17 +3009,35 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut soranet_pq::HedgedChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
-        self.public_key()
-            .map_err(|err| Error::Signing(err.to_string()))?;
-        soranet_pq::sign_mldsa(
-            self.parameters().backend(),
-            self.as_secret(),
-            context,
-            payload,
-            rng,
-        )
-        .map(soranet_pq::MlDsaSignature::into_bytes)
-        .map_err(|err| Error::Signing(err.to_string()))
+        self.sign_with(context, |suite, secret| {
+            soranet_pq::sign_mldsa(suite, secret, context, payload, rng)
+        })
+    }
+    fn sign_with(
+        &self,
+        context: &[u8],
+        sign: impl FnOnce(
+            soranet_pq::MlDsaSuite,
+            &[u8],
+        ) -> Result<soranet_pq::MlDsaSignature, soranet_pq::MlDsaError>,
+    ) -> Result<Vec<u8>, Error> {
+        let secret = self.as_secret();
+        // Both backend signers check the secret before drawing coins. The
+        // public seed rho starts both FIPS 204 encodings, so only a zero rho
+        // can require Iroha's additional all-zero public-key rejection.
+        // On overlong contexts keep the original key-first error precedence.
+        if secret.starts_with(&[0; 32]) || context.len() > usize::from(u8::MAX) {
+            self.public_key()
+                .map_err(|err| Error::Signing(err.to_string()))?;
+        }
+        sign(self.parameters().backend(), secret)
+            .map(soranet_pq::MlDsaSignature::into_bytes)
+            .map_err(|err| match err {
+                soranet_pq::MlDsaError::SecretKeyMismatch { .. } => {
+                    Error::Signing(Error::KeyGen(err.to_string()).to_string())
+                }
+                _ => Error::Signing(err.to_string()),
+            })
     }
     #[cfg(test)]
     fn strong_count(&self) -> usize {
@@ -3099,12 +3168,7 @@ impl PrivateKey {
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
                 payload,
             )
-            .and_then(|secret| {
-                secret
-                    .public_key()
-                    .map_err(|err| ParseError::Invalid(err.to_string()))?;
-                Ok(PrivateKeyInner::MlDsa(secret))
-            }),
+            .map(PrivateKeyInner::MlDsa),
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
             | Algorithm::Gost3410_2012_256ParamSetB

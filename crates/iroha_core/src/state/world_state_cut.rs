@@ -98,7 +98,10 @@ impl PendingCutCapsule {
             Err(error) => return Err((self, error.into())),
         };
         let Self { capsule, budget } = self;
-        ChargedShared::from_reservation(capsule, &mut reservation).map_err(|(capsule, error)| {
+        let allocate = || ChargedShared::from_reservation(capsule, &mut reservation);
+        #[cfg(test)]
+        let allocate = || completion_observer::allocate_control(allocate);
+        allocate().map_err(|(capsule, error)| {
             let error = match error {
                 original @ iroha_allocation::PrepaidSharedError::Allocator { .. } => {
                     CutError::Deferred(
@@ -618,6 +621,36 @@ pub mod completion_observer {
     }
     thread_local! {
         static ORIGINAL: RefCell<Option<Original>> = const { RefCell::new(None) };
+        static REFUSE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Deny only the first actual shell allocation, even if earlier validation
+    /// requests an unrelated allocation with the very same layout.
+    pub(crate) fn refuse_control_during<R>(action: impl FnOnce() -> R) -> R {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REFUSE_CONTROL.set(false);
+            }
+        }
+        assert!(!REFUSE_CONTROL.replace(true), "nested shell refusal");
+        let _restore = Restore;
+        let result = action();
+        assert!(
+            !REFUSE_CONTROL.get(),
+            "the publisher must request its shell"
+        );
+        result
+    }
+
+    pub(super) fn allocate_control<R>(allocate: impl FnOnce() -> R) -> R {
+        if !REFUSE_CONTROL.replace(false) {
+            return allocate();
+        }
+        let (result, denied) =
+            crate::test_allocations::refuse_one_layout_during(control_layout(), allocate);
+        assert!(denied, "the allocator must deny the original shell");
+        result
     }
 
     /// Exact native shell size without exposing the private capsule type.

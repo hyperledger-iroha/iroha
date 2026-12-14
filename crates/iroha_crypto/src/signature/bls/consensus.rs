@@ -16,7 +16,7 @@
 //!   never verifies here and a consensus signature never verifies there. The only other
 //!   user of the same tag is the Ethereum sync-committee verifier
 //!   ([`crate::ETHEREUM_BLS_POP_DST`]): a separate verify-only API over Ethereum keys that
-//!   shares only hash-to-curve with this module and produces no signature.
+//!   shares the hash-to-curve tag and pairing product and produces no signature.
 //! - A [`ConsensusDigest`] can be built only from an allowlisted preimage, so the signer
 //!   refuses every other message. Kind `0x06` (`att_preimage`) is not allowlisted.
 //!
@@ -30,7 +30,7 @@
 //! bounded stack storage; [`ConsensusAggregateScratch`] is the same relation on a
 //! context whose exact backing the caller admits first (the consensus counterpart of
 //! [`crate::BlsNormalAggregateScratch`]), and its verification allocates nothing.
-//! A linked context that does not fit the stack bound would make every free aggregate
+//! A linked context that does not fit the stack bound would make every free verification
 //! function reject valid input, so node startup refuses such a build through
 //! [`check_pairing_geometry`]; the free functions still fail closed before entering C.
 //!
@@ -43,7 +43,6 @@
 
 use core::borrow::Borrow;
 
-use blst::{Pairing, blst_fp12, blst_p2_affine};
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
 use group::{Curve as _, Group as _, prime::PrimeCurveAffine as _};
 use sha2::{Digest as _, Sha256};
@@ -223,7 +222,7 @@ pub fn verify(
 /// Verify one consensus signature over a canonical, nonidentity G1 public key.
 ///
 /// No proof of possession is needed for a single key. The checked digest admits only
-/// a consensus context; the synchronous one-term pairing uses bounded stack storage
+/// a consensus context. The paired Miller loop uses bounded stack storage
 /// and allocates no heap backing or cache. A malformed key or signature returns false.
 #[must_use]
 pub fn verify_public_key(
@@ -237,11 +236,6 @@ pub fn verify_public_key(
     verify_single_relation(&key, digest, signature)
 }
 
-// The canonical parsers check both groups before the one-term C relation.
-#[allow(
-    unsafe_code,
-    reason = "synchronous blst call borrows canonical fixed subgroup points and retains no pointers or heap backing"
-)]
 fn verify_single_relation(
     public_key: &G1Affine,
     digest: &ConsensusDigest,
@@ -250,22 +244,7 @@ fn verify_single_relation(
     let Some(signature) = parse_signature(signature) else {
         return false;
     };
-    // SAFETY: fixed canonical subgroup points and every borrowed byte slice live for this
-    // synchronous call. The zero-length augmentation has no bytes; blst neither mutates
-    // nor retains any input. Its one-term pairing backing has fixed stack capacity.
-    unsafe {
-        blst::blst_core_verify_pk_in_g1(
-            public_key.as_ref(),
-            signature.as_ref(),
-            true,
-            digest.as_bytes().as_ptr(),
-            digest.as_bytes().len(),
-            DST_SIG.as_ptr(),
-            DST_SIG.len(),
-            core::ptr::null(),
-            0,
-        ) == blst::BLST_ERROR::BLST_SUCCESS
-    }
+    StackPairing::verify_normal(DST_SIG, public_key, &message_point(digest), &signature)
 }
 
 /// `FastAggregateVerify` over PoP-admitted keys.
@@ -564,17 +543,13 @@ impl ConsensusRelation<'_> {
             }
             let apk = apk.to_affine();
             let message = message_point(&digest);
-            self.pairing.raw_aggregate(message.as_ref(), apk.as_ref());
+            self.pairing.add_message(&apk, &message);
             any = true;
         }
         if !any {
             return false;
         }
-        self.pairing.commit();
-        let mut signature_pairing = blst_fp12::default();
-        let signature: &blst_p2_affine = signature.as_ref();
-        Pairing::aggregated(&mut signature_pairing, signature);
-        self.pairing.finalverify(Some(&signature_pairing))
+        self.pairing.verify_normal(&signature)
     }
 }
 

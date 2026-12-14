@@ -2893,13 +2893,12 @@ mod pending {
                 },
             );
             let prev_block_hash = prev_block.map(SignedBlock::hash);
-            let merkle_root = self
-                .0
-                .transactions
-                .iter()
-                .map(crate::tx::AcceptedTransaction::hash_as_entrypoint)
-                .collect::<MerkleTree<_>>()
-                .root();
+            let merkle_root = MerkleTree::root_from_typed_leaves(
+                self.0
+                    .transactions
+                    .iter()
+                    .map(crate::tx::AcceptedTransaction::hash_as_entrypoint),
+            );
             let creation_time_ms = creation_time.as_millis().try_into().unwrap_or(u64::MAX);
             BlockHeader::new(
                 height,
@@ -3405,11 +3404,25 @@ pub(crate) mod valid {
     use iroha_primitives::time::TimeSource;
     use std::{num::NonZeroUsize, time::Instant};
     /// Block that was validated and accepted.
-    #[derive(Debug, Clone)]
+    #[derive(Debug)]
     pub struct ValidBlock {
         block: SignedBlock,
         signatures_verified: bool,
+        // Only the original sealed graph owns this measurement. All writes go through
+        // block_mut, including test hooks and attempts that may later roll back.
+        sealed_wire: Option<(u64, iroha_crypto::Hash)>,
     }
+
+    impl Clone for ValidBlock {
+        fn clone(&self) -> Self {
+            Self {
+                block: self.block.clone(),
+                signatures_verified: self.signatures_verified,
+                sealed_wire: None,
+            }
+        }
+    }
+
     /// Timing breakdown for block validation stages.
     #[derive(Debug, Clone, Copy, Default)]
     #[allow(clippy::struct_field_names)]
@@ -4389,21 +4402,44 @@ pub(crate) mod valid {
             Self {
                 block,
                 signatures_verified: false,
+                sealed_wire: None,
             }
         }
         #[cfg(test)]
         pub(crate) fn new_unverified_for_tests(block: SignedBlock) -> Self {
             Self::new_unverified(block)
         }
-        fn new_signatures_verified(block: SignedBlock) -> Self {
+        fn new_signatures_verified(
+            block: SignedBlock,
+            sealed_wire: Option<(u64, iroha_crypto::Hash)>,
+        ) -> Self {
             Self {
                 block,
                 signatures_verified: true,
+                sealed_wire,
             }
         }
+
+        /// Borrow the very graph measured by State at attachment. Near the archive
+        /// cap, let the codec account for the exact prefix, header and padding.
+        pub(crate) fn measured_execution_wire(
+            &self,
+        ) -> Option<(&SignedBlock, (u64, iroha_crypto::Hash))> {
+            let wire = self.sealed_wire?;
+            (wire.0 <= norito::core::max_archive_len()
+                && !norito::core::decode_limits_active()
+                && !norito::core::encode_work_accounting_active())
+            .then_some((&self.block, wire))
+        }
+
+        fn block_mut(&mut self) -> &mut SignedBlock {
+            self.sealed_wire = None;
+            &mut self.block
+        }
+
         #[cfg(test)]
         pub(crate) fn committed_from_replay_signed_block(block: SignedBlock) -> CommittedBlock {
-            Self::new_signatures_verified(block)
+            Self::new_signatures_verified(block, None)
                 .commit_unchecked(crate::block::reserve_block_for_tests())
                 .unpack(|_| {})
         }
@@ -5445,7 +5481,7 @@ pub(crate) mod valid {
                 return WithEvents::new(Err((Box::new(block), Box::new(error))));
             }
             let tx_start = Instant::now();
-            if let Err(error) = Self::execute_and_record_canonical_outputs_in_context(
+            let sealed_wire = match Self::execute_and_record_canonical_outputs_in_context(
                 &mut block,
                 &mut state_block,
                 timings.as_deref_mut(),
@@ -5454,11 +5490,16 @@ pub(crate) mod valid {
                 amx_legs,
                 parent_service,
             ) {
-                drop(state_block);
-                record_timings(&mut timings, stateless_elapsed, Some(execution_start));
-                emit_rejection(&block, &error);
-                return WithEvents::new(Err((Box::new(block), Box::new(error))));
-            }
+                Ok(wire) => wire,
+                Err(error) => {
+                    drop(state_block);
+                    record_timings(&mut timings, stateless_elapsed, Some(execution_start));
+                    emit_rejection(&block, &error);
+                    return WithEvents::new(Err((Box::new(block), Box::new(error))));
+                }
+            };
+            // Keep the attachment immutable until it moves into ValidBlock.
+            let block = block;
             if let Some(timings) = timings.as_deref_mut() {
                 timings.execution_tx_ms = to_ms(tx_start.elapsed());
             }
@@ -5538,7 +5579,7 @@ pub(crate) mod valid {
             }
             record_timings(&mut timings, stateless_elapsed, Some(execution_start));
             WithEvents::new(Ok((
-                ValidBlock::new_signatures_verified(block),
+                ValidBlock::new_signatures_verified(block, sealed_wire),
                 state_block,
             )))
         }
@@ -7348,17 +7389,9 @@ pub(crate) mod valid {
             if merkle_incomplete {
                 return Err(BlockValidationError::MerkleRootMismatch);
             }
-            let expected_merkle_root = if let Some(pool) = static_pool.as_ref() {
-                pool.install(|| {
-                    let merkle_tree: MerkleTree<TransactionEntrypoint> =
-                        MerkleTree::from_typed_leaves_parallel(entrypoint_hashes);
-                    merkle_tree.root()
-                })
-            } else {
-                let merkle_tree: MerkleTree<TransactionEntrypoint> =
-                    entrypoint_hashes.into_iter().collect();
-                merkle_tree.root()
-            };
+            // Admission has already joined the workers. Fold the ordered hashes
+            // here without a second pool dispatch or a proof-tree allocation.
+            let expected_merkle_root = MerkleTree::root_from_typed_leaves(entrypoint_hashes);
             let actual_merkle_root = block.header().merkle_root();
             if expected_merkle_root != actual_merkle_root {
                 return Err(BlockValidationError::MerkleRootMismatch);
@@ -7588,6 +7621,7 @@ pub(crate) mod valid {
                 None,
                 has_parent.then_some(&parent_service),
             )
+            .map(drop)
         }
         /// Execute and seal ordinary outputs. `sccp_height` names the authenticated consensus
         /// inputs of the block's height that the SCCP post-execution hook consumes
@@ -7607,7 +7641,7 @@ pub(crate) mod valid {
             parent_service_preparation: Option<
                 &crate::sumeragi::certified_chain::ParentServicePreparation,
             >,
-        ) -> Result<(), BlockValidationError> {
+        ) -> Result<Option<(u64, iroha_crypto::Hash)>, BlockValidationError> {
             // The block-start selection already includes fully attested due transitions. Refuse
             // bytes outside its grammar before any transaction can acquire even a rejected row.
             for transaction in Self::collect_external_signed_transactions(block) {
@@ -7872,7 +7906,7 @@ pub(crate) mod valid {
                 .map_err(Self::execution_context_error)?;
             let result = state_block
                 .execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, amx_legs);
-            result.map_err(|error| match error {
+            let sealed_wire = result.map_err(|error| match error {
                 crate::state::ExecutionOutputSealError::Storage(error) => {
                     BlockValidationError::StateStorageAdmission(error)
                 }
@@ -7897,7 +7931,7 @@ pub(crate) mod valid {
                 timings.execution_tx_apply_ms = elapsed;
                 timings.execution_tx_apply_sequential_ms = elapsed;
             }
-            Ok(())
+            Ok(sealed_wire)
         }
         /// Execute an ordinary component fixture whose input admission is supplied by its test.
         ///
@@ -7972,7 +8006,9 @@ pub(crate) mod valid {
                 .signature()
                 .verify_hash(signatory.public_key(), self.as_ref().hash())
                 .map_err(|_err| UnknownSignature)?;
-            self.block.add_signature(signature).map_err(|_err| Other)?;
+            self.block_mut()
+                .add_signature(signature)
+                .map_err(|_err| Other)?;
             self.clear_signatures_verified();
             Ok(())
         }
@@ -8005,12 +8041,12 @@ pub(crate) mod valid {
                 }
             }
             let was_verified = self.signatures_verified;
-            let Ok(prev_signatures) = self.block.replace_signatures(signatures) else {
+            let Ok(prev_signatures) = self.block_mut().replace_signatures(signatures) else {
                 return WithEvents::new(Err(SignatureVerificationError::Other));
             };
             self.clear_signatures_verified();
             let result = if let Err(err) = Self::is_commit(self.as_ref(), topology) {
-                self.block
+                self.block_mut()
                     .replace_signatures(prev_signatures)
                     .expect("INTERNAL BUG: invalid signatures in block");
                 self.signatures_verified = was_verified;
@@ -8082,7 +8118,7 @@ pub(crate) mod valid {
         /// Attach the independently checked finality artifact before freezing this original.
         /// This grants no finality or allocation authority and never copies the block graph.
         pub(crate) fn with_commit_certificate(mut self, certificate: CommitCertificate) -> Self {
-            self.block.set_commit_certificate(Some(certificate));
+            self.block_mut().set_commit_certificate(Some(certificate));
             self
         }
         /// Check if block satisfy requirements to be committed
@@ -8145,7 +8181,8 @@ pub(crate) mod valid {
             let signatory_idx = topology
                 .position(key_pair.public_key())
                 .expect("INTERNAL BUG: Node is not in topology");
-            self.block.try_sign(key_pair.private_key(), signatory_idx)?;
+            self.block_mut()
+                .try_sign(key_pair.private_key(), signatory_idx)?;
             self.clear_signatures_verified();
             Ok(())
         }
@@ -8217,7 +8254,7 @@ pub(crate) mod valid {
     #[cfg(any(test, feature = "iroha-core-tests"))]
     impl AsMut<SignedBlock> for ValidBlock {
         fn as_mut(&mut self) -> &mut SignedBlock {
-            &mut self.block
+            self.block_mut()
         }
     }
     #[test]

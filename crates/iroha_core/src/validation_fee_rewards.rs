@@ -568,10 +568,7 @@ pub(crate) fn validate_pending_fee_evidence_budget(
 fn pending_fee_evidence_fits(
     stx: &StateTransaction<'_, '_>,
 ) -> Result<bool, ExecutionAttemptError<String>> {
-    use iroha_data_model::fee_evidence::{
-        FEE_EVIDENCE_WITNESS_KEY_V1, FeeEvidenceBlockProofV1, FeeEvidenceSnapshotV1,
-        FeeEvidenceWitnessProofV1, MAX_FEE_EVIDENCE_BLOCK_BYTES_V1,
-    };
+    use iroha_data_model::fee_evidence::{FeeEvidenceSnapshotV1, MAX_FEE_EVIDENCE_BLOCK_BYTES_V1};
     let records = collect_pending_fee_evidence_records(stx)?;
     if records.len() > iroha_data_model::fee_evidence::MAX_FEE_EVIDENCE_RECORDS_V1 as usize {
         return Ok(false);
@@ -585,24 +582,55 @@ fn pending_fee_evidence_fits(
         account_heads_root: head_tree::receipt_head_root(&stx.world)?,
         count: u32::try_from(records.len()).map_err(|_| "fee corpus count overflow".to_owned())?,
     };
+    let value = norito::to_bytes(&snapshot)
+        .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))?;
+    let bytes = pending_proof_len(value, records)
+        .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))?;
+    Ok(bytes <= MAX_FEE_EVIDENCE_BLOCK_BYTES_V1)
+}
+
+/// The empty proof has a fixed key, 256 fixed-size siblings, and a byte vector
+/// whose contents cannot affect its encoded length. Keep just the two lengths
+/// for one successfully measured shape. Every caller still reads the current
+/// head and serializes the snapshot before this comparison.
+fn pending_proof_len(
+    value: Vec<u8>,
+    records: Vec<iroha_data_model::fee_evidence::FeeEvidenceRecordV1>,
+) -> Result<usize, norito::Error> {
+    use iroha_data_model::fee_evidence::{
+        FEE_EVIDENCE_WITNESS_KEY_V1, FeeEvidenceBlockProofV1, FeeEvidenceWitnessProofV1,
+    };
+    static EMPTY_LENGTHS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+    let reusable = records.is_empty()
+        && norito::core::effective_decode_flags().is_none()
+        && !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active();
+    let value_len = value.len();
+    if reusable
+        && let Some(&(size, bytes)) = EMPTY_LENGTHS.get()
+        && size == value_len
+    {
+        // Preserve the derived block and witness nesting checks even without a work meter.
+        let _proof = norito::core::EncodeValueDepthGuard::enter()?;
+        let _witness = norito::core::EncodeValueDepthGuard::enter()?;
+        return Ok(bytes);
+    }
     let proof = FeeEvidenceBlockProofV1 {
         snapshot_witness: FeeEvidenceWitnessProofV1 {
             key: FEE_EVIDENCE_WITNESS_KEY_V1.to_vec(),
-            value: norito::to_bytes(&snapshot)
-                .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))?,
+            value,
             siblings: vec![Hash::new([]); 256],
         },
         records,
     };
-    if norito::to_bytes(&proof)
-        .map_err(|error| norito_decode_attempt_error(error, |error| error.to_string()))?
-        .len()
-        > MAX_FEE_EVIDENCE_BLOCK_BYTES_V1
-    {
-        return Ok(false);
+    let bytes = norito::to_bytes(&proof)?.len();
+    if reusable {
+        let _ = EMPTY_LENGTHS.set((value_len, bytes));
     }
-    Ok(true)
+    Ok(bytes)
 }
+
 /// Validate and collect the original child view without granting mutation or apply authority.
 pub(crate) fn checked_pending_fee_evidence(
     stx: &StateTransaction<'_, '_>,
@@ -2064,6 +2092,64 @@ mod tests {
                 iroha_data_model::fee_evidence::FeeEvidencePayloadV1::PolicyRegistry(registry)
                 if registry == &original_registry)));
         });
+    }
+
+    #[test]
+    fn empty_proof_measurement_matches_full_frames_and_preserves_codec_refusals() {
+        use iroha_data_model::fee_evidence::{
+            FEE_EVIDENCE_WITNESS_KEY_V1, FeeEvidenceBlockProofV1, FeeEvidenceSnapshotV1,
+            FeeEvidenceWitnessProofV1,
+        };
+        use norito::core::{
+            DecodeFlagsGuard, EncodeWorkLimits, WireLayout, with_bounded_encode_work,
+        };
+
+        for layout in [None, Some(WireLayout::Fixed), Some(WireLayout::Dense), None] {
+            let _guard = layout.map(|layout| DecodeFlagsGuard::enter(layout.code()));
+            for height in [1, u64::MAX] {
+                let value = norito::to_bytes(&FeeEvidenceSnapshotV1 {
+                    version: 1,
+                    evaluated_height: height,
+                    root: Hash::new([]),
+                    account_heads_root: Hash::new(height.to_le_bytes()),
+                    count: 0,
+                })
+                .unwrap();
+                let full = |value| FeeEvidenceBlockProofV1 {
+                    snapshot_witness: FeeEvidenceWitnessProofV1 {
+                        key: FEE_EVIDENCE_WITNESS_KEY_V1.to_vec(),
+                        value,
+                        siblings: vec![Hash::new([]); 256],
+                    },
+                    records: Vec::new(),
+                };
+                for sample in [value.clone(), vec![0xff; value.len()], vec![1; 128]] {
+                    let expected = norito::to_bytes(&full(sample.clone())).unwrap().len();
+                    assert_eq!(pending_proof_len(sample, Vec::new()).unwrap(), expected);
+                }
+                {
+                    let mut depth: Vec<_> = (1..norito::core::MAX_VALUE_NESTING_DEPTH)
+                        .map(|_| norito::core::EncodeValueDepthGuard::enter().unwrap())
+                        .collect();
+                    depth.reverse(); // Release nested guards from the innermost scope out.
+
+                    assert!(matches!(
+                        pending_proof_len(value.clone(), Vec::new()),
+                        Err(norito::Error::NestingDepthExceeded { .. })
+                    ));
+                }
+                let short = EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: 1,
+                    max_operations: 1,
+                    max_depth: 128,
+                };
+                assert!(
+                    with_bounded_encode_work(short, || pending_proof_len(value, Vec::new()))
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]

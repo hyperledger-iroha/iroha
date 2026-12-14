@@ -47,7 +47,7 @@ unsafe impl GlobalAlloc for Observer {
 #[global_allocator]
 static ALLOCATOR: Observer = Observer;
 
-fn without_allocations<T>(operation: impl FnOnce() -> T) -> T {
+fn observe_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     struct EndObservation;
     impl Drop for EndObservation {
         fn drop(&mut self) {
@@ -60,11 +60,12 @@ fn without_allocations<T>(operation: impl FnOnce() -> T) -> T {
     let guard = EndObservation;
     let result = operation();
     drop(guard);
-    assert_eq!(
-        ALLOCATIONS.with(Cell::get),
-        0,
-        "borrowed ML-DSA verification allocated"
-    );
+    (result, ALLOCATIONS.with(Cell::get))
+}
+
+fn without_allocations<T>(operation: impl FnOnce() -> T) -> T {
+    let (result, count) = observe_allocations(operation);
+    assert_eq!(count, 0, "borrowed ML-DSA verification allocated");
     result
 }
 
@@ -107,6 +108,34 @@ fn allocator_observer_detects_allocation_and_unwind() {
     );
     assert!(!OBSERVE.with(Cell::get));
     without_allocations(|| ());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn batch_prepares_once_per_repeated_run_and_never_for_singletons() {
+    let suite = MlDsaSuite::MlDsa87;
+    let keys = [0x16, 0x91, 0x42, 0x9c, 0x58, 0xf1]
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa87));
+    let message = b"check bounded matrix reuse".as_slice();
+    let signatures = keys
+        .each_ref()
+        .map(|key| Signature::new(key.private_key(), message));
+    for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
+        for (signers, expected) in [
+            ([0, 1, 2, 3, 4, 5], 0),
+            ([0, 1, 0, 1, 0, 1], 0),
+            ([0, 1, 1, 0, 1, 0], 1), // A pair must not consume a repeated run.
+            ([1, 1, 1, 1, 1, 1], 1),
+            ([0, 0, 1, 1, 0, 0], 3),
+        ] {
+            let public = signers.map(|i: usize| keys[i].public_key().to_bytes().1);
+            let sigs = signers.map(|i| signatures[i].payload());
+            let (result, count) =
+                observe_allocations(|| verify(suite, &[message; 6], &sigs, &public));
+            result.unwrap();
+            assert_eq!(count, expected);
+        }
+    }
 }
 
 #[cfg(feature = "pqc")]

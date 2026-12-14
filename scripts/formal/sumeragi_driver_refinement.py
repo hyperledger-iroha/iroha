@@ -447,7 +447,14 @@ def _item(text, code, key, path, owner, declaration):
     attr = _ATTRIBUTES.get(key, "")
     # read_body expects the first body brace after the supplied *prefix*.
     prefix = declaration.removesuffix("{").rstrip()
-    if key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
+    if path == kura_append.VALID:
+        # The builder and ValidBlock both implement try_sign. Require the
+        # unconditional valid module and the method in its declared impl.
+        module = read_body(text, code, "pub(crate) mod valid", None, path)
+        masked = _source_code(module)
+        start = masked.index("{") + 1
+        item = read_body(module[start:-1], masked[start:-1], _source_code(f"{attr} {prefix}"), owner, path)
+    elif key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
         # The file has another method of the same name and signature. Require the
         # single unconditional owner first, then the single method inside that impl.
         impl = read_body(text, code, f"impl {owner}", None, path)

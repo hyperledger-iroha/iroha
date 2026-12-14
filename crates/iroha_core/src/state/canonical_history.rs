@@ -5,7 +5,10 @@ mod read_budget;
 pub use read_budget::CanonicalHistoryReadBudget;
 
 use iroha_allocation::AllocationBudget;
-use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::{
+    block::{ReservedSharedSignedBlock, SharedSignedBlock},
+    sumeragi_finality::MeasuredBlockWire,
+};
 use std::num::NonZeroUsize;
 
 use iroha_crypto::HashOf;
@@ -349,7 +352,11 @@ impl<'a> CanonicalHistorySource<'a> {
         mut before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<iroha_data_model::block::SharedSignedBlock, ExecutionAttemptError<QueryExecutionFail>>
     {
-        self.block_with_original_admission(height, None, &mut before_read)
+        self.block_with_original_admission(height, None, &mut before_read, |shell, bytes| {
+            let block = iroha_data_model::block::decode_framed_signed_block(bytes)?;
+            Ok(shell.initialize(block).into())
+        })
+        .map(MeasuredBlockWire::into_block)
     }
 
     /// One shared canonical loader, optionally retaining the consumer's actual
@@ -359,8 +366,11 @@ impl<'a> CanonicalHistorySource<'a> {
         height: NonZeroUsize,
         original: Option<&mut crate::kura::NativeFrameRead<'_>>,
         mut before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
-    ) -> Result<iroha_data_model::block::SharedSignedBlock, ExecutionAttemptError<QueryExecutionFail>>
-    {
+        decode: impl FnOnce(
+            ReservedSharedSignedBlock,
+            &[u8],
+        ) -> Result<MeasuredBlockWire, norito::core::DecodeAttemptError>,
+    ) -> Result<MeasuredBlockWire, ExecutionAttemptError<QueryExecutionFail>> {
         let expected = self
             .expected_hash(height)
             .map_err(QueryExecutionFail::CanonicalHistory)?;
@@ -399,7 +409,7 @@ impl<'a> CanonicalHistorySource<'a> {
             .ok_or_else(missing)?;
         // Keep the two archive borrows independent; selecting a mutable handle
         // must not equate the descriptor's lifetime with this captured State view.
-        let mut read = |source: &mut crate::kura::NativeFrameRead<'_>| {
+        let read = |source: &mut crate::kura::NativeFrameRead<'_>| {
             let wire_len = source.wire_len();
             before_read(1, wire_len)?;
             let shell = SharedSignedBlock::reserve(&self.budget)
@@ -408,13 +418,15 @@ impl<'a> CanonicalHistorySource<'a> {
                 .read_original(wire_len, &self.budget)
                 .map_err(storage_error)?
                 .ok_or_else(missing)?;
-            let block = iroha_data_model::block::decode_framed_signed_block(&bytes)
-                .map_err(canonical_source_error)?;
-            authenticate_canonical_block(height, expected, Some(shell.initialize(block))).map_err(
+            // Both consumers decode the original bytes into the prepaid shell.
+            // Release the backing before admitting any receipt verification slot.
+            let frame = decode(shell, &bytes).map_err(canonical_source_error)?;
+            authenticate_canonical_block(height, expected, Some(frame.block().clone())).map_err(
                 |error| {
                     ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(error))
                 },
-            )
+            )?;
+            Ok(frame)
         };
         match original {
             Some(original) if original.same_original_slot(&source) => read(original),
@@ -808,8 +820,12 @@ impl<'a> CanonicalHistorySource<'a> {
                 } else {
                     None
                 };
-                let block =
-                    self.block_with_original_admission(index, original, &mut before_read)?;
+                let block = self.block_with_original_admission(
+                    index,
+                    original,
+                    &mut before_read,
+                    MeasuredBlockWire::decode,
+                )?;
                 let receipt = crate::sumeragi::certified_chain::AdmittedCommittedBlock::read(
                     block,
                     source_height,

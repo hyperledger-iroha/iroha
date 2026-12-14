@@ -448,6 +448,18 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
                 None => self.bank.pending = None,
             }
             self.bank.staged = Some(CompletedOccurrence { leg, occurrence });
+            // The account IDs are inline. Observe their addresses only after the
+            // move into the original retry slot, before the first execution borrow.
+            #[cfg(test)]
+            {
+                let owner = &self.bank.staged.as_ref().expect("just staged").leg;
+                super::retry_probe::decoded(
+                    &original.payload,
+                    owner.canonical(),
+                    owner.allocation_bytes().unwrap(),
+                    budget,
+                );
+            }
         }
         let slot = self
             .bank

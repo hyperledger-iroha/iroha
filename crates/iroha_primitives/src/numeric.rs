@@ -2086,6 +2086,37 @@ impl From<u128> for Quantity {
 
 impl SerializePayload for Quantity {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), Error> {
+        // Keep both measured fields whenever a caller accounts for codec work.
+        if !norito::core::encode_work_accounting_active()
+            && !norito::core::decode_limits_active()
+            && norito::core::effective_decode_flags()
+                .unwrap_or_else(norito::core::default_encode_flags)
+                == norito::core::WireLayout::Compact.code()
+            && let Some(mantissa) = self.mantissa().try_to_u64()
+        {
+            // Preserve NumericScaleHelperView's nesting check. Its two compact
+            // field lengths fit one byte each for a single unsigned limb.
+            let _depth = norito::core::EncodeValueDepthGuard::enter()?;
+            // BigInt uses zero bytes for zero. A positive value needs one sign
+            // bit beyond its magnitude, including a ninth byte at 2^63.
+            let width = if mantissa == 0 {
+                0
+            } else {
+                u8::try_from(1 + (u64::BITS - mantissa.leading_zeros()) / 8)
+                    .expect("a signed u64 magnitude fits nine bytes")
+            };
+            // [mantissa frame length][u32 LE width][signed LE bytes][4][u32 LE scale]
+            let mut payload = [0_u8; 1 + 4 + 9 + 1 + 4];
+            payload[0] = 4 + width;
+            payload[1..5].copy_from_slice(&u32::from(width).to_le_bytes());
+            payload[5..13].copy_from_slice(&mantissa.to_le_bytes());
+            let scale_start = 5 + usize::from(width);
+            payload[scale_start] = 4;
+            payload[scale_start + 1..scale_start + 5].copy_from_slice(&self.scale().to_le_bytes());
+            writer.write_all(&payload[..scale_start + 5])?;
+            norito::core::note_compact_len_emitted();
+            return Ok(());
+        }
         self.0.serialize(writer)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
@@ -3434,6 +3465,166 @@ mod schema_ {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod quantity_payload_tests {
+    use super::*;
+    use norito::core::{
+        BoundedEncodeWorkError, DecodeFlagsGuard, DecodeLimits, EncodeValueDepthGuard,
+        EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal, Encoder, MAX_VALUE_NESTING_DEPTH,
+        WireLayout, with_bounded_encode_work, with_cumulative_encode_work,
+        with_decode_limits_scope,
+    };
+
+    #[test]
+    fn compact_quantity_matches_numeric_at_signed_byte_boundaries() {
+        let mut mantissas = vec![0, 1, u64::MAX];
+        for bit in (7..64).step_by(8) {
+            let boundary = 1_u64 << bit;
+            mantissas.extend([boundary - 1, boundary, boundary + 1]);
+        }
+        let mut largest = [0xff; MAX_MANTISSA_BYTES];
+        largest[MAX_MANTISSA_BYTES - 1] = 0x7f;
+        let values = mantissas.into_iter().map(BigInt::from).chain([
+            BigInt::from(1_u128 << 64),
+            BigInt::from_twos_bytes(&largest).unwrap(),
+        ]);
+        for mantissa in values {
+            for scale in [0, 1, MAX_DECIMAL_SCALE] {
+                let numeric = Numeric::new(mantissa.clone(), scale);
+                let quantity = Quantity::from_canonical_numeric(numeric.clone()).unwrap();
+                for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                    let _flags = DecodeFlagsGuard::enter(layout.code());
+                    let mut expected = Vec::new();
+                    numeric.serialize(&mut Encoder::new(&mut expected)).unwrap();
+                    let mut actual = Vec::new();
+                    quantity
+                        .serialize(&mut Encoder::for_buffer(&mut actual))
+                        .unwrap();
+                    assert_eq!(actual, expected, "{quantity} in {layout:?}");
+                    assert_eq!(quantity.encoded_len_exact(), Some(expected.len()));
+                    norito::codec::verify_exact_payload_with_layout(&quantity, &expected, layout)
+                        .unwrap();
+                    let decoded: Quantity = norito::decode_canonical_with_layout(
+                        &norito::encode_canonical_with_layout(&quantity, layout).unwrap(),
+                        layout,
+                    )
+                    .unwrap();
+                    assert_eq!(decoded, quantity);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn immutable_quantity_stream_matches_generic_fields_across_scratch_boundaries() {
+        let values: Vec<_> = [0, 128, u128::from(u64::MAX), 1_u128 << 64]
+            .into_iter()
+            .cycle()
+            .take(256)
+            .map(Quantity::from)
+            .collect();
+        let numbers: Vec<_> = values.iter().map(|q| q.as_numeric().clone()).collect();
+        let mut expected = Vec::new();
+        numbers
+            .serialize(&mut Encoder::for_buffer(&mut expected))
+            .unwrap();
+        let mut actual = Vec::new();
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&values)
+            .unwrap();
+        assert_eq!(actual, expected);
+        norito::codec::verify_exact_payload(&values, &expected).unwrap();
+        *expected.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            norito::codec::verify_exact_payload(&values, &expected),
+            Err(Error::NonCanonicalEncoding)
+        ));
+    }
+
+    #[test]
+    fn quantity_preserves_numeric_meter_charges_and_refusals() {
+        let quantity = Quantity::from(u64::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 256,
+            max_byte_visits: 1024,
+            max_operations: 256,
+            max_depth: MAX_VALUE_NESTING_DEPTH,
+        };
+        let measure = |value: &dyn SerializePayload| {
+            let mut budget = EncodeWorkBudget::new(limits.max_byte_visits, limits.max_operations);
+            let mut bytes = Vec::new();
+            with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(limits, || value.serialize(&mut Encoder::new(&mut bytes)))
+            })
+            .unwrap()
+            .unwrap();
+            (
+                bytes,
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        assert_eq!(measure(&quantity), measure(quantity.as_numeric()));
+        let short = EncodeWorkLimits {
+            max_operations: 2,
+            ..limits
+        };
+        assert!(matches!(
+            with_bounded_encode_work(short, || quantity
+                .serialize(&mut Encoder::new(&mut Vec::new()))),
+            Err(BoundedEncodeWorkError::Refused(
+                EncodeWorkRefusal::Operations
+            ))
+        ));
+        #[derive(Default, Debug, PartialEq)]
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let trace = |value: &dyn SerializePayload| {
+            let mut writes = Writes::default();
+            value.serialize(&mut Encoder::new(&mut writes)).unwrap();
+            writes
+        };
+        let compact = trace(&quantity);
+        assert_eq!(compact.0.len(), 1);
+        let generic = trace(quantity.as_numeric());
+        assert_eq!(compact.0[0], generic.0.concat());
+        with_decode_limits_scope(DecodeLimits::new(8, 128, 32, 512, 8), || {
+            assert_eq!(trace(&quantity), generic);
+        });
+        let values: [&dyn SerializePayload; 2] = [&quantity, quantity.as_numeric()];
+        for value in values {
+            assert!(matches!(
+                norito::core::encoded_payload_len_bounded(value, compact.0[0].len() - 1),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Other
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_quantity_preserves_numeric_nesting_limit() {
+        fn nested(depth: usize) -> Result<(), Error> {
+            if depth == 0 {
+                return Quantity::one().serialize(&mut Encoder::new(&mut std::io::sink()));
+            }
+            let _depth = EncodeValueDepthGuard::enter()?;
+            nested(depth - 1)
+        }
+        nested(MAX_VALUE_NESTING_DEPTH - 1).unwrap();
+        assert!(matches!(
+            nested(MAX_VALUE_NESTING_DEPTH),
+            Err(Error::NestingDepthExceeded { .. })
+        ));
+    }
+}
 
 #[cfg(test)]
 #[path = "schema_identity/numeric.rs"]

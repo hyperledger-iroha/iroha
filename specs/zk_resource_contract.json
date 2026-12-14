@@ -24055,13 +24055,11 @@
           {
             "path": "crates/iroha_data_model/src/account/commitment.rs",
             "symbols": [
-              "ACCOUNT_ID_LEN",
               "MAX_ID_DIGITS",
               "LONGEST_ID_PAYLOAD_SYMBOLS",
               "MAX_NUMERIC_SENTINEL_DIGITS"
             ],
             "exprs": {
-              "ACCOUNT_ID_LEN": "50",
               "MAX_ID_DIGITS": "64",
               "LONGEST_ID_PAYLOAD_SYMBOLS": "60 + I105_CHECKSUM_LEN",
               "MAX_NUMERIC_SENTINEL_DIGITS": "5"
@@ -30660,7 +30658,7 @@
             {
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
               "sites": {
-                ".clamp(1, 32)": 1
+                "rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32)": 1
               }
             }
           ]

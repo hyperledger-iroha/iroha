@@ -13,8 +13,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-iroha_data_model = { workspace = true, features = ["application-model"] }
-iroha_crypto = { workspace = true }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_crypto = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
 hex = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }
@@ -22,6 +22,6 @@ sha2 = { version = "0.11.1", default-features = false }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-iroha_data_model = { workspace = true, features = ["application-model", "test-fixtures"] }
-iroha_crypto = { workspace = true, features = ["rand"] }
-norito = { workspace = true, features = ["json"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["rand"] }
+norito = { workspace = true, default-features = false, features = ["json"] }

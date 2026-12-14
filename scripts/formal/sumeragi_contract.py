@@ -37,6 +37,8 @@ MODELS = {
     },
     "Sumeragi.KuraAppend": {
         "crates/iroha_core/src/block.rs": (
+            "pub struct ValidBlock {", "impl Clone for ValidBlock {",
+            "fn validate_with_profile<'state>(", "fn execute_and_record_canonical_outputs_in_context(",
             "impl AsRef<SignedBlock> for ValidBlock {", "impl From<ValidBlock> for SignedBlock {",
             "pub(crate) fn with_commit_certificate(", "pub fn commit_unchecked(",
             "pub(super) fn from_execution(block: ValidBlock,",
@@ -265,7 +267,8 @@ MODELS = {
     },
     "Sumeragi.AvailabilityEncoder": {
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
-            "fn new(payload:", "fn encode_into(", "fn encode_with_backend(", "fn encode_parity_rows(",
+            "fn new(payload:", "fn next_interleaved_chunk(", "fn encode_into(", "fn encode_with_backend(",
+            "fn encode_parity_rows(",
         ),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(", "fn interpolation_row("),
@@ -378,6 +381,7 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn receive(",),
     },
     "Sumeragi.AvailabilityBroadcast": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn new(payload:", "fn next_interleaved_chunk("),
         "crypto": ("fn verify_qc(",),
         "machine/proposal": ("fn put_body(", "fn try_prepare("),
         "machine/votes": ("fn record_vote(", "fn try_commit("),

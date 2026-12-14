@@ -4,6 +4,12 @@
 //! The distinction between this equation and comparison modulo the cofactor
 //! matters for consensus. See [Cinal and Sobolewski (2025)].
 //!
+//! Ordinary single verifications, individual equation evidence and batch
+//! singletons reuse signed comb tables after eight successful equations per
+//! key. Each thread tracks up to 64 keys. Borrowed admission and strict point
+//! validation use no retained tables. Multi-signature batches keep the original
+//! deterministic transcript and check subgroup membership for every commitment.
+//!
 //! [RFC 8032 §5.1.7]: https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7
 //! [Cinal and Sobolewski (2025)]: https://doi.org/10.24425/ijet.2025.153592
 
@@ -588,10 +594,7 @@ impl ValidatedPublicPoint<'_> {
                 signature.r_bytes(),
             )
         } else {
-            EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-self.point, &scalar)
-                .compress()
-                .as_bytes()
-                == signature.r_bytes()
+            comb::matches_direct(&self.point, &challenge, &scalar, signature.r_bytes())
         };
         if matches {
             return Ok(());
