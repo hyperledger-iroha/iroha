@@ -119,7 +119,8 @@ def itemGuards (ctx : Ctx A) (l : Ledger) (s : Session) (slot : Nat) (a : ItemAr
       decide (s.items.length < 32) && !s.items.any (fun i => i.slot == slot), .policy),
     (decide (slot ≤ 255), .arithmetic),
     (s.players.all (fun p => l.account p.account), .notFound),
-    ((ctx.crypto.compiled s.profile).any (·.qualified), .policy) ]
+    ((ctx.crypto.compiled s.profile).any (·.qualified), .policy),
+    (s.profile != ctx.crypto.stockProfile, .policy) ]
 
 def stakeItem (ctx : Ctx A) (who : AccountId) (a : ItemArgs) : Prog (State A) Unit := do
   let s ← load a.id
@@ -129,7 +130,7 @@ def stakeItem (ctx : Ctx A) (who : AccountId) (a : ItemArgs) : Prog (State A) Un
   let i ← expect (w.fam.nft.items a.nft) .notFound
   checkAll (reserveGuards ctx w.ledger w.fam.nft who s.id .gameWager
     [(a.nft, ctx.crypto.metadataHash i.content)])
-  require ((wagered ctx s slot a i).admission.valid ctx.crypto.sizes) .policy
+  require (ctx.crypto.admitted (wagered ctx s slot a i)) .policy
   reserveNfts [wagerRecord ctx s who a i]
   save ctx (wagered ctx s slot a i)
 
@@ -145,7 +146,7 @@ theorem stakeItem_ok {ctx : Ctx A} {who : AccountId} {a : ItemArgs} {w w' : Worl
         Passed (itemGuards ctx w.ledger s slot a) ∧ w.fam.nft.items a.nft = some i ∧
         Passed (reserveGuards ctx w.ledger w.fam.nft who s.id .gameWager
           [(a.nft, ctx.crypto.metadataHash i.content)]) ∧
-        (wagered ctx s slot a i).admission.valid ctx.crypto.sizes = true ∧
+        ctx.crypto.admitted (wagered ctx s slot a i) = true ∧
         Savable ctx (wagerWorld ctx s who a i w).fam (wagered ctx s slot a i) ∧
         w' = { wagerWorld ctx s who a i w with
           fam := stored (wagerWorld ctx s who a i w).fam

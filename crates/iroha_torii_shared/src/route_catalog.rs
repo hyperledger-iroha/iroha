@@ -1774,6 +1774,19 @@ pub mod core {
     )
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Prove one existing public-by-id game record at the current keyed Global execution.
+    pub const GAME_SESSION_PROOF: RouteDescriptor = RouteDescriptor::new(
+        "game.sessions.proof",
+        HttpMethod::Get,
+        "/v1/games/sessions/{session_id}/proof",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_private_no_store()
+    .with_cors_options(true);
     /// Read the VPN client profile.
     pub const VPN_PROFILE: RouteDescriptor = RouteDescriptor::new(
         "vpn.profile",
@@ -1913,6 +1926,7 @@ pub mod core {
         GAME_CAPABILITIES,
         GAME_SESSION_LIST,
         GAME_SESSION_GET,
+        GAME_SESSION_PROOF,
         GAME_VERIFICATION_GET,
         VPN_PROFILE,
         VPN_QUOTE_CREATE,

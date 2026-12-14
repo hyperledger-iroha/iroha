@@ -11,6 +11,93 @@ native host even when installed from that tarball. The ISO builder can render
 XML offline with that host; submitting a payment additionally requires its
 runtime signer and Torii endpoint.
 
+## stock_settlement_wallet.mjs
+
+The source-only desktop renderer example connects the isolated SDK approval
+dialog to wallet-owned pending requests. Supply a trusted native bridge and a
+wallet-configured `ToriiBrowserClient` in the same renderer. The bridge reads
+the independent finalized source, verifies the Stock proof and signs only the
+reviewed digest for a current, single-use request. Invoke
+`approvePendingStockRequest` to settle and `approvePendingStockClaim` for a
+separate, full payout to its original owner. No private key enters the
+renderer. See [Desktop wallet integration](../README.md#desktop-wallet-integration)
+for the trust boundary.
+
+After `npm run build:dist`, a browser integration suite can run
+`checkStockWalletRenderer(page)` from [the test helper](../test/helpers/stockWalletBrowser.js)
+with a new Playwright Page and this SDK as the working directory. The fixture
+uses a local bundle, simulated ledger and verifier, and a test-only ML-DSA-65
+signer outside the page. It checks settlement and claim approval, cancellation, expiry and a
+changed wallet connection without contacting a live node.
+
+## stock_connect.mjs
+
+Bundle this source recipe for a modern browser after running `npm run build:dist`.
+It opens a fresh ML-KEM-768 Connect session for exactly one transaction. Supply
+the HTTPS Torii origin, network, session and XOR fee limit from the app's trusted
+configuration and user selection. Keep the wallet URI local because it includes
+a pairing token. Pass an AbortSignal and abort when the selection changes or
+the user leaves. The pairing expires after five minutes.
+
+```js
+import { connectStockSettlementV1, connectStockClaimV1 } from "./stock_connect.mjs";
+
+const pins = {
+  baseUrl: selectedOrigin, networkId: selectedNetworkLiteral,
+  networkPrefix: selectedPrefix, sessionId: selectedSession,
+  xorAssetDefinition: selectedXor, maxFee: "0.25", signal: view.signal,
+};
+const request = await connectStockSettlementV1({
+  ...pins, sessionRecordBytes: archive, settlement: candidate,
+});
+try {
+  showWalletQr(request.walletUri, request.terms);
+  const { signedTransaction, hashHex, authority, expiresAtMs } = await request.sign();
+  showSignedDraft({ signedTransaction, hashHex, authority, expiresAtMs });
+} finally {
+  request.close();
+}
+```
+
+The native SDK can produce `archive` with `canonicalStockSessionV1` and
+`candidate` with `deriveStockSettlementV1`. The browser compares the exact SCP1
+archive commitment, profile and outcome. The wallet independently authenticates
+the finalized session and verifies the result before signing. To claim instead,
+create a fresh request with
+`await connectStockClaimV1({ ...pins, owner, slot, amount })`. Use the original
+owner's exact I105 address, zero-based slot and full remaining decimal amount.
+Any direct ML-DSA-65 account may pay the fee. Set `expectedAuthority` in the
+pins when the payer must be a specific account.
+
+The returned transaction carries a verified ML-DSA-65 signature and a two-minute
+lifetime from construction. The recipe never submits it. Execution remains
+unconfirmed until a finalized receipt for that exact transaction is verified.
+
+## stock_relayer.mjs
+
+The offline `prepareStockRelay` function needs the matching verified native
+host. It converts saved session text directly with Rust, derives the proof
+and outcome, checks independently chosen network and session IDs, and builds
+one unsigned settlement with a 60-second expiry. It takes no keys and performs
+no network calls. The Torii response is a candidate. The wallet must verify
+finality and the selected fee before authorizing the transaction.
+
+```js
+import { NetworkId } from "@iroha/iroha-js";
+import { prepareStockRelay } from "./stock_relayer.mjs";
+
+const draft = prepareStockRelay({
+  recordJson: savedResponseText,
+  networkId: NetworkId.parse(selectedNetwork),
+  networkPrefix: selectedPrefix,
+  sessionId: selectedSession,
+  authority: relayerAccount,
+  xorAssetDefinition: feeAsset,
+  maxFee: reviewedFee,
+  creationTimeMs: Date.now(),
+});
+```
+
 ## batching.mjs
 
 - Shows how to assemble multi-instruction transactions with explicit mint,

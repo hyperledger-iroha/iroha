@@ -3,7 +3,7 @@
 //! This module is not part of any adapter's source commitment. Add later relations here with an exact descriptor. Registration resolves this
 //! closed catalog; neither callers nor registrants may upload code, replace parameters or alias IDs.
 
-use super::{GameProofHistoryV1, error::ExecutionProofErrorV1, proof};
+use super::{GameProofHistoryV1, error::ExecutionProofErrorV1, proof, stock};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     NetworkId,
@@ -14,13 +14,16 @@ use iroha_data_model::{
 #[derive(Clone, Copy)]
 enum CompiledAdapterV1 {
     RaceV1,
+    StockReplayV1,
 }
-const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] = &[CompiledAdapterV1::RaceV1];
+const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] =
+    &[CompiledAdapterV1::RaceV1, CompiledAdapterV1::StockReplayV1];
 
 impl CompiledAdapterV1 {
     fn profile(self) -> ExecutionProofProfileV1 {
         match self {
             Self::RaceV1 => proof::compiled_race_profile_v1(),
+            Self::StockReplayV1 => stock::profile(),
         }
     }
     fn resolve(profile_id: &Hash) -> Option<Self> {
@@ -52,7 +55,7 @@ pub fn qualified_arena_profile_v1(profile: &Hash) -> bool {
     };
     // TODO: Review the full admission-to-outcome relation before adding a capable adapter.
     let proves_allocations = match adapter {
-        CompiledAdapterV1::RaceV1 => false,
+        CompiledAdapterV1::RaceV1 | CompiledAdapterV1::StockReplayV1 => false,
     };
     proves_allocations && adapter.profile().qualified
 }
@@ -72,6 +75,7 @@ pub fn compiled_execution_profiles_v1() -> Vec<ExecutionProofProfileV1> {
 /// Rejects unsupported application identifiers and manifests outside the selected compiled adapter bounds.
 pub fn validate_game_manifest_v1(manifest: &GameManifestV1) -> Result<(), ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
+        CompiledAdapterV1::StockReplayV1 => stock::track(manifest).map(|_| ()),
         CompiledAdapterV1::RaceV1 => proof::validate_race_manifest_v1(manifest),
     }
 }
@@ -85,6 +89,7 @@ pub fn validate_game_participant_v1(
     data: &[u8],
 ) -> Result<(), ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
+        CompiledAdapterV1::StockReplayV1 => stock::participant(manifest, data),
         CompiledAdapterV1::RaceV1 => proof::validate_race_participant_v1(manifest, data),
     }
 }
@@ -99,6 +104,7 @@ pub fn game_resource_requirements_v1(
     data: &[u8],
 ) -> Result<Vec<iroha_data_model::game::GameResourceRequirementV1>, ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
+        CompiledAdapterV1::StockReplayV1 => stock::participant(manifest, data).map(|_| Vec::new()),
         CompiledAdapterV1::RaceV1 => {
             proof::validate_race_participant_v1(manifest, data)?;
             Ok(Vec::new())
@@ -115,6 +121,9 @@ pub fn validate_game_input_v1(
     input: &[u8],
 ) -> Result<(), ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
+        CompiledAdapterV1::StockReplayV1 => {
+            stock::track(manifest).and_then(|_| stock::controls(input))
+        }
         CompiledAdapterV1::RaceV1 => proof::validate_race_input_v1(manifest, input),
     }
 }
@@ -129,6 +138,7 @@ pub fn initial_game_state_root_v1(
     player_count: u8,
 ) -> Result<Hash, ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
+        CompiledAdapterV1::StockReplayV1 => stock::genesis(network, manifest, player_count),
         CompiledAdapterV1::RaceV1 => {
             proof::initial_race_manifest_state_root_v1(network, manifest, player_count)
         }
@@ -143,6 +153,7 @@ pub fn verify_execution_proof_v1(
     envelope: &ExecutionProofEnvelopeV1,
 ) -> Result<GameOutcomeV1, ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_envelope(envelope)? {
+        CompiledAdapterV1::StockReplayV1 => Err(ExecutionProofErrorV1::History),
         CompiledAdapterV1::RaceV1 => proof::verify_race_outcome_v1(envelope),
     }
 }
@@ -158,6 +169,7 @@ pub fn verify_game_proof_for_history_v1(
     history: GameProofHistoryV1<'_>,
 ) -> Result<(), ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_envelope(envelope)? {
+        CompiledAdapterV1::StockReplayV1 => Err(ExecutionProofErrorV1::History),
         CompiledAdapterV1::RaceV1 => {
             proof::verify_race_proof_for_history_v1(envelope, manifest, outcome, history)
         }
@@ -194,8 +206,8 @@ mod tests {
         );
         assert_eq!(
             identifiers.len(),
-            1,
-            "first release exposes one compiled stock relation"
+            2,
+            "catalog contains the STARK and the distinct state-dependent replay adapter"
         );
         assert!(!proof::compiled_race_profile_v1().qualified);
         assert!(
@@ -226,6 +238,10 @@ mod tests {
         let mut genesis = None;
         for profile in compiled_execution_profiles_v1() {
             manifest.profile_id = profile.profile_id;
+            if profile.profile_id == stock::profile().profile_id {
+                assert!(validate_game_manifest_v1(&manifest).is_err());
+                manifest.application_id = iroha_data_model::game::stock::stock_application_id_v1();
+            }
             validate_game_manifest_v1(&manifest).unwrap();
             assert_eq!(profile.version, 1, "typed profile schema remains V1");
             assert_eq!(profile.rules_hash, proof::race_rules_hash_v1());

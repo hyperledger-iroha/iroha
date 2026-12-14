@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { getNativeBinding } from "../src/native.js";
-import { NativePaymentOperation, VerifiedPaymentReceipt, VerifiedPaymentReturn, NativePaymentVerificationError, NativePaymentReturnVerificationError } from "../src/nativePayment.js";
+import { NativePaymentOperation, PaymentInbox, VerifiedPaymentReceipt, VerifiedPaymentReturn, NativePaymentVerificationError, NativePaymentReturnVerificationError } from "../src/nativePayment.js";
 
 const binding = getNativeBinding();
 assert.ok(binding, "an authenticated same-revision native artifact is mandatory");
@@ -24,13 +24,24 @@ for (const name of ["openPaymentInboxV1", "nativePaymentWorkflowIdV1", "nativePa
 
 function withInbox(run) {
   const root = mkdtempSync(join(tmpdir(), "iroha-native-payment-boundary-"));
-  try { return run(binding.openPaymentInboxV1(join(root, "inbox"), 753)); }
+  try {
+    return run(
+      binding.openPaymentInboxV1(join(root, "inbox"), 753),
+      PaymentInbox.open(join(root, "wrapped"), { accountChainDiscriminant: 753 }),
+    );
+  }
   finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 test("raw native handles reject other owner types, ordinary objects, and forged prototypes", () => {
-  withInbox(inbox => {
-    for (const wrong of [inbox, {}, Object.create(null), Object.create(inbox), new Uint8Array([1])]) {
+  withInbox((inbox, wrapped) => {
+    // A napi_external is opaque. Using it as a JS prototype crashes Node 26
+    // in Object.create before any binding runs. Test the raw wrong-owner
+    // handle directly and inherit from a genuine JS capability and a carrier.
+    const forged = Object.create(wrapped);
+    assert.throws(() => forged.credit(null, "customer", "destination"), /payment inbox must come from its native factory/);
+    const inheritedHandle = Object.create(Object.freeze({ handle: inbox }));
+    for (const wrong of [inbox, {}, Object.create(null), wrapped, forged, inheritedHandle, new Uint8Array([1])]) {
       for (const operation of [
         () => binding.nativePaymentFullReturnCreateV1(wrong, wrong, "100", "{}"),
         () => binding.nativePaymentReturnTermsJsonV1(wrong),

@@ -121,6 +121,8 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
   if (/^0+$/u.test(nonce)) throw new Error("native inspection entropy must be nonzero");
   const body = JSON.stringify({ version: 1, network_id: networkId, request_id: requestId,
     nonce, account_id: accountId });
+  // Count time in flight when a caller needs a fresh destination inspection.
+  const inspectedAtMs = Date.now();
   const response = object(await transport(Object.freeze({ requestId, body })),
     TORII_INSPECTION_RESPONSE_KEYS, "Torii native account response");
   if (response.version !== 1 || response.network_id !== networkId || response.request_id !== requestId
@@ -158,7 +160,7 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
   }
   const identity = Object.freeze({ accountId, networkId, baseUrl });
   TORII_NATIVE_IDENTITIES.set(identity, Object.freeze({
-    accountId, networkId, baseUrl, canonicalHex, kind, curveId, algorithm, controllerStatus: controller.status,
+    accountId, networkId, baseUrl, canonicalHex, kind, curveId, algorithm, inspectedAtMs, controllerStatus: controller.status,
   }));
   return identity;
 }

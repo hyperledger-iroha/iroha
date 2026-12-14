@@ -191,9 +191,11 @@ fn supported_pairs_source() -> String {
             .unwrap()
             .selection
     };
-    // The deployed lineage has the same services and bundle as the combined root, with
-    // a different kernel, keyed State and scoped permission. Pin that exact predecessor.
-    let (scoped, _) = catalog::parliament_runtime_enactment::tests::taira_scoped(catalog);
+    // Compute the SDK table from this catalog. The separate Taira reconstruction
+    // tests still require both identities in the deployed certificate.
+    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::compiled_scoped(catalog);
+    assert_eq!(scoped.services_profile, combined.services_profile);
+    assert_eq!(scoped.bindings, combined.bindings);
     let parliament = catalog::additions::PARLIAMENT_ANONYMOUS.module;
     let spartan = catalog::additions::KAGEMUSHA_SPARTAN.module;
     let post_lifecycle = activate(parliament, &catalog.lifecycle);

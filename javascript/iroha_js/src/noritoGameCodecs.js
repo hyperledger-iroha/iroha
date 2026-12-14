@@ -1,5 +1,5 @@
 /** Complete public game and application value catalog over the shared exact codec engine. */
-import { GAME_INSTRUCTION_SCHEMAS_V1, GAME_INSTRUCTION_VECTORS_V1 } from './noritoGameInstructionCodecs.js';
+import { GAME_INSTRUCTION_SCHEMAS_V1, GAME_INSTRUCTION_VECTORS_V1, validateGameInstructionRecordV1 } from './noritoGameInstructionCodecs.js';
 import { createNoritoGameEngine } from "./noritoGameEngine.js";
 import { CLASSED_RACE_SCHEMAS_V1, CLASSED_RACE_VECTORS_V1, CLASSED_RACE_CLASSES_V1,
   CLASSED_RACE_TRACKS_V1, validateClassedRaceScalarsV1, validateClassedRaceRecordV1 } from "./noritoClassedRaceSchemas.js";
@@ -104,6 +104,7 @@ function validateAdmission(value) {
   }
 }
 function validateRecord(name, value) {
+  if (Object.hasOwn(GAME_INSTRUCTION_SCHEMAS_V1, name)) return validateGameInstructionRecordV1(name, value);
   validateClassedRaceRecordV1(name, value);
   if (name === "GameVerificationRequestV1") {
     if (Number(value.version) !== 1) throw new RangeError("GameVerificationRequestV1.version must be 1");
@@ -127,9 +128,8 @@ function validateRecord(name, value) {
     }
   }
 
-  if ((name === "RaceRulesV1" || name === "GameManifestV1" || name === "ExecutionProofEnvelopeV1") && Number(value.version) !== 1) throw new RangeError(`${name}.version must be 1`);
+  if (name === "RaceRulesV1" && Number(value.version) !== 1) throw new RangeError(`${name}.version must be 1`);
   if (name === "RaceRulesV1" && (Number(value.max_racers) < 2 || Number(value.max_racers) > 8)) throw new RangeError("RaceRulesV1.max_racers must be 2..8");
-  if (name === "GameManifestV1" && (Number(value.max_participants) === 0 || Number(value.batch_ticks) === 0 || Number(value.max_ticks) === 0 || Number(value.max_input_bytes) === 0)) throw new RangeError("Game manifest bounds must be positive");
   if (name.startsWith("Race") && Object.hasOwn(value, "slot") && Number(value.slot) > 7) throw new RangeError(`${name}.slot must be 0..7`);
   for (const field of ["tick", "ticks", "start_tick"]) if (name.startsWith("Race") && Object.hasOwn(value, field) && Number(value[field]) > 8100) throw new RangeError(`${name}.${field} exceeds the race tick limit`);
   if (name === "RaceInputRevealV1" && value.controls.length !== 6) throw new RangeError("Race input reveals require exactly six controls");

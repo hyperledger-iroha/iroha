@@ -38735,6 +38735,7 @@ impl Torii {
             GAME_CAPABILITIES => public_get(handler_game_capabilities);
             GAME_SESSION_LIST => public_get(handler_game_list);
             GAME_SESSION_GET => public_get(handler_game_get);
+            GAME_SESSION_PROOF => public_get(game::proof::handler);
             GAME_VERIFICATION_GET => public_get(handler_game_verification);
             VPN_PROFILE => public_get(handler_get_vpn_profile);
             VPN_QUOTE_CREATE => limited_canonical_signature_post(handler_create_vpn_quote, vpn::VPN_MUTATION_REQUEST_MAX_BYTES_V1);

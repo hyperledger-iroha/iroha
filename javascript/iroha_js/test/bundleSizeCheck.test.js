@@ -418,6 +418,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     { target: "./dist/classedRace.js", subpaths: ["./classed-race"] },
     { target: "./dist/gameProofWorker.js", subpaths: ["./game-proof-worker"] },
     { target: "./dist/game.js", subpaths: ["./game"] },
+    { target: "./dist/stockSettlement.js", subpaths: ["./stock-settlement"] },
     { target: "./dist/petal.js", subpaths: ["./petal"] },
   ]);
 });
@@ -621,7 +622,8 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
     ["toriiClient.js", { modules: 200 }],
-    ["transactionCodec.js (browser)", { modules: 110 }],
+    // Game payouts also validate the destination's native account and controller.
+    ["transactionCodec.js (browser)", { modules: 112 }],
     ["nexusApp.js (browser)", { modules: 122 }],
     // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
     // replaces accountId.js and blake2b.js in the canonical-request graph.
@@ -703,6 +705,17 @@ test("bundle targets retain canonical module ownership and accurate byte invento
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
         ["./toriiOptional.js", "./sumeragiTyped.js"],
       );
+    }
+    if (target.label === "transactionCodec.js (browser)") {
+      for (const [owner, dependency] of [
+        ["dist/transactionCodec.js", "dist/nativeAccountInspection.js"],
+        ["dist/nativeAccountInspection.js", "dist/accountControllerRead.js"],
+      ]) {
+        assert.ok(
+          result.metafile.inputs[owner]?.imports.some(({ path }) => path === dependency),
+          `${owner} must use ${dependency} to validate native identities`,
+        );
+      }
     }
     if (target.label === "nexusApp.js (browser)") {
       assert.ok(

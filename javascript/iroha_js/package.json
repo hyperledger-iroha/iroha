@@ -145,6 +145,11 @@
       "browser": "./dist/game.js",
       "import": "./dist/game.js"
     },
+    "./stock-settlement": {
+      "types": "./stock-settlement.d.ts",
+      "browser": "./dist/stockSettlement.js",
+      "import": "./dist/stockSettlement.js"
+    },
     "./petal": {
       "browser": "./dist/petal.js",
       "import": "./dist/petal.js",
@@ -245,6 +250,9 @@
       "game": [
         "./game.d.ts"
       ],
+      "stock-settlement": [
+        "./stock-settlement.d.ts"
+      ],
       "petal": [
         "./petal.d.ts"
       ],
@@ -343,6 +351,7 @@
     "race.d.ts",
     "classed-race.d.ts",
     "game.d.ts",
+    "stock-settlement.d.ts",
     "game-proof-worker.d.ts",
     "game-resources.d.ts",
     "nft.d.ts",

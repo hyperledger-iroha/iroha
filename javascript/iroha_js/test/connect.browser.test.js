@@ -2358,3 +2358,169 @@ test("the default resolver reads the account signing key from Torii", async () =
   await assert.rejects(missing.session.signRaw("iroha-connect/v1/login", message), (error) => error.code === "SIGNING_KEY_REQUIRED");
   missing.session.close();
 });
+
+// Exercise the source recipe through the published SDK entry points with a fresh
+// ML-KEM keypair. Only Torii, transport and the wallet's local ledger are doubles.
+let bundledStock;
+async function stockBrowserRecipe() {
+  const compiled = await build({
+    entryPoints: ["recipes/stock_connect.mjs"], platform: "browser",
+    format: "esm", bundle: true, write: false, metafile: true,
+  });
+  assert.ok(!Object.keys(compiled.metafile.inputs).some(path => /(?:^|\/)native\.js$/u.test(path)));
+  const source = compiled.outputFiles[0].text + "\n//# sourceURL=browser-stock-connect.mjs";
+  return import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+}
+
+async function stockPairing(f, overrides = {}) {
+  bundledStock ??= stockBrowserRecipe();
+  const { connectStockClaimV1, connectStockSettlementV1 } = await bundledStock;
+  const { baseUrl, networkId, networkPrefix, sessionId, xorAssetDefinition, maxFee, owner, slot, amount } = f.pins;
+  let registered;
+  const inspected = [];
+  const opts = {
+    baseUrl, networkId: networkId.toString(), networkPrefix, sessionId, xorAssetDefinition, maxFee,
+    webSocketImpl: RecordingWebSocket,
+    async fetchImpl(url, init) {
+      const { origin, pathname } = new URL(url);
+      assert.equal(origin, baseUrl);
+      assert.equal(init.method, "POST");
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.redirect, "error");
+      const body = JSON.parse(init.body);
+      if (pathname === "/v1/accounts/inspect") {
+        inspected.push(body.account_id);
+        const hex = body.account_id === owner ? f.ownerHex : connectVectors.approval.account_canonical_hex;
+        return Response.json({ ...body, ...inspectedSingleKey(hex, "ml-dsa") });
+      }
+      assert.equal(pathname, "/v1/connect/session");
+      assert.equal(registered, undefined);
+      registered = body;
+      const { node, ...identity } = registered;
+      assert.equal(node, baseUrl);
+      const uri = (role, token) => "iroha://connect?" + new URLSearchParams({
+        ...identity, node, v: "1", role, token, relay: REGISTER_TOKEN_RELAY,
+      });
+      return Response.json({
+        ...identity, wallet_uri: uri("wallet", REGISTER_TOKEN_WALLET), app_uri: uri("app", REGISTER_TOKEN_APP),
+        token_app: REGISTER_TOKEN_APP, token_wallet: REGISTER_TOKEN_WALLET,
+        token_management: REGISTER_TOKEN_MANAGEMENT, token_relay: REGISTER_TOKEN_RELAY,
+      });
+    },
+  };
+  const request = owner
+    ? await connectStockClaimV1({ ...opts, owner, slot, amount, ...overrides })
+    : await connectStockSettlementV1({ ...opts, sessionRecordBytes: f.record, settlement: f.settlement, ...overrides });
+  const launch = new URL(request.walletUri);
+  assert.equal(launch.searchParams.get("token"), REGISTER_TOKEN_WALLET);
+  assert.equal(launch.searchParams.get("sid"), registered.sid);
+  assert.ok(Object.isFrozen(request.terms));
+  const preview = {
+    sidBytes: Buffer.from(registered.sid, "base64url"),
+    appKeyPair: { publicKey: Buffer.from(registered.app_pk, "base64url") },
+    networkId: NetworkId.parse(registered.network_id),
+  };
+  const socket = RecordingWebSocket.instances.at(-1);
+  socket.open();
+  const coins = new Uint8Array(32).fill(42);
+  const { cipherText } = ml_kem768.encapsulate(preview.appKeyPair.publicKey, coins);
+  const keys = deriveKeys(preview, coins);
+  const { stockAuthority } = await import("./helpers/stockAuthority.js");
+  const signer = await stockAuthority();
+  const key = { wireTag: 4, publicKey: signer.publicKey };
+  const signature = ml_dsa65.sign(
+    approvalPreimage(preview, cipherText, signer.authority, REGISTER_TOKEN_RELAY, key), signer.privateKey,
+  );
+  function approve() {
+    socket.receive(encodeControlFrame({
+      sidBytes: preview.sidBytes, dir: 1, seq: 1,
+      control: encodeApproveControlWithSignature(cipherText, signer.authority, key, signature, encodeRelayWalletSignature, 4),
+    }));
+  }
+  return { request, preview, keys, socket, approve, inspected };
+}
+
+test("Stock Connect verifies and finalizes one ML-DSA-65 settlement or independent payer claim", async () => {
+  const { fixture, claimFixture } = await import("./helpers/stockWallet.js");
+  const { approveStockSettlementV1, approveStockClaimV1 } = await import("../src/stockSettlement.js");
+  for (const f of [fixture(), await claimFixture()]) {
+    const claim = Boolean(f.pins.owner);
+    const candidate = structuredClone(f.settlement);
+    const { request, preview, keys, socket, approve, inspected } = await stockPairing(f, { settlement: candidate });
+    assert.equal(request.terms.operation, claim ? "ClaimGamePayoutV1" : "SettleGameSessionV1");
+    // The app cannot change transaction terms between launch and approval.
+    candidate.outcome.winner_slots.splice(0);
+    if (!claim) assert.deepEqual(request.terms.winnerSlots, [0, 2]);
+    const result = request.sign();
+    await assert.rejects(request.sign(), /single use/u);
+    approve();
+    await Promise.race([new Promise(resolve => setImmediate(resolve)), result]);
+    const { kind, txBytes } = decodeAppSignRequest(preview, keys, socket.sent[1]);
+    assert.equal(kind, "transaction");
+    const approved = await (claim ? approveStockClaimV1 : approveStockSettlementV1)(txBytes, f.pins, f.wallet);
+    socket.receive(encodeSignResultOk(preview, keys, 2, approved.signature, 4));
+    const finalized = await result;
+    assert.equal(finalized.hashHex, approved.hashHex);
+    assert.equal(finalized.authority, f.pins.authority);
+    assert.deepEqual(Buffer.from(finalized.signedTransaction), Buffer.from(approved.signedTransaction));
+    assert.deepEqual(inspected, claim ? [f.pins.authority, f.pins.owner] : [f.pins.authority]);
+    socket.close();
+  }
+});
+
+test("Stock Connect rejects a substituted candidate or invalid terms before registration", async () => {
+  const { fixture, claimFixture, hash } = await import("./helpers/stockWallet.js");
+  const f = fixture();
+  const noNetwork = { fetchImpl() { assert.fail("invalid draft reached Torii"); } };
+  for (const changes of [
+    { sessionRecordBytes: Uint8Array.of(3, 2, 1) }, { networkId: hash(5) }, { sessionId: hash(5) },
+    { maxFee: "0" }, { networkPrefix: undefined }, { baseUrl: "http://torii.example" },
+  ]) {
+    await assert.rejects(stockPairing(f, { ...changes, ...noNetwork }), /Stock/u);
+  }
+  f.settlement.outcome.terminal_tick++;
+  await assert.rejects(stockPairing(f, noNetwork), /SCP1/u);
+  const claim = await claimFixture();
+  for (const changes of [{ owner: "" }, { slot: 8 }, { amount: "0" }]) {
+    await assert.rejects(stockPairing(claim, { ...changes, ...noNetwork }), /Stock claim/u);
+  }
+});
+
+test("Stock Connect refuses changed payers, aborted approvals and bad ML-DSA signatures", async () => {
+  const { fixture, accounts } = await import("./helpers/stockWallet.js");
+  const f = fixture();
+  const changed = await stockPairing(f, { expectedAuthority: accounts[0] });
+  changed.approve();
+  await assert.rejects(changed.request.sign(), /selected direct ML-DSA/u);
+  changed.socket.close();
+  const controller = new AbortController();
+  const aborted = await stockPairing(f, { signal: controller.signal });
+  const pending = aborted.request.sign();
+  controller.abort();
+  await assert.rejects(pending, /closed/u);
+  assert.equal(aborted.socket.readyState, 3);
+  const { request, socket, preview, keys, approve } = await stockPairing(f);
+  const tampered = request.sign();
+  approve();
+  await Promise.race([new Promise(resolve => setImmediate(resolve)), tampered]);
+  socket.receive(encodeSignResultOk(preview, keys, 2, new Uint8Array(3309), 4));
+  await assert.rejects(tampered, error => error.code === "INVALID_SIGNATURE");
+  socket.close();
+});
+
+
+test("Stock Connect discards an otherwise valid signature received after transaction expiry", async t => {
+  const { fixture } = await import("./helpers/stockWallet.js");
+  const { approveStockSettlementV1 } = await import("../src/stockSettlement.js");
+  const f = fixture();
+  const { request, socket, preview, keys, approve } = await stockPairing(f);
+  const result = request.sign();
+  approve();
+  await Promise.race([new Promise(resolve => setImmediate(resolve)), result]);
+  const { txBytes } = decodeAppSignRequest(preview, keys, socket.sent[1]);
+  const { review, signature } = await approveStockSettlementV1(txBytes, f.pins, f.wallet);
+  t.mock.method(Date, "now", () => Number(review.expiresAtMs));
+  socket.receive(encodeSignResultOk(preview, keys, 2, signature, 4));
+  await assert.rejects(result, /expired/u);
+  socket.close();
+});

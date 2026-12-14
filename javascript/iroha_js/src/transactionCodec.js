@@ -16,6 +16,7 @@ import {
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { AccountAddress } from "./address.js";
+import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   AccountIdLayoutError,
   accountIdBindsSingleKey,
@@ -35,6 +36,9 @@ import { crc64Xz } from "./crc64Xz.js";
 import { getNoritoWireLayout, withNoritoWireLayout } from "./noritoValueCodecs.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import {
+  decodeGameInstructionArchiveV1,
+  encodeGameInstructionArchiveV1,
+  validateSignedGameArchiveV1,
   encodeAccountIdNoritoValue,
   noritoDecodeInstructionBoxArchive,
   noritoEncodeInstructionBoxArchive,
@@ -168,6 +172,8 @@ const MAX_BROWSER_INSTRUCTIONS = 64;
 const MAX_CONTRACT_ARGUMENT_RECORD_BYTES = 1024 * 1024;
 const MAX_CONTRACT_ENTRYPOINT_BYTES = 1024;
 const DEFAULT_TRANSACTION_TTL_MS = 100_000;
+const MAX_BROWSER_PAYOUT_AGE_MS = 120_000;
+const GAME_PAYOUT_WIRE_ID = "iroha.instruction.v1::game::ClaimGamePayoutV1";
 const SUPPORTED_BROWSER_INSTRUCTION_WIRE_IDS = new Set([
   ...GAME_INSTRUCTION_WIRE_IDS_V1,
   ...NFT_MARKET_INSTRUCTION_WIRE_IDS_V1,
@@ -192,6 +198,7 @@ const TRANSFER_INPUT_FIELDS = new Set([
   FIELD_NETWORK_PREFIX,
 ]);
 const INSTRUCTION_INPUT_FIELDS = new Set([
+  "nativeIdentity", "baseUrl", "payoutIdentity",
   FIELD_NETWORK_ID,
   FIELD_AUTHORITY,
   FIELD_INSTRUCTIONS,
@@ -243,6 +250,7 @@ const LEGACY_FEE_METADATA_KEYS = Object.freeze([
   "gas_asset_id",
 ]);
 const SIGNABLE_FIELDS = new Set([
+  "nativeIdentity", "baseUrl", "payoutIdentity",
   FIELD_NETWORK_ID,
   FIELD_NETWORK_PREFIX,
   "payloadBytes",
@@ -498,8 +506,53 @@ function normalizeNetworkPrefix(value, context) {
   return value;
 }
 
-function accountInfo(value, context, expectedDiscriminant) {
+// Torii's native parser checks the I105 discriminant for its configured network.
+// Use only the SDK's opaque receipt for this exact ID, NetworkId and HTTPS URL.
+// The transaction must still carry the matching ID and prove key control.
+function accountInfo(value, context, expectedDiscriminant, inspection) {
   const literal = exactString(value, context, { maxBytes: 32 * 1024 });
+  if (inspection?.nativeIdentity !== undefined || inspection?.baseUrl !== undefined ||
+      inspection?.payoutIdentity !== undefined) {
+    let admitted, id;
+    try {
+      admitted = requireToriiNativeIdentity(inspection.nativeIdentity, {
+        accountId: literal, networkId: inspection.networkId, baseUrl: inspection.baseUrl,
+      });
+      id = Buffer.from(accountIdBytes(Buffer.from(admitted.canonicalHex.slice(2), "hex")));
+    } catch (error) {
+      fail(INVALID_ACCOUNT, `${context} native inspection failed: ${error.message}`);
+    }
+    if (admitted.kind !== "single_key" || !isSingleKeyAccountId(id)) {
+      fail(UNSUPPORTED_AUTHORITY, `${context} must be a single-key account`);
+    }
+    const single = singleKeyAccountOfId(id, context);
+    if (admitted.curveId !== single.curve || admitted.algorithm !== single.algorithm) {
+      fail(INVALID_ACCOUNT, `${context} native inspection has inconsistent account fields`);
+    }
+    const receipt = {
+      nativeIdentity: inspection.nativeIdentity, networkId: inspection.networkId, baseUrl: admitted.baseUrl,
+    };
+    const info = { ...single, literal, discriminant: expectedDiscriminant, inspectedAtMs: admitted.inspectedAtMs, inspection: receipt };
+    if (inspection.payoutIdentity !== undefined) {
+      if (inspection.payoutIdentity === inspection.nativeIdentity) {
+        fail(INVALID_ACCOUNT, "game payout requires an independent destination inspection");
+      }
+      const destination = Object.getOwnPropertyDescriptor(inspection.payoutIdentity ?? {}, "accountId")?.value;
+      const payout = accountInfo(destination, "game payout destination", expectedDiscriminant, {
+        ...receipt, nativeIdentity: inspection.payoutIdentity,
+      });
+      if (single.algorithm !== "ml-dsa" || payout.algorithm !== "ml-dsa") {
+        fail(UNSUPPORTED_ALGORITHM, "browser Stock payout requires ML-DSA-65 accounts");
+      }
+      const age = Date.now() - payout.inspectedAtMs;
+      if (!Number.isSafeInteger(age) || age < 0 || age >= MAX_BROWSER_PAYOUT_AGE_MS) {
+        fail(INVALID_ACCOUNT, "stale game payout destination inspection");
+      }
+      info.payout = payout;
+      receipt.payoutIdentity = inspection.payoutIdentity;
+    }
+    return info;
+  }
   let parsed;
   try {
     parsed = AccountAddress.parseEncoded(literal, expectedDiscriminant);
@@ -1269,7 +1322,7 @@ function transferInstructionArchive(source, quantity, destination) {
 function normalizeTransactionInputAuthority(input) {
   const networkId = exactNetworkId(input.networkId);
   const networkPrefix = normalizeNetworkPrefix(input.networkPrefix, FIELD_NETWORK_PREFIX);
-  const authority = accountInfo(input.authority, FIELD_AUTHORITY, networkPrefix);
+  const authority = accountInfo(input.authority, FIELD_AUTHORITY, networkPrefix, input);
   return { networkId, authority };
 }
 
@@ -1299,8 +1352,14 @@ function normalizeTransactionInputTail(
   return { feePayment, metadata, creationTimeMs, ttlMs, nonce };
 }
 
-function encodeCanonicalInstructionBox(instruction, context, networkPrefix) {
+function encodeCanonicalInstructionBox(instruction, context, networkPrefix, authority) {
   try {
+    if (authority?.inspection) {
+      if (Object.hasOwn(instruction, "ClaimGamePayoutV1") && !authority.payout) {
+        fail(INVALID_ACCOUNT, "game payout requires its independently inspected destination");
+      }
+      return encodeGameInstructionArchiveV1(instruction, authority.payout);
+    }
     return Buffer.from(noritoEncodeInstructionBoxArchive(instruction, networkPrefix));
   } catch (error) {
     fail(
@@ -1458,7 +1517,7 @@ function normalizeInstructionTransactionInput(input) {
     );
   }
   const instructions = input.instructions.map((instruction, index) =>
-    encodeCanonicalInstructionBox(instruction, `instructions[${index}]`, authority.discriminant),
+    encodeCanonicalInstructionBox(instruction, `instructions[${index}]`, authority.discriminant, authority),
   );
   const tail = normalizeTransactionInputTail(input, authority);
   return {
@@ -2024,7 +2083,7 @@ function validateTransferExecutable(payload, context) {
   return sourceOwner;
 }
 
-function validateBrowserInstructionExecutable(payload, context, networkPrefix) {
+function validateBrowserInstructionExecutable(payload, context, networkPrefix, authority) {
   const executable = new Reader(payload, context);
   if (executable.readU32("variant") !== 0) {
     fail(UNSUPPORTED_EXECUTABLE, `${context} must use Executable::Instructions`);
@@ -2065,8 +2124,21 @@ function validateBrowserInstructionExecutable(payload, context, networkPrefix) {
     frameContainer.readField("frame");
     frameContainer.assertEof();
     instruction.assertEof();
+    if (authority?.inspection && !GAME_INSTRUCTION_WIRE_IDS_V1.includes(wireId)) {
+      fail(UNSUPPORTED_INSTRUCTION, "inspected game transactions require game instructions");
+    }
+    if (authority?.inspection && (wireId === GAME_PAYOUT_WIRE_ID || authority.payout) &&
+        (!authority.payout || wireId !== GAME_PAYOUT_WIRE_ID || count !== 1n)) {
+      fail(UNSUPPORTED_INSTRUCTION, "browser payout requires exactly one claim and its inspected destination");
+    }
     try {
-      noritoDecodeInstructionBoxArchive(instructionArchive, networkPrefix);
+      if (!GAME_INSTRUCTION_WIRE_IDS_V1.includes(wireId)) {
+        noritoDecodeInstructionBoxArchive(instructionArchive, networkPrefix);
+      } else if (authority === null) {
+        validateSignedGameArchiveV1(instructionArchive);
+      } else {
+        decodeGameInstructionArchiveV1(instructionArchive, authority.payout);
+      }
     } catch (error) {
       fail(
         MALFORMED_INSTRUCTION,
@@ -2224,9 +2296,9 @@ function validateOption(payload, expectedLength, context, { nonZero = false } = 
 }
 
 function validateRequiredTtlOption(payload, context) {
-  if (validateOption(payload, 8, context, { nonZero: true }) === null) {
-    fail(MALFORMED_PAYLOAD, `${context} is required`);
-  }
+  const ttl = validateOption(payload, 8, context, { nonZero: true });
+  if (ttl === null) fail(MALFORMED_PAYLOAD, `${context} is required`);
+  return ttl;
 }
 
 function validateMetadataArchive(payload, context) {
@@ -2327,6 +2399,7 @@ function validateInstructionTransactionPayload(
   authorityLiteral,
   expectedNetworkId,
   networkPrefix,
+  inspection,
 ) {
   normalizeNetworkPrefix(networkPrefix, FIELD_NETWORK_PREFIX);
   return validateTransactionPayloadEnvelope(
@@ -2335,11 +2408,12 @@ function validateInstructionTransactionPayload(
     expectedNetworkId,
     networkPrefix,
     assertTransactionPayloadByteBound,
-    (executable) => {
+    (executable, _authorityId, authority) => {
       if (executable.length < 4) {
         fail(MALFORMED_PAYLOAD, (TEXT_TRANSACTION_PAYLOAD + "executable is truncated"));
       }
       if (executable.readUInt32LE(0) === 4) {
+        if (authority?.inspection) fail(UNSUPPORTED_EXECUTABLE, "inspected game transactions require direct instructions");
         return validateExecutableBatch(
           executable,
           CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE,
@@ -2350,6 +2424,7 @@ function validateInstructionTransactionPayload(
         executable,
         CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE,
         networkPrefix,
+        authority,
       );
       return { containsContractCall: false };
     },
@@ -2361,6 +2436,7 @@ function validateInstructionTransactionPayload(
         );
       }
     },
+    inspection,
   );
 }
 
@@ -2372,12 +2448,13 @@ function validateTransactionPayloadEnvelope(
   validatePayloadBound,
   validateExecutable,
   validateFeePayment,
+  inspection,
 ) {
   validatePayloadBound(payload, networkPrefix);
   const assertedAuthority =
     authorityLiteral === null
       ? null
-      : accountInfo(authorityLiteral, TEXT_SIGNABLE_AUTHORITY, networkPrefix);
+      : accountInfo(authorityLiteral, TEXT_SIGNABLE_AUTHORITY, networkPrefix, inspection);
   const reader = new Reader(payload, CONTEXT_TRANSACTION_PAYLOAD);
   const networkId = validateNetworkTransactionDomainArchive(
     reader.readField("domain"),
@@ -2408,11 +2485,18 @@ function validateTransactionPayloadEnvelope(
   const executableValidation = validateExecutable(
     reader.readField(TEXT_EXECUTABLE),
     authorityId,
+    assertedAuthority,
   );
-  validateRequiredTtlOption(
+  const ttl = validateRequiredTtlOption(
     reader.readField("ttlMs"),
     (TEXT_TRANSACTION_PAYLOAD + "ttlMs"),
   );
+  if (assertedAuthority?.payout) {
+    const age = BigInt(Date.now()) - creationTime.readBigUInt64LE();
+    if (age < 0n || age >= ttl || ttl > BigInt(MAX_BROWSER_PAYOUT_AGE_MS)) {
+      fail(MALFORMED_PAYLOAD, "future, expired or overlong browser game payout");
+    }
+  }
   validateOption(reader.readField("nonce"), 4, (TEXT_TRANSACTION_PAYLOAD + "nonce"), {
     nonZero: true,
   });
@@ -2554,6 +2638,61 @@ function inspectTransactionPayloadBindings(
     executableArchive: Buffer.from(executableArchive),
     feePaymentArchive: Buffer.from(feePaymentArchive),
     metadataArchive: Buffer.from(metadataArchive),
+  };
+}
+
+/**
+ * @internal Restrict a validated Stock signable to one direct native settlement or claim
+ * with the wallet's exact, independently chosen fee. Canonical re-encoding of
+ * the whole fee archive also excludes sponsorship, gas and additional charges.
+ */
+export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmount, operation, owner) {
+  const bindings = inspectCanonicalTransactionPayloadBindings(
+    signable.payloadBytes,
+    null, // validateBrowserInstructionTransactionSignable already bound this authority.
+    signable.networkPrefix,
+  );
+  const expectedFee = normalizeFeePayment({
+    payer: "authority",
+    chargeLimits: [{ kind: "nexus", assetDefinitionId, maxAmount }],
+  });
+  if (!feePaymentArchive(expectedFee).equals(bindings.feePaymentArchive)) {
+    fail(INVALID_FEE_PAYMENT, "Stock settlement requires the exact approved Nexus fee");
+  }
+  if (!metadataArchive({}).equals(bindings.metadataArchive)) {
+    fail(UNSUPPORTED_PAYLOAD, "Stock settlement must not contain metadata");
+  }
+  const executable = new Reader(bindings.executableArchive, "Stock executable");
+  if (executable.readU32("variant") !== 0) {
+    fail(UNSUPPORTED_EXECUTABLE, "Stock settlement requires direct native instructions");
+  }
+  const instructions = new Reader(executable.readField(FIELD_INSTRUCTIONS), "Stock instructions");
+  executable.assertEof();
+  if (instructions.readU64("count") !== 1n) {
+    fail(UNSUPPORTED_INSTRUCTION, "Stock settlement requires exactly one instruction");
+  }
+  const archive = instructions.readField("item[0]");
+  instructions.assertEof();
+  let destination;
+  if (operation === "ClaimGamePayoutV1") {
+    destination = accountInfo(owner, "Stock payout owner", signable.networkPrefix,
+      signable.nativeIdentity === undefined ? undefined : {
+        nativeIdentity: signable.payoutIdentity, networkId: signable.networkId, baseUrl: signable.baseUrl,
+      });
+    if (destination.algorithm !== "ml-dsa") {
+      fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
+    }
+  } else if (operation !== "SettleGameSessionV1") {
+    fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
+  }
+  const instruction = decodeGameInstructionArchiveV1(archive, destination);
+  if (!Object.hasOwn(instruction, operation) || Object.keys(instruction).length !== 1) {
+    fail(UNSUPPORTED_INSTRUCTION, `Stock review requires ${operation}`);
+  }
+  return {
+    body: instruction[operation],
+    creationTimeMs: bindings.creationTimeMs,
+    ttlMs: bindings.ttlMs,
   };
 }
 
@@ -2824,6 +2963,7 @@ export function buildBrowserInstructionTransactionPayload(input) {
     normalized.authority.literal,
     normalized.networkId,
     normalized.authority.discriminant,
+    normalized.authority.inspection,
   );
   return payload;
 }
@@ -2941,6 +3081,7 @@ function validateBrowserTransactionSignable(
     authorityLiteral,
     expectedNetworkId,
     signable.networkPrefix,
+    signable,
   );
   if (signable.signatureAlgorithm !== undefined && signable.signatureAlgorithm !== authority.algorithm) {
     fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);
@@ -2983,6 +3124,7 @@ function validateBrowserTransactionSignable(
       constraints.authority,
       "signable constraints.authority",
       signable.networkPrefix,
+      authority.inspection,
     );
     if (expectedAuthority.literal !== authorityLiteral) {
       fail(
@@ -3015,6 +3157,7 @@ function validateBrowserTransactionSignable(
     authority: authorityLiteral,
     signingPublicKey,
     signatureAlgorithm: authority.algorithm,
+    ...authority.inspection,
   });
 }
 
@@ -3073,9 +3216,10 @@ function finalizeBrowserTransaction(
   );
   const authority = validatePayload(
     payload,
-    signable.authority,
+    exactString(signable.authority, TEXT_SIGNABLE_AUTHORITY, { maxBytes: 32 * 1024 }),
     expectedNetworkId,
     signable.networkPrefix,
+    signable,
   );
   if (signable.signatureAlgorithm !== undefined && signable.signatureAlgorithm !== authority.algorithm) {
     fail(UNSUPPORTED_ALGORITHM, SIGNABLE_ALGORITHM_MESSAGE);

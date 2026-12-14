@@ -77,6 +77,7 @@ pub use portable_prefix::{
 mod page;
 pub use page::{VerifiedFinalityPage, certified_block_context_id, verify_checkpoint_page};
 pub mod keyed_schema;
+pub mod pq;
 pub use keyed_schema::{CarrierStateSchemaError, SelectedStateSchemaV1};
 mod keyed_rows;
 pub use keyed_rows::{

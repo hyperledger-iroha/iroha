@@ -24,7 +24,12 @@ export type GamePayoutPolicyV1 = { kind: 'no_payout' | 'equal_winners_or_refund'
 export interface GameManifestV1 { version: 1; application_id: string; profile_id: string; application_parameters: number[]; min_participants: number; max_participants: number; batch_ticks: number; max_ticks: number; max_input_bytes: number; max_participant_data_bytes: number; access: GameAccessV1; payout_policy: GamePayoutPolicyV1 }
 export interface GameCheckpointV1 { session_id: string; epoch: string | number | bigint; tick: number; transcript_root: string; state_root: string; terminal: boolean }
 export interface GameSlotSignatureV1 { slot: number; signature: string }
-export interface SignedGameCheckpointV1 { checkpoint: GameCheckpointV1; signatures: GameSlotSignatureV1[] }
+export interface SignedGameCheckpointV1 {
+  checkpoint: GameCheckpointV1;
+  signatures: GameSlotSignatureV1[];
+  /** Tick-major, then slot-major controls for Stock. Empty for other profiles. */
+  replay: Uint8Array | number[];
+}
 export interface GameCommitmentSetBodyV1 { session_id: string; epoch: string | number | bigint; start_tick: number; parent_transcript_root: string; commitments: string[] }
 export interface GameCommitmentSetV1 { session_id: string; epoch: string | number | bigint; start_tick: number; parent_transcript_root: string; commitments: string[]; signatures: GameSlotSignatureV1[] }
 export interface GameInputCommitmentV1 { session_id: string; epoch: string | number | bigint; start_tick: number; slot: number; commitment: string; signature: string }
