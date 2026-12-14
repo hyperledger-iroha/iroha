@@ -28,8 +28,11 @@ structure State where
   declared : List String
   schema : Nat
   custom : String → Option Nat
-  /-- Child administration is founded; typed parameters the selection recognizes. -/
+  /-- Child administration is founded. -/
   founded : Bool
+  /-- Parameters protected by the selected runtime and its founding history. Include
+  `runtime_private_swap_foundation_v1` exactly when Rust's `private_swap_founded` holds.
+  Both declaration filtering and default reconciliation use this same set. -/
   recognized : List String
   /-- `sorafs_authority_enabled`; none is a catalog error. -/
   sorafs : Option Bool

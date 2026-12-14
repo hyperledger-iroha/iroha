@@ -18185,11 +18185,13 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
-                if custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
-                    && state_transaction.world.runtime_child_admin_state.get().is_some()
+                if (custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                    && crate::runtime::lifecycle_activation::private_swap_founded(&state_transaction.world))
+                    || (custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
+                    && state_transaction.world.runtime_child_admin_state.get().is_some())
                 {
-                    let original = state_transaction.genesis_child_runtime.ok_or_else(|| {
-                        invalid_smart_contract_parameter("the signed child foundation is immutable after genesis")
+                    let original = state_transaction.genesis_runtime_foundation.ok_or_else(|| {
+                        invalid_smart_contract_parameter("the signed runtime foundation is immutable after genesis")
                     })?;
                     original.require_parameter(state_transaction, custom)
                         .map_err(invalid_smart_contract_parameter)?;

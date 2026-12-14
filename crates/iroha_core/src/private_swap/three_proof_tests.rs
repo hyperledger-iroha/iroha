@@ -889,6 +889,28 @@ pub(crate) fn certify_payments(
         leg.availability_certificate_digest = certificate.digest().unwrap();
     }
     evidence.manifest.validate().expect("final priced manifest");
+    // The coordinator must independently reproduce the fixture's entire public manifest.
+    let shared = evidence.shared();
+    let assemble = |certificates| {
+        super::super::coordinator::priced_manifest_v1(
+            &evidence.manifest.intent,
+            &fixture.market.config,
+            &evidence.authorities,
+            &shared,
+            evidence
+                .deltas
+                .each_ref()
+                .map(|delta| delta.digest().unwrap()),
+            certificates,
+        )
+    };
+    assert_eq!(assemble(&certificates).unwrap(), evidence.manifest);
+    let mut substituted = certificates.clone();
+    substituted.swap(0, 1);
+    assert!(assemble(&substituted).is_err());
+    let mut changed = certificates.clone();
+    changed[0].body.shared_bytes -= 1;
+    assert!(assemble(&changed).is_err());
     check_joint_custody_quota(evidence, audits, &certificates);
     [0, 1].map(|i| PricedPrepareEvidenceV1 {
         policy: audits[i].policy.clone(),

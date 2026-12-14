@@ -27,8 +27,9 @@ impl ReleaseCatalog {
     }
 
     /// Compile only during catalog construction, outside original genesis execution attempts.
-    fn build_child_foundation(
+    pub(super) fn build_foundation(
         &self,
+        modules: &[&str],
     ) -> Result<
         (
             RootSelectionV1,
@@ -45,16 +46,13 @@ impl ReleaseCatalog {
             .iter()
             .map(|id| (*id, self.definitions[id].clone()))
             .collect();
-        for module in [
-            additions::RUNTIME_LIFECYCLE.module,
-            additions::CHILD_ADMIN.module,
-        ] {
+        for &module in modules {
             let change = self.activation(module, &selection, &definitions, network, 1, [0; 32])?;
             let applied =
                 change
                     .apply(&selection, &definitions)
                     .map_err(|error| CatalogError::Addition {
-                        module: additions::CHILD_ADMIN.module.into(),
+                        module: module.into(),
                         reason: error.to_string(),
                     })?;
             definitions.extend(applied.published);
@@ -77,7 +75,10 @@ impl ReleaseCatalog {
             true,
         )?;
         if !self.child_admin_compositions.is_empty() {
-            self.child_foundation = Some(self.build_child_foundation()?);
+            self.child_foundation = Some(self.build_foundation(&[
+                additions::RUNTIME_LIFECYCLE.module,
+                additions::CHILD_ADMIN.module,
+            ])?);
         }
         Ok(())
     }

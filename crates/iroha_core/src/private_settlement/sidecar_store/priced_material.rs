@@ -4,7 +4,7 @@
 use super::*;
 
 impl DurablePricedLocalV1 {
-    fn index(&self, key: Hash, bytes: u64) -> Result<PricedLocalIndexV1, Error> {
+    fn index(&self, key: Hash, bytes: &[u8]) -> Result<PricedLocalIndexV1, Error> {
         let invalid = Error::Corrupt;
         let body = &self.body.local;
         let leg = &self.local;
@@ -68,7 +68,8 @@ impl DurablePricedLocalV1 {
             body: self.body,
             sponsor: self.intent.material.sponsor().clone(),
             local_digest: leg.digest().map_err(|_| invalid)?,
-            bytes,
+            file_digest: Hash::new(bytes),
+            bytes: bytes.len() as u64,
         })
     }
 }
@@ -84,7 +85,7 @@ pub(super) fn read_priced_local_v1(
     )?;
     let record =
         norito::decode_canonical::<DurablePricedLocalV1>(&bytes).map_err(|_| Error::Corrupt)?;
-    record.index(key, bytes.len() as u64)
+    record.index(key, &bytes)
 }
 
 impl PricedLocalIndexV1 {
@@ -194,6 +195,11 @@ impl PricedMaterialAdmissionV1<'_> {
                 return Err(Error::Conflict);
             }
             let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+            state.inventory.check_priced(
+                &store.inventory_directory,
+                PricedRecordV1::Local(key),
+                held.file_digest,
+            )?;
             return if &read_priced_local_v1(directory, key)? == held {
                 Ok(())
             } else {
@@ -210,6 +216,7 @@ impl PricedMaterialAdmissionV1<'_> {
         if state.priced.held.contains_key(&key) || added > pending.added.bytes {
             return Err(Error::Conflict);
         }
+        state.inventory.ensure_slot_available()?;
         state.poisoned = true;
         if state.priced.directory.is_none() {
             state.priced.directory = Some(
@@ -232,10 +239,18 @@ impl PricedMaterialAdmissionV1<'_> {
                 .shared
                 .insert(address, self.shared.len() as u64);
         }
-        store.persist_priced_record_v1(
-            directory,
-            &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
-            &self.bytes,
+        state.inventory.change_priced(
+            store,
+            PricedRecordV1::Local(key),
+            None,
+            Some(held.file_digest),
+            || {
+                store.persist_priced_record_v1(
+                    directory,
+                    &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
+                    &self.bytes,
+                )
+            },
         )?;
         state
             .accounting
@@ -268,7 +283,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if bytes.len() as u64 > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 {
             return Err(Error::CapacityExceeded);
         }
-        let held = record.index(key, bytes.len() as u64)?;
+        let held = record.index(key, &bytes)?;
         let address = body.shared_evidence_digest;
         let shared = encode_priced_shared_record_v1(upload.shared)?;
         let mut guard = self.state.lock().map_err(|_| Error::Backend)?;
@@ -281,6 +296,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             }
             false
         } else {
+            state.inventory.ensure_slot_available()?;
             if state.priced.pending.contains_key(&key) {
                 return Err(Error::AdmissionPending);
             }
@@ -348,6 +364,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .ok_or(Error::InvalidTransition)?;
         let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.inventory.check_priced(
+            &self.inventory_directory,
+            PricedRecordV1::Local(key),
+            pinned.file_digest,
+        )?;
         if &read_priced_local_v1(directory, key)? != pinned {
             return Err(Error::Corrupt);
         }

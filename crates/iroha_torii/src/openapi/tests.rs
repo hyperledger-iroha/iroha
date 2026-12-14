@@ -716,6 +716,8 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/multisig/spec"
                     | "/v1/nexus/private-settlements/context/{height}"
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule"
+                    | "/v1/nexus/private-swaps/bundle"
+                    | "/v1/nexus/private-swaps/pool"
                     | "/v1/nexus/staking/prepare"
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"

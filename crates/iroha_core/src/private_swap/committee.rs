@@ -165,7 +165,8 @@ impl PricedLocalLegV1 {
 }
 
 /// One member's request to verify and Prepare-sign one priced leg.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::private_swap::committee::PricedPrepareRequestV1")]
 pub struct PricedPrepareRequestV1 {
     /// The certified-to-be manifest.
     pub manifest: PricedPrivateSettlementV1,

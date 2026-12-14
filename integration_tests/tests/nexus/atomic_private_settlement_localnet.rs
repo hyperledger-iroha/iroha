@@ -24,6 +24,9 @@ mod peer_observation;
 #[cfg(feature = "atomic-private-settlement-smoke")]
 #[path = "atomic_private_settlement_prepared_operation.rs"]
 mod prepared_operation;
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[path = "atomic_private_settlement_priced.rs"]
+mod priced;
 #[path = "atomic_private_settlement_wallet_input.rs"]
 mod wallet_input;
 use peer_observation::collect_bounded_observations;
@@ -1930,7 +1933,7 @@ fn private_settlement_reimbursement_terms_salt_for_terms(
 }
 
 fn note_opening(
-    manifest: &AtomicPrivateSettlementV1,
+    bundle_id: Hash,
     governed: &GovernedLeg,
     leg_ordinal: usize,
     purpose: &[u8],
@@ -1942,9 +1945,9 @@ fn note_opening(
         .checked_mul(6)
         .expect("private-settlement note material ordinal fits usize");
     let field = |offset| {
-        private_settlement_leg_private_material(
-            manifest,
-            governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             leg_ordinal,
             field_base + offset,
             purpose,
@@ -2245,6 +2248,76 @@ fn stage_leg_with_private_data_and_rngs(
         SmokeDiagnosticPhaseV1::WitnessAndCapsulePreparation,
         Some(ordinal),
     );
+    let SealedPayment {
+        statement,
+        capsule,
+        plaintext,
+        bootstrap,
+    } = seal_payment(
+        ordinal,
+        &governed,
+        manifest,
+        authority_digest,
+        private_data,
+        None,
+        output_rng,
+        capsule_rng,
+    )?;
+    let wallet_id = format!("atomic-private-settlement-release-leg-{ordinal}");
+    let owner_bundle = encode_atomic_private_settlement_wallet_bundle_v1(
+        &wallet_id,
+        manifest,
+        &statement,
+        &capsule,
+        &governed.policy,
+        &plaintext,
+        &bootstrap.into_input_secrets(),
+    )?;
+    let owner_material = owner_bundle.to_vec();
+    witness_timing.complete();
+    Ok(StagedLeg {
+        ordinal,
+        governed,
+        wallet_id,
+        owner_material,
+        statement,
+        capsule,
+    })
+}
+
+struct SealedPayment {
+    statement: PrivateSettlementProofStatementV1,
+    capsule: iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+    plaintext: PrivateSettlementAuditPlaintextV1,
+    bootstrap: iroha_core_privacy::privacy_engines::atomic_private_settlement::AtomicPrivateSettlementBootstrapPlanV1,
+}
+
+/// Share the funding, authorization and encryption pipeline. The chosen intent supplies the
+/// bundle identity before deriving any fixture material, nullifiers or encrypted outputs.
+#[allow(clippy::too_many_arguments)]
+fn seal_payment(
+    ordinal: usize,
+    governed: &GovernedLeg,
+    manifest: &AtomicPrivateSettlementV1,
+    authority_digest: Hash,
+    private_data: &PrivateSettlementLegPrivateData,
+    priced: Option<(&iroha_data_model::nexus::PricedSettlementIntentV1, [u8; 32])>,
+    output_rng: &mut impl rand::TryCryptoRng,
+    capsule_rng: &mut impl rand::rand_core::TryCryptoRng,
+) -> Result<SealedPayment> {
+    use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
+        prepare_priced_private_settlement_authorization_inputs_v1,
+        prepare_priced_private_settlement_outputs_v1,
+    };
+    let bundle_id = if let Some((intent, _)) = priced {
+        ensure!(
+            intent.material == manifest.proof_intent().material,
+            "different priced payment terms"
+        );
+        intent.bundle_id.0
+    } else {
+        manifest.bundle_id
+    };
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let placeholders = [
         placeholder_encrypted_output(0x11 + ordinal as u8 * 6),
@@ -2257,7 +2330,7 @@ fn stage_leg_with_private_data_and_rngs(
         profile,
         proof_profile_digest: profile.digest(),
         network_id: manifest.network_id,
-        bundle_id: manifest.bundle_id,
+        bundle_id,
         leg_ordinal: ordinal as u8,
         route: governed.route,
         authority_context_height: manifest.authority_context_height,
@@ -2299,78 +2372,83 @@ fn stage_leg_with_private_data_and_rngs(
     let initial_commitments = funding.activation_commitments();
     let input_secrets = [
         funding.spending_secret,
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             1,
             b"input-spending-secret",
         ),
     ];
-    let output_secrets = [
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+    let mut output_secrets = [
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             0,
             b"output-spending-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             1,
             b"output-spending-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             2,
             b"output-spending-secret",
         ),
     ];
+    if let Some((intent, recipient_secret)) = priced
+        && intent.swap.delivering_ordinal as usize == ordinal
+    {
+        output_secrets[0] = recipient_secret;
+    }
     let view_secrets = [
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             0,
             b"output-view-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             1,
             b"output-view-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             2,
             b"output-view-secret",
         ),
     ];
     let ephemeral_secrets = [
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             0,
             b"output-ephemeral-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             1,
             b"output-ephemeral-secret",
         ),
-        private_settlement_leg_private_material(
-            manifest,
-            &governed,
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
             ordinal,
             2,
             b"output-ephemeral-secret",
@@ -2383,7 +2461,7 @@ fn stage_leg_with_private_data_and_rngs(
         account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
-        bundle_id: manifest.bundle_id,
+        bundle_id,
         leg_ordinal: ordinal as u8,
         route: governed.route,
         pool_id: governed.governance.body.pool_id,
@@ -2407,7 +2485,7 @@ fn stage_leg_with_private_data_and_rngs(
         policy_references: vec![governed.governance.governance_digest],
         inputs: vec![
             funding.opening,
-            note_opening(manifest, &governed, ordinal, b"input-note", 1, false, 0),
+            note_opening(bundle_id, governed, ordinal, b"input-note", 1, false, 0),
         ],
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
@@ -2423,8 +2501,8 @@ fn stage_leg_with_private_data_and_rngs(
                     ephemeral_secret: ephemeral_secrets[0],
                 },
                 note: note_opening(
-                    manifest,
-                    &governed,
+                    bundle_id,
+                    governed,
                     ordinal,
                     b"output-note",
                     0,
@@ -2445,8 +2523,8 @@ fn stage_leg_with_private_data_and_rngs(
                     ephemeral_secret: ephemeral_secrets[1],
                 },
                 note: note_opening(
-                    manifest,
-                    &governed,
+                    bundle_id,
+                    governed,
                     ordinal,
                     b"output-note",
                     1,
@@ -2467,8 +2545,8 @@ fn stage_leg_with_private_data_and_rngs(
                     ephemeral_secret: ephemeral_secrets[2],
                 },
                 note: note_opening(
-                    manifest,
-                    &governed,
+                    bundle_id,
+                    governed,
                     ordinal,
                     b"output-note",
                     2,
@@ -2484,22 +2562,31 @@ fn stage_leg_with_private_data_and_rngs(
     for (output, secret) in plaintext.outputs.iter_mut().zip(output_secrets) {
         output.note.spending_authority = derive_note_authority_v1(&secret)?;
     }
-    prepare_atomic_private_settlement_input_openings_v1(
-        manifest,
-        &statement,
-        &mut plaintext.inputs,
-    )?;
+    statement.nullifiers = if let Some((intent, _)) = priced {
+        prepare_priced_private_settlement_authorization_inputs_v1(
+            intent,
+            statement.leg_ordinal,
+            &mut plaintext.inputs,
+            &input_secrets,
+        )?
+    } else {
+        prepare_atomic_private_settlement_input_openings_v1(
+            manifest,
+            &statement,
+            &mut plaintext.inputs,
+        )?;
+        derive_atomic_private_settlement_input_nullifiers_v1(
+            manifest,
+            &statement,
+            &plaintext.inputs,
+            &input_secrets,
+        )?
+    }
+    .to_vec();
     ensure!(
         plaintext.inputs[0].commitment == funding.input_commitments[0],
         "settlement changed its already-funded positive input"
     );
-    statement.nullifiers = derive_atomic_private_settlement_input_nullifiers_v1(
-        manifest,
-        &statement,
-        &plaintext.inputs,
-        &input_secrets,
-    )?
-    .to_vec();
     let payer_body = plaintext.payer_authorization_body(&statement.nullifiers)?;
     plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
         payer_body.clone(),
@@ -2524,12 +2611,21 @@ fn stage_leg_with_private_data_and_rngs(
     statement.audit_plaintext_commitment = plaintext.commitment()?;
     statement.audit_input_commitment =
         atomic_private_settlement_audit_input_commitment_v1(&plaintext.inputs)?;
-    statement.encrypted_outputs = prepare_atomic_private_settlement_outputs_v1(
-        output_rng,
-        manifest,
-        &statement,
-        &mut plaintext.outputs,
-    )?;
+    statement.encrypted_outputs = if let Some((intent, _)) = priced {
+        prepare_priced_private_settlement_outputs_v1(
+            output_rng,
+            intent,
+            &statement,
+            &mut plaintext.outputs,
+        )?
+    } else {
+        prepare_atomic_private_settlement_outputs_v1(
+            output_rng,
+            manifest,
+            &statement,
+            &mut plaintext.outputs,
+        )?
+    };
     statement.output_commitments = plaintext
         .outputs
         .iter()
@@ -2538,7 +2634,7 @@ fn stage_leg_with_private_data_and_rngs(
     let canonical_plaintext = norito::encode_canonical(&plaintext)?;
     let aad = PrivateSettlementAuditAadV1 {
         network_id: manifest.network_id,
-        bundle_id: manifest.bundle_id,
+        bundle_id,
         leg_ordinal: ordinal as u8,
         route: governed.route,
         authority_digest,
@@ -2573,25 +2669,11 @@ fn stage_leg_with_private_data_and_rngs(
     statement.old_epoch = bootstrap.old_epoch;
     statement.new_epoch = bootstrap.new_epoch;
     statement.validate()?;
-    let wallet_id = format!("atomic-private-settlement-release-leg-{ordinal}");
-    let owner_bundle = encode_atomic_private_settlement_wallet_bundle_v1(
-        &wallet_id,
-        manifest,
-        &statement,
-        &capsule,
-        &governed.policy,
-        &plaintext,
-        &bootstrap.into_input_secrets(),
-    )?;
-    let owner_material = owner_bundle.to_vec();
-    witness_timing.complete();
-    Ok(StagedLeg {
-        ordinal,
-        governed,
-        wallet_id,
-        owner_material,
+    Ok(SealedPayment {
         statement,
         capsule,
+        plaintext,
+        bootstrap,
     })
 }
 

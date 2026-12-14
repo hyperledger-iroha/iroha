@@ -3,8 +3,10 @@
 `crates/iroha_private_swap_math` implements `LadderV1`. The standalone APX1 prover and
 verifier live in `iroha_core_privacy::privacy_engines::private_swap`. Priced settlement ships as
 governed successor types with new wire identifiers, the `iroha.private_swap.v1` addition
-(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`), inactive
-until a governed change set activates it; `AtomicPrivateSettlementV1` is unchanged.
+(`specs/live_runtime_upgrades.md`, `crates/iroha_core/src/runtime/catalog/additions.rs`).
+Running roots need a governed change set. A new global root may select the closed
+baseline-plus-swap foundation in its original signed genesis. Ordinary genesis omits
+this selection. The ordinary `AtomicPrivateSettlementV1` protocol is unchanged.
 
 ## 1. Purpose
 
@@ -237,6 +239,22 @@ and output view keys, then commit to the audit plaintext. This commitment omits 
 output memos and commitments. It supplies memo zero, so both APZ1 outputs are available
 before the LP produces the APX1 proof. The committee compares each slot to its signed role.
 
+### Constructing a private fill
+
+The provider restores `PrivateSwapBookV1` from 64 private openings in ascending rank order
+and checks the root against authenticated State. The planner rejects a repeated or zero
+blinding, a stale predecessor, overflow, insufficient liquidity and a failed minimum.
+It derives each sibling path against the intermediate root after the preceding visit.
+Only changed leaves receive fresh blinding. `plan` leaves the current book untouched.
+
+`private_swap::coordinator::priced_swap_statement_v1` takes the two APZ1 statements in
+route order and assigns the slot-zero commitments and audit digests by economic role.
+`bind_payments` checks the two private openings against this statement and returns a
+witness and a pending inventory. APX1 and both APZ1 proofs can run concurrently once
+the commitments are fixed. No proof recursively verifies the other two. The provider
+must preserve both inventories privately until authenticated finality determines
+which head is current. Neither an availability certificate nor Prepare commits a fill.
+
 ### Availability, local audit and custody
 
 Before the final manifest exists, `priced_availability_share` takes the priced intent,
@@ -291,8 +309,63 @@ signer and the ledger together, run
 RAYON_NUM_THREADS=4 cargo test --profile local-release --locked -p iroha_core --lib state::private_swap_execution::tests::priced_relayer_atomic_end_to_end -- --exact
 ```
 
-TODO: connect authorized priced requests to Torii, add inventory and peer repair for
-missing records, and qualify retention and recovery on a deployed network.
+### Authenticated validator operations
+
+`Client::private_swap_request_v1` signs one canonical Norito POST under
+`/v1/nexus/private-swaps/`. The shared route table bounds evidence frames at 24 MiB
+and selectors at 256 bytes. Torii resolves the selected runtime and the committed
+height locally. The sponsor requests `availability-shares`, `prepare-votes` and
+`commit-votes` from the corresponding participant validators. The signed `pool`
+read returns a public book head and configuration. The `bundle` read is restricted
+to the sponsor. These reads report local committed observations. Independently
+verify the certified block history, transaction inclusion and receipt certificates.
+
+The coordinator reconstructs the manifest from the signed availability addresses,
+expected delta digests and shared proof. Each committee receives only its own
+restricted leg. Each local auditor checks its exact payload before approval. A
+bounded reconciliation pass observes registered Prepare bodies even when another
+member supplies Commit. It releases sponsor quota and preserves physical retention.
+
+Deletion of a retained price file fails closed. With the target store offline,
+`PrivateSettlementFileSidecarStoreV1::repair_priced_custody_from_v1` requires the
+original durable inventory and a trusted same-leg donor. It obtains the exclusive
+target writer lease, verifies every missing object's exact pinned bytes and never
+replaces an existing file. The donor must have an identical staged record to restore
+a missing stage. No operator action creates a vote or reconstructs lost inventory.
+
+### Local checks with real proofs
+
+The `priced_three_starks` test checks the three proofs separately and rejects
+two cross-leg proof substitutions, a changed payment slot, a changed successor
+root and a corrupt APX1 proof. Only a verifier rejection counts for each control.
+The two network tests use a fresh signed global genesis, four global validators
+and two disjoint four-member participant committees. Both committees verify
+their own payment and the same price statement. A phase waits for every member
+and retains exactly three signatures per certificate.
+
+```sh
+cargo build --release --locked -p irohad --bin iroha3d --features test-network-private-settlement-route-control
+TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES="$PWD/target/release/iroha3d" \
+  IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_BUILD_PROFILE=release \
+  IROHA_TEST_NETWORK_START_ATTEMPTS=1 RAYON_NUM_THREADS=12 RUST_MIN_STACK=67108864 \
+  cargo test --release --locked -p integration_tests --test nexus_and_streaming \
+    --features atomic-private-settlement-smoke,iroha_core_privacy/simd -- \
+    atomic_private_settlement_localnet::priced:: --include-ignored --test-threads=1 --nocapture
+```
+
+`BCK26_DLMM_NETWORK_V1` reports cumulative microseconds from sealing the payments.
+Funding, planning and pool creation precede the clock. At registration and the first
+Commit, all 12 peers must retain the original payment ledger, 18 replicated resource
+locks and the old book head. The second Commit must retire those locks, append two
+roots, four nullifiers and six encrypted outputs, and install the proved successor.
+The clock ends after checking all peers' signed histories, the receipt, the four
+transactions (including pool creation) and the three in-scope carrier fees.
+`priced_dlmm_quote_in_restart` includes a participant restart before Commit.
+It also restarts a global validator after the clock and checks the restored ledger,
+receipt and signed finality anchor before reporting a result.
+
+TODO: qualify retention, recovery and pressure on a multi-host deployment before
+claiming operational readiness.
 
 ## 6. Binding to the settlement
 

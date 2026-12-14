@@ -1,4 +1,8 @@
-//! Exact custody obligations for certified, nonterminal sidecars.
+//! Exact custody obligations for ordinary certified sidecars and priced material.
+//! Every priced promise pins the full local frame, which in turn commits to
+//! the shared APX1 address. A second slot pins the exact result durably
+//! staged before Prepare. The writer may leave at most one transition
+//! in flight, and recovery may observe either endpoint of that transition.
 
 use super::{
     Hash, PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1, PrivateDirectory,
@@ -8,6 +12,17 @@ use super::{
 };
 use indexmap::{IndexMap, IndexSet};
 use norito::codec::{Decode, Encode};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Both records for one leg share a key, but have independent obligations.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_core::private_settlement::sidecar_store::PricedRecordV1")]
+pub(super) enum PricedRecordV1 {
+    Local(Hash),
+    Prepare(Hash),
+}
 
 pub(super) const INVENTORY_SIZE: &str = ".inventory-size";
 pub(super) const INVENTORY_DIRECTORY: &str = ".inventory";
@@ -20,6 +35,8 @@ pub(super) enum SidecarInventorySlotV1 {
     Vacant,
     Creating(Hash),
     Held(Hash),
+    Priced(PricedRecordV1, Hash),
+    ChangingPriced(PricedRecordV1, Option<Hash>, Option<Hash>),
 }
 
 #[derive(Default, Debug)]
@@ -27,6 +44,7 @@ pub(super) struct InventoryIndex {
     size: u32,
     free: Vec<u32>,
     held: IndexMap<Hash, u32>,
+    priced: BTreeMap<PricedRecordV1, (u32, Hash)>,
 }
 
 fn publish<T: norito::NoritoSerialize>(
@@ -118,6 +136,49 @@ pub(super) fn open(
     Ok((directory, 0))
 }
 
+fn valid_change(key: PricedRecordV1, old: Option<Hash>, new: Option<Hash>) -> bool {
+    // Only APQ1 may be replaced, to pin the observed registration.
+    old != new && (old.is_none() || new.is_none() || matches!(key, PricedRecordV1::Prepare(_)))
+}
+
+/// An offline repair needs a stable, complete inventory. Never interpret
+/// a partially published intent as permission to add a new obligation.
+pub(super) fn repair_pins(
+    root: &PrivateDirectory,
+    directory: &PrivateDirectory,
+    key: Hash,
+) -> Result<(Hash, Option<Hash>), Error> {
+    use SidecarInventorySlotV1::{ChangingPriced, Creating, Held, Priced, Vacant};
+    let size = read_size(root)?;
+    if directory
+        .entries(size as usize)
+        .map_err(|_| Error::Corrupt)?
+        .len()
+        != size as usize
+    {
+        return Err(Error::Corrupt);
+    }
+    let mut local = None;
+    let mut staged = None;
+    for slot in 0..size {
+        match read_slot(directory, slot)? {
+            Vacant | Held(_) => (),
+            Creating(_) | ChangingPriced(..) => return Err(Error::Corrupt),
+            Priced(record, digest) => {
+                let pin = match record {
+                    PricedRecordV1::Local(id) if id == key => &mut local,
+                    PricedRecordV1::Prepare(id) if id == key => &mut staged,
+                    _ => continue,
+                };
+                if pin.replace(digest).is_some() {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+    }
+    Ok((local.ok_or(Error::InvalidTransition)?, staged))
+}
+
 impl InventoryIndex {
     pub(super) fn ensure_slot_available(&self) -> Result<(), Error> {
         if self.free.is_empty()
@@ -137,7 +198,7 @@ impl InventoryIndex {
         size: u32,
         state: &SidecarStoreStateV1,
     ) -> Result<Self, Error> {
-        use SidecarInventorySlotV1::{Creating, Held, Vacant};
+        use SidecarInventorySlotV1::{ChangingPriced, Creating, Held, Priced, Vacant};
         let limit = size as usize;
         let names = directory.entries(limit + 1).map_err(|_| Error::Corrupt)?;
         // One additional Vacant slot can precede the durable size increase.
@@ -154,11 +215,29 @@ impl InventoryIndex {
             ..Self::default()
         };
         let mut seen = IndexSet::new();
+        let mut priced = state.priced.inventory_records_v1()?;
+        let mut observed = BTreeSet::new();
         let mut repair = None;
         for slot in 0..size {
             let current = read_slot(directory, slot)?;
             let next = match current {
                 Vacant => Vacant,
+                Priced(key, _) | ChangingPriced(key, _, _) => {
+                    if !observed.insert(key) {
+                        return Err(Error::Corrupt);
+                    }
+                    let on_disk = priced.remove(&key);
+                    match current {
+                        Priced(_, expected) if on_disk == Some(expected) => current,
+                        ChangingPriced(_, old, new)
+                            if valid_change(key, old, new)
+                                && (on_disk == old || on_disk == new) =>
+                        {
+                            on_disk.map_or(Vacant, |digest| Priced(key, digest))
+                        }
+                        _ => return Err(Error::Corrupt),
+                    }
+                }
                 Creating(digest) | Held(digest) => {
                     if !seen.insert(digest) {
                         return Err(Error::Corrupt);
@@ -177,16 +256,21 @@ impl InventoryIndex {
             if current != next && (orphan || repair.replace((slot, current, next)).is_some()) {
                 return Err(Error::Corrupt);
             }
-            if let Held(digest) = next {
-                index.held.insert(digest, slot);
-            } else {
-                index.free.push(slot);
+            match next {
+                Held(digest) => {
+                    index.held.insert(digest, slot);
+                }
+                Priced(key, digest) => {
+                    index.priced.insert(key, (slot, digest));
+                }
+                Vacant => index.free.push(slot),
+                _ => return Err(Error::Corrupt),
             }
         }
-        if state
-            .index
-            .iter()
-            .any(|(digest, row)| !row.lifecycle.is_terminal() && !index.held.contains_key(digest))
+        if !priced.is_empty()
+            || state.index.iter().any(|(digest, row)| {
+                !row.lifecycle.is_terminal() && !index.held.contains_key(digest)
+            })
         {
             return Err(Error::Corrupt);
         }
@@ -206,7 +290,6 @@ impl InventoryIndex {
         Ok(index)
     }
 
-    /// Grow only at the high-water mark. Slots remain allocated and are reused.
     pub(super) fn begin_create(
         &mut self,
         root: &PrivateDirectory,
@@ -218,6 +301,20 @@ impl InventoryIndex {
         if self.held.contains_key(&digest) {
             return Err(Error::Corrupt);
         }
+        let slot = self.allocate(root, directory, staging)?;
+        replace_slot(directory, staging, slot, Vacant, Creating(digest))?;
+        Ok(slot)
+    }
+
+    /// Grow only at the high-water mark. Slots remain allocated and are reused.
+    fn allocate(
+        &mut self,
+        root: &PrivateDirectory,
+        directory: &PrivateDirectory,
+        staging: &PrivateDirectory,
+    ) -> Result<u32, Error> {
+        use SidecarInventorySlotV1::Vacant;
+        self.ensure_slot_available()?;
         let slot = if let Some(slot) = self.free.pop() {
             slot
         } else {
@@ -242,8 +339,60 @@ impl InventoryIndex {
             )?;
             slot
         };
-        replace_slot(directory, staging, slot, Vacant, Creating(digest))?;
         Ok(slot)
+    }
+
+    /// Check the live slot as well as its in-memory address before signing.
+    pub(super) fn check_priced(
+        &self,
+        directory: &PrivateDirectory,
+        key: PricedRecordV1,
+        digest: Hash,
+    ) -> Result<(), Error> {
+        let &(slot, expected) = self.priced.get(&key).ok_or(Error::Corrupt)?;
+        if digest != expected
+            || read_slot(directory, slot)? != SidecarInventorySlotV1::Priced(key, digest)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Journal exactly one record modification. Any failure after beginning
+    /// the transition leaves the caller's store poisoned until recovery.
+    pub(super) fn change_priced(
+        &mut self,
+        store: &super::PrivateSettlementFileSidecarStoreV1,
+        key: PricedRecordV1,
+        old: Option<Hash>,
+        new: Option<Hash>,
+        apply: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use SidecarInventorySlotV1::{ChangingPriced, Priced, Vacant};
+        if !valid_change(key, old, new) || self.priced.get(&key).map(|(_, hash)| *hash) != old {
+            return Err(Error::Corrupt);
+        }
+        let directory = &store.inventory_directory;
+        let staging = &store.staging;
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        let slot = match self.priced.get(&key) {
+            Some(&(slot, _)) => slot,
+            None => self.allocate(&store.root, directory, staging)?,
+        };
+        let item = |digest| Priced(key, digest);
+        let intent = ChangingPriced(key, old, new);
+        replace_slot(directory, staging, slot, old.map_or(Vacant, item), intent)?;
+        apply()?;
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        replace_slot(directory, staging, slot, intent, new.map_or(Vacant, item))?;
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        if let Some(digest) = new {
+            self.priced.insert(key, (slot, digest));
+        } else {
+            self.priced.remove(&key);
+            self.free.push(slot);
+        }
+        Ok(())
     }
 
     pub(super) fn acknowledge(

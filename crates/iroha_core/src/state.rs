@@ -13892,8 +13892,8 @@ pub struct StateBlockFields<'state> {
     pub(crate) genesis_staking_policy:
         Option<crate::block::genesis_staking_policy::GenesisStakingPolicy>,
     /// Exact signed fresh-child foundation retained only through its original genesis overlay.
-    pub(crate) genesis_child_runtime:
-        Option<crate::block::genesis_child_runtime::GenesisChildRuntime>,
+    pub(crate) genesis_runtime_foundation:
+        Option<crate::block::genesis_child_runtime::GenesisRuntimeFoundation>,
     /// First local storage refusal, sticky across every child rollback and error handler.
     local_storage_refusal: Option<StateStorageAdmissionError>,
     /// Immutable policy inputs captured with this scope's actual predecessor.
@@ -15308,8 +15308,8 @@ pub struct StateTransaction<'block, 'state> {
     genesis_staking_policy:
         Option<&'block crate::block::genesis_staking_policy::GenesisStakingPolicy>,
     /// Borrowed original signed child recipe; no live instruction can manufacture this owner.
-    pub(crate) genesis_child_runtime:
-        Option<&'block crate::block::genesis_child_runtime::GenesisChildRuntime>,
+    pub(crate) genesis_runtime_foundation:
+        Option<&'block crate::block::genesis_child_runtime::GenesisRuntimeFoundation>,
     /// Original signed genesis committee, borrowed from the pristine native schedule owner.
     pub(crate) native_genesis_context:
         Option<&'block iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1>,
@@ -24697,6 +24697,8 @@ impl WorldTransaction<'_, '_> {
                 .parameters
                 .try_retain_authoring(|parameter| {
                     !is_consensus_owned_custom_parameter(parameter.id())
+                        && !(parameter.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                            && crate::runtime::lifecycle_activation::private_swap_founded(self))
                         && !(self.runtime_child_admin_state.get().is_some()
                             && parameter.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                         && !crate::runtime::committed_policy::consensus_owned(
@@ -24975,6 +24977,8 @@ impl WorldTransaction<'_, '_> {
         let selection = self.runtime_selection.get();
         let owned = |id| {
             is_consensus_owned_custom_parameter(id)
+                || (id.name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                    && crate::runtime::lifecycle_activation::private_swap_founded(self))
                 || (self.runtime_child_admin_state.get().is_some()
                     && id == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                 || crate::runtime::committed_policy::consensus_owned(selection, id)
@@ -41296,7 +41300,7 @@ impl<'state> StateBlock<'state> {
             c10_execution: None,
             genesis_crypto_policy: fields.genesis_crypto_policy.as_ref(),
             genesis_staking_policy: fields.genesis_staking_policy.as_ref(),
-            genesis_child_runtime: fields.genesis_child_runtime.as_ref(),
+            genesis_runtime_foundation: fields.genesis_runtime_foundation.as_ref(),
             native_epoch_boundary: fields.sumeragi_schedule.frozen_boundary(),
             native_genesis_context: fields.sumeragi_schedule.original_genesis_context(),
             local_storage_refusal: &mut fields.local_storage_refusal,

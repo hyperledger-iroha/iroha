@@ -98,7 +98,8 @@ pub struct PricedAvailabilityCertificateV1 {
 }
 
 /// Restricted evidence supplied to the local Prepare signer.
-#[derive(Clone)]
+#[derive(Clone, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::private_swap::PricedPrepareEvidenceV1")]
 pub struct PricedPrepareEvidenceV1 {
     /// Governed audit policy.
     pub policy: PrivateSettlementAuditPolicyV1,

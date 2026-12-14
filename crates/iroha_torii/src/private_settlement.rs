@@ -11,6 +11,8 @@
 #[path = "private_settlement_context.rs"]
 mod context;
 pub use context::handler as handler_context;
+#[path = "private_settlement_priced.rs"]
+pub(crate) mod priced;
 
 use crate::{JsonBody, NoritoJson, SharedAppState, app_auth::VerifiedCanonicalRequest};
 use axum::{
@@ -1269,6 +1271,10 @@ fn reconcile_private_settlement_page_v1(
     if page.next_cursor.is_some() && page.next_cursor == cursor {
         return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
     }
+    // Independent cursor, including when this node holds no ordinary legs.
+    store
+        .reconcile_priced_registrations_v1(state, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
     let (authoritative_height, work) =
         snapshot_private_settlement_reconciliation_work_v1(state, page.candidates)?;
     reconcile_and_prune_private_settlement_page_v1(

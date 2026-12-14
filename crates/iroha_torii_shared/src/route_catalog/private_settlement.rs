@@ -27,13 +27,17 @@ const fn account_get(id: &'static str, path: &'static str) -> RouteDescriptor {
 }
 
 const fn account_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    signed_post(id, path, RouteEffect::Mutation)
+}
+
+const fn signed_post(id: &'static str, path: &'static str, effect: RouteEffect) -> RouteDescriptor {
     RouteDescriptor::new(
         id,
         HttpMethod::Post,
         path,
         ApiSurface::Public,
         Listener::Torii,
-        RouteEffect::Mutation,
+        effect,
         AdmissionPolicy::AuthenticatedAccount,
     )
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
@@ -139,6 +143,43 @@ pub const CONTEXT: RouteDescriptor = RouteDescriptor::new(
 .with_projections(RouteProjections::OPENAPI_AND_SDK)
 .with_private_no_store()
 .with_cors_options(true);
+
+/// Persist the committee's APZ1 payment and the common APX1 evidence before signing.
+pub const PRICED_AVAILABILITY_SHARE: RouteDescriptor = account_post(
+    "private_swap.availability.share",
+    "/v1/nexus/private-swaps/availability-shares",
+);
+/// Verify the two proofs and local audit approvals and stage one priced leg.
+pub const PRICED_PREPARE_VOTE: RouteDescriptor = account_post(
+    "private_swap.phase.prepare_vote",
+    "/v1/nexus/private-swaps/prepare-votes",
+);
+/// Vote on an outstanding leg of a registered priced barrier.
+pub const PRICED_COMMIT_VOTE: RouteDescriptor = account_post(
+    "private_swap.phase.commit_vote",
+    "/v1/nexus/private-swaps/commit-votes",
+);
+/// Select one committed public price book and its configuration.
+pub const PRICED_POOL: RouteDescriptor = signed_post(
+    "private_swap.pool",
+    "/v1/nexus/private-swaps/pool",
+    RouteEffect::ReadOnly,
+);
+/// Read a priced registration, receipt or release as its authenticated sponsor.
+pub const PRICED_BUNDLE: RouteDescriptor = signed_post(
+    "private_swap.bundle",
+    "/v1/nexus/private-swaps/bundle",
+    RouteEffect::ReadOnly,
+);
+
+/// Priced exchanges use separate canonical binary requests from ordinary payments.
+pub const PRICED_ROUTES: &[RouteDescriptor] = &[
+    PRICED_AVAILABILITY_SHARE,
+    PRICED_PREPARE_VOTE,
+    PRICED_COMMIT_VOTE,
+    PRICED_POOL,
+    PRICED_BUNDLE,
+];
 
 /// Upload one complete encrypted leg through restricted confidential DA.
 pub const LEG_UPLOAD: RouteDescriptor = account_post(
@@ -315,6 +356,42 @@ mod tests {
             AuthenticationPolicy::IdentityBoundSignature
         );
         assert!(COMMITTEE_PROOF.requires_private_no_store());
+    }
+
+    #[test]
+    fn priced_exchanges_use_signed_account_post_even_for_reads() {
+        let features = EnabledFeatures::new(&["app_api"]);
+        let catalog = RouteCatalog::new(PRICED_ROUTES);
+        assert_eq!(catalog.validate(), Ok(()));
+        for projection in [
+            CatalogProjection::Mounted,
+            CatalogProjection::OpenApi,
+            CatalogProjection::Sdk,
+        ] {
+            assert_eq!(
+                catalog.project(projection, features).len(),
+                PRICED_ROUTES.len()
+            );
+        }
+        for route in PRICED_ROUTES {
+            assert!(route.path().starts_with("/v1/nexus/private-swaps/"));
+            assert_eq!(route.method(), HttpMethod::Post);
+            assert_eq!(
+                route.authentication(),
+                AuthenticationPolicy::CanonicalAccountSignature
+            );
+            assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
+            assert!(route.requires_private_no_store());
+            let read = [PRICED_POOL.path(), PRICED_BUNDLE.path()].contains(&route.path());
+            assert_eq!(
+                route.effect(),
+                if read {
+                    RouteEffect::ReadOnly
+                } else {
+                    RouteEffect::Mutation
+                }
+            );
+        }
     }
 
     #[test]

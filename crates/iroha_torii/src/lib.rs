@@ -40179,6 +40179,7 @@ impl Torii {
                 ))
                 .authenticated_in_handler(HandlerAuthentication::CanonicalAccountSignature),
         );
+        private_settlement::priced::mount(builder, &runtime);
         builder.route(
             &routes::AVAILABILITY_SHARE,
             catalog_post(private_settlement::handler_availability_share)

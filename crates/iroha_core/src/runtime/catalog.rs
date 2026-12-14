@@ -39,6 +39,9 @@ mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
+mod private_swap_foundation;
+pub(crate) use private_swap_foundation::PRIVATE_SWAP_FOUNDATION_ID;
+pub use private_swap_foundation::private_swap_genesis_parameter_v1;
 mod retirement;
 mod service_addition;
 
@@ -172,6 +175,7 @@ pub struct ReleaseCatalog {
     /// The anonymous Parliament family with its G3 result service, by predecessor services
     /// profile (`parliament_runtime_enactment`).
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    private_swap_foundation: Option<private_swap_foundation::PrivateSwapFoundation>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -628,6 +632,7 @@ impl ReleaseCatalog {
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
             child_foundation: None,
+            private_swap_foundation: None,
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
@@ -950,6 +955,7 @@ impl ReleaseCatalog {
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         catalog.publish_migrations(migrations)?;
+        catalog.compile_private_swap_foundation()?;
 
         Ok(catalog)
     }

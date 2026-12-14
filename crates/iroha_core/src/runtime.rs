@@ -713,7 +713,7 @@ pub(crate) fn validate_privacy_world_storage_v1(
 ///
 /// Deprecation never stops execution. [`resolve`] still lets a live obligation's continuations or
 /// completions through admission closure and completion-only ([`obligations::Step::runs_under`]).
-fn blocking_restriction(
+pub(crate) fn blocking_restriction(
     selection: &RootSelectionV1,
     definition: &DefinitionId,
     height: u64,

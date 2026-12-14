@@ -1,4 +1,6 @@
 //! Standalone masked SHA-256/STARK proof of an exact LadderV1 swap.
+mod book;
+pub use book::*;
 mod relation;
 pub use crate::privacy_engines::proof_managed_note_stark::ProofManagedNoteStarkErrorV1;
 pub use relation::*;

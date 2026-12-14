@@ -5474,7 +5474,7 @@ pub(crate) mod valid {
                 drop(state_block);
                 return WithEvents::new(Err((Box::new(block), Box::new(error))));
             }
-            if let Some(initial) = state_block.genesis_child_runtime.as_ref()
+            if let Some(initial) = state_block.genesis_runtime_foundation.as_ref()
                 && let Err(error) = initial.require_unchanged(&state_block)
             {
                 drop(state_block);
