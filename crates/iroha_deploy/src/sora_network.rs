@@ -849,7 +849,6 @@ fn account_id_runtime_literal(account_id: &AccountId, chain_discriminant: Option
 fn localnet_client_account_literal(chain_discriminant: Option<u16>) -> String {
     account_id_runtime_literal(&localnet_client_account_id(), chain_discriminant)
 }
-#[allow(clippy::too_many_lines)]
 /// Generate a localnet with an optional canonical chain identity and account-address prefix.
 /// Fixed public chain prefixes reject conflicting explicit values before any output is created.
 ///
@@ -861,17 +860,49 @@ pub fn generate_network_with_chain<T: Write>(
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
 ) -> Result<()> {
-    generate_localnet_runtime(opts, writer, chain_id, configured_discriminant)
+    generate_network_with_faucet(
+        opts,
+        writer,
+        chain_id,
+        configured_discriminant,
+        FaucetSigner::NetworkDefault,
+    )
 }
 
-fn generate_localnet_runtime<T: Write>(
+/// Signing policy for the generated ledger client, which also serves as the faucet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaucetSigner {
+    /// Keep the network's default account algorithm.
+    NetworkDefault,
+    /// Use Ed25519 for disposable Nexus clients that verify Ed25519 faucet envelopes.
+    Ed25519,
+}
+
+#[allow(clippy::too_many_lines)]
+/// Generate a Sora network with an explicit client and faucet signing policy.
+///
+/// # Errors
+/// Rejects a signing override on public chains and non-Nexus profiles before creating
+/// any output. Otherwise returns the same errors as [`generate_network_with_chain`].
+pub fn generate_network_with_faucet<T: Write>(
     opts: &NetworkOptions,
     writer: &mut BufWriter<T>,
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
+    faucet_signer: FaucetSigner,
 ) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
+    let client_algorithm = match faucet_signer {
+        FaucetSigner::NetworkDefault => iroha_crypto::Algorithm::default(),
+        FaucetSigner::Ed25519 => {
+            ensure!(
+                opts.sora_profile == SoraProfile::Nexus && chain_id != PUBLIC_TAIRA_CHAIN_ID,
+                "`--ed25519-faucet` requires a disposable Nexus network"
+            );
+            iroha_crypto::Algorithm::Ed25519
+        }
+    };
     let chain_discriminant =
         resolve_localnet_chain_discriminant(&chain_id, configured_discriminant)?;
     let taira = chain_id == PUBLIC_TAIRA_CHAIN_ID;
@@ -916,7 +947,8 @@ fn generate_localnet_runtime<T: Write>(
         chain_discriminant,
         taira,
     )?;
-    let client_identity = localnet_ephemeral_identity(seed_bytes, b"operator-root")?;
+    let client_identity =
+        localnet_identity_with_algorithm(seed_bytes, b"operator-root", client_algorithm)?;
     let http_operator_identity = localnet_ephemeral_identity(seed_bytes, b"http-operator-root")?;
     let onboarding_identity = localnet_ephemeral_identity(seed_bytes, b"onboarding-root")?;
     let runtime_bundle = write_localnet_runtime_bundle(
@@ -5629,22 +5661,6 @@ pub fn generate_genesis_key_pair(
     let (public_key, private_key) = key_pair.into_parts();
     Ok((public_key, ExposedPrivateKey(private_key)))
 }
-fn generate_account_key_pair(
-    base_seed: Option<&[u8]>,
-    extra_seed: &[u8],
-) -> Result<(iroha_crypto::PublicKey, ExposedPrivateKey)> {
-    let key_pair = match base_seed {
-        Some(seed) => iroha_crypto::KeyPair::try_from_seed(
-            seed.iter().chain(extra_seed).copied().collect::<Vec<_>>(),
-            iroha_crypto::Algorithm::default(),
-        )?,
-        None => {
-            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::default())?
-        }
-    };
-    let (public_key, private_key) = key_pair.into_parts();
-    Ok((public_key, ExposedPrivateKey(private_key)))
-}
 fn generate_bls_key_pair(
     base_seed: Option<&[u8]>,
     extra_seed: &[u8],
@@ -7068,11 +7084,33 @@ pub(crate) fn localnet_ephemeral_identity(
     base_seed: Option<&[u8]>,
     identity_label: &[u8],
 ) -> Result<LocalnetClientIdentity> {
-    let (public_key, private_key) = generate_account_key_pair(base_seed, identity_label)?;
+    localnet_identity_with_algorithm(
+        base_seed,
+        identity_label,
+        iroha_crypto::Algorithm::default(),
+    )
+}
+
+fn localnet_identity_with_algorithm(
+    base_seed: Option<&[u8]>,
+    identity_label: &[u8],
+    algorithm: iroha_crypto::Algorithm,
+) -> Result<LocalnetClientIdentity> {
+    let key_pair = match base_seed {
+        Some(seed) => KeyPair::try_from_seed(
+            seed.iter()
+                .chain(identity_label)
+                .copied()
+                .collect::<Vec<_>>(),
+            algorithm,
+        )?,
+        None => KeyPair::try_random_with_algorithm(algorithm)?,
+    };
+    let (public_key, private_key) = key_pair.into_parts();
     Ok(LocalnetClientIdentity {
         account_id: AccountId::new(public_key.clone()),
         public_key,
-        private_key: Zeroizing::new(private_key.to_string()),
+        private_key: Zeroizing::new(ExposedPrivateKey(private_key).to_string()),
     })
 }
 pub(crate) fn write_private_key_sidecar(path: &Path, private_key: &str) -> Result<()> {

@@ -720,7 +720,7 @@ final class ToriiClientTests: XCTestCase {
         return canonicalHex
     }
 
-    private func makeSignedIdentifierReceiptPayload(policyId: String = "phone#retail",
+    private func makeSignedIdentifierReceiptPayload(policyId: String = "email#retail",
                                                     accountId: String,
                                                     opaqueId: String,
                                                     receiptHash: String,
@@ -862,24 +862,15 @@ final class ToriiClientTests: XCTestCase {
 
     private func signedIdentifierReceiptFixture(
         payload: ToriiIdentifierResolutionPayload,
-        canonicalPayloadBytes: Data? = nil
+        canonicalPayloadBytes: Data? = nil,
+        signer: MlDsaKeypair? = nil
     ) throws -> (resolverPublicKey: String, signatureHex: String) {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let multihash = CanonicalNorito.publicKeyMultihash(
-            algorithm: .ed25519,
-            payload: privateKey.publicKey.rawRepresentation
-        )
-        let payloadBytes: Data
-        if let canonicalPayloadBytes {
-            payloadBytes = canonicalPayloadBytes
-        } else {
-            payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        }
-        var digest = Blake2b.hash256(payloadBytes)
-        digest[digest.count - 1] |= 0x01
-        let signature = try privateKey.signature(for: digest)
+        let keypair = try signer ?? MlDsaKeypair.generate(suite: .mlDsa87)
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: keypair.publicKey)
+        let payloadBytes = try canonicalPayloadBytes ?? ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let signature = try keypair.sign(message: Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes)
         return (
-            resolverPublicKey: "ed25519:\(multihash)",
+            resolverPublicKey: "ml-dsa-87:\(multihash)",
             signatureHex: signature.hexUppercased()
         )
     }
@@ -1021,22 +1012,22 @@ final class ToriiClientTests: XCTestCase {
     }
 
     private func identifierPolicy(
-        policyId: String = "phone#retail",
+        policyId: String = "email#retail",
         owner: String,
         resolverPublicKey: String,
         active: Bool = true,
-        backend: String = "bfv-affine-v1"
+        backend: String = "hkdf-sha3-512-prf-v1"
     ) -> ToriiIdentifierPolicySummary {
         ToriiIdentifierPolicySummary(
             policyId: policyId,
             programId: "identifier_lookup_retail",
             owner: owner,
             active: active,
-            normalization: .phoneE164,
+            normalization: .emailAddress,
             resolverPublicKey: resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
+            outputOpeningPublicKey: resolverPublicKey,
             backend: backend,
-            inputEncryption: "bfv-v1",
+            inputEncryption: nil,
             inputEncryptionPublicParameters: nil,
             inputEncryptionPublicParametersDecoded: nil,
             ramFheProfile: nil,
@@ -2377,22 +2368,7 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt?.resolvedAtMs, 42)
         XCTAssertEqual(receipt?.expiresAtMs, 142)
         XCTAssertEqual(receipt?.backend, "hkdf-sha3-512-prf-v1")
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "email#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "hkdf-sha3-512-prf-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         XCTAssertEqual(try receipt?.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
     }
 
@@ -2529,30 +2505,17 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: "fafbfc"
         )
-        let currentSigned = try signedIdentifierReceiptFixture(payload: payload)
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let currentSigned = try signedIdentifierReceiptFixture(payload: payload, signer: signer)
         let legacySigned = try signedIdentifierReceiptFixture(
             payload: payload,
-            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload)
+            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload),
+            signer: signer
         )
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: currentSigned.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: currentSigned.resolverPublicKey)
         let currentReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2579,7 +2542,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fa", count: 64)
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
@@ -2587,26 +2550,11 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fb", count: 64)
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         let originalReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2633,14 +2581,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "25",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2667,7 +2615,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let params = MlDsaSuite.mlDsa65.parameters()
         let publicKey = Data(repeating: 0xA5, count: params.publicKeyLength)
@@ -2715,7 +2663,7 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
-    func testIdentifierReceiptVerifierPinsEachMlDsaProtocolSuite() throws {
+    func testIdentifierReceiptVerifierRequiresMlDsa87AndTheCompleteResolutionMessage() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
@@ -2726,11 +2674,10 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        var message = Blake2b.hash256(payloadBytes)
-        message[message.count - 1] |= 0x01
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes
 
         for suite in MlDsaSuite.allCases {
             let keypair = try MlDsaKeypair.generate(suite: suite)
@@ -2742,33 +2689,52 @@ final class ToriiClientTests: XCTestCase {
                     let policy = identifierPolicy(owner: accountId, resolverPublicKey: resolverPublicKey)
                     XCTAssertEqual(
                         try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
-                        suite == expectedSuite,
-                        "signature, key and resolver suite must agree"
+                        suite == .mlDsa87 && expectedSuite == .mlDsa87,
+                        "only ML-DSA-87 resolver signatures are admissible"
                     )
                 }
             }
         }
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let key = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: signer.publicKey)
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: key)
+        var prehash = Blake2b.hash256(payloadBytes)
+        prehash[prehash.count - 1] |= 0x01
+        for invalid in [prehash, payloadBytes, Data("iroha.ram_lfe.execution.v1\0".utf8) + payloadBytes] {
+            let signature = try signer.sign(message: invalid)
+            let receipt = try identifierReceipt(payload: payload, signatureHex: signature.hexUppercased())
+            XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
+        }
+        let short = try identifierReceipt(payload: payload, signatureHex: String(
+            repeating: "11", count: MlDsaSuite.mlDsa87.parameters().signatureLength - 1
+        ))
+        XCTAssertFalse(try short.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
     }
 
-    func testIdentifierReceiptRejectsMalformedEd25519AttestationRBeforeCryptoKit() throws {
+    func testIdentifierReceiptRejectsValidAndMalformedEd25519Attestations() throws {
         let accountId = try canonicalOwnerLiteral()
         let payload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
-        let signed = try signedIdentifierReceiptFixture(payload: payload)
+        let key = Curve25519.Signing.PrivateKey()
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey.rawRepresentation)
+        let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + bytes
+        let signed = try key.signature(for: message)
+        XCTAssertTrue(key.publicKey.isValidSignature(signed, for: message))
         let policy = identifierPolicy(
             owner: accountId,
-            resolverPublicKey: signed.resolverPublicKey
+            resolverPublicKey: multihash
         )
         let validReceipt = try identifierReceipt(
             payload: payload,
-            signatureHex: signed.signatureHex
+            signatureHex: signed.hexUppercased()
         )
-        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
+        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), false)
 
         let smallOrderR = Data([
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2787,7 +2753,7 @@ final class ToriiClientTests: XCTestCase {
             ("small-order", smallOrderR),
             ("noncanonical", noncanonicalR),
         ] {
-            var signature = try XCTUnwrap(Data(hexString: signed.signatureHex))
+            var signature = signed
             signature.replaceSubrange(0..<replacementR.count, with: replacementR)
             let receipt = try identifierReceipt(
                 payload: payload,
@@ -2805,14 +2771,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))37",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2839,12 +2805,12 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
         let policy = identifierPolicy(
-            policyId: "email#retail",
+            policyId: "phone#retail",
             owner: accountId,
             resolverPublicKey: signed.resolverPublicKey
         )
@@ -2865,7 +2831,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let otherSigned = try signedIdentifierReceiptFixture(payload: payload)
@@ -2891,7 +2857,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -2921,7 +2887,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -2956,7 +2922,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -3009,7 +2975,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -3755,7 +3721,16 @@ final class ToriiClientTests: XCTestCase {
 
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertEqual(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId), true)
+        // This BFV/Ed25519 vector remains a codec diagnostic only.
+        let diagnosticKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
+        var diagnosticDigest = Blake2b.hash256(payloadBytes)
+        diagnosticDigest[diagnosticDigest.count - 1] |= 0x01
+        XCTAssertEqual(diagnosticDigest, Data(hexString: try string(fixture, "iroha_prehash_hex")))
+        XCTAssertTrue(try ToriiIdentifierReceiptVerifier.verify(
+            algorithm: diagnosticKey.algorithm, publicKey: diagnosticKey.publicKey, message: diagnosticDigest,
+            signature: XCTUnwrap(Data(hexString: XCTUnwrap(receipt.attestation.signature)))
+        ))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
 
         for vector in try objectArray(fixture, "attestation_vectors") {
             let name = try string(vector, "name")
@@ -4133,7 +4108,7 @@ final class ToriiClientTests: XCTestCase {
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertFalse(payloadBytes.isEmpty)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertTrue(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
         let legacySignatureReceipt = try identifierReceipt(
             payload: receipt.payload,
             signatureHex: "4B26BF33F721C551C13F102D4D7F483CB8DD8A13FD6BF4ED26C845E2B69D5D0124B8CFA05493772F6748A42408EEE4542C470B284AB87F686B423F9DF87C8D00"

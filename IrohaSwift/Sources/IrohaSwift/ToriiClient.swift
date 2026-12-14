@@ -2660,14 +2660,16 @@ public struct ToriiRamLfeExecuteResponse: Decodable, Sendable {
             throw ToriiClientError.invalidPayload("Execute DATA differs from its original signed receipt or producer output commitments.")
         }
     }
-    /// Verifies the complete program-only receipt under the caller's independent current policy.
+    /// Verifies the complete program-only receipt under the caller's pinned ML-DSA-87 policy.
     /// Network authentication remains the independently selected canonical HTTP request domain.
     public func verifyExecutionResolverAttestation(using policy: ToriiRamLfeProgramPolicySummary) throws -> Bool {
         guard policy.active, policy.programId == programId, policy.backend == ToriiIdentifierOwnerContract.backend, policy.verificationMode == "signed", let signature = attestation.signature else { throw ToriiClientError.invalidPayload("Execute receipt differs from the independently selected current program policy.") }
         let key = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
         let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodeExecutionPayload(execution)
         guard let signatureBytes = Data(hexString: signature) else { throw ToriiClientError.invalidPayload("Invalid original execution signature.") }
-        return try ToriiIdentifierReceiptVerifier.verify(algorithm: key.algorithm, publicKey: key.publicKey, message: ToriiIdentifierReceiptVerifier.prehash(bytes), signature: signatureBytes)
+        return try ToriiIdentifierReceiptVerifier.verifyAttestation(
+            key: key, domain: .execution, payload: bytes, signature: signatureBytes
+        )
     }
 }
 
@@ -2754,19 +2756,31 @@ public extension ToriiIdentifierPolicySummary {
     }
     private func requireCurrentOwnerInput(_ input: String) throws {
         guard active, backend == ToriiIdentifierOwnerContract.backend, try normalization.normalize(input) == input else { throw ToriiClientError.invalidPayload("Current identifier input requires active HKDF policy and exact normalized input.") }
-        if policyId == "phone#retail" {
-            guard programId == "phone_retail", normalization == .phoneE164, let phoneRetailAttestorPublicKey else { throw ToriiClientError.invalidPayload("Exact phone policy requires an independent governed attestor.") }
-            let independent = try ToriiIdentifierReceiptVerifier.parsePublicKey(phoneRetailAttestorPublicKey)
-            for key in [resolverPublicKey, outputOpeningPublicKey] {
-                let other = try ToriiIdentifierReceiptVerifier.parsePublicKey(key)
-                guard independent.algorithm != other.algorithm || independent.publicKey != other.publicKey else { throw ToriiClientError.invalidPayload("Phone attestor must differ from resolver and opener keys.") }
-            }
+        guard try attestationResolver() != nil else {
+            throw ToriiClientError.invalidPayload("Current identifier policy requires ML-DSA-87 resolver and opening keys and an independent phone attestor for phone#retail.")
         }
+    }
+
+    fileprivate func attestationResolver() throws -> ToriiIdentifierReceiptVerifier.ParsedPublicKey? {
+        let resolver = try ToriiIdentifierReceiptVerifier.parsePublicKey(resolverPublicKey)
+        guard resolver.isAttestationKey else { return nil }
+        let opener = try ToriiIdentifierReceiptVerifier.parsePublicKey(outputOpeningPublicKey)
+        guard opener.isAttestationKey else { return nil }
+        if policyId.hasPrefix("phone#") || normalization == .phoneE164 || programId == "phone_retail" {
+            guard policyId == "phone#retail", programId == "phone_retail", normalization == .phoneE164,
+                  let phoneRetailAttestorPublicKey else { return nil }
+            let independent = try ToriiIdentifierReceiptVerifier.parsePublicKey(phoneRetailAttestorPublicKey)
+            guard independent.isAttestationKey, independent.publicKey != resolver.publicKey,
+                  independent.publicKey != opener.publicKey else { return nil }
+        } else if phoneRetailAttestorPublicKey != nil {
+            return nil
+        }
+        return resolver
     }
 }
 
 public extension ToriiIdentifierResolutionReceipt {
-    /// Verifies only the complete resolver attestation, not opening/phone/ledger admission.
+    /// Verifies the ML-DSA-87 resolver attestation. Opening, phone and ledger admission are separate checks.
     func verifyResolverAttestation(using policy: ToriiIdentifierPolicySummary, intendedNetworkId: NetworkId) throws -> Bool {
         guard payload.networkId == intendedNetworkId else { throw ToriiClientError.invalidPayload("Receipt network differs from independently selected NetworkId.") }
         let trimmedPolicyId = policy.policyId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2790,13 +2804,12 @@ public extension ToriiIdentifierResolutionReceipt {
         guard let signatureBytes = Data(hexString: try ToriiIdentifierOwnerContract.signature(signature, field: "attestation.signature")) else {
             throw ToriiClientError.invalidPayload("attestation.signature must be valid canonical hex.")
         }
-        let verifyingKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
-        let message = ToriiIdentifierReceiptVerifier.prehash(payloadBytes)
-        return try ToriiIdentifierReceiptVerifier.verify(
-            algorithm: verifyingKey.algorithm,
-            publicKey: verifyingKey.publicKey,
-            message: message,
-            signature: signatureBytes
+        guard let resolver = try policy.attestationResolver(),
+              policy.active, policy.backend == ToriiIdentifierOwnerContract.backend,
+              payload.execution.backend == policy.backend, payload.execution.verificationMode == "signed",
+              payload.execution.programId == policy.programId else { return false }
+        return try ToriiIdentifierReceiptVerifier.verifyAttestation(
+            key: resolver, domain: .resolution, payload: payloadBytes, signature: signatureBytes
         )
     }
     /// Required structural scope before current owner transport or native claim framing.
@@ -2814,14 +2827,33 @@ enum ToriiIdentifierReceiptVerifier {
     struct ParsedPublicKey {
         let algorithm: SigningAlgorithm
         let publicKey: Data
+
+        var isAttestationKey: Bool {
+            algorithm == .mlDsa87 && publicKey.count == MlDsaSuite.mlDsa87.parameters().publicKeyLength
+                && !publicKey.allSatisfy { $0 == 0 }
+        }
     }
 
-    static func prehash(_ payload: Data) -> Data {
-        var digest = Blake2b.hash256(payload)
-        if !digest.isEmpty {
-            digest[digest.count - 1] |= 0x01
+    /// The V1 domain fixes the bare Compact Norito layout of the complete payload.
+    enum AttestationDomain: String {
+        case execution = "iroha.ram_lfe.execution.v1"
+        case resolution = "iroha.identifier.resolution.v1"
+
+        func message(_ payload: Data) -> Data {
+            var transcript = Data(rawValue.utf8)
+            transcript.append(0)
+            transcript.append(payload)
+            return transcript
         }
-        return digest
+    }
+
+    static func verifyAttestation(key: ParsedPublicKey, domain: AttestationDomain,
+                                  payload: Data, signature: Data) throws -> Bool {
+        guard key.isAttestationKey, signature.count == MlDsaSuite.mlDsa87.parameters().signatureLength else {
+            return false
+        }
+        return try verify(algorithm: .mlDsa87, publicKey: key.publicKey,
+                          message: domain.message(payload), signature: signature)
     }
 
     static func parsePublicKey(_ literal: String) throws -> ParsedPublicKey {
@@ -2900,7 +2932,7 @@ enum ToriiIdentifierReceiptVerifier {
             throw ToriiClientError.invalidPayload("resolverPublicKey multihash is truncated.")
         }
         let payload = Data(raw[lengthEnd...])
-        guard payload.count == Int(length) else {
+        guard UInt64(payload.count) == length else {
             throw ToriiClientError.invalidPayload("resolverPublicKey multihash length does not match its payload.")
         }
         let algorithm: SigningAlgorithm
@@ -2952,12 +2984,15 @@ enum ToriiIdentifierReceiptVerifier {
         while index < bytes.count {
             let byte = bytes[index]
             let chunk = UInt64(byte & 0x7F)
-            if shift >= 64 {
+            if shift >= 64 || (shift == 63 && chunk > 1) {
                 throw ToriiClientError.invalidPayload("resolverPublicKey multihash varint overflowed.")
             }
             value |= chunk << shift
             index += 1
             if (byte & 0x80) == 0 {
+                guard index == startIndex + 1 || chunk != 0 else {
+                    throw ToriiClientError.invalidPayload("resolverPublicKey multihash varint is not canonical.")
+                }
                 return (value, index)
             }
             shift += 7
@@ -14004,14 +14039,14 @@ fileprivate func normalizeDetachedAssetTransferDefinition(
     return normalized
 }
 
-fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> String {
+fileprivate func detachedAssetTransferDataSpaceId(_ value: String) throws -> UInt64? {
     guard !value.isEmpty, value.utf8.count <= 30 else {
         throw ToriiClientError.invalidPayload(
             "asset_balance_scope must be exactly global or dataspace:<u64>."
         )
     }
     if value == "global" {
-        return value
+        return nil
     }
     let prefix = "dataspace:"
     guard value.hasPrefix(prefix) else {
@@ -14029,7 +14064,7 @@ fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> 
             "asset_balance_scope must contain a canonical decimal u64 dataspace id."
         )
     }
-    return value
+    return parsed
 }
 
 fileprivate func normalizeDetachedAssetTransferAmount(_ value: String) throws -> String {
@@ -14241,7 +14276,7 @@ public struct ToriiAssetTransferRequest: Codable, Sendable, Equatable {
     ) throws -> Self {
         let authority = try normalizeDetachedAssetTransferAccount(authority, field: "authority")
         let assetDefinitionId = try normalizeDetachedAssetTransferDefinition(assetDefinitionId)
-        let assetBalanceScope = try normalizeDetachedAssetTransferScope(assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(assetBalanceScope)
         let amount = try normalizeDetachedAssetTransferAmount(amount)
         let destination = try normalizeDetachedAssetTransferAccount(destination, field: "destination")
         let memo = try normalizeDetachedAssetTransferMemo(memo)
@@ -14391,9 +14426,9 @@ public struct ToriiAssetTransferIntent: Decodable, Sendable, Equatable {
         assetDefinitionId = try normalizeDetachedAssetTransferDefinition(
             container.decode(String.self, forKey: .assetDefinitionId)
         )
-        assetBalanceScope = try normalizeDetachedAssetTransferScope(
-            container.decode(String.self, forKey: .assetBalanceScope)
-        )
+        let scope = try container.decode(String.self, forKey: .assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(scope)
+        assetBalanceScope = scope
         amount = try normalizeDetachedAssetTransferAmount(
             container.decode(String.self, forKey: .amount)
         )
@@ -14949,20 +14984,8 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
         source.writeField(encodedDefinition.data)
-        var scope = CompactNoritoWriter()
-        if request.assetBalanceScope == "global" {
-            scope.writeUInt32LE(0)
-        } else {
-            let literal = String(request.assetBalanceScope.dropFirst("dataspace:".count))
-            guard let dataspace = UInt64(literal) else {
-                throw ToriiClientError.invalidPayload("asset balance scope is not canonical.")
-            }
-            scope.writeUInt32LE(1)
-            var dataspacePayload = CompactNoritoWriter()
-            dataspacePayload.writeUInt64LE(dataspace)
-            scope.writeField(dataspacePayload.data)
-        }
-        source.writeField(scope.data)
+        let dataspaceId = try detachedAssetTransferDataSpaceId(request.assetBalanceScope)
+        source.writeField(CompactNorito.encodeAssetBalanceScope(dataspaceId))
         return source.data
     }
 

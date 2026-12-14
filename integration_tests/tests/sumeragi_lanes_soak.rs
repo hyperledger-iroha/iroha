@@ -518,9 +518,8 @@ fn soak(
                 boot.log = log;
             }
             thread::sleep(DOWNTIME);
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
             let restart_begin_ms = now_ms();
-            let started = rt.block_on(peer.start_checked(layers.iter(), None));
+            let started = super::restart_peer(network, rt, peer);
             let restart_ms = now_ms();
             windows.push((stop_ms, restart_ms, victim));
             let index = boots.iter().filter(|boot| boot.peer == victim).count();
@@ -625,8 +624,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         let records = lane_records(peer)?;
         let height = min_committed_height(network)?;
         rt.block_on(peer.shutdown());
-        let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-        rt.block_on(peer.start_checked(layers.iter(), None))?;
+        super::restart_peer(network, rt, peer)?;
         // No successor traffic may help this peer replay its original certified history.
         agree(network)?;
         ensure!(

@@ -339,12 +339,17 @@ mod owner_prf_mounted_tests {
                 "the configured smaller body limit must survive mounting"
             );
             let larger = mounted_router(app.clone(), 32_768);
+            let route_limit = if uri.path().ends_with("/execute") {
+                OWNER_EXECUTE_MAX_BODY_BYTES
+            } else {
+                IDENTIFIER_OWNER_MAX_BODY_BYTES
+            };
             let (status, _) = send(
                 &larger,
                 Method::POST,
                 &uri,
                 HeaderMap::new(),
-                vec![b'x'; 16_385],
+                vec![b'x'; route_limit + 1],
             )
             .await;
             assert_eq!(

@@ -1415,7 +1415,10 @@ remain pending. Callers cannot override these outcomes.
 When supplying a custom `transactionCodec` to `NexusAppClient`, payload hash
 aliases must be exact lowercase 64-character hex and must match the returned
 payload bytes. Finalization must return canonical version-1, single-signature
-`Transfer::Asset` bytes plus the exact compact-entrypoint hash. Before any
+`Transfer::Asset` bytes plus the exact compact-entrypoint hash. The signed
+envelope ends with an empty multisig option and the single-key authority
+witness. Its algorithm and key must match the payload authority. The witness
+does not change the signing prehash or the transaction ID. Before any
 submission, the facade independently finalizes and hashes those bytes with the
 transaction codec with native account admission, rejects conflicting byte/hash
 aliases, and rechecks the signable payload prehash. Torii response hash aliases are likewise conflict-checked
@@ -2703,8 +2706,9 @@ pinned to the configured base.
   exponent), with up to 28 fractional digits and a 512-bit mantissa.
 - Keep asset IDs in canonical holding form
   (`<base58-asset-definition-id>#<i105-account-id>` with optional `#dataspace:<id>`) when
-  chaining mint and transfer steps. The helpers do not guess missing account or
-  scope suffixes, ensuring all peers derive the same destination.
+  chaining mint and transfer steps. Pass a data space ID to `composeAssetHoldingId`
+  as a safe integer or a canonical decimal string in the unsigned 64-bit range.
+  Omit it for a global balance.
 - Reuse the exported `normalizeAccountId()` / `normalizeAssetId()` helpers when you
   accept human input. They canonicalise multihash identifiers into the uppercase
   format expected by the data model, preventing subtle casing mismatches before
@@ -3617,17 +3621,26 @@ are generated locally over the exact method, path, query, and body; callers
 cannot supply precomputed headers or inline body secrets, and signed requests
 are never redirected or retried.
 
-RAM execution responses contain the output ciphertext and its execution receipt.
-They do not contain a plaintext opening. Identifier resolution requires a separate,
-independently authenticated plaintext opening supplied through `outputOpening`.
-The current `bfv-affine-v1` and `bfv-programmed-v1` profiles are insecure and are
-rejected by production execution and admission; private identifier execution
-remains unavailable until a secure encryption profile is implemented and qualified.
+The current signed HKDF identifier service receives normalized plaintext and
+returns opaque output with an execution receipt. Use
+`verifyRamLfeExecutionReceipt(response.receipt, programPolicy)` with an
+independently selected active policy. The authenticated request supplies the
+network scope for this program-only statement. For a resolution receipt, use
+`verifyIdentifierResolutionReceipt(receipt, identifierPolicy, intendedNetwork)`.
+Both local helpers verify the resolver's pure ML-DSA-87 signature over the
+role-specific domain, a zero byte and the complete compact Norito payload.
+Both the resolver and opening keys must use canonical ML-DSA-87 public-key
+multihash text. The `phone#retail` policy also requires a distinct ML-DSA-87
+phone attestor. The SDK checks these policy keys when building an identifier
+request and verifying a receipt. Core checks the independent opening signature
+and any required phone attestation. A valid resolver signature alone gives no
+guarantee of input confidentiality or proof of correct execution.
+
+The diagnostic `bfv-affine-v1` and `bfv-programmed-v1` profiles are insecure.
+Production execution and local receipt verification reject them.
 `encryptIdentifierInputForPolicy` throws `RamLfeEncryptionUnavailableError`
-with code `ram_lfe_encryption_unavailable` before reading policy or input. Seed
-overrides and plaintext request-builder options are removed. Request builders
-accept already-encrypted bytes and an independent opening; they do not establish
-encryption support. Exact-lift arithmetic exists only in test fixtures.
+with code `ram_lfe_encryption_unavailable` before reading policy or input.
+Exact-lift arithmetic exists only in test fixtures.
 
 ## Sora VPN lease receipts
 
@@ -4827,13 +4840,25 @@ const drained = await journal.popOldest(ConnectDirection.APP_TO_WALLET, 1);
 ```
 
 IndexedDB is the default browser store. Use `storage: "memory"` only when a
-test harness intentionally wants ephemeral storage. Applications can inspect
-`journal.sessionKey` to derive deterministic evidence paths.
+test harness intentionally wants ephemeral storage. `journal.sessionKey` is
+available immediately. The first operation opens the store, and the next
+operation retries if opening failed. Failed IndexedDB operations roll back
+any additions or deletions in that transaction.
 
 ### Connect queue diagnostics
 
-Queue diagnostics helpers mirror the new `iroha connect queue inspect` CLI workflow so Node.js
-automation can persist the same telemetry/evidence bundles produced by Swift/Android tooling.
+The Node.js helpers and `iroha connect queue inspect` use the same session directory
+under `~/.iroha/connect` by default. Its name is the lowercase hexadecimal SHA-256
+digest of the session ID bytes, also available as `journal.sessionKey`.
+`state.json` stores the unpadded base64url session ID and `metrics.ndjson`
+holds one sample per line. Use `bigint` for integers beyond JavaScript's safe
+range. The reader returns those values as `bigint`.
+
+`updateConnectQueueSnapshot` accepts a partial snapshot or a callback. The
+callback can edit its draft in place or return a replacement, synchronously
+or asynchronously. Writes for a session run in order within the same SDK
+instance. Finish the callback before starting another write for that session.
+Coordinate writers separately across processes.
 
 ```js
 import {
@@ -4865,8 +4890,14 @@ const { manifest, targetDir } = await exportConnectQueueEvidence(sid, "./artifac
 console.log(`Evidence bundle for ${manifest.session_id_base64} written to ${targetDir}`);
 ```
 
-Operators can then run `iroha connect queue inspect --sid <sid> --root ~/.iroha/connect --metrics`
-to print the same snapshot/telemetry summary captured above.
+The export includes the snapshot in `manifest.json` and copies available queue
+and metrics files from the session directory. Browser IndexedDB records are
+separate. Use a fresh destination or refresh an export from the same session
+whose files are still available. The exporter refuses live queue directories
+and stale or unrelated files under reserved names.
+
+Run `iroha connect queue inspect --sid <sid> --root ~/.iroha/connect --metrics`
+to inspect the live snapshot and a summary of the metric samples.
 
 ## Config Introspection
 
@@ -5887,6 +5918,14 @@ consensus recovery and proof-derived outcomes are application-independent. The
 closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
+The same value codecs support the separate Arena payloads `ArenaTermsV1`,
+`ArenaParticipantV1`, `GamePayoutAllocationV1` and `ArenaResultV1`. Allocation
+slots must increase strictly and amounts must be positive exact quantities.
+These codecs do not activate a game profile or authorize debits. Verifying
+roster membership, deposit precision and the sum of awards requires the
+original admission and an authorized proof relation. The current race policies
+remain unchanged.
+
 `buildJoinGameSessionV1` requires the exact terms shown for wallet approval:
 
 ```js
@@ -6015,3 +6054,52 @@ The portable browser transport never derives an occurrence or encodes native
 instructions: its native admission transport binds the returned identity and exact
 prepared executable. Multisig HTTP helpers send strict JSON. Retired hand-written
 Norito request-DTO encoders are removed.
+
+### Durable native payments (Node)
+
+`NativePaymentSession.open` authenticates the exact signed genesis against
+independently selected pins. Supply the authority's runtime signing key as
+`privateKey` and a **separate nonzero 32-byte encryption key** as `finalityKey`.
+The bridge clears its temporary copies. The caller controls the original keys
+and must retain the same finality key securely across restarts.
+
+Set `journals` and `finalityCheckpoints` to private directories. The SDK
+selects a separate encrypted finality record for each request under the latter.
+To reopen a payment, use the same genesis, pins, keys, directories, exact
+intent and fee authorization. Pass the saved `expectedWorkflowId` when
+recreating the operation. Losing the key or rolling back the directory can
+prevent recovery.
+
+- `submit` authorizes at most one new paid transaction per call. Set
+  `retryRejectedStep` only to replace an independently verified ledger
+  rejection. The payment can have up to eight transaction identities in total.
+- `resume` reuses the exact retained carrier without authorizing replacement.
+- `recover` checks the outcome without signing or dispatching.
+- Cancelling an observation leaves any ledger effect intact. Reopen the same
+  workflow and recover its outcome.
+
+Only a successful `outcome.receipt` grants a `VerifiedPaymentReceipt`. A
+receiver can use `NativePaymentReceiptVerifier` with its own genesis pins,
+expected terms, consecutive proofs and original execution evidence. Await each
+`verifyNext` before continuing. The verifier retains its authenticated prefix
+across calls. Its `allocationBudgetBytes` bounds the proof and evidence
+snapshots retained by native workers. Synchronous argument copies and verifier
+scratch have separate limits. A `NativePaymentVerificationError` with
+`localUnavailable` indicates that local capacity prevented verification.
+Resolve the capacity issue and retry the same proof.
+
+Pass the opaque receipt and an independently selected customer mapping to
+`PaymentInbox`. Its unique credit and pending notification share one atomic
+record. A separate balance increment could double-credit the customer.
+
+`NativePaymentSession.fullReturn(originalReceipt, expiryHeight, feePaymentJson)`
+derives the exact reverse terms. Supply a positive canonical decimal `u64`
+expiry height. Review `returnTermsJson` and retain the return workflow ID.
+The same three operation methods apply. A verified return provides
+`linkedReturn` and its reverse `receipt`, while the original success remains
+unchanged. `VerifiedPaymentReturn.verify` independently checks the two
+receipts against the return terms.
+
+The [native boundary tests](test/README.md) exercise the authenticated addon
+using synthetic execution. The facade tests use an injected binding. Real
+network and release qualification remain open.

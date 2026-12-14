@@ -284,7 +284,7 @@ fn route_bounds<const O: usize>(
 fn complete_public_plan_matches_independent_integer_transfers_and_counts() {
     let profile = fixture_profile();
     let schedule = fixture_schedule();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &schedule,
@@ -400,7 +400,7 @@ fn complete_public_plan_matches_independent_integer_transfers_and_counts() {
         owned_residue_bytes: plan.owned_residue_bytes(),
         ..fixture_budget()
     };
-    let exact_plan = RamLfeBgvNonlinearPlanV1::new(
+    let exact_plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &schedule,
@@ -452,7 +452,7 @@ fn complete_public_plan_matches_independent_integer_transfers_and_counts() {
         plan.bounded().owned_residue_bytes
     );
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(1).unwrap(),
             &schedule,
@@ -491,7 +491,7 @@ fn full_size_public_plan_retains_heterogeneous_state_bounds_without_widening() {
                 .unwrap(),
         )
         .unwrap();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &schedule,
@@ -577,7 +577,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
     let profile = fixture_profile();
     let mut schedule = fixture_schedule();
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(1).unwrap(),
             &schedule,
@@ -608,7 +608,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
         },
     ] {
         assert!(matches!(
-            RamLfeBgvNonlinearPlanV1::new(
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(
                 &profile,
                 profile.plaintext_precision(1).unwrap(),
                 &schedule,
@@ -621,7 +621,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
     }
     schedule.layers.bounded_mut()[0].multiplication_level = 26;
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(1).unwrap(),
             &schedule,
@@ -634,7 +634,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
     schedule = fixture_schedule();
     schedule.layers.bounded_mut()[0].routing_scratch_bytes = 1;
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(1).unwrap(),
             &schedule,
@@ -647,7 +647,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
     schedule = fixture_schedule();
     schedule.output_level = 2;
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(1).unwrap(),
             &schedule,
@@ -691,7 +691,7 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
 #[test]
 fn real_input_packing_uses_current_lanes_and_all_key_preflight() {
     let profile = fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &fixture_schedule(),
@@ -1025,7 +1025,7 @@ fn assert_physical(profile: &BgvProfile, keys: &Keys, cipher: &Ciphertext, expec
 fn unqualified_n128_full_first_layer_real_executor_timing_and_physical_noise() {
     let started = Instant::now();
     let profile = fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &fixture_schedule(),
@@ -1129,7 +1129,7 @@ fn unqualified_n128_full_first_layer_real_executor_timing_and_physical_noise() {
 fn unqualified_n128_complete_sixteen_layers_match_reference_and_physical_noise() {
     let started = Instant::now();
     let profile = fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &fixture_schedule(),
@@ -1217,7 +1217,7 @@ fn explicit_bounded_message_precision_refuses_other_contexts_before_preparation(
     let before = cleared_cells();
     reset_counts();
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             profile.plaintext_precision(2).unwrap(),
             &fixture_schedule(),
@@ -1226,7 +1226,7 @@ fn explicit_bounded_message_precision_refuses_other_contexts_before_preparation(
         Err(RamLfeBgvNonlinearErrorV1::UnsupportedProfile)
     ));
     assert!(matches!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             foreign.plaintext_precision(1).unwrap(),
             &fixture_schedule(),
@@ -1338,9 +1338,13 @@ fn complete_public_refresh_plan_reuses_only_exact_shapes_and_counts_all_calls() 
     let precision = profile.plaintext_precision(1).unwrap();
     let schedule = refresh_fixture_schedule();
     reset_counts();
-    let plan =
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, refresh_fixture_budget())
-            .unwrap();
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+        &profile,
+        precision,
+        &schedule,
+        refresh_fixture_budget(),
+    )
+    .unwrap();
     assert_eq!(plan.prepared_refresh_plans(), 21);
     assert_eq!(PUBLIC_PREPARATIONS.with(Cell::get), 1);
     assert_eq!(plan.operations().bootstrap_calls, 357);
@@ -1407,7 +1411,7 @@ fn complete_public_refresh_plan_reuses_only_exact_shapes_and_counts_all_calls() 
         assert_eq!(public.output_shape(), refresh.plans[0].output_shape());
     }
     reset_counts();
-    let error = RamLfeBgvNonlinearPlanV1::new(
+    let error = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         precision,
         &schedule,
@@ -1435,7 +1439,8 @@ fn complete_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
     let precision = profile.plaintext_precision(1).unwrap();
     let schedule = fixture_schedule();
     let plan =
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, fixture_budget()).unwrap();
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, fixture_budget())
+            .unwrap();
     assert_eq!(plan.canonical_arithmetic_units(), 14_481_008_704);
     assert_eq!(plan.scalar_word_operations(), 4_342_931_968);
     assert_eq!(plan.prepared_refresh_plans(), 0);
@@ -1447,7 +1452,7 @@ fn complete_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
         scalar_word_operations: plan.scalar_word_operations(),
         ..fixture_budget()
     };
-    RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, exact).unwrap();
+    RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, exact).unwrap();
     let before = cleared_cells();
     for budget in [
         RamLfeBgvNonlinearBudgetV1 {
@@ -1469,7 +1474,7 @@ fn complete_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
     ] {
         reset_counts();
         assert!(matches!(
-            RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, budget),
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, budget),
             Err(RamLfeBgvNonlinearErrorV1::PreparationBudget { .. }
                 | RamLfeBgvNonlinearErrorV1::WorkBudget { .. })
         ));
@@ -1478,7 +1483,7 @@ fn complete_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
         assert_eq!(actual_counts(), RamLfeBgvNonlinearOperationsV1::default());
     }
     assert_eq!(
-        RamLfeBgvNonlinearPlanV1::new(
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
             &profile,
             precision,
             &schedule,
@@ -1498,15 +1503,20 @@ fn refreshed_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
     let profile = refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
     let schedule = refresh_fixture_schedule();
-    let plan =
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, refresh_fixture_budget())
-            .unwrap();
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+        &profile,
+        precision,
+        &schedule,
+        refresh_fixture_budget(),
+    )
+    .unwrap();
     let exact = RamLfeBgvNonlinearBudgetV1 {
         preparation_payload_bytes: plan.preparation_requirement().peak_payload_bytes,
         preparation_metadata_bytes: plan.preparation_requirement().peak_metadata_bytes,
         ..refresh_fixture_budget()
     };
-    let accepted = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, exact).unwrap();
+    let accepted =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, exact).unwrap();
     assert_eq!(accepted.prepared_refresh_plans(), 21);
     assert_eq!(accepted.operations().bootstrap_calls, 357);
     let before = cleared_cells();
@@ -1562,7 +1572,8 @@ fn refreshed_preparation_and_work_caps_accept_exact_and_refuse_one_under() {
     ] {
         reset_counts();
         assert_eq!(
-            RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, budget).unwrap_err(),
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, budget)
+                .unwrap_err(),
             expected
         );
         // Work admission follows bounded public planning but precedes every
@@ -1645,8 +1656,13 @@ fn exact_refresh_shapes_remain_distinct_and_checked_totals_refuse_overflow() {
         .coefficient_bytes = usize::MAX;
     reset_counts();
     assert_eq!(
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &overflowing, refresh_fixture_budget())
-            .unwrap_err(),
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+            &profile,
+            precision,
+            &overflowing,
+            refresh_fixture_budget()
+        )
+        .unwrap_err(),
         RamLfeBgvNonlinearErrorV1::Geometry
     );
     assert_eq!(PUBLIC_PREPARATIONS.with(Cell::get), 0);
@@ -1672,7 +1688,12 @@ fn refresh_public_program_and_count_refusals_precede_preparation() {
             .metadata_bytes = ceiling;
         reset_counts();
         assert!(matches!(
-            RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, refresh_fixture_budget()),
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+                &profile,
+                precision,
+                &schedule,
+                refresh_fixture_budget()
+            ),
             Err(RamLfeBgvNonlinearErrorV1::PreparationBudget {
                 resource: "bootstrap public program payload",
                 ..
@@ -1683,7 +1704,7 @@ fn refresh_public_program_and_count_refusals_precede_preparation() {
     for maximum in [0, 358, usize::MAX] {
         reset_counts();
         assert_eq!(
-            RamLfeBgvNonlinearPlanV1::new(
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(
                 &profile,
                 precision,
                 &original,
@@ -1700,8 +1721,13 @@ fn refresh_public_program_and_count_refusals_precede_preparation() {
     let mut oversized = original.clone();
     oversized.refresh.as_mut().unwrap().levels = vec![0; geometry.polynomial_evaluations * 257 + 1];
     assert_eq!(
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &oversized, refresh_fixture_budget())
-            .unwrap_err(),
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+            &profile,
+            precision,
+            &oversized,
+            refresh_fixture_budget()
+        )
+        .unwrap_err(),
         RamLfeBgvNonlinearErrorV1::RefreshSchedule
     );
     assert_eq!(PUBLIC_PREPARATIONS.with(Cell::get), 0);
@@ -1713,7 +1739,7 @@ fn refresh_public_program_and_count_refusals_precede_preparation() {
 fn unqualified_n128_master_e3_full_refreshed_maximum_tape_matches_reference() {
     let started = Instant::now();
     let profile = refresh_fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &refresh_fixture_schedule(),
@@ -1773,7 +1799,7 @@ fn unqualified_n128_master_e3_full_refreshed_maximum_tape_matches_reference() {
 #[test]
 fn private_preparation_failure_clears_compiler_after_earlier_maps() {
     let profile = fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &fixture_schedule(),
@@ -1836,7 +1862,7 @@ fn private_preparation_failure_clears_compiler_after_earlier_maps() {
 #[test]
 fn closed_layer_failures_retire_every_input_and_partial_output() {
     let profile = fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &fixture_schedule(),
@@ -1901,7 +1927,7 @@ fn closed_layer_failures_retire_every_input_and_partial_output() {
 #[test]
 fn refresh_failure_retires_pending_sources_and_completed_outputs() {
     let profile = refresh_fixture_profile();
-    let plan = RamLfeBgvNonlinearPlanV1::new(
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
         &profile,
         profile.plaintext_precision(1).unwrap(),
         &refresh_fixture_schedule(),
@@ -1957,4 +1983,21 @@ pub(super) fn arm_fault(stage: &'static str, at: usize, unwind: bool) {
 }
 pub(super) fn retired_at_fault() -> usize {
     RETIRED_AT_FAULT.with(Cell::get)
+}
+
+#[test]
+fn nonlinear_planning_refuses_out_of_profile_parameters_before_schedule_work() {
+    let fixture = fixture_profile();
+    for schedule in [fixture_schedule(), refresh_fixture_schedule()] {
+        assert_eq!(
+            RamLfeBgvNonlinearPlanV1::new(
+                &fixture,
+                fixture.master_plaintext(),
+                &schedule,
+                fixture_budget(),
+            )
+            .unwrap_err(),
+            RamLfeBgvNonlinearErrorV1::UnreviewedParameters,
+        );
+    }
 }

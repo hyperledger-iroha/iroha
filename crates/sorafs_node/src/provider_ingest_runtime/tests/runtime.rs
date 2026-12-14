@@ -247,6 +247,9 @@ impl ProviderIngestTransactionIngressV1 for TestIngress {
         Box::pin(async move { observation })
     }
 }
+// Measure leases on the same clock as Tokio's renewal and timeout timers.
+// The delayed fixtures pause this clock so host scheduling cannot expire a
+// claim and a missing renewal still fails when simulated time advances.
 struct TestClock {
     start: Instant,
     base_ms: AtomicU64,
@@ -1881,12 +1884,50 @@ async fn slow_fetch_renews_the_source_lease_until_atomic_storage_finishes() {
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
+    let started = runtime.clock.now_ms();
     runtime.tick().await.expect("renewed tick");
+    assert!(runtime.clock.now_ms() - started > runtime.outbox.policy().source_lease_ttl_ms);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         runtime.outbox.status(ingress.job_id).unwrap().state,
         ProviderIngestDeliveryStateV1::LocalStored { .. }
     ));
+}
+#[tokio::test(start_paused = true)]
+async fn missed_renewal_expires_the_claim_before_fetch_can_finish() {
+    let (mut runtime, _, fetch, ingress) = test_runtime(
+        fixture_row(0x34),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    fetch.block.store(true, Ordering::SeqCst);
+    let ttl = runtime.outbox.policy().source_lease_ttl_ms;
+    let outcome = {
+        let tick = runtime.tick();
+        tokio::pin!(tick);
+        tokio::select! {
+            () = fetch.entered.notified() => {}
+            result = &mut tick => panic!("fetch did not block: {result:?}"),
+        }
+        // Withhold the entire worker, including its renewal timer, for one lease.
+        tokio::time::advance(Duration::from_millis(ttl)).await;
+        fetch.release.notify_one();
+        tick.await.expect("expiry is local to the pending claim")
+    };
+    assert_eq!(outcome.source_jobs_claimed, 1);
+    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(outcome.completions_signed, 0);
+    assert!(matches!(
+        ingress.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::SourceClaimed {
+            generation: 1, attempts: 0, lease_expires_at_ms,
+        } if lease_expires_at_ms <= runtime.clock.now_ms()
+    ));
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    assert!(ingress.events.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn later_empty_assignment_page_releases_the_old_admission_anchor() {
@@ -2636,7 +2677,28 @@ async fn mutating_storage_soft_timeout_awaits_late_success_without_retry() {
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
-    let outcome = runtime.tick().await.expect("late atomic store");
+    let started = runtime.clock.now_ms();
+    let timeout = runtime.policy.source_operation_timeout_ms;
+    let outcome = {
+        let tick = runtime.tick();
+        tokio::pin!(tick);
+        tokio::select! {
+            result = &mut tick => panic!("store ended before the soft deadline check: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(timeout + 1)) => {}
+        }
+        // The same attempt must still own a live, renewed lease after the deadline.
+        assert!(matches!(
+            ingress.outbox.status(ingress.job_id).unwrap().state,
+            ProviderIngestDeliveryStateV1::SourceClaimed {
+                attempts: 0,
+                generation: 1,
+                lease_expires_at_ms,
+            } if lease_expires_at_ms > started + timeout + 1
+        ));
+        tick.await.expect("late atomic store")
+    };
+    assert!(runtime.clock.now_ms() - started > timeout);
+    assert_eq!(outcome.source_jobs_claimed, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert_eq!(outcome.manifests_stored, 1);
     assert!(matches!(
@@ -2787,6 +2849,7 @@ async fn cooperative_shutdown_drains_active_store_before_skipping_next_row() {
         request_shutdown
     );
     let outcome = result.expect("drained cooperative shutdown");
+    assert_eq!(outcome.manifests_stored, 1);
     assert_eq!(outcome.rows_scanned, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(

@@ -94,6 +94,17 @@ class AuthorityWitnessCodecTest {
     }
 
     @Test
+    fun aValidatedBundleKeepsItsMemberOrder() {
+        val members = mutableListOf(MultisigSignature(0, byteArrayOf(1)), MultisigSignature(1, byteArrayOf(2)))
+        val bundle = MultisigSignatures.of(members)
+        members.reverse()
+        assertFailsWith<UnsupportedOperationException> {
+            (bundle.signatures as MutableList).reverse()
+        }
+        assertEquals(listOf(0, 1), bundle.signatures.map { it.member })
+    }
+
+    @Test
     fun aTransactionRefusesABundleThatDoesNotFitItsWitness() {
         val primary = ByteArray(64) { 0x24 }
         fun build(witness: AuthorityWitness, bundle: MultisigSignatures?) = SignedTransaction.builder()

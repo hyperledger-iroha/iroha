@@ -3211,7 +3211,7 @@ mod tests {
     }
 
     fn checked_ram_lfe_policy_signer() -> KeyPair {
-        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        KeyPair::try_random_with_algorithm(Algorithm::MlDsa87)
             .expect("generate checked RAM-LFE policy signer")
     }
 
@@ -3224,7 +3224,7 @@ mod tests {
 
         let owner = (*ALICE_ID).clone();
         let signer = checked_ram_lfe_policy_signer();
-        let commitment = policy_commitment(b"gossip-policy-fixture", vec![0x5a; 64 * 1024])
+        let commitment = policy_commitment(&[0x42; 32], vec![0x5a; 64 * 1024])
             .expect("large supported HKDF policy commitment");
         let policy = RamLfeProgramPolicy::new(
             "gossip_large_hkdf"
@@ -3972,14 +3972,14 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         assert_eq!(tx_gossip_frame_payload_cap(&config, &peer, &peer), 0);
     }
     #[test]
-    fn ram_lfe_policy_signer_uses_checked_ed25519_generation() {
+    fn ram_lfe_policy_signer_uses_checked_mldsa87_generation() {
         let keypair = checked_ram_lfe_policy_signer();
         assert_eq!(
             keypair
                 .public_key()
                 .try_algorithm()
                 .expect("checked RAM-LFE policy signer algorithm"),
-            Algorithm::Ed25519
+            Algorithm::MlDsa87
         );
     }
     #[tokio::test(flavor = "current_thread")]

@@ -29,6 +29,8 @@ struct Source {
     carrier_height: Option<u64>,
     exact_absence: AtomicBool,
     fail_read: AtomicBool,
+    fail_next_proof: AtomicBool,
+    fail_lookup_after_dispatch: AtomicBool,
     proof_reads: AtomicUsize,
     submitted: AtomicBool,
     /// Settlement reads still to refuse with the node's parallel-query capacity envelope.
@@ -47,6 +49,13 @@ impl PaymentSource for Source {
         _: &'a iroha_data_model::isi::SettlementId,
     ) -> WorkflowFuture<'a, Result<Option<PaymentLocator>, NativePaymentObservationError>> {
         Box::pin(async {
+            if self.submitted.load(Ordering::Relaxed)
+                && self.fail_lookup_after_dispatch.load(Ordering::Relaxed)
+            {
+                return Err(NativePaymentObservationError::Encoding(
+                    norito::Error::AllocationFailed { bytes: 29 },
+                ));
+            }
             if self
                 .capacity_refusals
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -77,7 +86,9 @@ impl PaymentSource for Source {
     ) -> WorkflowFuture<'_, Result<PaymentProof, NativePaymentObservationError>> {
         Box::pin(async move {
             self.proof_reads.fetch_add(1, Ordering::Relaxed);
-            if self.fail_read.load(Ordering::Relaxed) {
+            if self.fail_read.load(Ordering::Relaxed)
+                || self.fail_next_proof.swap(false, Ordering::Relaxed)
+            {
                 return Err(NativePaymentObservationError::Encoding(
                     norito::Error::AllocationFailed { bytes: 17 },
                 ));
@@ -213,6 +224,8 @@ fn fixture(
         carrier_height: Some(2),
         exact_absence: AtomicBool::new(false),
         fail_read: AtomicBool::new(false),
+        fail_next_proof: AtomicBool::new(false),
+        fail_lookup_after_dispatch: AtomicBool::new(false),
         proof_reads: AtomicUsize::new(0),
         submitted: AtomicBool::new(false),
         capacity_refusals: AtomicUsize::new(0),
@@ -461,6 +474,109 @@ fn native_payment_canonical_signed_substitution_never_reaches_transport() {
     ));
     assert_eq!(account.signs.load(Ordering::Relaxed), 0);
     assert_eq!(account.dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn native_payment_request_validates_fees_before_workflow_binding() {
+    use iroha_data_model::nexus::FeeSponsorProgramId;
+    use iroha_primitives::numeric::Quantity;
+
+    let (_, request, _, _) = fixture(false);
+    let intent = request.intent();
+    let limit = request.fee_payment().charge_limits()[0].clone();
+    let mut zero = limit.clone();
+    zero.max_amount = Quantity::zero();
+    let sponsor = FeeSponsorProgramId::new(
+        intent.settlement_id.owner().clone(),
+        "sponsor".parse().unwrap(),
+    );
+    for invalid in [
+        FeePaymentIntent::authority(vec![zero], None),
+        FeePaymentIntent::authority(vec![limit.clone(), limit.clone()], None),
+        FeePaymentIntent::sponsor(sponsor.clone(), 0, vec![limit.clone()], None),
+    ] {
+        assert!(matches!(
+            NativePaymentRequest::new(intent.clone(), invalid),
+            Err(NativePaymentError::InvalidRequest(_))
+        ));
+    }
+    let authorized = FeePaymentIntent::sponsor(sponsor, 1, vec![limit], None);
+    let sponsored = NativePaymentRequest::new(intent.clone(), authorized.clone()).unwrap();
+    assert_eq!(sponsored.fee_payment(), &authorized);
+    assert_ne!(sponsored.digest, request.digest);
+}
+
+#[test]
+fn native_payment_workflow_id_matches_operation_without_opening_storage() {
+    use crate::client::evidence_http_tests::client_with_base_url;
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
+    let (native, request, _, source) = fixture(false);
+    let mut client = client_with_base_url("http://mock.local/".parse().unwrap());
+    client.chain = native.chain_id().parse().unwrap();
+    client.network_id = native.network_id();
+    assert!(matches!(
+        client
+            .account_client()
+            .unwrap()
+            .native_payment_workflow_id(&request),
+        Err(NativePaymentError::InvalidRequest(_))
+    ));
+    client.key_pair = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+    client.account = request.intent.settlement_id.owner().clone();
+    let account = client.account_client().unwrap();
+    let id = account.native_payment_workflow_id(&request).unwrap();
+    let without_fee = NativePaymentRequest::new(
+        request.intent().clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .unwrap();
+    assert_ne!(
+        account.native_payment_workflow_id(&without_fee).unwrap(),
+        id
+    );
+    client.network_id = crate::client::test_network_id();
+    assert!(matches!(
+        client
+            .account_client()
+            .unwrap()
+            .native_payment_workflow_id(&request),
+        Err(NativePaymentError::InvalidRequest(_))
+    ));
+    assert_eq!(source.finality_root.path().read_dir().unwrap().count(), 0);
+    let storage = Arc::new(
+        FileWorkflowStorage::open_or_create(source.finality_root.path().join("journals")).unwrap(),
+    );
+    let operation = account
+        .native_payment(
+            request,
+            storage.clone(),
+            test_finality(&source),
+            native.verifier(),
+        )
+        .unwrap();
+    assert_eq!(operation.id(), id);
+    assert!(storage.load(&id).unwrap().is_none());
+}
+
+#[test]
+fn native_payment_finality_directories_follow_request_terms() {
+    let (_, request, _, _) = fixture(false);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("finality");
+    assert!(request.open_finality(&path, &[0; 32]).is_err());
+    assert!(!path.exists());
+    request.open_finality(&path, &[7; 32]).unwrap();
+    request.clone().open_finality(&path, &[7; 32]).unwrap();
+    assert_eq!(path.read_dir().unwrap().count(), 1);
+    let mut changed = request.intent().clone();
+    changed.expires_at_height = NonZeroU64::new(changed.expires_at_height.get() + 1).unwrap();
+    NativePaymentRequest::new(changed, request.fee_payment().clone())
+        .unwrap()
+        .open_finality(&path, &[7; 32])
+        .unwrap();
+    assert_eq!(path.read_dir().unwrap().count(), 2);
 }
 
 #[test]
@@ -713,7 +829,8 @@ async fn native_payment_rejected_inclusion_and_status_only_expiry_never_complete
     );
     assert!(operation.submit(&options()).await.is_err());
     let journal = operation.handle.journal_snapshot().unwrap().unwrap();
-    assert_eq!(journal.status, WorkflowStatusV1::Failed);
+    assert_eq!(journal.status, WorkflowStatusV1::InProgress);
+    assert_eq!(journal.progress().steps[0].state, "rejected");
     assert!(journal.native_payment_completion.is_none());
 
     let (native, request, transaction, source) = fixture(false);
@@ -868,6 +985,8 @@ async fn native_payment_original_recovery_binds_intent_fees_and_stored_completio
         carrier_height: source.carrier_height,
         exact_absence: AtomicBool::new(false),
         fail_read: AtomicBool::new(false),
+        fail_next_proof: AtomicBool::new(false),
+        fail_lookup_after_dispatch: AtomicBool::new(false),
         proof_reads: AtomicUsize::new(0),
         submitted: AtomicBool::new(false),
         capacity_refusals: AtomicUsize::new(0),
@@ -1031,9 +1150,10 @@ async fn native_payment_rejected_retry_recovers_original_without_relabeling_carr
     assert_eq!(settled.receipt.transaction_hash(), original.hash());
     assert_eq!(
         settled.carrier.status,
-        WorkflowStatusV1::Failed,
-        "rejected retry remains rejected"
+        WorkflowStatusV1::InProgress,
+        "unused retry capacity leaves the rejected carrier intact"
     );
+    assert_eq!(settled.carrier.steps[0].state, "rejected");
     assert_eq!(account.signs.load(Ordering::Relaxed), 0);
     assert_eq!(account.dispatches.load(Ordering::Relaxed), 0);
     assert!(
@@ -1456,4 +1576,5 @@ fn native_payment_error_retains_typed_cause_without_inline_progress_graph() {
     assert!(progress.is_none());
 }
 
+mod retry;
 mod session_tests;

@@ -4129,9 +4129,9 @@ pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
 ///
 /// Promotion preserves the whole manifest, policy, committee, statement,
 /// proof, delta and capsule. Certificate digests replace fixed-size digests.
-/// The verified leg adds one copy of the delta. Every approval can repeat
-/// one controller, including its entire multisig roster, and one signature.
-/// Count the full framed sizes of those variable fields, even though the
+/// The verified leg adds one copy of the delta. Every approval repeats a
+/// fixed-width account commitment and one algorithm-specific signature.
+/// Count the full framed sizes of those fields, even though the
 /// nested encodings omit their headers. Each auditor can contribute once.
 ///
 /// The remaining fixed geometry uses at most 2 KiB per approval (fewer

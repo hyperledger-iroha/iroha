@@ -606,7 +606,7 @@ fn allowance(
 fn failed_fee_burn_rolls_back_payment_and_reverse_before_charging_rejection() {
     use iroha_data_model::{
         ValidationFail, block::consensus::NexusFeeSettlementV1,
-        isi::error::InstructionExecutionError, nexus::FeeDebitSource, query::error::FindError,
+        isi::error::InstructionExecutionError, nexus::FeeDebitSource,
         transaction::error::TransactionRejectionReason,
     };
 
@@ -634,12 +634,14 @@ fn failed_fee_burn_rolls_back_payment_and_reverse_before_charging_rejection() {
         let block = chain.committed(chain.height());
         let included = evidence(block.block(), 0);
         let result = included.result();
+        // The fee custody check reads an exhausted asset row as zero and
+        // rejects the debit before the burn instruction can run.
         assert_eq!(
             result.baseline().unwrap().0.as_ref().unwrap_err(),
             &TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
-                InstructionExecutionError::Find(FindError::Asset(
-                    AssetId::of(fee_asset(), debit.clone()).into()
-                )),
+                InstructionExecutionError::InvariantViolation(
+                    "insufficient fee custody balance".into(),
+                ),
             ))
         );
         let fee = result.nexus_fee_receipt().unwrap();

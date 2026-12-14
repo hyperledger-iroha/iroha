@@ -74,7 +74,7 @@ soranet_pq = { path = "../soranet_pq", default-features = false }
 digest = { version = "0.11.3", default-features = false, features = ["alloc"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
-sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = { version = "0.13.0", default-features = false, features = [] }
 arrayvec = { version = "0.7.6", optional = true }
 # Preserve the actual typed point-decoder diagnostic without formatting in the fixed core.

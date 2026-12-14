@@ -20,10 +20,12 @@ import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 
 /**
- * Encodes asset transfer instructions in wire-framed Norito format.
+ * Encodes single transfers and ordered transfer batches in framed Norito.
+ * A batch leg signs two accounts and one definition. Only single transfers
+ * carry an explicit source balance scope.
  *
  * This encoder creates wire payloads for transfer instructions that can be properly decoded by
- * the Rust Iroha server. The wire format uses:
+ * the Rust Iroha server. The single transfer wire format uses:
  *
  * - Wire name: "iroha.transfer"
  * - Payload: Norito-framed TransferBox enum with Asset variant
@@ -38,6 +40,10 @@ object TransferWirePayloadEncoder {
 
     /** Wire name for transfer instructions in Iroha. */
     const val WIRE_NAME: String = "iroha.transfer"
+
+    /** Wire identifier of the native five-field transfer batch instruction. */
+    const val BATCH_WIRE_NAME: String = "iroha.transfer_batch"
+    private const val BATCH_SCHEMA_PATH = "iroha_data_model::isi::transfer::TransferAssetBatch"
 
     /** Schema path for TransferBox payloads. Must match Rust type name exactly. */
     private const val SCHEMA_PATH = "iroha_data_model::isi::transfer::TransferBox"
@@ -73,6 +79,63 @@ object TransferWirePayloadEncoder {
         quantity: KotodamaQuantity,
         destinationAccountId: String,
     ): InstructionBox = encodeAssetTransfer(assetId, quantity.toString(), destinationAccountId)
+
+    /** A rejected leg rolls back an atomic batch. Independent legs may settle separately. */
+    enum class BatchMode(internal val tag: Long) {
+        ATOMIC(0),
+        INDEPENDENT(1),
+    }
+
+    /** Exact signed fields in receipt order. Account IDs use I105 and the definition uses Base58. */
+    class BatchLeg(
+        val legId: String,
+        val sourceAccountId: String,
+        val destinationAccountId: String,
+        val assetDefinitionId: String,
+        val amount: String,
+    ) {
+        init {
+            // Match Rust str::trim (Unicode White_Space), including NEXT LINE.
+            val unpadded = legId.trim { Character.isSpaceChar(it) || it in '\t'..'\r' || it == '\u0085' }
+            require(legId.isNotEmpty() && legId == unpadded &&
+                StandardCharsets.UTF_8.newEncoder().canEncode(legId)) {
+                "Transfer batch leg ID must be nonempty, unpadded and valid Unicode"
+            }
+            require(KotodamaQuantity.parseCanonical(amount).mantissa.signum() > 0) {
+                "Transfer batch amount must be positive"
+            }
+        }
+    }
+
+    /** An ordered transfer batch. Decoding establishes the signed fields only. */
+    class Batch(val mode: BatchMode, entries: List<BatchLeg>) {
+        private val owned = entries.toList()
+        val entries: List<BatchLeg> get() = owned.toList()
+
+        init {
+            require(owned.isNotEmpty()) { "A transfer batch requires at least one leg" }
+            val ids = HashSet<String>()
+            require(owned.all { ids.add(it.legId) }) { "Duplicate transfer batch leg ID" }
+        }
+    }
+
+    /** Encode the chosen settlement mode and exact leg order without inferring an asset scope. */
+    @JvmStatic
+    fun encodeAssetTransferBatch(mode: BatchMode, entries: List<BatchLeg>): InstructionBox {
+        val bytes = NoritoCodec.encode(Batch(mode, entries), BATCH_SCHEMA_PATH, BatchAdapter())
+        return InstructionBox.fromWirePayload(BATCH_WIRE_NAME, bytes)
+    }
+
+    /** Read a canonical compact batch frame and render its domainless accounts for the given chain. */
+    @JvmStatic
+    fun decodeAssetTransferBatchPayload(wirePayload: ByteArray, chainDiscriminant: Int): Batch {
+        val adapter = BatchAdapter(requireChainDiscriminant(chainDiscriminant))
+        val batch = NoritoCodec.decode(wirePayload, adapter, BATCH_SCHEMA_PATH)
+        require(wirePayload.contentEquals(NoritoCodec.encode(batch, BATCH_SCHEMA_PATH, adapter))) {
+            "Transfer batch payload is not canonical"
+        }
+        return batch
+    }
 
     /**
      * Encodes an `AccountId` bare payload using the same layout expected by transaction
@@ -297,6 +360,62 @@ object TransferWirePayloadEncoder {
                 }
                 return AssetId(accountId, assetDef, null, scopePayload)
             }
+        }
+    }
+
+    private class BatchAdapter(chainDiscriminant: Int? = null) : TypeAdapter<Batch> {
+        private val leg = BatchLegAdapter(chainDiscriminant)
+        private val sequence = NoritoAdapters.sequence(leg)
+
+        override fun encode(encoder: NoritoEncoder, value: Batch) {
+            encodeSizedField(encoder, UINT32_ADAPTER, value.mode.tag)
+            encodeSizedField(encoder, sequence, value.entries)
+        }
+
+        override fun decode(decoder: NoritoDecoder): Batch {
+            require(decoder.flags == NoritoCodec.DEFAULT_FLAGS) { "Expected a compact transfer batch" }
+            val tag = decodeSizedTypedField(decoder, UINT32_ADAPTER, "TransferAssetBatch.mode")
+            val mode = BatchMode.entries.singleOrNull { it.tag == tag }
+                ?: throw IllegalArgumentException("Unknown transfer batch mode")
+            val bytes = decodeSizedRawField(decoder, "TransferAssetBatch.entries")
+            // Never preallocate a collection from a count supplied by the wire.
+            val elements = NoritoDecoder(bytes, decoder.flags)
+            val count = elements.readCount()
+            require(count in 1..elements.remaining().toLong()) { "Invalid transfer batch length" }
+            val legs = ArrayList<BatchLeg>()
+            repeat(count.toInt()) {
+                legs.add(decodeSizedTypedField(elements, leg, "TransferAssetBatchEntry"))
+            }
+            require(elements.remaining() == 0) { "Trailing transfer batch entries" }
+            return Batch(mode, legs)
+        }
+    }
+
+    private class BatchLegAdapter(private val chainDiscriminant: Int?) : TypeAdapter<BatchLeg> {
+        private val text = NoritoAdapters.stringAdapter()
+        private val account = AccountIdAdapter()
+        private val definition = AssetDefinitionIdAdapter()
+        private val quantity = QuantityAdapter()
+
+        override fun encode(encoder: NoritoEncoder, value: BatchLeg) {
+            encodeSizedField(encoder, text, value.legId)
+            encodeSizedField(encoder, account, AccountId.parse(value.sourceAccountId))
+            encodeSizedField(encoder, account, AccountId.parse(value.destinationAccountId))
+            encodeSizedField(encoder, definition, AssetDefinitionId.fromAddress(value.assetDefinitionId))
+            encodeSizedField(encoder, quantity, parseQuantityAmount(value.amount))
+        }
+
+        override fun decode(decoder: NoritoDecoder): BatchLeg {
+            val chain = requireNotNull(chainDiscriminant)
+            val id = decodeSizedTypedField(decoder, text, "leg_id")
+            val from = decodeSizedTypedField(decoder, account, "from")
+            val to = decodeSizedTypedField(decoder, account, "to")
+            val asset = decodeSizedTypedField(decoder, definition, "asset_definition")
+            val amount = decodeSizedTypedField(decoder, quantity, "amount")
+            return BatchLeg(
+                id, from.renderI105(chain), to.renderI105(chain),
+                AssetDefinitionIdEncoder.encodeFromBytes(asset.definitionBytes()), amount.render(),
+            )
         }
     }
 

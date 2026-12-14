@@ -114,7 +114,9 @@ impl Worker<'_> {
                 time,
                 &self.context.time_source,
                 &budget,
-                pending_inputs,
+                pending_inputs
+                    .cloned()
+                    .map(proposal_admission::SigningInputs::Global),
             )?);
         }
         // Recheck after encoding and receipt acquisition, even on a cached lend. A

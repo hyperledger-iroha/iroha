@@ -13,7 +13,7 @@ def alice : AccountId := ⟨1⟩
 def bob : AccountId := ⟨2⟩
 
 /-- An active production HKDF program owned by alice; its commitment 11 carries digests (1,2,3). -/
-def prog : Program := ⟨5, alice, .hkdf, false, .hkdf, 11, 21, 22, true, 0⟩
+def prog : Program := ⟨5, alice, .hkdf, false, .hkdf, 11, ⟨21, true⟩, ⟨22, true⟩, true, 0⟩
 
 /-- An active non-phone policy over that program. -/
 def pol : Policy := ⟨7, false, false, alice, false, 5, none, true, 0⟩
@@ -40,5 +40,11 @@ def receipt : Receipt :=
 /-- The policy owner claims identifier 1077 for bob. -/
 theorem claim_succeeds : (ClaimId.exec C alice bob receipt).succeeds w = true := by decide +kernel
 witness "identity::ClaimIdentifier" := claim_succeeds
+
+/-- Even a positive signature oracle cannot admit a claim under a rejected resolver key. -/
+theorem claim_requires_admitted_resolver :
+    (ClaimId.exec C alice bob receipt).succeeds
+      { w with fam := { st with programs := [(5, { prog with resolver := ⟨21, false⟩ })] } } = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.IdentityClaim

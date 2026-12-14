@@ -569,6 +569,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (818, "sumeragi/lanes/global.rs"),
     (819, "sumeragi/lanes/global.rs"),
     (873, "sumeragi/lanes/global.rs"),
+    (877, "sumeragi/proposal_admission.rs"),
+    (878, "sumeragi/lanes/executor.rs"),
     (840, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -635,6 +637,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC974": {"execution_attempt.rs"},
         "HC975": {"state/asset_uid/binding_custody.rs"},
         "HC923": {"sumeragi/evidence_history.rs"},
+        "HC924": {"smartcontracts/isi/staking.rs"},
+        "HC925": {"sumeragi/evidence/record.rs"},
         "HC990": {"sumeragi/evidence.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)

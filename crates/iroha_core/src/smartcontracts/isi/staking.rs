@@ -3344,51 +3344,69 @@ pub(crate) fn indexed_slashable_validator_exposure(
         .map_err(Attempt::Rejected)
 }
 
+/// Fund the exact mutable row array from the original execution pool. The
+/// immutable stake index may still name rows consumed by an earlier ordered
+/// slash. Count only live rows in this overlay and retain their canonical order.
+/// TODO(S8): retain nested account, lot, pending-request and metadata owners
+/// through the corresponding World mutations.
 fn validator_share_updates(
     world: &impl WorldReadOnly,
     lane_id: LaneId,
     validator: &AccountId,
     indexed_share_keys: Option<&[PublicLaneStakeShareKey]>,
-) -> Result<Vec<(PublicLaneStakeShareKey, PublicLaneStakeShare)>, Error> {
-    let mut shares = Vec::new();
-    if let Some(keys) = indexed_share_keys {
-        if !keys.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(Error::InvariantViolation(
-                "indexed public-lane stake-share keys are not canonical".into(),
-            ));
-        }
-        for key in keys {
-            if key.0 != lane_id || &key.1 != validator {
-                return Err(Error::InvariantViolation(
-                    "indexed public-lane stake-share key belongs to another validator".into(),
-                ));
-            }
-            let Some(share) = world.public_lane_stake_shares().get(key) else {
-                // An earlier slash in the same ordered consensus bundle may
-                // have consumed and removed this exact indexed share.
-                continue;
-            };
+    budget: &AllocationBudget,
+) -> Result<ChargedBuffer<(PublicLaneStakeShareKey, PublicLaneStakeShare)>, Attempt<Error>> {
+    use iroha_allocation::{AllocatorRefusal, ChargedBufferError};
+
+    if indexed_share_keys.is_some_and(|keys| !keys.windows(2).all(|pair| pair[0] < pair[1])) {
+        return Err(Error::InvariantViolation(
+            "indexed public-lane stake-share keys are not canonical".into(),
+        )
+        .into());
+    }
+    let visit = |emit: &mut dyn FnMut(&PublicLaneStakeShareKey, &PublicLaneStakeShare)| {
+        let mut observe = |key: &PublicLaneStakeShareKey, share: &PublicLaneStakeShare| {
             if !public_lane_stake_share_matches_key(key, share) {
                 return Err(Error::InvariantViolation(
                     "public-lane stake share does not match its storage key".into(),
                 ));
             }
-            shares.push((key.clone(), share.clone()));
+            emit(key, share);
+            Ok(())
+        };
+        if let Some(keys) = indexed_share_keys {
+            for key in keys {
+                if key.0 != lane_id || &key.1 != validator {
+                    return Err(Error::InvariantViolation(
+                        "indexed public-lane stake-share key belongs to another validator".into(),
+                    ));
+                }
+                if let Some(share) = world.public_lane_stake_shares().get(key) {
+                    observe(key, share)?;
+                }
+            }
+        } else {
+            for (key, share) in world.public_lane_stake_shares().iter() {
+                if key.0 == lane_id && &key.1 == validator {
+                    observe(key, share)?;
+                }
+            }
         }
-        return Ok(shares);
-    }
-
-    for (key, share) in world.public_lane_stake_shares().iter() {
-        if key.0 != lane_id || &key.1 != validator {
-            continue;
-        }
-        if !public_lane_stake_share_matches_key(key, share) {
-            return Err(Error::InvariantViolation(
-                "public-lane stake share does not match its storage key".into(),
-            ));
-        }
-        shares.push((key.clone(), share.clone()));
-    }
+        Ok(())
+    };
+    let mut count = 0_usize;
+    visit(&mut |_, _| count += 1)?;
+    #[cfg(all(test, sumeragi_core_mutation = "HC924"))]
+    let budget = &AllocationBudget::new(budget.limit_bytes());
+    let mut shares = ChargedBuffer::new(count, budget).map_err(|error| {
+        Attempt::<Error>::Deferred(match error {
+            ChargedBufferError::Admission(original) => original.into(),
+            original @ ChargedBufferError::Allocator { .. } => AllocatorRefusal::try_from(original)
+                .expect("matched physical slash row refusal")
+                .into(),
+        })
+    })?;
+    visit(&mut |key, share| shares.push_reserved((key.clone(), share.clone())))?;
     Ok(shares)
 }
 
@@ -3901,6 +3919,7 @@ pub(crate) fn apply_slash_to_validator(
         true,
         Some(monetary_plan),
     )
+    .map_err(|error| retain_staking_attempt(state_transaction, error))
 }
 /// Apply a slash in a disposable validation transaction without external observability effects.
 #[cfg(test)]
@@ -3923,6 +3942,7 @@ pub(crate) fn apply_slash_to_validator_without_observability(
         false,
         None,
     )
+    .map_err(|error| retain_staking_attempt(state_transaction, error))
 }
 /// Apply a finality-owned slash using a complete key slice from one indexed overlay.
 pub(crate) fn apply_indexed_consensus_slash_to_validator(
@@ -3932,7 +3952,7 @@ pub(crate) fn apply_indexed_consensus_slash_to_validator(
     amount: &Quantity,
     liability: &ConsensusSlashLiability,
     share_keys: &[PublicLaneStakeShareKey],
-) -> Result<(), Error> {
+) -> Result<(), Attempt<Error>> {
     apply_slash_to_validator_inner(
         state_transaction,
         lane_id,
@@ -3954,7 +3974,7 @@ pub(crate) fn apply_indexed_slash_to_validator_without_observability(
     amount: &Quantity,
     liability: &ConsensusSlashLiability,
     share_keys: &[PublicLaneStakeShareKey],
-) -> Result<(), Error> {
+) -> Result<(), Attempt<Error>> {
     apply_slash_to_validator_inner(
         state_transaction,
         lane_id,
@@ -3980,13 +4000,12 @@ fn apply_slash_to_validator_inner(
     record_execution_evidence: bool,
     record_operational_observability: bool,
     monetary_plan: Option<&PublicLaneMonetaryPlanV1>,
-) -> Result<(), Error> {
+) -> Result<(), Attempt<Error>> {
     if !matches!(liability, Some(ConsensusSlashLiability::Lane { .. })) {
         ensure_canonical_staking_owner(state_transaction, lane_id, "apply_slash_to_validator")?;
     }
     let offence_height = liability.map(|liability| liability.liability_height());
-    let deactivation_height = scheduled_validator_deactivation_height(state_transaction, lane_id)
-        .map_err(|error| retain_staking_attempt(state_transaction, error))?;
+    let deactivation_height = scheduled_validator_deactivation_height(state_transaction, lane_id)?;
     let max_slash_bps = state_transaction
         .staking_monetary_policy()
         .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?
@@ -4007,9 +4026,7 @@ fn apply_slash_to_validator_inner(
         .transpose()?
         .ok_or_else(|| Error::InvariantViolation("validator not registered".into()))?;
     if let Some(liability) = liability
-        && !liability
-            .names_registration(&state_transaction.world, &validator_snapshot)
-            .map_err(|error| retain_staking_attempt(state_transaction, error))?
+        && !liability.names_registration(&state_transaction.world, &validator_snapshot)?
     {
         return Err(Error::InvariantViolation(
             match liability {
@@ -4019,7 +4036,8 @@ fn apply_slash_to_validator_inner(
                 _ => "consensus slash differs from the original validator liability",
             }
             .into(),
-        ));
+        )
+        .into());
     }
     let stake_account = validator_snapshot.stake_account.clone();
     let stake_ctx =
@@ -4050,29 +4068,41 @@ fn apply_slash_to_validator_inner(
     }) {
         return Err(Error::InvariantViolation(
             "indexed public-lane stake-share slice exceeds configured capacity".into(),
-        ));
+        )
+        .into());
     }
-    let mut share_updates = validator_share_updates(world, lane_id, validator, indexed_share_keys)?;
+    let mut share_updates = validator_share_updates(
+        world,
+        lane_id,
+        validator,
+        indexed_share_keys,
+        &crate::state::StateReadOnly::execution_budget(state_transaction),
+    )?;
     let slashable_exposure = slashable_exposure_from_shares(
         &validator_snapshot,
-        share_updates.iter().map(|(key, share)| Ok((key, share))),
+        share_updates
+            .as_slice()
+            .iter()
+            .map(|(key, share)| Ok((key, share))),
         offence_height,
     )?;
     let allowed = slash_within_limit(amount, &slashable_exposure, max_slash_bps);
     if !allowed {
-        return Err(Error::InvariantViolation(
-            "slash exceeds configured maximum ratio".into(),
-        ));
+        return Err(
+            Error::InvariantViolation("slash exceeds configured maximum ratio".into()).into(),
+        );
     }
     if &slashable_exposure < amount {
         return Err(Error::InvariantViolation(
             "slash exceeds stake still held in protocol custody".into(),
-        ));
+        )
+        .into());
     }
     if record_execution_evidence != monetary_plan.is_some() {
         return Err(Error::InvariantViolation(
             "transaction slashing requires its exact signed monetary plan".into(),
-        ));
+        )
+        .into());
     }
     if let Some(plan) = monetary_plan {
         effects::verify_transfer_plan(
@@ -4085,11 +4115,10 @@ fn apply_slash_to_validator_inner(
                 activation_height: validator_snapshot.activation_height,
                 slashable_exposure: slashable_exposure.clone(),
             }),
-        )
-        .map_err(|error| retain_staking_attempt(state_transaction, error))?;
+        )?;
     }
     let (bonded_slash, self_bonded_slash) = slash_shares(
-        &mut share_updates,
+        share_updates.as_mut_slice(),
         validator,
         amount,
         &slashable_exposure,
@@ -4132,7 +4161,7 @@ fn apply_slash_to_validator_inner(
     world
         .public_lane_validators
         .insert(validator_key, validator_update);
-    for (key, share) in share_updates {
+    for (key, share) in share_updates.drain_all() {
         if !share.bonded.is_zero() || !share.pending_unbonds.is_empty() {
             world.public_lane_stake_shares.insert(key, share);
         } else {

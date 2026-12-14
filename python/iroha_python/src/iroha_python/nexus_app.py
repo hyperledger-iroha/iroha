@@ -17,6 +17,7 @@ from .address import (
     normalize_i105_discriminant,
 )
 from .address import (
+    is_asset_balance_scope as _is_asset_balance_scope,
     require_canonical_asset_definition_id as _strict_exact_asset_definition_id,
 )
 from .crypto import NetworkId, _require_network_id, hash_blake2b_32
@@ -598,21 +599,11 @@ def _source_asset_owner(source_asset_id: Any) -> str:
             "invalid_account_id",
             "transfer source asset must contain one canonical owner account",
         )
-    if len(parts) == 3:
-        prefix = "dataspace:"
-        scope = parts[2]
-        digits = scope[len(prefix) :] if scope.startswith(prefix) else ""
-        if (
-            not digits
-            or not digits.isascii()
-            or not digits.isdecimal()
-            or (len(digits) > 1 and digits[0] == "0")
-            or int(digits) > (1 << 64) - 1
-        ):
-            raise NexusAppError(
-                "invalid_account_id",
-                "transfer source asset scope must be a canonical dataspace:<u64> suffix",
-            )
+    if len(parts) == 3 and not _is_asset_balance_scope(parts[2]):
+        raise NexusAppError(
+            "invalid_account_id",
+            "transfer source asset scope must be a canonical dataspace:<u64> suffix",
+        )
     return parts[1]
 
 

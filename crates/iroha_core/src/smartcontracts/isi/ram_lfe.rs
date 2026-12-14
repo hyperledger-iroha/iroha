@@ -13,6 +13,8 @@ use iroha_telemetry::metrics;
 // relation. A four-limb payload hash binding is not an execution proof.
 const PROOF_RELATION_UNAVAILABLE: &str =
     "RAM-LFE proof mode is unavailable: no compiled program-execution proof relation";
+const INVALID_ATTESTATION_KEYS: &str =
+    "RAM-LFE resolver and output-opening authorities must use ML-DSA-87";
 
 /// Execution handlers for RAM-LFE program-policy ISIs.
 pub mod isi {
@@ -165,6 +167,9 @@ pub(crate) fn validate_program_policy(policy: &RamLfeProgramPolicy) -> Result<()
         .backend
         .require_production_support()
         .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
+    policy
+        .require_attestation_keys()
+        .map_err(|_| Error::InvariantViolation(INVALID_ATTESTATION_KEYS.into()))?;
     match policy.backend {
         RamLfeBackend::HkdfSha3_512PrfV1 => {}
         RamLfeBackend::BfvAffineV1 => {
@@ -220,7 +225,7 @@ pub(crate) fn validate_program_policy(policy: &RamLfeProgramPolicy) -> Result<()
 /// unavailable until a complete program-execution relation is implemented.
 ///
 /// # Errors
-/// Returns an error for mismatched or unsupported program/backend/proof policy,
+/// Returns an error for an inactive, mismatched or unsupported program/backend/proof policy,
 /// invalid execution or expiry times, a lease longer than 120000ms, inconsistent
 /// input/output/metadata commitments, or a missing or invalid resolver signature.
 pub fn validate_execution_receipt_at(
@@ -257,12 +262,21 @@ pub fn validate_execution_receipt_at(
         .backend
         .require_production_support()
         .map_err(|error| error.to_string())?;
+    if !program_policy.active {
+        return Err(format!(
+            "RAM-LFE program policy {} is inactive",
+            program_policy.program_id
+        ));
+    }
     if program_policy.commitment.backend != program_policy.backend {
         return Err(format!(
             "RAM-LFE program policy {} backend does not match its commitment backend",
             program_policy.program_id
         ));
     }
+    program_policy
+        .require_attestation_keys()
+        .map_err(|_| INVALID_ATTESTATION_KEYS.to_owned())?;
     if let Some(expires_at_ms) = payload.expires_at_ms {
         if expires_at_ms <= payload.executed_at_ms {
             return Err(format!(
@@ -397,6 +411,35 @@ mod tests {
         validate_program_policy(&signed).expect("signed policy remains supported");
     }
     #[test]
+    fn signed_program_and_receipt_require_both_mldsa87_authorities() {
+        let policy = sample_policy();
+        policy.require_attestation_keys().unwrap();
+        let receipt = sample_receipt(&policy, 100, Some(200));
+        for suite in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let signer = KeyPair::try_random_with_algorithm(suite).unwrap();
+            for opening in [false, true] {
+                let mut changed = policy.clone();
+                if opening {
+                    changed.output_opening_public_key = signer.public_key().clone();
+                } else {
+                    changed.resolver_public_key = signer.public_key().clone();
+                }
+                assert!(changed.require_attestation_keys().is_err());
+                assert!(
+                    validate_program_policy(&changed)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(INVALID_ATTESTATION_KEYS)
+                );
+                assert_eq!(
+                    validate_execution_receipt_at(&receipt, &changed, 101, test_guardrails()),
+                    Err(INVALID_ATTESTATION_KEYS.to_owned())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn signed_diagnostic_bfv_policies_and_receipts_are_unavailable() {
         for backend in [RamLfeBackend::BfvAffineV1, RamLfeBackend::BfvProgrammedV1] {
             let mut policy = sample_policy();
@@ -437,8 +480,8 @@ mod tests {
     }
     fn sample_policy() -> RamLfeProgramPolicy {
         let owner = checked_account_id();
-        let resolver = checked_keypair();
-        RamLfeProgramPolicy::new(
+        let resolver = KeyPair::try_random_with_algorithm(Algorithm::MlDsa87).unwrap();
+        let mut policy = RamLfeProgramPolicy::new(
             RamLfeProgramId::from_str("test_program").expect("program id"),
             owner,
             RamLfeBackend::HkdfSha3_512PrfV1,
@@ -449,7 +492,9 @@ mod tests {
                 public_parameters: Vec::new(),
             },
             resolver.public_key().clone(),
-        )
+        );
+        policy.active = true;
+        policy
     }
     fn sample_receipt(
         policy: &RamLfeProgramPolicy,
@@ -790,16 +835,16 @@ mod tests {
 #[cfg(test)]
 mod current_hkdf_execution_tests {
     use super::*;
-    use iroha_data_model::ram_lfe::RamLfeExecutionReceiptPayload;
+    use iroha_data_model::ram_lfe::{RamLfeAttestationPayload, RamLfeExecutionReceiptPayload};
     #[test]
     fn native_hkdf_execution_signature_metadata_and_original_lease_validate() {
         let signer =
-            iroha_crypto::KeyPair::try_from_seed(vec![0x73; 32], iroha_crypto::Algorithm::Ed25519)
+            iroha_crypto::KeyPair::try_from_seed(vec![0x73; 32], iroha_crypto::Algorithm::MlDsa87)
                 .unwrap();
         let secret = iroha_crypto::RamLfeSecret::try_from(vec![0x74; 32]).unwrap();
         let commitment = iroha_crypto::policy_commitment(secret.as_ref(), Vec::new()).unwrap();
         let program: iroha_data_model::ram_lfe::RamLfeProgramId = "current_owner".parse().unwrap();
-        let policy = RamLfeProgramPolicy::new(
+        let mut policy = RamLfeProgramPolicy::new(
             program.clone(),
             iroha_data_model::account::AccountId::new(signer.public_key().clone()),
             RamLfeBackend::HkdfSha3_512PrfV1,
@@ -838,9 +883,7 @@ mod current_hkdf_execution_tests {
         };
         let receipt = RamLfeExecutionReceipt {
             attestation: RamLfeReceiptAttestation::Signed(
-                iroha_crypto::SignatureOf::try_new(signer.private_key(), &payload)
-                    .unwrap()
-                    .into(),
+                payload.sign_attestation(signer.private_key()).unwrap(),
             ),
             payload,
         };
@@ -852,23 +895,31 @@ mod current_hkdf_execution_tests {
             stark_max_envelope_bytes: usize::MAX,
             stark_max_proof_bytes: usize::MAX,
         };
+        assert!(
+            validate_execution_receipt_at(&receipt, &policy, 1_001, guardrails)
+                .unwrap_err()
+                .contains("inactive")
+        );
+        policy.active = true;
         validate_execution_receipt_at(&receipt, &policy, 1_001, guardrails).unwrap();
         for expiry in [None, Some(1_000), Some(121_001)] {
             let mut changed = receipt.clone();
             changed.payload.expires_at_ms = expiry;
             changed.attestation = RamLfeReceiptAttestation::Signed(
-                iroha_crypto::SignatureOf::try_new(signer.private_key(), &changed.payload)
-                    .unwrap()
-                    .into(),
+                changed
+                    .payload
+                    .sign_attestation(signer.private_key())
+                    .unwrap(),
             );
             assert!(validate_execution_receipt_at(&changed, &policy, 1_001, guardrails).is_err());
         }
         let mut changed = receipt.clone();
         changed.payload.program_digest = Hash::new(b"other-program");
         changed.attestation = RamLfeReceiptAttestation::Signed(
-            iroha_crypto::SignatureOf::try_new(signer.private_key(), &changed.payload)
-                .unwrap()
-                .into(),
+            changed
+                .payload
+                .sign_attestation(signer.private_key())
+                .unwrap(),
         );
         assert!(validate_execution_receipt_at(&changed, &policy, 1_001, guardrails).is_err());
     }

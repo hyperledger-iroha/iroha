@@ -1097,7 +1097,10 @@ The audit binds both observations and the applied result to one process and acqu
 Run `python3 -B scripts/formal/sumeragi_daemon_replay.py` to check the observed
 order of admissions in the nine retained last-row recoveries. With
 `--transcript FILE`, the same command reads a fresh exact passing daemon test
-captured with `--show-output`. The nightly proof passes ten files after
+captured with `--show-output --color never --test-threads=1`. Replay requires
+one matching successful test result, its captured output, its name in the
+success list and a consistent summary. The clean exit count must follow
+the final recovery in that output. The nightly proof passes ten files after
 `--transcript`, starting with the four-validator hold and ending at 31.
 Each hold must identify the expected committee and account for every validator
 and both observer boots. The replay compares the observer's original JSON audit

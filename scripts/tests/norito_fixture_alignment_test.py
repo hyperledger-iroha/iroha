@@ -16,7 +16,6 @@ from norito_fixture_frame import (
     decode_canonical_norito_frame,
     iroha_hash_hex,
     signed_transaction_entrypoint_hash_hex,
-    signed_transaction_payload,
 )
 
 TEST_NETWORK_ID = (
@@ -567,16 +566,3 @@ def test_load_manifest_rejects_non_object_root(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="must contain a JSON object"):
         MODULE.load_manifest(path)
-
-
-def test_signed_payload_requires_one_nonempty_witness_and_no_suffix() -> None:
-    fields = (
-        encode_field(b"signature") + encode_field(b"payload") + encode_field(b"\x00")
-    )
-    valid = fields + encode_field(b"witness")
-    assert signed_transaction_payload(valid) == b"payload"
-    for malformed in (
-        fields, fields + encode_field(b""), valid[:-1], valid + encode_field(b"extra")
-    ):
-        with pytest.raises(ValueError):
-            signed_transaction_payload(malformed)

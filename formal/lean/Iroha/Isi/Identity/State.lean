@@ -3,8 +3,8 @@ import Iroha.Isi.Nexus.Base
 /-!
 # RAM-LFE program policies and identifier claims: tables
 
-`smartcontracts/isi/{ram_lfe,identifier}.rs`. Identifiers, digests and public keys are numbers; a
-zero digest is the all-zero `Hash`. Whole records are stored; the notes of policies are numbers.
+`smartcontracts/isi/{ram_lfe,identifier}.rs`. Identifiers and digests are numbers.
+A zero digest is the all-zero `Hash`. Whole records are stored, including the authority keys.
 -/
 
 namespace Iroha.Isi.Identity
@@ -18,6 +18,13 @@ def Backend.production : Backend → Bool
   | .hkdf => true
   | _ => false
 
+/-- An exact public-key identity and the outcome of `require_attestation_key` on that key.
+`mlDsa87` includes structural admission. Key parsing and cryptography remain abstract. -/
+structure AttestationKey where
+  identity : Nat
+  mlDsa87 : Bool
+  deriving DecidableEq, Repr
+
 /-- `RamLfeProgramPolicy`; `proofMode` is `RamLfeVerificationMode::Proof`. -/
 structure Program where
   id : Nat
@@ -26,8 +33,8 @@ structure Program where
   proofMode : Bool
   commitmentBackend : Backend
   commitment : Nat
-  resolver : Nat
-  opener : Nat
+  resolver : AttestationKey
+  opener : AttestationKey
   active : Bool
   note : Nat
   deriving DecidableEq, Repr
@@ -41,7 +48,7 @@ structure Policy where
   /-- `IdentifierNormalization::PhoneE164`. -/
   e164 : Bool
   program : Nat
-  attestor : Option Nat
+  attestor : Option AttestationKey
   active : Bool
   note : Nat
   deriving DecidableEq, Repr
@@ -87,7 +94,13 @@ def State.setAccount (s : State) (a : AccountId) (r : Account) : State :=
 /-- `validate_program_policy`: proof mode and the diagnostic BFV backends are refused, so the BFV
 parameter branches are unreachable. -/
 def Program.valid (p : Program) : Bool :=
-  p.backend == p.commitmentBackend && !p.proofMode && p.backend.production
+  p.backend == p.commitmentBackend && !p.proofMode &&
+    (p.backend.production && p.resolver.mlDsa87 && p.opener.mlDsa87)
+
+theorem Program.admitted_keys {p : Program} (h : p.valid = true) :
+    p.resolver.mlDsa87 = true ∧ p.opener.mlDsa87 = true := by
+  simp only [valid, Bool.and_eq_true] at h
+  exact ⟨h.2.1.2, h.2.2⟩
 
 def RegisterProgram.guards (a : AccountId) (p : Program) (s : State) : Guards :=
   [(a == p.owner, .unauthorized), ((s.programs.get p.id).isNone, .alreadyExists), (p.valid, .policy)]
@@ -111,15 +124,16 @@ theorem RegisterProgram.authority {a p} {w w' : W}
     (h : (RegisterProgram.exec a p).run w = .ok ((), w')) : a = p.owner := by
   simpa using ((ok_iff ..).1 h).1.nth 0 rfl
 
-/-- A registered program is new, signed, and uses the production backend. -/
+/-- A registered program is new and uses the production backend with two ML-DSA-87 roles. -/
 theorem RegisterProgram.sound {a p} {w w' : W}
     (h : (RegisterProgram.exec a p).run w = .ok ((), w')) : w.fam.programs.get p.id = none ∧
-      w'.fam.programs.get p.id = some p ∧ p.proofMode = false ∧ p.backend = .hkdf := by
+      w'.fam.programs.get p.id = some p ∧ p.proofMode = false ∧ p.backend = .hkdf ∧
+      p.resolver.mlDsa87 = true ∧ p.opener.mlDsa87 = true := by
   obtain ⟨hg, rfl⟩ := (ok_iff ..).1 h
   have h1 := hg.nth 1 rfl
   have h2 := hg.nth 2 rfl
   simp only [Option.isNone_iff_eq_none, Program.valid, Bool.and_eq_true, Bool.not_eq_true'] at h1 h2
-  refine ⟨h1, by simp, h2.1.2, ?_⟩
+  refine ⟨h1, by simp, h2.1.2, ?_, h2.2.1.2, h2.2.2⟩
   cases hb : p.backend
   · rfl
   · rw [hb] at h2; simp [Backend.production] at h2

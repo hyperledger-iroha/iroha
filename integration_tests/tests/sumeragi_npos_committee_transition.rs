@@ -154,26 +154,67 @@ fn committee_read_retry_delay(error: &iroha::Error, remaining: Duration) -> Opti
     (delay < remaining).then_some(delay)
 }
 
+/// A ready future can finish its last poll after the timer expires. Check both
+/// sides of the read so that such a response cannot authorize the next step.
+async fn committee_observation_until<T>(
+    deadline: Instant,
+    read: impl Future<Output = T>,
+) -> Result<T> {
+    ensure!(
+        Instant::now() < deadline,
+        "committee status exceeded its original read deadline"
+    );
+    let response = tokio::time::timeout_at(deadline.into(), read)
+        .await
+        .wrap_err("committee status exceeded its original read deadline")?;
+    ensure!(
+        Instant::now() < deadline,
+        "committee status exceeded its original read deadline"
+    );
+    Ok(response)
+}
+
+#[tokio::test]
+async fn committee_observation_rejects_expired_dispatch_and_late_ready_response() -> Result<()> {
+    let mut dispatched = false;
+    assert!(
+        committee_observation_until(Instant::now(), async { dispatched = true })
+            .await
+            .is_err()
+    );
+    assert!(!dispatched);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let late = committee_observation_until(deadline, async {
+        dispatched = true;
+        // Model a synchronous final poll that cannot yield to the outer timer.
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    })
+    .await;
+    assert!(dispatched && late.is_err());
+    assert_eq!(
+        committee_observation_until(Instant::now() + WAIT, async { SELECTION }).await?,
+        SELECTION
+    );
+    Ok(())
+}
+
 /// Retry only an explicitly refused public read; submitted transactions are never replayed.
 async fn read_validator_committee(
     client: &Client,
     target_epoch: u64,
 ) -> Result<iroha::data_model::nexus::ValidatorCommitteeStatusV1> {
-    let deadline = tokio::time::Instant::now() + WAIT;
+    let deadline = Instant::now() + WAIT;
+    let bounded = client.client().with_request_deadline(deadline);
     loop {
-        let result = tokio::time::timeout_at(
+        let result = committee_observation_until(
             deadline,
-            client
-                .client()
-                .nexus()
-                .validator_committee(Some(target_epoch)),
+            bounded.nexus().validator_committee(Some(target_epoch)),
         )
-        .await
-        .wrap_err("committee status exceeded its original read deadline")?;
+        .await?;
         match result {
             Ok(status) => return Ok(status),
             Err(error) => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 let Some(delay) = committee_read_retry_delay(&error, remaining) else {
                     return Err(error.into());
                 };

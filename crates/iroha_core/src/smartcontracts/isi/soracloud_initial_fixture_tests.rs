@@ -964,18 +964,35 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         1,
         BOB_ID.clone(),
     );
-    let bob_other_placement = sample_inrou_service_placement_record_for(
+    let other_lease_start = stx
+        .world
+        .soracloud_service_deployments
+        .get(&other_name)
+        .and_then(|deployment| deployment.service_lease.as_ref())
+        .expect("assigned hosted-service lease")
+        .lease_started_height;
+    let mut bob_other_placement = sample_inrou_service_placement_record_for(
         other_name.clone(),
         other_version,
         &bob_other_runtime,
     );
-    stx.world.soracloud_inrou_service_placements.insert(
-        (
-            bob_other_placement.service_name.as_ref().to_owned(),
-            bob_other_placement.service_version.clone(),
-        ),
-        bob_other_placement,
-    );
+    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
+    bob_other_placement.placements[0].lease_started_height = other_lease_start
+        .checked_sub(1)
+        .expect("deployment follows genesis");
+    stx.world
+        .soracloud_inrou_service_placements
+        .insert(bob_placement_key.clone(), bob_other_placement);
+    let stale_lease_error =
+        require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx)
+            .expect_err("the same host and revision on a prior lease must not grant authority");
+    assert_invariant_contains(&stale_lease_error, "belongs to a different lease");
+    stx.world
+        .soracloud_inrou_service_placements
+        .get_mut(&bob_placement_key)
+        .expect("Bob placement")
+        .placements[0]
+        .lease_started_height = other_lease_start;
     assert_eq!(
         require_soracloud_service_runtime_authority(&ALICE_ID, &victim_name, victim_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::Manager
@@ -984,7 +1001,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::AssignedValidator
     );
-    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
     stx.world
         .soracloud_inrou_service_placements
         .get_mut(&bob_placement_key)

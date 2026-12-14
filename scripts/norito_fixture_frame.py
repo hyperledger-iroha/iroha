@@ -83,8 +83,8 @@ def iroha_hash_hex(data: bytes) -> str:
 def compact_length(value: int) -> bytes:
     """Encode a fixture field length as canonical unsigned LEB128."""
 
-    if value < 0:
-        raise ValueError("compact length must be non-negative")
+    if not 0 <= value < 1 << 64:
+        raise ValueError("compact length must fit in u64")
     encoded = bytearray()
     while True:
         byte = value & 0x7F
@@ -103,6 +103,8 @@ def _decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
     while offset < len(data) and shift <= 63:
         byte = data[offset]
         offset += 1
+        if shift == 63 and byte > 1:
+            raise ValueError("overflowing compact field length")
         value |= (byte & 0x7F) << shift
         if byte & 0x80 == 0:
             if data[start:offset] != compact_length(value):
@@ -149,6 +151,26 @@ def signed_transaction_payload(data: bytes) -> bytes:
         raise ValueError("empty SignedTransaction.authority_witness")
     if offset != len(data):
         raise ValueError("SignedTransaction has trailing or legacy envelope fields")
+
+    # The witness is outside the hashed payload. Check its framing independently
+    # without interpreting the authority's policy or verifying its signature.
+    if witness[:4] == b"\x00" * 4:
+        algorithm, pos = read_norito_field(witness, 4, "AuthorityWitness.algorithm")
+        key, pos = read_norito_field(witness, pos, "AuthorityWitness.key")
+        if (
+            len(algorithm) != 4
+            or len(key) <= 8
+            or int.from_bytes(key[:8], "little") != len(key) - 8
+        ):
+            raise ValueError("malformed single-key authority witness")
+    elif witness[:4] == b"\x01\x00\x00\x00":
+        policy, pos = read_norito_field(witness, 4, "AuthorityWitness.policy")
+        if not policy:
+            raise ValueError("empty multisig authority witness policy")
+    else:
+        raise ValueError("invalid authority witness discriminant")
+    if pos != len(witness):
+        raise ValueError("trailing authority witness fields")
     return payload
 
 

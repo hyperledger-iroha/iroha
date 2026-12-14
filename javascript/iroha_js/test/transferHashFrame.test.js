@@ -95,6 +95,20 @@ for (const [label, value, code] of [
   });
 }
 
+test('both hash readers bind the Rust ML-DSA witness to the algorithm of its account', () => {
+  const vector = JSON.parse(readFileSync(new URL(
+    '../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json', import.meta.url,
+  ), 'utf8'));
+  const signed = Buffer.from(vector.expected.signed_transaction_versioned_hex, 'hex');
+  const prefix = vector.transfer_input.account_chain_discriminant;
+  const [, , , mlDsaWitness] = splitEnvelope(signed);
+  const substituted = envelope(payload, multisig, signature, mlDsaWitness);
+  for (const hash of [browserSignedTransactionHashHex, _browserSignedTransferTransactionHashHex]) {
+    assert.equal(hash(signed, prefix), vector.expected.signed_transaction_hash_hex);
+    assert.throws(() => hash(substituted, 753), { code: 'authority_mismatch' });
+  }
+});
+
 test('transfer-only and general hash refuse a witness that does not bind the authority', () => {
   // A structurally valid Ed25519 key (RFC 8032 TEST 1) of another account.
   const other = encodeAuthorityWitness(singleAuthorityWitness('ed25519', Buffer.from(

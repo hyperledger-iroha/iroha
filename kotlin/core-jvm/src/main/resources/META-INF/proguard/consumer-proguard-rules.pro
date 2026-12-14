@@ -25,3 +25,7 @@
 # X.509 signing preparation JNI entrypoint and native-thrown stable error constructor.
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationNative { native <methods>; }
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationException { public <init>(int); }
+
+# Complete Rust native-payment workflow and closed error constructor used by JNI.
+-keep,allowoptimization class org.hyperledger.iroha.sdk.client.NativePaymentNative { native <methods>; }
+-keep,allowoptimization class org.hyperledger.iroha.sdk.client.NativePaymentException { public <init>(int); }

@@ -102,6 +102,23 @@ pub(super) mod original_recovery_release_tests {
     }
 
     fn observe_original_release(kura: &Arc<Kura>, fence: usize, operation: impl FnOnce()) {
+        // Observing the tree and releasing publication fences must leave the
+        // original store lock in place, including on refusal and unwind.
+        #[cfg(windows)]
+        let check_store_lock = || {
+            let root = kura.store_root();
+            assert!(matches!(
+                Kura::acquire_store_root_lock(&root, false),
+                Err(Error::Locked(_))
+            ));
+            iroha_fs::FileMetadata::symlink_metadata(
+                &root.join(crate::kura::STORE_ROOT_LOCK_FILE_NAME),
+            )
+            .unwrap()
+            .identity()
+        };
+        #[cfg(windows)]
+        let original_store_lock = check_store_lock();
         let budget = kura.transaction_history_budget();
         let mut registration = crate::unit_test_support::release_registration(&budget);
         let original = kura.publication_fences_for_test()[fence]
@@ -121,6 +138,8 @@ pub(super) mod original_recovery_release_tests {
                 .is_pending()
         );
         operation();
+        #[cfg(windows)]
+        assert_eq!(check_store_lock(), original_store_lock);
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
             1,

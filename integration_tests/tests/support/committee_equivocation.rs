@@ -303,11 +303,15 @@ async fn stop_process_cleanly(peer: &NetworkPeer) -> Result<()> {
 
 async fn consensus_status(
     peer: &NetworkPeer,
+    deadline: Instant,
 ) -> Result<iroha::data_model::sumeragi::SumeragiStatus> {
-    let client = peer.client().client().clone();
-    read_on_dedicated_thread(move || client.get_sumeragi_status())
-        .await
-        .wrap_err("consensus status worker failed")
+    let client = peer.client().client().with_request_deadline(deadline);
+    committee_observation_until(
+        deadline,
+        read_on_dedicated_thread(move || client.get_sumeragi_status()),
+    )
+    .await?
+    .wrap_err("consensus status worker failed")
 }
 
 /// Double-sign the next uncommitted height as `offender` through `carrier`'s transport.
@@ -359,7 +363,7 @@ pub async fn double_sign(
     loop {
         let mut applying = false;
         for process in &witness_processes {
-            let status = consensus_status(process).await?;
+            let status = consensus_status(process, deadline).await?;
             ensure!(
                 status.instance == certificate.instance.0
                     && status.applied_height <= tip.height()
@@ -398,6 +402,10 @@ pub async fn double_sign(
         .index_of(signer.public_key())
         .ok_or_else(|| eyre!("offender key is not a member of the authenticated committee"))?;
     let signed = |view: u64, label: &[u8]| -> Result<Vote> {
+        ensure!(
+            Instant::now() < deadline,
+            "offence signing deadline elapsed"
+        );
         let mut vote = Vote {
             kind: VoteKind::Prepare,
             instance: certificate.instance,
@@ -483,7 +491,7 @@ pub async fn double_sign(
             let mut views = Vec::with_capacity(witness_processes.len());
             let mut reported = Vec::with_capacity(witness_processes.len());
             for process in &witness_processes {
-                let status = consensus_status(process).await?;
+                let status = consensus_status(process, deadline).await?;
                 ensure!(
                     status.height == height
                         && status.applied_height == tip.height()
@@ -529,6 +537,10 @@ pub async fn double_sign(
                 let recipient = core_key(process.network_peer_id().public_key())
                     .map_err(|error| eyre!("voter transport key: {error}"))?;
                 ensure!(
+                    Instant::now() < deadline,
+                    "offence delivery deadline elapsed"
+                );
+                ensure!(
                     matches!(transport.send(&recipient, &frame), SendOutcome::Admitted),
                     "the transport refused a signed vote for voter {}",
                     process.id()
@@ -543,7 +555,7 @@ pub async fn double_sign(
             for ((process, before), retained) in
                 witness_processes.iter().zip(&reported).zip(&mut retained)
             {
-                let status = consensus_status(process).await?;
+                let status = consensus_status(process, deadline).await?;
                 ensure!(
                     status.height == height && status.applied_height == tip.height(),
                     "the double-signed height advanced before every voter retained the conflict"
@@ -556,13 +568,13 @@ pub async fn double_sign(
                 );
                 *retained |= observed == before + 1;
             }
-            if retained.iter().all(|retained| *retained) {
-                return Ok((first, second));
-            }
             ensure!(
                 Instant::now() < deadline,
                 "voters did not all retain the conflicting signed votes"
             );
+            if retained.iter().all(|retained| *retained) {
+                return Ok((first, second));
+            }
             sleep(POLL).await;
         }
     }

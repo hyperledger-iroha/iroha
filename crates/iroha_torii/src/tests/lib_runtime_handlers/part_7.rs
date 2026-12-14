@@ -919,6 +919,39 @@ fn mutate_authoritative_hosted_http_runtime(
     runtimes.insert(key, runtime);
 }
 #[cfg(feature = "app_api")]
+fn seed_hosted_http_rollback(app: &mut SharedAppState) -> u64 {
+    // Re-select the original bundle and its sticky disks. The retained health rows
+    // still describe the old process until the validators observe this rollback.
+    let state = Arc::get_mut(&mut Arc::get_mut(app).unwrap().state).unwrap();
+    let started_at = state.view().authenticated_query_ledger_time_ms().unwrap();
+    let events = state.world.soracloud_service_audit_events_mut_for_testing();
+    let mut event = events.view().get(&1).cloned().expect("initial deployment");
+    event.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Rollback;
+    event.from_version = Some("2026.03.0".to_owned());
+    event.sequence += 1;
+    event.process_generation += 1;
+    event.block_timestamp_ms = started_at;
+    event.validate().expect("valid rollback audit");
+    let (sequence, generation) = (event.sequence, event.process_generation);
+    events.insert(sequence, event);
+    mutate_hosted_http_deployment(app, |deployment| {
+        deployment.process_started_sequence = sequence;
+        deployment.process_generation = generation;
+    });
+    started_at
+}
+#[cfg(feature = "app_api")]
+fn observe_hosted_http_replica(app: &mut SharedAppState, slot: u16, updated_at_ms: u64) {
+    let state = Arc::get_mut(&mut Arc::get_mut(app).unwrap().state).unwrap();
+    mutate_authoritative_hosted_http_runtime(
+        &mut state.world,
+        "web_portal",
+        "2026.02.0",
+        slot,
+        |runtime| runtime.updated_at_ms = updated_at_ms,
+    );
+}
+#[cfg(feature = "app_api")]
 fn inject_hosted_http_active_rollout(app: &mut SharedAppState) {
     mutate_hosted_http_deployment(app, |deployment| {
         let rollout = iroha_data_model::soracloud::SoraServiceRolloutStateV1 {
@@ -1677,7 +1710,8 @@ async fn hosted_http_incoming_proxy_rejects_stale_generation_missing_and_duplica
     let old = super::resolve_exact_hosted_http_runtime_target(&app, "web_portal", "2026.02.0", 1)
         .unwrap();
     // A fresh healthy observation can select the same version and slot after a restart.
-    mutate_hosted_http_deployment(&mut app, |deployment| deployment.process_generation += 1);
+    let started_at = seed_hosted_http_rollback(&mut app);
+    observe_hosted_http_replica(&mut app, 1, started_at);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut snapshot = app.soracloud_runtime.as_ref().unwrap().snapshot();
     let plan = snapshot
@@ -1955,6 +1989,64 @@ fn hosted_http_test_readiness(app: &SharedAppState) -> soracloud::InrouReadiness
     )
     .expect("project readiness")
     .expect("Inrou workload")
+}
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn hosted_http_readiness_and_ingress_ignore_delayed_health_after_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let before = hosted_http_test_readiness(&app);
+    assert!(before.ready);
+    let started_at = seed_hosted_http_rollback(&mut app);
+    let route = hosted_http_health_route(&app);
+    assert_eq!(route.service_version, before.service_version);
+    assert_eq!(route.process_generation, before.process_generation + 1);
+    let uri = "/app/v1/health".parse().unwrap();
+    let select = |app: &SharedAppState| {
+        super::resolve_hosted_http_runtime_target(app, &route, None, &HttpMethod::GET, &uri, b"")
+    };
+    let exact = |app: &SharedAppState| {
+        super::resolve_exact_hosted_http_runtime_target(app, "web_portal", "2026.02.0", 1)
+    };
+
+    // Even the listener matches the new generation, so only the observation time
+    // distinguishes a delayed report for the old process from a new one.
+    let mut snapshot = app.soracloud_runtime.as_ref().unwrap().snapshot();
+    let plan = snapshot
+        .services
+        .get_mut("web_portal")
+        .unwrap()
+        .get_mut("2026.02.0")
+        .unwrap();
+    plan.process_generation = Some(route.process_generation);
+    Arc::get_mut(&mut app).unwrap().soracloud_runtime =
+        Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+    observe_hosted_http_replica(&mut app, 1, started_at - 1);
+    observe_hosted_http_replica(&mut app, 2, started_at + 1);
+    assert_eq!(hosted_http_test_readiness(&app).healthy_replicas, 0);
+    assert_eq!(
+        select(&app).unwrap_err().kind,
+        SoracloudRuntimeExecutionErrorKind::Unavailable
+    );
+    assert_eq!(
+        exact(&app).unwrap_err().kind,
+        SoracloudRuntimeExecutionErrorKind::Unavailable
+    );
+    observe_hosted_http_replica(&mut app, 2, started_at);
+    assert_eq!(hosted_http_test_readiness(&app).healthy_replicas, 1);
+    assert_eq!(select(&app).unwrap().replica_slot, 2);
+    observe_hosted_http_replica(&mut app, 1, started_at);
+    assert!(hosted_http_test_readiness(&app).ready);
+    assert_eq!(exact(&app).unwrap().replica_slot, 1);
+
+    mutate_hosted_http_deployment(&mut app, |deployment| {
+        deployment.process_started_sequence += 1;
+    });
+    assert_eq!(hosted_http_test_readiness(&app).healthy_replicas, 0);
+    assert_eq!(
+        select(&app).unwrap_err().kind,
+        SoracloudRuntimeExecutionErrorKind::Unavailable
+    );
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
@@ -2297,20 +2389,8 @@ async fn hosted_http_runtime_target_rejects_stale_local_process_generation() {
         iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
         iroha_data_model::soracloud::SoraServiceHealthStatusV1::Unavailable,
     );
-    {
-        let app_mut = Arc::get_mut(&mut app).expect("unique app state");
-        let state = Arc::get_mut(&mut app_mut.state).expect("unique state");
-        let service_name: Name = "web_portal".parse().expect("service name");
-        let mut deployments = state
-            .world
-            .soracloud_service_deployments_mut_for_testing()
-            .block();
-        deployments
-            .get_mut(&service_name)
-            .expect("deployment")
-            .process_generation = 2;
-        deployments.commit();
-    }
+    let started_at = seed_hosted_http_rollback(&mut app);
+    observe_hosted_http_replica(&mut app, 1, started_at);
     let route_match = hosted_http_health_route(&app);
     let method = HttpMethod::GET;
     let uri: axum::http::Uri = "/app/v1/health".parse().expect("uri");

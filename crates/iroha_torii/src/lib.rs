@@ -10843,11 +10843,12 @@ async fn authenticate_identifier_owner_request(
     method: &axum::http::Method,
     uri: &axum::http::Uri,
     body: &[u8],
+    max_body_bytes: usize,
 ) -> Result<AccountId, Error> {
     if method != axum::http::Method::POST
         || uri.query().is_some()
         || body.is_empty()
-        || body.len() > 16_384
+        || body.len() > max_body_bytes
     {
         return Err(identifier_conversion_error(
             "owner PRF requires a bounded exact POST body without a query",
@@ -11114,7 +11115,12 @@ fn identifier_policy_summary_dto(
         policy_id: policy.id.to_string(),
         program_id: policy.program_id.to_string(),
         owner: policy.owner.to_string(),
-        active: policy.active,
+        // The client receives a single active flag for both policies. A deactivated
+        // program must immediately cease authorizing new resolver attestations.
+        active: program_policy.is_some_and(|program| {
+            identifier_resolution::require_supported_program_policy(program).is_ok()
+                && identifier_resolution::identifier_attestor(policy, program).is_ok()
+        }),
         normalization: identifier_normalization_label(policy.normalization).to_owned(),
         resolver_public_key: program_policy
             .map(|policy| policy.resolver_public_key.to_string())
@@ -22903,6 +22909,11 @@ fn healthy_authoritative_hosted_http_replicas(
     ) else {
         return Vec::new();
     };
+    let Some(observation_window) =
+        iroha_core::soracloud_runtime::inrou_process_observation_window(state_view, deployment)
+    else {
+        return Vec::new();
+    };
 
     placements
         .iter()
@@ -22914,6 +22925,7 @@ fn healthy_authoritative_hosted_http_replicas(
             ))?;
             (placement.host_availability.is_available()
                 && placement.lease_started_height == lease.lease_started_height
+                && observation_window.contains(&runtime_state.updated_at_ms)
                 && iroha_core::soracloud_runtime::inrou_runtime_has_open_checkpoint(
                     lease,
                     runtime_state,
@@ -34218,8 +34230,15 @@ async fn handler_ram_lfe_execute(
         "v1/ram-lfe/programs/{program_id}/execute",
     )
     .await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        OWNER_EXECUTE_MAX_BODY_BYTES,
+    )
+    .await?;
     let request: routing::RamLfeExecuteRequestDto = norito::json::from_slice(body.as_ref())
         .map_err(|error| identifier_conversion_error(error.to_string()))?;
 
@@ -34382,8 +34401,15 @@ async fn handler_identifier_resolve(
     body: axum::body::Bytes,
 ) -> Result<AxResponse, Error> {
     check_access(&app, &headers, Some(remote.ip()), "v1/identifiers/resolve").await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        IDENTIFIER_OWNER_MAX_BODY_BYTES,
+    )
+    .await?;
     let request: routing::IdentifierResolveRequestDto = norito::json::from_slice(body.as_ref())
         .map_err(|error| identifier_conversion_error(error.to_string()))?;
 
@@ -34476,8 +34502,15 @@ async fn handler_identifier_claim_receipt(
         "v1/accounts/{account_id}/identifiers/claim-receipt",
     )
     .await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        IDENTIFIER_OWNER_MAX_BODY_BYTES,
+    )
+    .await?;
     let request: routing::IdentifierResolveRequestDto = norito::json::from_slice(body.as_ref())
         .map_err(|error| identifier_conversion_error(error.to_string()))?;
 
@@ -34532,16 +34565,17 @@ async fn handler_identifier_claim_receipt(
                 "prepare cannot contain an opening or phone attestation",
             ));
         }
+        identifier_resolution::require_supported_program_policy(&program_policy)
+            .map_err(|value| identifier_execution_error(&value))?;
+        let attestor = identifier_resolution::identifier_attestor(&policy, &program_policy)
+            .map_err(|error| identifier_conversion_error(error.to_string()))?;
         let normalized = zeroize::Zeroizing::new(
             policy
                 .normalization
                 .normalize(&request.normalized_input)
                 .map_err(|error| identifier_conversion_error(error.to_string()))?,
         );
-        if policy.program_id != program_policy.program_id
-            || policy.owner != program_policy.owner
-            || normalized.as_str() != request.normalized_input.as_str()
-        {
+        if normalized.as_str() != request.normalized_input.as_str() {
             return Err(identifier_conversion_error(
                 "prepare input must match the exact native policy normalization",
             ));
@@ -34558,35 +34592,7 @@ async fn handler_identifier_claim_receipt(
         let output_opening = resolver
             .owner_prf_opening(&program_policy, &execution)
             .map_err(|value| identifier_execution_error(&value))?;
-        let phone_like = policy.id.kind.as_ref() == "phone"
-            || policy.normalization
-                == iroha_data_model::identifier::IdentifierNormalization::PhoneE164
-            || policy.program_id.to_string() == "phone_retail";
-        let phone_retail_canonicality_payload = if phone_like {
-            if !policy.id.is_phone_retail()
-                || policy.normalization
-                    != iroha_data_model::identifier::IdentifierNormalization::PhoneE164
-                || policy.program_id.to_string() != "phone_retail"
-            {
-                return Err(identifier_conversion_error(
-                    "prepare requires the exact phone#retail contract",
-                ));
-            }
-            let key = policy
-                .phone_retail_attestor_public_key
-                .as_ref()
-                .ok_or_else(|| {
-                    identifier_conversion_error(
-                        "phone#retail requires an independently pinned attestor key",
-                    )
-                })?;
-            if key == &program_policy.resolver_public_key
-                || key == &program_policy.output_opening_public_key
-            {
-                return Err(identifier_conversion_error(
-                    "phone attestor must be independent of native resolver and opener",
-                ));
-            }
+        let phone_retail_canonicality_payload = if attestor.is_some() {
             Some(
                 iroha_data_model::identifier::PhoneRetailCanonicalityPayloadV1 {
                     network_id,
@@ -41634,15 +41640,22 @@ ingress,
                                 &(format!("program at index {index}: {error}")),
                             )
                         })?;
-                    service.register_program_runtime(
-                        program_cfg.program_id.clone(),
-                        program_cfg.secret.clone(),
-                        program_cfg.hidden_program.clone(),
-                        signer,
-                        program_cfg
-                            .receipt_ttl
-                            .and_then(|ttl| u64::try_from(ttl.as_millis()).ok()),
-                    );
+                    service
+                        .register_program_runtime(
+                            program_cfg.program_id.clone(),
+                            program_cfg.secret.clone(),
+                            program_cfg.hidden_program.clone(),
+                            signer,
+                            program_cfg
+                                .receipt_ttl
+                                .and_then(|ttl| u64::try_from(ttl.as_millis()).ok()),
+                        )
+                        .map_err(|error| {
+                            ToriiBuildError::invalid_configuration(
+                                "ram_lfe.programs[].signer_private_key",
+                                &(format!("program at index {index}: {error}")),
+                            )
+                        })?;
                 }
                 Ok(Some(service))
             })

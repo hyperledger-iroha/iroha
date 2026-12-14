@@ -20,6 +20,7 @@ on:
       - "crates/iroha_core_privacy/**"
       - "crates/ivm/**"
       - "crates/iroha_measurement/**"
+      - "IrohaSwift/NoritoBridge.xcframework"
       - "crates/iroha_plonk/build.rs"
       - "crates/iroha_plonk/build_support/**"
       - "crates/iroha_plonk/tests/source_identity.rs"
@@ -152,15 +153,17 @@ jobs:
       - name: Require a native host and real link creation
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
+          HOST_LOG_DIR: target/platform-native
         run: &native-host-check |
           set -euo pipefail
-          mkdir -p target/platform-native
-          python - <<'PY' | tee target/platform-native/host.log
+          mkdir -p "$HOST_LOG_DIR"
+          python - <<'PY' 2>&1 | tee "$HOST_LOG_DIR/host.log"
           import os
           from pathlib import Path
           import platform
           import subprocess
-          import tempfile
+
+          from scripts.windows_native_consumers import check_checkout_link, check_link_creation
 
           version = subprocess.check_output(["rustc", "-vV"], text=True)
           print(version, flush=True)
@@ -168,23 +171,9 @@ jobs:
           host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
           if host != os.environ["EXPECTED_TARGET"]:
               raise SystemExit("native host differs from the selected target")
-          swift_link = Path("IrohaSwift/NoritoBridge.xcframework")
-          expected_link = os.path.join("..", "dist", "NoritoBridge.xcframework")
-          if not swift_link.is_symlink() or os.readlink(swift_link) != expected_link:
-              raise SystemExit("native source identity requires the exact tracked Swift output link")
-          with tempfile.TemporaryDirectory() as temporary:
-              root = Path(temporary)
-              target = root / "file"
-              target.write_bytes(b"native-link-probe")
-              directory = root / "directory"
-              directory.mkdir()
-              try:
-                  (root / "file-link").symlink_to(target)
-                  (root / "directory-link").symlink_to(directory, target_is_directory=True)
-              except OSError as error:
-                  raise SystemExit("native link tests require symlink privilege or Windows Developer Mode: " + str(error))
-              assert (root / "file-link").is_symlink()
-              assert (root / "directory-link").is_symlink()
+          check_link_creation()
+          check_checkout_link(Path.cwd())
+          print("Verified native file and directory symlinks and the tracked Swift link")
           PY
       - name: Prepare the current-user known folder on hosted Windows
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
@@ -478,41 +467,26 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - name: Require the selected native compiler
+      - name: Require a native host and real link creation
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
+          HOST_LOG_DIR: target/platform-workflow
+        run: *native-host-check
+      - name: Execute the actual Rust SDK workflow and private-key suites
+        # These component tests use real host custody and locking. Engine
+        # reconstruction alone cannot establish a process restart.
         run: |
           set -euo pipefail
-          mkdir -p target/platform-workflow
-          python - <<'PYTHON' | tee target/platform-workflow/host.log
-          import os
-          import platform
-          import subprocess
-
-          version = subprocess.check_output(["rustc", "-vV"], text=True)
-          print(version, flush=True)
-          print(platform.platform(), flush=True)
-          host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
-          if host != os.environ["EXPECTED_TARGET"]:
-              raise SystemExit("workflow tests require the selected native compiler")
-          PYTHON
-      - name: Execute the actual Rust SDK storage and engine suites
-        # File storage uses real host custody and locking. These are SDK component
-        # tests; an engine reconstruction test does not establish a process restart.
-        run: |
-          set -euo pipefail
-          for suite in storage engine_tests; do
-            cargo test --locked -p iroha --lib "workflow::${suite}::" -- --test-threads=1 --format=pretty --color=never \
-              2>&1 | tee "target/platform-workflow/$suite.log"
-          done
+          cargo test --locked -p iroha --lib -- workflow:: config::private_key_file::tests:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/sdk.log
           python - <<'PYTHON'
           from pathlib import Path
           import sys
-          from scripts.windows_native_consumers import verify_result, workflow_suites
+          from scripts.windows_native_consumers import sdk_suite, verify_result
 
-          for name, suite in workflow_suites(windows=sys.platform == "win32").items():
-              log = Path(f"target/platform-workflow/{name}.log")
-              verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
+          suite = sdk_suite(windows=sys.platform == "win32")
+          log = Path("target/platform-workflow/sdk.log")
+          verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
           PYTHON
       - name: Retain actual SDK runtime results
         if: always()
@@ -547,19 +521,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - name: Require the native Windows compiler
-        run: |
-          set -euo pipefail
-          mkdir -p target/platform-consumers
-          python - <<'PYTHON' | tee target/platform-consumers/host.log
-          import subprocess
-
-          version = subprocess.check_output(["rustc", "-vV"], text=True)
-          print(version, flush=True)
-          host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
-          if host != "x86_64-pc-windows-msvc":
-              raise SystemExit("consumer checks require native Windows MSVC")
-          PYTHON
+      - name: Require native Windows and real link creation
+        env:
+          EXPECTED_TARGET: x86_64-pc-windows-msvc
+          HOST_LOG_DIR: target/platform-consumers
+        run: *native-host-check
       - name: Execute native process CPU timing and proof parity tests
         run: |
           set -euo pipefail
@@ -614,6 +580,7 @@ jobs:
         shell: bash
         env:
           EXPECTED_TARGET: x86_64-pc-windows-msvc
+          HOST_LOG_DIR: target/platform-native
         run: *native-host-check
       - name: Prepare the hosted Windows port lease directory owner
         if: matrix.group == 'network' && runner.os == 'Windows' && runner.environment == 'github-hosted'

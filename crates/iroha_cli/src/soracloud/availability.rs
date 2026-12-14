@@ -28,6 +28,7 @@ pub(super) fn preflight<'a>(
     let mut reserved = BTreeMap::new();
     let mut current = BTreeMap::new();
     let mut pending = BTreeMap::new();
+    let mut inclusion_height = None;
     for service in &snapshot.services {
         if current
             .insert(service.service_name.as_str(), service)
@@ -38,7 +39,34 @@ pub(super) fn preflight<'a>(
                 service.service_name
             ));
         }
-        if let Some(record) = &service.inrou_placement {
+        let Some(revision) = service
+            .latest_revision
+            .as_ref()
+            .filter(|revision| revision.runtime == SoraContainerRuntimeV1::Inrou)
+        else {
+            continue;
+        };
+        let name = &service.service_name;
+        let lease = service
+            .service_lease
+            .as_ref()
+            .ok_or_else(|| eyre!("Inrou service `{name}` has no authoritative lease"))?;
+        let requirements = service.inrou_requirements.as_ref().ok_or_else(|| {
+            eyre!("Inrou service `{name}` is missing current scheduling requirements")
+        })?;
+        let height = requirements.earliest_inclusion_height(name)?;
+        if *inclusion_height.get_or_insert(height) != height {
+            return Err(eyre!(
+                "Inrou service `{name}` has a different snapshot height"
+            ));
+        }
+        // Expiry releases both reserved and unfilled slots, but the deployment
+        // still exists for name and revision preconditions. Suspension keeps disks.
+        if height >= lease.authoritative_state.lease_expires_height {
+            continue;
+        }
+        let retained = service.inrou_placement.as_ref();
+        if let Some(record) = retained {
             for slot in &record.placements {
                 if let Some(owner) = reserved.insert(
                     slot.validator_account_id.clone(),
@@ -52,8 +80,21 @@ pub(super) fn preflight<'a>(
                 }
             }
         }
-        if let Some(demand) = PlacementDemand::waiting(service)? {
-            pending.insert(service.service_name.parse::<Name>()?, demand);
+        if lease.effective_status == SoraServiceLeaseStatusV1::Active
+            && retained
+                .is_none_or(|record| record.placements.len() < usize::from(revision.replicas))
+        {
+            pending.insert(
+                name.parse::<Name>()?,
+                PlacementDemand {
+                    version: &revision.service_version,
+                    replicas: revision.replicas,
+                    targets: &requirements.placement_targets,
+                    guest_platform: &requirements.guest_platform,
+                    costs: ReplicaCost::from_revision(revision)?,
+                    retained,
+                },
+            );
         }
     }
     // Torii executes the signed requests in order. New placements consume capacity for every
@@ -139,39 +180,7 @@ struct PlacementDemand<'a> {
     retained: Option<&'a SoraInrouServicePlacementRecordV1>,
 }
 
-impl<'a> PlacementDemand<'a> {
-    fn waiting(service: &'a ServiceStatusOutput) -> Result<Option<Self>> {
-        let Some(revision) = &service.latest_revision else {
-            return Ok(None);
-        };
-        let retained = service.inrou_placement.as_ref();
-        if revision.runtime != SoraContainerRuntimeV1::Inrou
-            || retained
-                .is_some_and(|record| record.placements.len() == usize::from(revision.replicas))
-        {
-            return Ok(None);
-        }
-        let name = &service.service_name;
-        let lease = service
-            .service_lease
-            .as_ref()
-            .ok_or_else(|| eyre!("Inrou service `{name}` has no authoritative lease"))?;
-        if lease.effective_status != SoraServiceLeaseStatusV1::Active {
-            return Ok(None);
-        }
-        let requirements = service.inrou_requirements.as_ref().ok_or_else(|| {
-            eyre!("cannot predict unassigned slots for Inrou service `{name}` without its scheduling requirements")
-        })?;
-        Ok(Some(Self {
-            version: &revision.service_version,
-            replicas: revision.replicas,
-            targets: &requirements.placement_targets,
-            guest_platform: &requirements.guest_platform,
-            costs: ReplicaCost::from_revision(revision)?,
-            retained,
-        }))
-    }
-
+impl PlacementDemand<'_> {
     fn assign(
         &self,
         name: &Name,

@@ -12,7 +12,7 @@ import {
   withNoritoWireLayout,
 } from "../src/noritoValueCodecs.js";
 import {
-  browserSignedTransactionHashHex, browserTransactionPayloadHashHex,
+  _browserSignedTransferTransactionHashHex, browserSignedTransactionHashHex, browserTransactionPayloadHashHex,
   buildBrowserTransferPayload, finalizeBrowserSignedTransaction,
   validateBrowserTransferSignable,
 } from "../src/transactionCodec.js";
@@ -131,6 +131,39 @@ test("existing transfer builder and external signer reproduce dense fixture with
     assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey, { format: "bare" }).signedTransaction, currentSigned);
     assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey).signedTransaction, Buffer.concat([Buffer.of(1), currentSigned]));
   });
+});
+
+test("single-key witnesses bind both layouts to the payload authority", () => {
+  // AuthorityWitness::Single has a framed Algorithm and raw Vec<u8> key.
+  // The compact prefix is pinned by account/witness/codec_tests.rs.
+  for (const [signed, prefix, algorithmOffset, countOffset, readers] of [
+    [Buffer.concat([Buffer.of(1), currentSigned]), "32000000000400000000282000000000000000", 6, 11, [
+      (bytes) => browserSignedTransactionHashHex(bytes, 753),
+      (bytes) => _browserSignedTransferTransactionHashHex(bytes, 753),
+    ]],
+    [denseSigned, "250001002120", 3, 5, [
+      (bytes) => browserSignedTransactionHashHex(bytes, 753, denseBareOptions),
+    ]],
+  ]) {
+    const witness = Buffer.concat([Buffer.from(prefix, "hex"), publicKey]);
+    const start = signed.length - witness.length;
+    assert.deepEqual(signed.subarray(start), witness);
+    assert.deepEqual(signed.subarray(start - 2, start), Buffer.of(1, 0));
+    for (const read of readers) {
+      assert.equal(read(signed).length, 64);
+      assert.throws(() => read(signed.subarray(0, start)), { code: "malformed_payload" });
+      for (const [offset, code] of [
+        [1, "malformed_signed_transaction"],
+        [algorithmOffset, "malformed_signed_transaction"],
+        [countOffset, "malformed_signed_transaction"],
+        [witness.length - 1, "authority_mismatch"],
+      ]) {
+        const substituted = Buffer.from(signed);
+        substituted[start + offset] ^= 1;
+        assert.throws(() => read(substituted), { name: "BrowserTransactionCodecError", code });
+      }
+    }
+  }
 });
 
 test("dense transaction options, truncation, suffixes, and noncanonical tags fail closed", (t) => {

@@ -2702,15 +2702,19 @@ symbols).
   admission writes no controller record.
 - **Protocol accounts and implicit receive.** No caller depends on a user
   funding a protocol account that does not exist yet. Protocol logic creates
-  its custody before moving value into it (`ensure_custody_account` in
-  `isi/helpers.rs`, called by escrow, bond, VPN lease, atomic settlement and
-  native AMX; game and NFT custody insert their rows), and embedded protocol
-  movements require an existing destination
+  its custody before moving value into it. Escrow, bond, VPN lease, atomic
+  settlement, native AMX and contract deployment call `ensure_custody_account`
+  in `isi/helpers.rs`. Game and NFT custody insert their rows.
+  Embedded protocol movements require an existing destination
   (`NumericAssetDestinationAdmissionPolicy::ExistingAccount` in `isi/asset.rs`
   `embedded_user`). Only user-authored transfers (`transaction_user`), NFT and
   RWA transfers reach `ensure_receiving_account`. `ensure_custody_account` keeps
   accepting an existing row, which now only genesis or the owner can have
-  created. Genesis validation gains a check, which no code makes today, that
+  created. Contract deployment validates the lifecycle binding against the
+  address-derived subject before creating the controllerless row. Repeated
+  binding preserves its metadata and emits no second creation event. Ordinary
+  `Register<Account>` still rejects protocol IDs after genesis.
+  Genesis validation gains a check, which no code makes today, that
   every profile custody and keyless-role account a profile names
   (`iroha_config/src/profile.rs` `protocol_custody_account` and
   `keyless_role_account`, already `AccountId::protocol` IDs) is registered in

@@ -10,16 +10,10 @@ mod policy_history_tests;
 mod history_tests;
 
 use super::*;
-use crate::{
-    smartcontracts::{Execute as _, isi::staking::tests::delegation_fixture_terms},
-    sumeragi::test_chain::CertifiedTestChain,
-};
+use crate::sumeragi::test_chain::CertifiedTestChain;
 use iroha_data_model::{
-    isi::{Mint, staking::ClaimPublicLaneRewards},
-    nexus::{
-        PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1, PublicLaneStakeShare,
-        PublicLaneValidatorRecord, PublicLaneValidatorStatus,
-    },
+    isi::staking::ClaimPublicLaneRewards,
+    nexus::{PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     oracle::{
         FeedConfigVersion, Observation, ObservationBody, ObservationOutcome, ObservationValue,
     },
@@ -37,6 +31,9 @@ use std::collections::BTreeMap;
 // historical instants straddle the Honiara earning-month boundary.
 const CONVERSION_TIME: u64 = 1_735_689_600_000;
 const EARNING_TIME: u64 = CONVERSION_TIME - 2 * 86_400_000;
+const STAKE_PER_VALIDATOR: u32 = 5_000;
+const SELF_BOND: u32 = 1_000;
+const NOMINATIONS: [(u8, u32); 2] = [(3, 1_500), (4, 2_500)];
 
 struct ScheduledRewardFixture {
     chain: CertifiedTestChain,
@@ -53,7 +50,187 @@ struct ScheduledRewardFixture {
 impl ScheduledRewardFixture {
     fn assert_supply_preserved(&self, world: &impl WorldReadOnly) {
         assert_eq!(self.pool.reconciled_supply(world), self.issued_supply);
+        assert_reward_stake(world, self.two_validators);
     }
+}
+
+/// The signed stake escrow is separate from the payout pool and every claimant.
+fn assert_reward_stake(world: &impl WorldReadOnly, two_validators: bool) {
+    let policy = world.parameters().require_staking_policy().unwrap();
+    assert_eq!(policy.stake_asset_id, xor_asset());
+    assert_eq!(policy.stake_escrow_account_id, account(7));
+    let escrow = AssetId::new(
+        policy.stake_asset_id.clone(),
+        policy.stake_escrow_account_id.clone(),
+    );
+    let npos = world.sumeragi_npos_parameters().unwrap().unwrap();
+    let mut total = Quantity::zero();
+    for seed in [2, 5].into_iter().take(if two_validators { 2 } else { 1 }) {
+        let key = (LaneId::SINGLE, account(seed));
+        let record = world.public_lane_validators().get(&key).unwrap();
+        assert!(record.self_stake >= npos.min_self_bond);
+        assert_eq!(record.total_stake, Quantity::from(STAKE_PER_VALIDATOR));
+        assert_eq!(
+            world.public_lane_stake_custody().get(&key),
+            Some(&(escrow.clone(), record.total_stake.clone()))
+        );
+        total = total.checked_add(&record.total_stake).unwrap();
+    }
+    assert_eq!(
+        world.public_lane_stake_reserves().get(&escrow),
+        Some(&total)
+    );
+    assert_eq!(world.assets().get(&escrow).unwrap().as_ref(), &total);
+}
+
+/// Execute the signed genesis registrations and both owner-signed nominations
+/// before the payout lifecycle starts capturing service.
+#[inline(never)]
+fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedTestChain {
+    use crate::{
+        smartcontracts::isi::staking::preparation::prepare_public_lane_plan,
+        sumeragi::test_chain::fixture_validators,
+    };
+    use iroha_data_model::{
+        block::consensus::PublicLaneStakingPolicy,
+        isi::{
+            Mint,
+            staking::{BondPublicLaneStake, RegisterPublicLaneValidator},
+        },
+        nexus::{
+            DelegationTerms, PublicLaneMonetaryPlanV1, PublicLanePreparationOperationV1,
+            PublicLanePreparationRequestV1, PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
+        },
+        parameter::Parameter,
+    };
+    use iroha_model_base::metadata::Metadata;
+
+    let start = EARNING_TIME - 30_000;
+    let mut config = validation_fee_payout_config(deployer, start);
+    let xor = xor_asset();
+    let escrow = AssetId::new(xor.clone(), account(7));
+    let staking = iroha_genesis::default_staking_policy(xor.clone(), account(7), account(9));
+    let original = config.genesis_parameters.iter_mut().find(|parameter| {
+        matches!(parameter, Parameter::Custom(custom) if custom.id() == &PublicLaneStakingPolicy::parameter_id())
+    }).expect("fixture authors the original monetary policy");
+    *original = Parameter::Custom(staking.into_custom_parameter().unwrap());
+    let mut terms = Metadata::default();
+    terms.insert(
+        DelegationTerms::LIMIT.parse().unwrap(),
+        u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000,
+    );
+    terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 0_u32);
+
+    let seats = fixture_validators();
+    for (index, seed) in [2, 5]
+        .into_iter()
+        .take(if two_validators { 2 } else { 1 })
+        .enumerate()
+    {
+        let validator = account(seed);
+        let source = AssetId::new(xor.clone(), validator.clone());
+        let amount = Quantity::from(if seed == 2 {
+            SELF_BOND
+        } else {
+            STAKE_PER_VALIDATOR
+        });
+        config
+            .genesis_instructions
+            .push(Mint::asset_quantity(amount.clone(), source.clone()).into());
+        config.genesis_instructions.push(
+            RegisterPublicLaneValidator::new(
+                LaneId::SINGLE,
+                validator.clone(),
+                seats[index].0.clone(),
+                validator,
+                amount.clone(),
+                terms.clone(),
+                PublicLaneMonetaryPlanV1::genesis_registration(source, escrow.clone(), amount),
+            )
+            .into(),
+        );
+    }
+    for (seed, amount) in NOMINATIONS {
+        config
+            .genesis_instructions
+            .push(Mint::asset_quantity(amount, AssetId::new(xor.clone(), account(seed))).into());
+    }
+    let (mut chain, _, _, _) =
+        signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
+    assert_eq!(chain.validators(), seats.as_slice());
+    for (seed, amount) in NOMINATIONS {
+        let validator = account(2);
+        let staker = account(seed);
+        let amount = Quantity::from(amount);
+        let prepared = prepare_public_lane_plan(
+            &chain.state().view(),
+            PublicLanePreparationRequestV1 {
+                lane_id: LaneId::SINGLE,
+                valid_for_blocks: 1,
+                operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                    validator: validator.clone(),
+                    staker: staker.clone(),
+                    amount: amount.clone(),
+                }),
+            },
+        )
+        .unwrap();
+        let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
+            panic!("expected a nomination plan");
+        };
+        assert_eq!(
+            monetary_plan.source_asset,
+            AssetId::new(xor.clone(), staker.clone())
+        );
+        assert_eq!(monetary_plan.destination_asset, escrow);
+        let bond = BondPublicLaneStake {
+            lane_id: LaneId::SINGLE,
+            validator,
+            staker,
+            amount,
+            metadata: terms.clone(),
+            monetary_plan,
+        };
+        let at = start + chain.height() * 1_000;
+        let signed = chain.sign(&key_pair(seed), [bond.into()], at);
+        assert_eq!(chain.commit_at(at, vec![signed]), vec![true]);
+    }
+    assert_reward_stake(&chain.state().view().world, two_validators);
+    chain
+}
+
+#[test]
+fn signed_reward_stake_uses_eligible_principal_and_original_nomination_lots() {
+    let chain = funded_reward_chain(&account(55), true);
+    let view = chain.state().view();
+    let world = view.world();
+    assert_eq!(
+        world.asset_total_amount(&xor_asset()).unwrap(),
+        Quantity::from(10_000_u32)
+    );
+    for (operator, seed, first, amount) in [
+        (2, 2, 1, SELF_BOND),
+        (2, 3, 3, 1_500),
+        (2, 4, 4, 2_500),
+        (5, 5, 1, STAKE_PER_VALIDATOR),
+    ] {
+        let share = world
+            .public_lane_stake_shares()
+            .get(&(LaneId::SINGLE, account(operator), account(seed)))
+            .unwrap();
+        assert_eq!(
+            share.lots,
+            BTreeMap::from([(first, Quantity::from(amount))])
+        );
+        assert!(share.pending_unbonds.is_empty());
+        assert!(
+            world
+                .assets()
+                .get(&AssetId::new(xor_asset(), account(seed)))
+                .is_none_or(|balance| balance.as_ref().is_zero())
+        );
+    }
+    crate::state::validate_public_lane_stake_reserves_for_restore(world).unwrap();
 }
 
 fn install_reference_observations(
@@ -102,9 +279,7 @@ fn prepare_scheduled_reward_fixture(
     two_validators: bool,
 ) -> ScheduledRewardFixture {
     let deployer = account(55);
-    let config = validation_fee_payout_config(&deployer, EARNING_TIME - 30_000);
-    let (mut chain, _, _, _) =
-        signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
+    let mut chain = funded_reward_chain(&deployer, two_validators);
     while chain.height() < 19 {
         chain.commit_at(EARNING_TIME - 30_000 + chain.height() * 1_000, Vec::new());
     }
@@ -128,22 +303,21 @@ fn prepare_scheduled_reward_fixture(
     let mut positions = vec![(
         validator.clone(),
         BTreeMap::from([
-            (validator.clone(), Quantity::from(20_u32)),
-            (account(3), Quantity::from(30_u32)),
-            (account(4), Quantity::from(50_u32)),
+            (validator.clone(), Quantity::from(SELF_BOND)),
+            (account(3), Quantity::from(1_500_u32)),
+            (account(4), Quantity::from(2_500_u32)),
         ]),
     )];
     if two_validators {
         positions.push((
             account(5),
-            BTreeMap::from([(account(5), Quantity::from(100_u32))]),
+            BTreeMap::from([(account(5), Quantity::from(STAKE_PER_VALIDATOR))]),
         ));
     }
     {
         let mut setup = setup_block.transaction_for_callback_testing();
-        // Governance, original collected credit and funded staking positions are
-        // explicit component prestate. Service, exposure, funded allocations,
-        // entitlements and claims below are produced only by native execution.
+        // Governance and collected credit are explicit component prestate.
+        // The signed staking prefix already holds the principal in escrow.
         let registry = iroha_data_model::validation_fee::ValidationFeePolicyRegistryV1 {
             history: None,
             registered_policies: Vec::new(),
@@ -174,54 +348,7 @@ fn prepare_scheduled_reward_fixture(
             key(&format!("Pending/{period:020}")),
             norito::to_bytes(&1_000_u64).unwrap(),
         );
-        // Each actual service-earning validator retains funded principal in its
-        // own canonical stake account, separate from the governed reward pool.
-        for (peer_index, (validator, stakes)) in positions.iter().enumerate() {
-            let custody = AssetId::new(binding.xor_asset_id.clone(), validator.clone());
-            Mint::asset_quantity(Quantity::from(100_u32), custody.clone())
-                .execute(&deployer, &mut setup)
-                .unwrap();
-            crate::smartcontracts::isi::staking::prepare_stake_custody_credit(
-                &setup.world,
-                LaneId::SINGLE,
-                validator,
-                &custody,
-                &Quantity::from(100_u32),
-                &Quantity::from(100_u32),
-            )
-            .unwrap()
-            .apply(&mut setup.world);
-            setup.world.public_lane_validators.insert(
-                (LaneId::SINGLE, validator.clone()),
-                PublicLaneValidatorRecord {
-                    lane_id: LaneId::SINGLE,
-                    validator: validator.clone(),
-                    peer_id: chain.validators()[peer_index].0.clone(),
-                    stake_account: validator.clone(),
-                    total_stake: Quantity::from(100_u32),
-                    self_stake: stakes[validator].clone(),
-                    metadata: delegation_fixture_terms(),
-                    status: PublicLaneValidatorStatus::Active,
-                    activation_height: 1,
-                    election_exit_height: None,
-                    deactivation_height: None,
-                },
-            );
-            for (staker, bonded) in stakes {
-                setup.world.public_lane_stake_shares.insert(
-                    (LaneId::SINGLE, validator.clone(), staker.clone()),
-                    PublicLaneStakeShare {
-                        lane_id: LaneId::SINGLE,
-                        validator: validator.clone(),
-                        staker: staker.clone(),
-                        lots: [(1, bonded.clone())].into(),
-                        bonded: bonded.clone(),
-                        pending_unbonds: BTreeMap::new(),
-                        metadata: delegation_fixture_terms(),
-                    },
-                );
-            }
-        }
+        assert_reward_stake(&setup.world, two_validators);
         crate::state::validate_public_lane_stake_reserves(&setup.world)
             .expect("canonical funded component staking custody");
         // Activation already installs this original pre-commit time trigger;
@@ -644,14 +771,13 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
         let signed = fixture.chain.sign(&key_pair(seed), [claim.into()], now);
         assert_eq!(fixture.chain.commit_at(now, vec![signed]), vec![true]);
         let view = fixture.chain.state().view();
-        let principal = if seed == 2 { 100 } else { 0 };
         assert_eq!(
             view.world
                 .assets
                 .get(&AssetId::new(xor.clone(), claimant))
                 .unwrap()
                 .as_ref(),
-            &Quantity::from(principal + expected)
+            &Quantity::from(expected)
         );
     }
     let view = fixture.chain.state().view();
@@ -674,12 +800,6 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
             .assets
             .get(&AssetId::new(xor.clone(), fixture.pool.reward_pool.clone()))
             .is_none()
-    );
-    assert_eq!(
-        view.world
-            .public_lane_stake_reserves
-            .get(&AssetId::new(xor, fixture.validator.clone())),
-        Some(&Quantity::from(100_u32))
     );
     crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).expect(
         "failed conversion and exact retry preserve funded principal and reward conservation",
@@ -1178,15 +1298,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         {
             let view = fixture.chain.state().view();
             fixture.assert_supply_preserved(&view.world);
-            let expected_balance = expected
-                .parse::<Quantity>()
-                .unwrap()
-                .checked_add(&if validators.contains(&claimant) {
-                    Quantity::from(100_u32)
-                } else {
-                    Quantity::zero()
-                })
-                .unwrap();
+            let expected_balance = expected.parse::<Quantity>().unwrap();
             assert_eq!(
                 view.world
                     .assets
@@ -1262,20 +1374,14 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             .is_none()
     );
     for validator in &validators {
-        let principal_asset = AssetId::new(fixture.pool.xor.clone(), validator.clone());
-        assert_eq!(
-            view.world.public_lane_stake_reserves.get(&principal_asset),
-            Some(&Quantity::from(100_u32))
-        );
+        let recipient = AssetId::new(fixture.pool.xor.clone(), validator.clone());
         let (_, expected) = expected_claims
             .iter()
             .find(|(seed, _)| account(*seed) == *validator)
             .unwrap();
         assert_eq!(
-            view.world.assets.get(&principal_asset).unwrap().as_ref(),
-            &Quantity::from(100_u32)
-                .checked_add(&expected.parse::<Quantity>().unwrap())
-                .unwrap()
+            view.world.assets.get(&recipient).unwrap().as_ref(),
+            &expected.parse::<Quantity>().unwrap()
         );
     }
     crate::state::validate_public_lane_stake_reserves_for_restore(&view.world)

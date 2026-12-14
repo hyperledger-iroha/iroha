@@ -3,6 +3,7 @@ package org.hyperledger.iroha.sdk.client.queue
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -12,6 +13,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.parallel.ResourceLock
@@ -23,11 +25,66 @@ class PendingTransactionQueueTest {
     lateinit var root: Path
 
     private fun transaction(id: Int) = SignedTransaction(
-        byteArrayOf(id.toByte()), byteArrayOf(2), byteArrayOf(3), "test", "key-$id",
+        byteArrayOf(id.toByte()), ByteArray(64) { 2 }, TestEd25519Keys.witness(3), "test", "key-$id",
     )
 
     private fun PendingTransactionQueue.drainIds(): List<Int> =
         drain().map { it.encodedPayload().single().toInt() }
+
+    @Test
+    fun appendingAfterAnUnterminatedRecordPreservesBothTransactions() {
+        val path = root.resolve("pending.log")
+        FilePendingTransactionQueue(path).enqueue(transaction(1))
+        val line = Files.readAllLines(path).single()
+        Files.write(path, line.toByteArray())
+
+        val queue = FilePendingTransactionQueue(path)
+        queue.enqueue(transaction(2))
+        assertEquals(2, queue.size())
+        assertEquals(listOf(1, 2), FilePendingTransactionQueue(path).drainIds())
+    }
+
+    @Test
+    fun tornTailRejectsAppendWithoutChangingTheLog() {
+        val path = root.resolve("pending.log")
+        FilePendingTransactionQueue(path).enqueue(transaction(1))
+        Files.write(path, "TlJUMA".toByteArray(), StandardOpenOption.APPEND)
+        val before = Files.readAllBytes(path)
+        val queue = FilePendingTransactionQueue(path)
+
+        assertFailsWith<IOException> { queue.enqueue(transaction(2)) }
+        assertContentEquals(before, Files.readAllBytes(path))
+        assertFailsWith<IOException> { queue.drain() }
+        assertContentEquals(before, Files.readAllBytes(path))
+    }
+
+    @Test
+    fun duplicateNumericDirectoryNamesCannotReplayTheSameRecord() {
+        val queue = DirectoryPendingTransactionQueue(root)
+        queue.enqueue(transaction(1))
+        val canonical = root.resolve("pending-00000000000000000000.bin")
+        val alias = Files.copy(canonical, root.resolve("pending-0.bin"))
+        assertFailsWith<IOException> { queue.drain() }
+        assertFailsWith<IOException> { DirectoryPendingTransactionQueue(root) }
+        assertContentEquals(Files.readAllBytes(canonical), Files.readAllBytes(alias))
+        Files.delete(alias)
+        assertEquals(listOf(1), queue.drainIds())
+    }
+
+    @Test
+    fun interruptedPublicationCannotBecomeAPendingRecord() {
+        val queue = DirectoryPendingTransactionQueue(root)
+        val unfinished = Files.write(root.resolve(".pending-123.tmp"), byteArrayOf(1))
+        val canonical = root.resolve("pending-00000000000000000000.bin")
+        val existing = PendingTransactionRecordCodec.encode(transaction(1))
+        Files.write(canonical, existing)
+        assertFailsWith<IOException> { queue.enqueue(transaction(2)) }
+        assertContentEquals(existing, Files.readAllBytes(canonical))
+        val reopened = DirectoryPendingTransactionQueue(root)
+        reopened.enqueue(transaction(2))
+        assertEquals(listOf(1, 2), reopened.drainIds())
+        assertEquals(listOf(unfinished), Files.newDirectoryStream(root).use { it.toList() })
+    }
 
     @Test
     @ResourceLock(Resources.LOCALE)

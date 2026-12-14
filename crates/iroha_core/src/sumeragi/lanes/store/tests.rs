@@ -549,7 +549,7 @@ fn directory_and_instance_guards_remain_strict() {
     );
 }
 
-fn at_height(
+pub(super) fn at_height(
     body: &AvailableBody,
     qc: &Qc,
     source: &AvailabilitySource,

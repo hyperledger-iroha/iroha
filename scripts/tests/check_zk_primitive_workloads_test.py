@@ -117,7 +117,9 @@ class TrackedSpecification(TreeFixture):
             "bulletproofs.fcmp-transcript-blake2b",
             "ivm.syscall-sha256-hash",
             "ivm.syscall-memory-merkle",
-            "ram-lfe.public-commitment-blake2b",
+            "ram-lfe.public-commitment-sha3-384",
+            "ram-lfe.private-commitment-sha3-384",
+            "ram-lfe.policy-secret-blake3",
         ):
             self.assertIn(key, roles)
         # SDK and fixture carriers of the catalog commitment are listed by path,
@@ -129,10 +131,19 @@ class TrackedSpecification(TreeFixture):
 
     def test_corrected_role_facts(self) -> None:
         roles = {role["key"]: role for role in self.spec["digest_roles"]}
-        # The 13 public RAM-LFE commitments are marked BLAKE2b, not BLAKE3.
-        self.assertEqual(roles["ram-lfe.public-commitment-blake2b"]["primitive"], "iroha-hash")
-        self.assertEqual(roles["ram-lfe.public-commitment-blake2b"]["canonical_native"]["decision"], "retained-family")
-        self.assertIn("RAM_LFE_V1_PRIVATE_CONTEXTS", roles["ram-lfe.private-commitment-blake3"]["sites"][0]["symbol"])
+        # The full-width V1 commitments and the live HKDF policy secret are distinct.
+        for key in ("ram-lfe.public-commitment-sha3-384", "ram-lfe.private-commitment-sha3-384"):
+            self.assertEqual(roles[key]["primitive"], "sha3")
+            self.assertEqual(roles[key]["output_bytes"], 48)
+            self.assertEqual(roles[key]["canonical_native"]["decision"], "retained-family")
+            self.assertIn("SHA3-384", roles[key]["domain_separation"])
+        self.assertIn("RAM_LFE_V1_PRIVATE_CONTEXTS", roles["ram-lfe.private-commitment-sha3-384"]["sites"][0]["symbol"])
+        self.assertEqual(roles["ram-lfe.policy-secret-blake3"]["primitive"], "blake3")
+        self.assertEqual(roles["ram-lfe.policy-secret-blake3"]["output_bytes"], 32)
+        self.assertEqual(
+            self.spec["semantic_profiles"]["role_dispositions"]["ram-lfe.phone-number-commitment-digest384"]["disposition"],
+            "blocked",
+        )
         # The admitted Pasta relations use 57 partial rounds; the 56-round owner is a candidate.
         self.assertIn("57 partial rounds", roles["halo2.pasta-poseidon"]["domain_separation"])
         self.assertIn("57 partial rounds", roles["confidential.note-poseidon"]["domain_separation"])
@@ -535,7 +546,7 @@ class RoleChecks(TreeFixture):
         return self.errors(checker.check_roles, spec, ROOT)
 
     def test_already_blake3_cannot_relabel_another_native_hash(self) -> None:
-        for key in ("mkhe.ceremony-identity-keccak", "ram-lfe.public-commitment-blake2b"):
+        for key in ("mkhe.ceremony-identity-keccak", "ram-lfe.public-commitment-sha3-384", "ram-lfe.private-commitment-sha3-384"):
             with self.subTest(role=key):
                 spec = self.mutated()
                 self.role(spec, key)["canonical_native"]["decision"] = "already-blake3"

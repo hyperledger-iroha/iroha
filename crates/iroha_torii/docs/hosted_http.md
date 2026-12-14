@@ -8,6 +8,14 @@ slot before dispatch. Those reads prefer connected peers and local listeners
 in cyclic slot order. Body-bearing requests and other methods fail closed if
 their slot cannot serve.
 
+Readiness and ingress share the same health check. A replica observation
+must fall between the current process's audited start and the timestamp
+of the committed view. If the start event is missing, belongs to another
+revision or generation, or disagrees with the admitted manifest hashes,
+no replica qualifies. This also covers rollback to a previously healthy
+revision on the same host. A peer still checks the running worker's
+generation before dispatch.
+
 ## Peer contract
 
 The `ToriiHostedHttpProxyRequestV1.headers` list carries exactly one Torii-owned

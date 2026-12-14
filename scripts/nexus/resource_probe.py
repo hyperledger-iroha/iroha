@@ -378,7 +378,9 @@ def _fetch(endpoint: Endpoint, route: str, deadline: _Deadline,
             stream.settimeout(deadline.remaining())
             stream.do_handshake()
         host = f"[{endpoint.host}]" if family == socket.AF_INET6 else endpoint.host
-        accept = "application/json" if route == "/status" else "text/plain; version=0.0.4"
+        # Torii's text renderer can omit the exposition version parameter.
+        # Negotiate the media type and still validate the exact response below.
+        accept = "application/json" if route == "/status" else "text/plain"
         lines = [f"GET {endpoint.base_path}{route} HTTP/1.1", f"Host: {host}:{endpoint.port}",
                  f"Accept: {accept}", "Accept-Encoding: identity", "Connection: close"]
         lines.extend(f"{name}: {value}" for name, value in endpoint.headers)

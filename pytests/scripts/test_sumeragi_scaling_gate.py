@@ -9,6 +9,7 @@ verdict arithmetic against the F13 thresholds (3/2 throughput, 5/4 p95 latency),
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import hashlib
 import importlib.util
@@ -690,6 +691,60 @@ def test_lane_frontier_is_the_lowest_merged_height_over_validators():
 # ---------------------------------------------------------------------------------------------
 
 
+def test_gate_reads_transaction_topologies_and_preserves_validator_proofs(tmp_path):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    net.net_dir.mkdir()
+    entries = [
+        {"peer": "ea0130" + f"{i:02X}" * 48, "pop_hex": prefix + f"{i:02x}" * 96}
+        for i, prefix in zip([12, 11, 10, 13], ["", "0x", "0X", ""])
+    ]
+    transactions = [{}, {"topology": entries[:1]}, {"topology": []}, {"topology": entries[1:]}]
+    (net.net_dir / "genesis.json").write_text(json.dumps({"transactions": transactions}))
+    members = net.validator_members()
+    assert [member["peer"] for member in members] == [entry["peer"] for entry in entries]
+    policy = gate.lane_policy({}, {}, members, ["a", "b", "c", "d"], 4)
+    for lane in policy["fixed"]:
+        assert [base64.b64decode(m["pop"]) for m in lane["committee"]] == [
+            bytes([i]) * 96 for i in range(10, 14)
+        ]
+
+
+@pytest.mark.parametrize("failure", [
+    "root_only", "bad_transaction", "bad_topology", "bad_member", "short", "duplicate",
+    "missing_key", "missing_proof", "wrong_algorithm", "bad_hex", "short_proof",
+])
+def test_gate_rejects_invalid_genesis_rosters(tmp_path, failure):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    net.net_dir.mkdir()
+    entries = [{"peer": "ea0130" + f"{i:02X}" * 48, "pop_hex": "12" * 96} for i in range(4)]
+    genesis = {"transactions": [{"topology": entries}]}
+    if failure == "root_only":
+        genesis = {"topology": entries}
+    elif failure == "bad_transaction":
+        genesis["transactions"].append(None)
+    elif failure == "bad_topology":
+        genesis["transactions"].append({"topology": {}})
+    elif failure == "bad_member":
+        entries[-1] = None
+    elif failure == "short":
+        entries.pop()
+    elif failure == "duplicate":
+        entries[-1]["peer"] = entries[0]["peer"].upper()
+    elif failure == "missing_key":
+        del entries[-1]["peer"]
+    elif failure == "missing_proof":
+        del entries[-1]["pop_hex"]
+    elif failure == "wrong_algorithm":
+        entries[-1]["peer"] = "ed0120" + "01" * 32
+    elif failure == "bad_hex":
+        entries[-1]["pop_hex"] = "zz" * 96
+    elif failure == "short_proof":
+        entries[-1]["pop_hex"] = "ab"
+    (net.net_dir / "genesis.json").write_text(json.dumps(genesis))
+    with pytest.raises(gate.GateError):
+        net.validator_members()
+
+
 def test_policy_authors_sorted_peer_proof_pairs_without_mutating_the_topology():
     members = [{"peer": f"bls{index}", "pop": f"pop{index}"} for index in (1, 3, 0, 2)]
     ids = [f"load{index}" for index in range(4)]
@@ -887,7 +942,19 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
     requests = gate.cohort_count(plan_options.measurement_ns, rate)
     period = NS * rate.denominator // rate.numerator
     (out).mkdir(parents=True, exist_ok=True)
-    (out / "plan.json").write_text(json.dumps({"schema": gate.PLAN_SCHEMA, "options": dataclasses.asdict(plan_options)}))
+    digest = hashlib.sha256(b"fixture iroha3d").hexdigest()
+    (out / "plan.json").write_text(json.dumps({
+        "schema": gate.PLAN_SCHEMA, "options": dataclasses.asdict(plan_options),
+        "binaries": {"iroha3d": {"sha256": digest}},
+    }))
+    geometry = plan_options.geometry
+    timeout = plan_options.resource_timeout_ms * 1_000_000
+    lag = plan_options.resource_max_start_lag_ms * 1_000_000
+    sampling = {
+        "interval_ns": geometry.interval_ns, "response_deadline_ns": timeout,
+        "max_start_lag_ns": lag, "first_offset_ns": 0, "final_offset_ns": geometry.final_offset_ns,
+        "sample_count": geometry.sample_count,
+    }
     for pair, variant in gate.run_order(plan_options.pairs):
         directory = gate.run_directory(out, pair, variant)
         directory.mkdir(parents=True)
@@ -912,10 +979,16 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             "warmup_ns": plan_options.warmup_ns, "measurement_ns": plan_options.measurement_ns,
             "drain_ns": plan_options.drain_ns,
         }]
-        for seq in range(plan_options.geometry.captures_per_run):
+        for seq in range(geometry.captures_per_run):
             kind = "sample" if seq else "preflight"
             value = manifest(kind, seq)
-            for peer in value["peers"]:
+            for index, peer in enumerate(value["peers"]):
+                identity = {
+                    "pid": 110 + index, "uid": 501, "start_seconds": 1234, "start_microseconds": index,
+                    "start_abstime": 1000 + index, "image_uuid": "ba" * 16, "executable_sha256": digest,
+                }
+                for phase in ("process_before", "process_after"):
+                    peer[phase]["identity"] = identity
                 for role in ("status", "metrics"):
                     body = peer[role]["body"]
                     raw = f"sample {seq} {peer['peer_id']} {role}".encode()
@@ -924,12 +997,24 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             name = f"{kind}-{seq:010}.json"
             raw = json.dumps(value).encode()
             (captures / name).write_bytes(raw)
+            timing = {"sampling": sampling}
+            if seq:
+                scheduled = (seq - 1) * geometry.interval_ns
+                start = scheduled + lag
+                timing = {"scheduled_offset_ns": scheduled, "start_offset_ns": start}
+                journal.append({"event": "resource_request", "kind": "sample", "sequence": seq, **timing})
+                # Exercise the inclusive start and exclusive response edges of the Rust collector.
+                end = (scheduled if seq == geometry.sample_count else start) + timeout - 1
+                timing["end_offset_ns"] = end
             journal.append({
                 "event": "resource_observation" if seq else "resource_preflight",
-                "sequence": seq, "outcome": "complete",
+                "sequence": seq, "outcome": "complete", **timing,
                 "manifest": {"name": name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
             })
-        journal.append({"event": "resource_collection_finished", "sequence": plan_options.geometry.captures_per_run})
+        finish = {"sequence": geometry.captures_per_run, "start_offset_ns": end}
+        journal.append({"event": "resource_request", "kind": "finish", **finish})
+        journal.append({"event": "resource_collection_finished", **finish, "end_offset_ns": end + timeout - 1,
+                        "sampling": sampling})
         journal.append({"event": "collection_finished", "passed": True})
         (directory / "journal.jsonl").write_text("".join(json.dumps(event) + "\n" for event in journal))
         invocation = hashlib.sha256(f"{pair}:{variant}".encode()).hexdigest()
@@ -972,6 +1057,15 @@ def test_analyze_rechecks_captures_and_output_identity_instead_of_trusting_run_s
     assert not verdict["criteria"]["runs_complete"]
 
 
+def rewrite_journal_receipt(directory, events):
+    journal = directory / "journal.jsonl"
+    journal.write_text("".join(json.dumps(event) + "\n" for event in events))
+    record = json.loads((directory / "run.json").read_text())
+    record["load"]["receipt"].update(collector_journal_sha256=gate.sha256_file(journal),
+                                     collector_journal_bytes=journal.stat().st_size)
+    (directory / "run.json").write_text(json.dumps(record))
+
+
 @pytest.mark.parametrize("change", ["account_order", "early_finish", "missing_sample", "failed"])
 def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path, change):
     write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
@@ -983,17 +1077,98 @@ def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path,
     elif change == "early_finish":
         events[-2]["sequence"] -= 1
     elif change == "missing_sample":
-        del events[2]
+        del events[3]
     else:
         events[-1]["passed"] = False
-    journal.write_text("".join(json.dumps(event) + "\n" for event in events))
-    record = json.loads((directory / "run.json").read_text())
-    record["load"]["receipt"].update(collector_journal_sha256=gate.sha256_file(journal),
-                                     collector_journal_bytes=journal.stat().st_size)
-    (directory / "run.json").write_text(json.dumps(record))
+    rewrite_journal_receipt(directory, events)
     assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
     verdict = json.loads((tmp_path / "verdict.json").read_text())
     assert not verdict["criteria"]["runs_complete"]
+
+
+@pytest.mark.parametrize("change", [
+    "preflight_plan", "finish_plan", "missing_request", "duplicate_request", "wrong_kind",
+    "wrong_slot", "before_slot", "late_start", "different_start", "end_before_start",
+    "sample_deadline", "endpoint_deadline", "finish_deadline", "overlapping_finish",
+])
+def test_analysis_replays_the_collectors_resource_clock(tmp_path, change):
+    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    request, sample = events[4:6]
+    endpoint, finish, finished = events[-4:-1]
+    if change == "preflight_plan":
+        events[1]["sampling"]["response_deadline_ns"] += 1
+    elif change == "finish_plan":
+        finished["sampling"]["final_offset_ns"] -= 1
+    elif change == "missing_request":
+        events.remove(request)
+    elif change == "duplicate_request":
+        events.insert(4, request)
+    elif change == "wrong_kind":
+        finish["kind"] = "sample"
+    elif change == "wrong_slot":
+        request["scheduled_offset_ns"] = sample["scheduled_offset_ns"] = NS
+    elif change == "before_slot":
+        request["start_offset_ns"] = sample["start_offset_ns"] = sample["scheduled_offset_ns"] - 1
+        sample["end_offset_ns"] = sample["start_offset_ns"] + 1
+    elif change == "late_start":
+        request["start_offset_ns"] = sample["start_offset_ns"] = sample["start_offset_ns"] + 1
+    elif change == "different_start":
+        sample["start_offset_ns"] -= 1
+    elif change == "end_before_start":
+        sample["end_offset_ns"] = sample["start_offset_ns"] - 1
+    elif change == "sample_deadline":
+        sample["end_offset_ns"] += 1
+    elif change == "endpoint_deadline":
+        endpoint["end_offset_ns"] += 1
+        finish["start_offset_ns"] = finished["start_offset_ns"] = endpoint["end_offset_ns"]
+    elif change == "finish_deadline":
+        finished["end_offset_ns"] += 1
+    else:
+        finish["start_offset_ns"] = finished["start_offset_ns"] = endpoint["end_offset_ns"] - 1
+        finished["end_offset_ns"] -= 1
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert not json.loads((tmp_path / "verdict.json").read_text())["criteria"]["runs_complete"]
+
+
+@pytest.mark.parametrize("change", [
+    "duplicate_pid", "invalid_start", "missing_uid", "wrong_image", "within_sample", "reused_pid", "swapped_peers",
+])
+def test_analysis_binds_each_probe_to_the_preflight_process_and_pinned_image(tmp_path, change):
+    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    for event in events:
+        if "manifest" not in event:
+            continue
+        reference = event["manifest"]
+        path = directory / "captures" / reference["name"]
+        capture = json.loads(path.read_bytes())
+        peers = capture["peers"]
+        for phase in ("process_before", "process_after"):
+            identity = peers[1][phase]["identity"]
+            if change == "duplicate_pid":
+                identity["pid"] = peers[0][phase]["identity"]["pid"]
+            elif change == "invalid_start":
+                identity["start_microseconds"] = 1_000_000
+            elif change == "missing_uid":
+                del identity["uid"]
+            elif change == "wrong_image":
+                identity["executable_sha256"] = "ab" * 32
+            elif event["sequence"] == options().geometry.sample_count:
+                if change == "reused_pid":
+                    identity["start_abstime"] += 1
+                elif change == "within_sample" and phase == "process_after":
+                    identity["image_uuid"] = "ab" * 16
+                elif change == "swapped_peers":
+                    peers[1][phase], peers[2][phase] = peers[2][phase], peers[1][phase]
+        path.write_text(json.dumps(capture))
+        reference.update(bytes=path.stat().st_size, sha256=gate.sha256_file(path))
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert not json.loads((tmp_path / "verdict.json").read_text())["criteria"]["runs_complete"]
 
 
 def test_analyze_rejects_a_trace_from_another_seed(tmp_path):

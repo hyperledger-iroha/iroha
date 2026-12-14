@@ -359,6 +359,104 @@ def as_cold_fixture(evidence: dict, result: dict) -> None:
         "read_only_before_every_continuation": True}
 
 
+class ReadOnlyRestartValidationTests(unittest.TestCase):
+    """Single-run readback evidence must remain distinct from a carrier retry."""
+
+    kind = "read_only_restart"
+    selector = "nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_read_only_restart"
+    sha = "b" * 64
+
+    def fixture(self):
+        evidence, result = evidence_fixture(0, self.sha)
+        req = M.new_request(COMMIT, 0, kind=self.kind)
+        result.update(kind=self.kind, request=req, request_sha256=M.sha(M.canonical(req) + b"\n"))
+        evidence["request.json"] = req
+        evidence["state-read-only.json"] = evidence.pop("state-replay.json")
+        evidence["state-read-only.json"]["label"] = "smoke-read-only"
+        return evidence, result
+
+    def test_read_only_diagnostic_is_bound_to_one_ignored_test_and_excluded_from_campaigns(self):
+        evidence, result = self.fixture()
+        self.assertEqual(M.selected_test(self.kind), self.selector)
+        listing = f"{self.selector}: test\n\n1 test, 0 benchmarks\n"
+        M.validate_discovery(listing, kind=self.kind)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store_evidence(root, evidence, result)
+            summary = M.validate_run(root, result["request"], self.sha, kind=self.kind)
+            self.assertEqual((summary["continuous_checks"], summary["finalized_height"]), (64, 306))
+            for kind in ("smoke", "happy_day", "cold_one_call"):
+                with self.subTest(kind=kind), self.assertRaises(M.CampaignError):
+                    M.validate_run(root, result["request"], self.sha, kind=kind)
+                with self.subTest(owner=kind), self.assertRaises(M.CampaignError):
+                    M.validate_discovery(listing, kind=kind)
+            with self.assertRaisesRegex(M.CampaignError, "unknown campaign selection"):
+                M.validate_campaign(root, kind=self.kind)
+            with self.assertRaisesRegex(M.CampaignError, "separate happy-day owner"):
+                M.run_campaign(root, root, root, COMMIT, kind=self.kind)
+
+    def test_rehashed_readback_rejects_other_requests_and_missing_or_changed_seats(self):
+        cases = {
+            "other request": lambda e: e.update({"request.json": M.new_request(COMMIT, 0, kind=self.kind)}),
+            "wrong owner": lambda e: e.update({"request.json": request(0)}),
+            "retry alias": lambda e: e.update({"state-replay.json": e.pop("state-read-only.json")}),
+            "retry label": lambda e: e["state-read-only.json"].update(label="after-finalized-retry"),
+            "missing seat": lambda e: e["restarts.json"].pop(),
+            "copied seat": lambda e: e["restarts.json"].__setitem__(15, e["restarts.json"][0]),
+            "missing restored finality": lambda e: e.pop("finality-after-15.json"),
+            "stale read": lambda e: e["state-read-only.json"]["validators"].__setitem__(15, observation(15, False)),
+            "unreleased lock": lambda e: e["state-restarted-15.json"]["validators"].__setitem__(
+                0, observation(0, True, staged=True, local_only=True)),
+            "incomplete terminal": lambda e: e["continuous-15.json"]["observations"].pop(),
+            "changed restored height": lambda e: e["finality-after-15.json"]["block_header"].update(height=307),
+            "changed ingress": lambda e: e["finality-before-transport-15.json"].update(pid=100),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                evidence, result = self.fixture()
+                mutate(evidence)
+                root = Path(tmp).resolve()
+                store_evidence(root, evidence, result)
+                with self.assertRaises(M.release_runner.RunnerError):
+                    M.validate_run(root, result["request"], self.sha, kind=self.kind)
+
+    def test_rehashed_request_file_must_match_the_rust_request(self):
+        evidence, result = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store_evidence(root, evidence, result)
+            put(root / "request.json", M.new_request(COMMIT, 0, kind=self.kind))
+            result["request_sha256"] = M.sha((root / "request.json").read_bytes())
+            put(root / "rust-result.json", result)
+            with self.assertRaisesRegex(M.CampaignError, "retained diagnostic request differs"):
+                M.validate_run(root, result["request"], self.sha, kind=self.kind)
+
+    def test_exact_read_only_markers_bind_all_restart_pids_and_final_height(self):
+        evidence, result = self.fixture()
+        restarts = evidence["restarts.json"]
+        markers = ["APS read_only_restart restart verified: peer_index={peer_index} "
+                   "before_pid={before_pid} after_pid={after_pid}\n".format(**row) for row in restarts]
+        output = (f"running 1 test\ntest {self.selector} ... " + "".join(markers)
+                  + "APS read_only_restart completed: participants=3 processes=16 restarted=16 finalized_height=306\n"
+                  + "ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.0s\n")
+        M.terminal_success(output, kind=self.kind)
+        M._validate_read_only_restart_output(output, restarts, result["finalized_height"])
+        for changed in (output.replace(self.selector, M.TEST_NAME),
+                        output.replace(markers[-1], ""), output.replace(markers[-1], markers[0]),
+                        output.replace("after_pid=215", "after_pid=214"),
+                        output.replace("after_pid=215", "after_pid=115"),
+                        output.replace("restarted=16", "restarted=15"),
+                        output.replace("finalized_height=306", "finalized_height=0"),
+                        output + "APS_DIAGNOSTIC_TIMING_V1 kind=begin phase=replay_validation span=1\n",
+                        output + "APS smoke completed: another experiment\n"):
+            with self.subTest(changed=changed), self.assertRaises(M.CampaignError):
+                M.terminal_success(changed, kind=self.kind)
+        for changed in (output.replace("after_pid=215", "after_pid=315"),
+                        output.replace("finalized_height=306", "finalized_height=307")):
+            with self.subTest(changed=changed), self.assertRaises(M.CampaignError):
+                M._validate_read_only_restart_output(changed, restarts, result["finalized_height"])
+
+
 class ColdSelectionRegressionTests(unittest.TestCase):
     """A cold request must have its own accepted current discriminator."""
     def test_cold_request_is_an_explicit_distinct_current_contract(self):

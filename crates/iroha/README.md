@@ -587,11 +587,13 @@ first-release layout, scope and online recovery contract.
 `NativePaymentFullReturnRequest` and `NativePaymentPartialReturnRequest`
 derive receiver-owned identities from a verified original. A partial return
 also binds the receiver's part number.
-`AccountClient::native_payment_return` uses separate finality custody for the
-reverse payment, reuses the same durable operation and
-exposes the same `submit`, `resume` and read-only `recover` boundary. It returns
-`VerifiedPaymentReturn`, retaining both successful receipts. A return needs
-its own explicit authorization and cannot serve as another return's original.
+Call `open_finality` on either request to open a record for its exact terms
+and fees. Use `AccountClient::native_payment_return` with an independent verifier
+or `AccountClient::native_payment_return_with_session` to reuse a verified
+prefix. Each return keeps its own workflow identity and finality record.
+Both operations support `submit`, `resume` and read-only `recover`.
+`VerifiedPaymentReturn` retains both successful receipts. A return needs its
+own explicit authorization and cannot serve as another return's original.
 
 `AccountClient::private_settlement` accepts already prepared confidential
 settlement materials, durable workflow storage, caller-key

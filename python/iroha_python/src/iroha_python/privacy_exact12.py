@@ -824,9 +824,8 @@ def _decode_transaction_payload_v1(
 def _validate_authority_witness_v1(witness_bytes: bytes, authority: bytes, context: str) -> None:
     """Steps W3 and W4 of ``specs/account_id_commitment.md`` section 5.3 for one row.
 
-    The witness must be a structurally valid single key, and ``AccountId::new(key)``
-    must be the payload's authority. The binding goes through the account-ID owner,
-    so the flip changes only that owner.
+    The Exact12 generator signs each row with Ed25519. Its witness must bind
+    the payload's authority through the shared account commitment codec.
     """
 
     from iroha_torii_client._account_id import (
@@ -846,6 +845,8 @@ def _validate_authority_witness_v1(witness_bytes: bytes, authority: bytes, conte
         witness = decode_authority_witness(witness_bytes, context=context)
         if not isinstance(witness, SingleAuthorityWitness):
             raise PrivacyExact12FixtureErrorV1(f"{context} must be a single-key witness")
+        if witness.algorithm != "ed25519":
+            raise PrivacyExact12FixtureErrorV1(f"{context} must use Ed25519")
         check_authority_witness_structure(witness)
     except AuthorityWitnessError as error:
         raise PrivacyExact12FixtureErrorV1(f"{context} is malformed: {error}") from error

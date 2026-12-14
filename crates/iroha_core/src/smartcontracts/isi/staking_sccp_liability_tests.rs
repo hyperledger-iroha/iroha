@@ -399,12 +399,16 @@ fn sccp_liability_does_not_refuse_exit_or_change_the_captured_registration() {
     let replacement = iroha_data_model::account::AccountController::Single(
         checked_keypair().public_key().clone(),
     );
-    let next_account = replacement.account_id();
+    let next_account = replacement
+        .account_id()
+        .expect("valid replacement controller");
+    assert_ne!(next_account, validator);
     let refusal = crate::smartcontracts::isi::multisig::replace_account_controller(
         &validator,
         &mut stx,
         &validator,
         replacement,
+        false,
     )
     .expect_err("SCCP still identifies the original validator");
     assert!(

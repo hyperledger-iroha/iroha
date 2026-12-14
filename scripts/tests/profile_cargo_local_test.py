@@ -152,7 +152,7 @@ def measured_run(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(local, "host_load", lambda: {"load_average": [0, 0, 0], "compiler_processes": []})
     monkeypatch.setattr(local.platform, "platform", lambda: "fixture-host")
-    monkeypatch.setattr(api, "tracked_and_untracked_paths", lambda *_: ["lib.rs"])
+    monkeypatch.setattr(api, "tracked_and_untracked_paths", lambda *_: ["Cargo.toml", "lib.rs"])
     monkeypatch.setattr(api, "git_index_entries", lambda *_: ())
     monkeypatch.setattr(api, "validate_git_worktree", lambda *_: None)
     monkeypatch.setattr(api, "closed_git_revision", lambda *_: "fixture-revision")
@@ -208,6 +208,47 @@ def test_manifest_must_belong_to_the_profiled_checkout(measured_run, options, se
         assert result == 3 and not report["valid"]
         assert "manifest" in report["error"]
         assert not case.calls and not case.target.exists()
+
+
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+@pytest.mark.parametrize("kind", ["ignored", "ignored-link", "ignored-destination"])
+def test_manifest_must_be_in_the_source_snapshot(measured_run, options, kind):
+    case = measured_run
+    tracked = case.root / "Cargo.toml"
+    ignored = case.root / "target/detached/Cargo.toml"
+    ignored.parent.mkdir(parents=True)
+    if kind == "ignored-link":
+        ignored.symlink_to(tracked)
+    else:
+        ignored.write_bytes(tracked.read_bytes())
+    if kind == "ignored-destination":
+        tracked.unlink()
+        tracked.symlink_to(ignored)
+    selected = tracked if kind == "ignored-destination" else ignored
+    result, report = case.invoke(*options, cargo_args=["--manifest-path", str(selected)])
+    assert result == 3 and not report["valid"]
+    assert "manifest" in report["error"] and not report["samples"]
+    assert all(Path(cmd[1]).name == "check_cargo_target_owner.py" for cmd, _ in case.calls)
+
+
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+def test_inventoried_manifest_symlink_binds_its_destination(measured_run, monkeypatch, options):
+    case = measured_run
+    manifest = case.root / "Cargo.toml"
+    destination = manifest.rename(case.root / "package.toml")
+    manifest.symlink_to(destination.name)
+    monkeypatch.setattr(api, "tracked_and_untracked_paths",
+                        lambda *_: ["Cargo.toml", "lib.rs", "package.toml"])
+
+    def edit_destination():
+        destination.write_bytes(destination.read_bytes() + b"# changed\n")
+
+    case.on_cargo = edit_destination
+    result, report = case.invoke(*options)
+    assert result == 3 and not report["valid"]
+    assert len(report["samples"]) == 1
+    assert report["source_before"] != report["source_after"]
+    assert not report["source_unchanged"]
 
 
 def test_cache_growth_refuses_a_different_target_after_cargo(measured_run):

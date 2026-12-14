@@ -3,7 +3,7 @@ pub mod owner_prf;
 use iroha_crypto::{
     BfvIdentifierPublicParameters, BfvProgrammedPublicParameters, BfvRamProgramProfile,
     ClientRequest, Hash, HiddenRamFheProgram, KeyPair, RamLfeBackend, RamLfeError, RamLfeSecret,
-    RamLfeVerificationMode, Signature, SignatureOf, decode_bfv_programmed_public_parameters,
+    RamLfeVerificationMode, Signature, decode_bfv_programmed_public_parameters,
     evaluate_commitment_with_hidden_program, identifier_hashes_from_output_hash,
     ram_lfe_output_hash,
 };
@@ -17,8 +17,8 @@ use iroha_data_model::{
     nexus::UniversalAccountId,
     prelude::*,
     ram_lfe::{
-        RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeProgramId, RamLfeProgramPolicy,
-        RamLfeReceiptAttestation,
+        RamLfeAttestationPayload, RamLfeExecutionReceiptPayload, RamLfeOutputOpening,
+        RamLfeProgramId, RamLfeProgramPolicy, RamLfeReceiptAttestation,
     },
 };
 use std::{
@@ -107,6 +107,12 @@ pub enum IdentifierResolutionError {
     UnknownProgram(RamLfeProgramId),
     #[error("resolver signing key does not match the policy public key")]
     SignerMismatch,
+    #[error("RAM-LFE resolver and opening keys must use ML-DSA-87")]
+    InvalidAttestationKey,
+    #[error("RAM-LFE execution and identifier resolution require active policies")]
+    InactivePolicy,
+    #[error("identifier policy does not select this RAM-LFE program and owner")]
+    IdentifierPolicyMismatch,
     #[error("identifier policy does not publish BFV input-encryption parameters")]
     MissingFheParameters,
     #[error("identifier policy BFV parameters are invalid: {0}")]
@@ -126,12 +132,12 @@ pub enum IdentifierResolutionError {
     #[error("phone#retail canonicality attestation is invalid: {0}")]
     InvalidPhoneCanonicality(String),
 }
-fn sign_attestation_payload<T: norito::codec::Encode>(
+fn sign_attestation_payload<T: RamLfeAttestationPayload>(
     private_key: &iroha_crypto::PrivateKey,
     payload: &T,
 ) -> Result<Signature, IdentifierResolutionError> {
-    SignatureOf::try_new(private_key, payload)
-        .map(Into::into)
+    payload
+        .sign_attestation(private_key)
         .map_err(|err| IdentifierResolutionError::Signing(err.to_string()))
 }
 impl IdentifierResolutionService {
@@ -141,6 +147,9 @@ impl IdentifierResolutionService {
         Self::default()
     }
     /// Register in-process program material for RAM-LFE execution.
+    ///
+    /// # Errors
+    /// Rejects an invalid signer before adding or replacing a runtime.
     pub fn register_program_runtime(
         &self,
         program_id: RamLfeProgramId,
@@ -148,7 +157,9 @@ impl IdentifierResolutionService {
         hidden_program: HiddenRamFheProgram,
         signer: KeyPair,
         receipt_ttl_ms: Option<u64>,
-    ) {
+    ) -> Result<(), IdentifierResolutionError> {
+        iroha_crypto::ram_lfe::require_attestation_key(signer.public_key())
+            .map_err(|_| IdentifierResolutionError::InvalidAttestationKey)?;
         self.program_runtimes
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -161,6 +172,7 @@ impl IdentifierResolutionService {
                     receipt_ttl_ms,
                 }),
             );
+        Ok(())
     }
     /// Sign a receipt binding a derived opaque identifier to the current ledger target.
     pub fn sign_receipt(
@@ -234,21 +246,32 @@ impl IdentifierResolutionService {
     ) -> Result<IdentifierResolutionReceipt, IdentifierResolutionError> {
         require_supported_program_policy(program_policy)?;
         draft.backend.require_production_support()?;
-        if policy.id.is_phone_retail() {
-            let statement = &draft
-                .phone_retail_canonicality
-                .as_ref()
-                .ok_or_else(|| {
-                    IdentifierResolutionError::InvalidPhoneCanonicality(
-                        "attestation is required for phone#retail".to_owned(),
-                    )
-                })?
-                .payload;
-            if statement.uaid != uaid || statement.account_id != account_id {
+        if let Some(key) = identifier_attestor(policy, program_policy)? {
+            let attestation = draft.phone_retail_canonicality.as_ref().ok_or_else(|| {
+                IdentifierResolutionError::InvalidPhoneCanonicality(
+                    "attestation is required for phone#retail".to_owned(),
+                )
+            })?;
+            let statement = &attestation.payload;
+            if statement.uaid != uaid
+                || statement.account_id != account_id
+                || statement.network_id != draft.network_id
+                || statement.policy_id != policy.id
+                || statement.program_id != program_policy.program_id
+                || statement.input_ciphertext_hash != draft.input_ciphertext_hash
+                || statement.output_ciphertext_hash != draft.output_ciphertext_hash
+                || statement.opened_output_hash != draft.output_hash
+                || statement.canonical_phone_nullifier != draft.output_hash
+                || statement.issued_at_ms != draft.resolved_at_ms
+                || Some(statement.expires_at_ms) != draft.expires_at_ms
+            {
                 return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
-                    "attestation beneficiary differs from resolved account".to_owned(),
+                    "attestation differs from the original opening or resolved account".to_owned(),
                 ));
             }
+            attestation.verify(key).map_err(|error| {
+                IdentifierResolutionError::InvalidPhoneCanonicality(error.to_string())
+            })?;
         } else if draft.phone_retail_canonicality.is_some() {
             return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
                 "phone attestation is only valid for phone#retail".to_owned(),
@@ -261,6 +284,25 @@ impl IdentifierResolutionService {
         if draft.verification_mode != RamLfeVerificationMode::Signed {
             return Err(IdentifierResolutionError::ProofModeUnsupported);
         }
+        // Drafts are public values. Bind the signed opening again at issuance.
+        let opening = &draft.opening.payload;
+        if opening.program_id != program_policy.program_id
+            || opening.input_ciphertext_hash != draft.input_ciphertext_hash
+            || opening.output_ciphertext_hash != draft.output_ciphertext_hash
+            || opening.parameter_digest != draft.parameter_digest
+            || opening.evaluation_key_digest != draft.evaluation_key_digest
+            || opening.opened_output_hash != draft.output_hash
+            || opening.opened_at_ms != draft.resolved_at_ms
+            || opening.expires_at_ms != draft.expires_at_ms
+        {
+            return Err(IdentifierResolutionError::InvalidOutputOpening(
+                "receipt draft differs from the original opening".to_owned(),
+            ));
+        }
+        draft
+            .opening
+            .verify_signature(&program_policy.output_opening_public_key)
+            .map_err(|error| IdentifierResolutionError::InvalidOutputOpening(error.to_string()))?;
         let execution = RamLfeExecutionReceiptPayload {
             program_id: program_policy.program_id.clone(),
             program_digest: draft.program_digest,
@@ -306,7 +348,7 @@ impl IdentifierResolutionService {
             })
     }
 }
-/// Reject unsupported backends before decoding requests, looking up private material, or signing.
+/// Check both backends and signing authorities before private work or issuance.
 pub fn require_supported_program_policy(
     program_policy: &RamLfeProgramPolicy,
 ) -> Result<(), IdentifierResolutionError> {
@@ -315,7 +357,65 @@ pub fn require_supported_program_policy(
         .commitment
         .backend
         .require_production_support()?;
-    Ok(())
+    if !program_policy.active {
+        return Err(IdentifierResolutionError::InactivePolicy);
+    }
+    if program_policy.verification_mode != RamLfeVerificationMode::Signed {
+        return Err(IdentifierResolutionError::ProofModeUnsupported);
+    }
+    program_policy
+        .require_attestation_keys()
+        .map_err(|_| IdentifierResolutionError::InvalidAttestationKey)
+}
+/// Validate the independent phone attestor at prepare, claim and receipt issuance.
+pub(crate) fn identifier_attestor<'a>(
+    policy: &'a IdentifierPolicy,
+    program: &RamLfeProgramPolicy,
+) -> Result<Option<&'a iroha_crypto::PublicKey>, IdentifierResolutionError> {
+    if !policy.active {
+        return Err(IdentifierResolutionError::InactivePolicy);
+    }
+    if policy.program_id != program.program_id || policy.owner != program.owner {
+        return Err(IdentifierResolutionError::IdentifierPolicyMismatch);
+    }
+    let phone_like = policy.id.kind.as_ref() == "phone"
+        || policy.normalization == IdentifierNormalization::PhoneE164
+        || policy.program_id.to_string() == "phone_retail";
+    if !phone_like {
+        if policy.phone_retail_attestor_public_key.is_some() {
+            return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
+                "phone attestor key is only valid for phone#retail".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    if !policy.id.is_phone_retail()
+        || policy.normalization != IdentifierNormalization::PhoneE164
+        || policy.program_id.to_string() != "phone_retail"
+    {
+        return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
+            "exact phone#retail contract required".to_owned(),
+        ));
+    }
+    let key = policy
+        .phone_retail_attestor_public_key
+        .as_ref()
+        .ok_or_else(|| {
+            IdentifierResolutionError::InvalidPhoneCanonicality(
+                "attestor key is not pinned".to_owned(),
+            )
+        })?;
+    iroha_crypto::ram_lfe::require_attestation_key(key).map_err(|_| {
+        IdentifierResolutionError::InvalidPhoneCanonicality(
+            "attestor key must use ML-DSA-87".to_owned(),
+        )
+    })?;
+    if key == &program.resolver_public_key || key == &program.output_opening_public_key {
+        return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
+            "attestor must be independent of native resolver and opener".to_owned(),
+        ));
+    }
+    Ok(Some(key))
 }
 fn validate_output_opening(
     opening: &RamLfeOutputOpening,
@@ -457,6 +557,9 @@ mod tests {
     fn checked_fixture_ed25519_keypair(seed: u8) -> KeyPair {
         checked_fixture_keypair(vec![seed; 32], Algorithm::Ed25519)
     }
+    fn attestation_signer(seed: u8) -> KeyPair {
+        checked_fixture_keypair(vec![seed; 32], Algorithm::MlDsa87)
+    }
     fn checked_fixture_account(seed: u8) -> AccountId {
         AccountId::new(checked_fixture_ed25519_keypair(seed).public_key().clone())
     }
@@ -464,9 +567,9 @@ mod tests {
         signer: &KeyPair,
         payload: &RamLfeOutputOpeningPayload,
     ) -> Signature {
-        SignatureOf::try_new(signer.private_key(), payload)
+        payload
+            .sign_attestation(signer.private_key())
             .expect("test output-opening signing should succeed")
-            .into()
     }
     fn sample_policy_bundle(
         policy_id: &IdentifierPolicyId,
@@ -477,7 +580,7 @@ mod tests {
         // Typed public fixture for signing/validation; this does not perform encryption.
         let backend = RamLfeBackend::HkdfSha3_512PrfV1;
         let program_id = sample_program_id(policy_id);
-        let program_policy = RamLfeProgramPolicy::new(
+        let mut program_policy = RamLfeProgramPolicy::new(
             program_id.clone(),
             owner.clone(),
             backend,
@@ -489,7 +592,8 @@ mod tests {
             },
             signer.public_key().clone(),
         );
-        let policy = IdentifierPolicy::new(
+        program_policy.active = true;
+        let mut policy = IdentifierPolicy::new(
             policy_id.clone(),
             owner,
             if policy_id.is_phone_retail() {
@@ -499,6 +603,7 @@ mod tests {
             },
             program_id,
         );
+        policy.active = true;
         (policy, program_policy)
     }
     fn sample_program_id(policy_id: &IdentifierPolicyId) -> RamLfeProgramId {
@@ -547,7 +652,7 @@ mod tests {
             resolved_at_ms: execution.executed_at_ms,
             expires_at_ms: execution.expires_at_ms,
             backend: execution.backend,
-            output_hash: execution.output_hash,
+            output_hash: opening.payload.opened_output_hash,
             input_ciphertext_hash: execution.input_ciphertext_hash,
             output_ciphertext_hash: execution.output_ciphertext_hash,
             program_digest: execution.program_digest,
@@ -798,9 +903,13 @@ mod tests {
             fixture_str(signed_attestation_vector, "expected_attestation_sha256"),
             sha256_hex(&receipt.attestation.encode()),
         );
-        receipt
-            .verify(signer.public_key())
-            .expect("shared fixture signature must verify");
+        SignatureOf::from_signature(recorded_signature.clone())
+            .verify(signer.public_key(), &receipt.payload)
+            .expect("shared fixture Ed25519 wire signature must verify");
+        assert!(
+            receipt.verify(signer.public_key()).is_err(),
+            "Ed25519 wire vector must fail RAM-LFE admission"
+        );
         let wrong_key = public_key_literal(fixture_str(
             fixture_array(&fixture, "negative_cases")
                 .iter()
@@ -808,25 +917,32 @@ mod tests {
                 .expect("fixture wrong-resolver-key case"),
             "value",
         ));
+        assert!(
+            SignatureOf::from_signature(recorded_signature.clone())
+                .verify(&wrong_key, &receipt.payload)
+                .is_err()
+        );
         assert!(receipt.verify(&wrong_key).is_err());
     }
     #[test]
     fn runtime_lookup_shares_allocation_and_debug_redacts_runtime_material() {
         let service = IdentifierResolutionService::new();
         let owner = checked_fixture_account(0x41);
-        let signer = checked_fixture_ed25519_keypair(0x42);
+        let signer = attestation_signer(0x42);
         let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = RamLfeSecret::try_from(b"hidden-phone-policy".to_vec())
+        let secret = RamLfeSecret::try_from(b"hidden-phone-policy-fixture-material".to_vec())
             .expect("valid RAM-LFE test secret");
         let (_, program_policy) =
             sample_policy_bundle(&(policy_id), owner, &signer, secret.as_ref());
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer,
-            Some(30_000),
-        );
+        service
+            .register_program_runtime(
+                program_policy.program_id.clone(),
+                secret,
+                default_bfv_programmed_hidden_program(),
+                signer,
+                Some(30_000),
+            )
+            .expect("registered ML-DSA-87 runtime");
         let first = service
             .runtime(&program_policy)
             .expect("registered runtime");
@@ -842,23 +958,119 @@ mod tests {
         assert!(!service_debug.contains("hidden-phone-policy"));
     }
     #[test]
+    fn runtime_and_both_policy_roles_reject_non_profile_signers() {
+        let service = IdentifierResolutionService::new();
+        let signer = attestation_signer(0x52);
+        let (policy, program) = sample_policy_bundle(
+            &"email#retail".parse().unwrap(),
+            checked_fixture_account(0x51),
+            &signer,
+            &[0x42; 32],
+        );
+        let register = |key| {
+            service.register_program_runtime(
+                program.program_id.clone(),
+                RamLfeSecret::try_from(vec![0x42; 32]).unwrap(),
+                default_bfv_programmed_hidden_program(),
+                key,
+                Some(30_000),
+            )
+        };
+        register(signer.clone()).unwrap();
+        let original = service.runtime(&program).unwrap();
+        let execution = execution_fixture(&program);
+        let mut draft = resolution_fixture(&program, &signer);
+        let mut inactive_program = program.clone();
+        inactive_program.active = false;
+        assert!(matches!(
+            service.issue_execution_receipt(&inactive_program, &execution),
+            Err(IdentifierResolutionError::InactivePolicy)
+        ));
+        let mut inactive_policy = policy.clone();
+        inactive_policy.active = false;
+        assert!(matches!(
+            identifier_attestor(&inactive_policy, &program),
+            Err(IdentifierResolutionError::InactivePolicy)
+        ));
+        let mut wrong_program = policy.clone();
+        wrong_program.program_id = "unrelated".parse().unwrap();
+        assert!(matches!(
+            identifier_attestor(&wrong_program, &program),
+            Err(IdentifierResolutionError::IdentifierPolicyMismatch)
+        ));
+        let mut substituted = draft.clone();
+        substituted.input_ciphertext_hash = Hash::new(b"substituted input");
+        assert!(matches!(
+            service.issue_claim_receipt(
+                &policy,
+                &program,
+                &substituted,
+                UniversalAccountId::from_hash(Hash::new(b"uaid")),
+                policy.owner.clone(),
+            ),
+            Err(IdentifierResolutionError::InvalidOutputOpening(_))
+        ));
+        for suite in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let rejected = checked_fixture_keypair(vec![0x42; 32], suite);
+            assert!(matches!(
+                register(rejected.clone()),
+                Err(IdentifierResolutionError::InvalidAttestationKey)
+            ));
+            assert!(Arc::ptr_eq(&original, &service.runtime(&program).unwrap()));
+            for resolver in [true, false] {
+                let mut changed = program.clone();
+                if resolver {
+                    changed.resolver_public_key = rejected.public_key().clone();
+                } else {
+                    changed.output_opening_public_key = rejected.public_key().clone();
+                }
+                assert!(matches!(
+                    service.issue_execution_receipt(&changed, &execution),
+                    Err(IdentifierResolutionError::InvalidAttestationKey)
+                ));
+                assert!(matches!(
+                    service.owner_prf_opening(&changed, &execution),
+                    Err(IdentifierResolutionError::InvalidAttestationKey)
+                ));
+            }
+            // Direct receipt issuance must authenticate the draft's inner opening.
+            draft.opening.signature = Signature::try_new(
+                rejected.private_key(),
+                &draft.opening.payload.attestation_message().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                service.issue_claim_receipt(
+                    &policy,
+                    &program,
+                    &draft,
+                    UniversalAccountId::from_hash(Hash::new(b"uaid")),
+                    policy.owner.clone(),
+                ),
+                Err(IdentifierResolutionError::InvalidOutputOpening(_))
+            ));
+        }
+    }
+    #[test]
     fn receipt_signing_preserves_independently_authenticated_opening() {
         let service = IdentifierResolutionService::new();
         let owner = checked_fixture_account(0x51);
-        let signer = checked_fixture_ed25519_keypair(0x52);
+        let signer = attestation_signer(0x52);
         let (policy, program_policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             owner.clone(),
             &signer,
-            b"fixture secret",
+            &[0x6b; 32],
         );
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            RamLfeSecret::try_from(b"fixture secret".to_vec()).expect("secret"),
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            None,
-        );
+        service
+            .register_program_runtime(
+                program_policy.program_id.clone(),
+                RamLfeSecret::try_from(vec![0x6b; 32]).expect("secret"),
+                default_bfv_programmed_hidden_program(),
+                signer.clone(),
+                None,
+            )
+            .expect("registered ML-DSA-87 runtime");
         let execution = execution_fixture(&program_policy);
         let draft = resolution_fixture(&program_policy, &signer);
         assert_ne!(
@@ -901,27 +1113,28 @@ mod tests {
     fn receipt_signing_rejects_wrong_signer_and_proof_mode() {
         let service = IdentifierResolutionService::new();
         let owner = checked_fixture_account(0x61);
-        let signer = checked_fixture_ed25519_keypair(0x62);
+        let signer = attestation_signer(0x62);
         let (policy, mut program_policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             owner.clone(),
             &signer,
-            b"fixture secret",
+            &[0x6b; 32],
         );
         let mut execution = execution_fixture(&program_policy);
         assert!(matches!(
             service.issue_execution_receipt(&program_policy, &execution),
             Err(IdentifierResolutionError::UnknownProgram(_))
         ));
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            RamLfeSecret::try_from(b"fixture secret".to_vec()).expect("secret"),
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            None,
-        );
-        program_policy.resolver_public_key =
-            checked_fixture_ed25519_keypair(0x63).public_key().clone();
+        service
+            .register_program_runtime(
+                program_policy.program_id.clone(),
+                RamLfeSecret::try_from(vec![0x6b; 32]).expect("secret"),
+                default_bfv_programmed_hidden_program(),
+                signer.clone(),
+                None,
+            )
+            .expect("registered ML-DSA-87 runtime");
+        program_policy.resolver_public_key = attestation_signer(0x63).public_key().clone();
         assert!(matches!(
             service.issue_execution_receipt(&program_policy, &execution),
             Err(IdentifierResolutionError::SignerMismatch)
@@ -950,12 +1163,12 @@ mod tests {
     fn bfv_backends_are_rejected_before_runtime_lookup_decoding_and_signing() {
         let service = IdentifierResolutionService::new();
         let owner = checked_fixture_account(0x71);
-        let signer = checked_fixture_ed25519_keypair(0x72);
+        let signer = attestation_signer(0x72);
         let (policy, supported_policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             owner.clone(),
             &signer,
-            b"fixture secret",
+            &[0x6b; 32],
         );
         for backend in [RamLfeBackend::BfvAffineV1, RamLfeBackend::BfvProgrammedV1] {
             for position in 0..2 {
@@ -1046,7 +1259,7 @@ mod tests {
 
     #[test]
     fn hkdf_metadata_is_never_decoded_or_executed_as_bfv() {
-        let signer = checked_fixture_ed25519_keypair(0x81);
+        let signer = attestation_signer(0x81);
         let (_, mut policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             checked_fixture_account(0x82),
@@ -1075,7 +1288,7 @@ mod tests {
 
     #[test]
     fn authenticated_opening_rejects_every_mismatched_context() {
-        let signer = checked_fixture_ed25519_keypair(0x91);
+        let signer = attestation_signer(0x91);
         let (_, policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             checked_fixture_account(0x92),
@@ -1124,17 +1337,8 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_opening_rejects_payload_mutation_wrong_key_and_malformed_signature_r() {
-        const SMALL_ORDER_R: [u8; 32] = [
-            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        ];
-        const NONCANONICAL_R: [u8; 32] = [
-            0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0x7f,
-        ];
-        let signer = checked_fixture_ed25519_keypair(0xa1);
+    fn authenticated_opening_rejects_payload_mutation_wrong_key_and_malformed_signature() {
+        let signer = attestation_signer(0xa1);
         let (_, mut policy) = sample_policy_bundle(
             &("email#retail".parse().expect("policy")),
             checked_fixture_account(0xa2),
@@ -1149,13 +1353,14 @@ mod tests {
             validate_output_opening(&tampered, &execution, &policy),
             Err(IdentifierResolutionError::InvalidOutputOpening(_))
         ));
-        for (label, replacement_r) in [
-            ("small-order", SMALL_ORDER_R),
-            ("noncanonical", NONCANONICAL_R),
+        for (label, index) in [
+            ("challenge", 0),
+            ("response", 128),
+            ("hint", iroha_crypto::ML_DSA_87_SIGNATURE_BYTES - 1),
         ] {
             let mut malformed = valid.clone();
             let mut bytes = malformed.signature.payload().to_vec();
-            bytes[..32].copy_from_slice(&replacement_r);
+            bytes[index] ^= 1;
             malformed.signature = Signature::from_bytes(&bytes);
             assert!(
                 matches!(
@@ -1165,8 +1370,7 @@ mod tests {
                 "{label}"
             );
         }
-        policy.output_opening_public_key =
-            checked_fixture_ed25519_keypair(0xa3).public_key().clone();
+        policy.output_opening_public_key = attestation_signer(0xa3).public_key().clone();
         assert!(matches!(
             validate_output_opening(&valid, &execution, &policy),
             Err(IdentifierResolutionError::InvalidOutputOpening(_))

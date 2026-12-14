@@ -104,6 +104,11 @@ fn state_with(panel: Option<&RuntimeEmergencyPanelV1>) -> State {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
+    commit_panel(&state, panel);
+    state
+}
+
+fn commit_panel(state: &State, panel: Option<&RuntimeEmergencyPanelV1>) {
     let mut block = state.block(header(1, 0));
     if let Some(panel) = panel {
         let mut stx = block.transaction();
@@ -115,7 +120,6 @@ fn state_with(panel: Option<&RuntimeEmergencyPanelV1>) -> State {
         stx.apply();
     }
     block.commit_empty_block_for_testing().expect("commit");
-    state
 }
 
 /// Run `instruction` in a block at `height` and committed time `ms`, committing on success.
@@ -214,9 +218,8 @@ fn sccp_containment_preserves_executing_and_pending_verifier_hooks() {
 
 #[test]
 fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
-    use crate::{
-        runtime::{activate_additions_for_testing, catalog::additions::SCCP_RISK},
-        smartcontracts::isi::sccp::test_support::install_value_route,
+    use crate::smartcontracts::isi::sccp::test_support::{
+        ONE_XOR, authority, funded_xor_state, install_value_route,
     };
     use iroha_data_model::{
         bridge::SccpNetworkV1,
@@ -228,8 +231,9 @@ fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
     };
 
     let primary = members(1..8);
-    let state = state_with(Some(&panel(&primary, &members(21..28))));
-    activate_additions_for_testing(&state.world, SCCP_RISK.module).unwrap();
+    // Route escrow creation requires the original crypto policy and XOR definition.
+    let state = funded_xor_state(&authority(1), ONE_XOR);
+    commit_panel(&state, Some(&panel(&primary, &members(21..28))));
     let mut block = state.block(header(2, NOW_MS));
     let mut tx = block.transaction();
     install_value_route(

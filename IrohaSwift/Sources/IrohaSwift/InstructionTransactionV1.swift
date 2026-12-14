@@ -31,15 +31,26 @@ public enum InstructionTransactionV1 {
     public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data) throws
         -> SignedTransactionEnvelope {
         guard !payload.isEmpty, signature.count == 64 else { throw ExecutableBatchInputError.invalidInstructionFrame }
-        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
-              key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
-            throw SigningKeyError.publicKeyUnavailable
-        }
-        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+        return try verifiedEnvelope(payload: payload, ed25519PublicKey: ed25519PublicKey) { _ in signature }
+    }
+
+    private static func verifiedEnvelope(
+        payload: Data,
+        ed25519PublicKey: Data,
+        signatureForMessage: (Data) throws -> Data
+    ) throws -> SignedTransactionEnvelope {
+        try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
             transactionPayload: payload,
-            signature: signature,
             authorityWitness: .single(algorithm: .ed25519, publicKey: ed25519PublicKey)
-        )
+        ) {
+            let message = signingMessage(payload: payload)
+            let signature = try signatureForMessage(message)
+            guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
+                  key.isValidSignature(signature, for: message) else {
+                throw SigningKeyError.publicKeyUnavailable
+            }
+            return signature
+        }
     }
 
     /// The Native ABI-bound decoder's JSON form of the envelope's unsigned payload, in the
@@ -72,10 +83,10 @@ public enum InstructionTransactionV1 {
     ) async throws -> (payload: Data, feePayment: FeePaymentIntent) {
         // Canonical decoding requires a signed envelope. Neither local draft is dispatched.
         func decodeUnsigned(_ payload: Data) throws -> [String: ToriiJSONValue]? {
-            let signature = try transactionKey.sign(signingMessage(payload: payload))
-            return unsignedPayloadJSON(
-                try envelope(payload: payload, signature: signature, ed25519PublicKey: transactionKey.publicKey),
-                chainDiscriminant: chainDiscriminant)
+            let signed = try verifiedEnvelope(
+                payload: payload, ed25519PublicKey: transactionKey.publicKey, signatureForMessage: transactionKey.sign
+            )
+            return unsignedPayloadJSON(signed, chainDiscriminant: chainDiscriminant)
         }
         let draft = try build(draftFeePayment)
         guard let unsigned = try decodeUnsigned(draft) else {

@@ -533,8 +533,56 @@ def capture_manifests(capture_dir: Path) -> list[dict[str, Any]]:
     return manifests
 
 
+def _capture_identities(peers: list[Any], executable_sha256: str) -> tuple[dict[str, Any], ...]:
+    """Recover the four kernel lifetimes bracketed by the probe in peer order."""
+    bounds = {
+        "pid": (2, 2**31), "uid": (0, 2**32), "start_seconds": (1, 2**64),
+        "start_microseconds": (0, 1_000_000), "start_abstime": (1, 2**64),
+    }
+    identities = []
+    for index, peer in enumerate(peers):
+        if not isinstance(peer, dict) or peer.get("peer_id") != f"peer{index}":
+            raise TraceError("resource capture changed validator order")
+        for key in ("process_before", "process_after"):
+            sample = peer.get(key)
+            identity = sample.get("identity") if isinstance(sample, dict) else None
+            if (not isinstance(identity, dict) or set(identity) != bounds.keys() | {"image_uuid", "executable_sha256"}
+                    or any(type(identity[k]) is not int or not low <= identity[k] < high
+                           for k, (low, high) in bounds.items())
+                    or not isinstance(identity["image_uuid"], str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", identity["image_uuid"]) or identity["image_uuid"] == "0" * 32
+                    or identity["executable_sha256"] != executable_sha256):
+                raise TraceError(f"invalid validator lifetime or executable for peer{index}")
+        if peer["process_before"]["identity"] != peer["process_after"]["identity"]:
+            raise TraceError(f"validator changed during capture for peer{index}")
+        identities.append(peer["process_before"]["identity"])
+    if len({identity["pid"] for identity in identities}) != VALIDATORS:
+        raise TraceError("resource capture requires four distinct validator processes")
+    return tuple(identities)
+
+
+def _resource_end(request: Mapping[str, Any], response: Mapping[str, Any], sampling: Mapping[str, int],
+                  previous_end: int) -> int:
+    """Replay the Rust collector's monotonic brackets, including its strict endpoint deadline."""
+    start = _int(request.get("start_offset_ns"), "resource request start", previous_end)
+    if _int(response.get("start_offset_ns"), "resource observation start") != start:
+        raise TraceError("resource observation changed its request start")
+    end = _int(response.get("end_offset_ns"), "resource end", start)
+    origin = start
+    if request["kind"] == "sample":
+        scheduled = (request["sequence"] - 1) * sampling["interval_ns"]
+        if (any(_int(row.get("scheduled_offset_ns"), "resource schedule") != scheduled for row in (request, response))
+                or not scheduled <= start <= scheduled + sampling["max_start_lag_ns"]):
+            raise TraceError("resource sample missed its fixed schedule")
+        if scheduled == sampling["final_offset_ns"]:
+            origin = scheduled  # Start lag cannot extend the endpoint at measurement + drain.
+    if end >= origin + sampling["response_deadline_ns"]:
+        raise TraceError("resource response exceeded collector clock deadline")
+    return end
+
+
 def verified_captures(
-    directory: Path, options: Options, pair: int, variant: str, seed: str
+    directory: Path, options: Options, pair: int, variant: str, seed: str, executable_sha256: str
 ) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
     """Follow the receipted journal to the workload authorities and every captured body."""
     captures = directory / "captures"
@@ -549,7 +597,17 @@ def verified_captures(
             raise TraceError(f"capture {name} differs from its journal evidence")
         return data
 
+    if not isinstance(executable_sha256, str) or not _HEX64_RE.fullmatch(executable_sha256):
+        raise TraceError("plan has no pinned validator executable digest")
     geometry = options.geometry
+    sampling = {
+        "interval_ns": geometry.interval_ns, "response_deadline_ns": options.resource_timeout_ms * 1_000_000,
+        "max_start_lag_ns": options.resource_max_start_lag_ms * 1_000_000, "first_offset_ns": 0,
+        "final_offset_ns": geometry.final_offset_ns, "sample_count": geometry.sample_count,
+    }
+    pending = None
+    previous_end = 0
+    original = None
     manifests = []
     finished = False
     with (directory / "journal.jsonl").open("rb") as journal:
@@ -575,26 +633,45 @@ def verified_captures(
         for line in journal:
             last = json.loads(line)
             event = last.get("event") if isinstance(last, dict) else None
-            sequence = len(manifests)
-            if event == "resource_collection_finished":
-                if finished or sequence != geometry.captures_per_run or last.get("sequence") != sequence:
-                    raise TraceError("resource collection ended out of sequence")
-                finished = True
-            if event not in ("resource_preflight", "resource_observation"):
+            if not isinstance(event, str) or not event.startswith("resource_"):
                 continue
-            if (sequence >= geometry.captures_per_run or last.get("sequence") != sequence
-                    or event != ("resource_observation" if sequence else "resource_preflight")
-                    or last.get("outcome") != "complete"):
+            sequence = len(manifests)
+            closing = sequence == geometry.captures_per_run
+            if finished or _int(last.get("sequence"), "resource sequence") != sequence:
+                raise TraceError("resource collection out of sequence")
+            if event == "resource_request":
+                if not sequence or pending is not None or last.get("kind") != ("finish" if closing else "sample"):
+                    raise TraceError("unexpected resource request")
+                pending = last
+                continue
+            if not sequence or closing:
+                if last.get("sampling") != sampling or any(type(v) is not int for v in last["sampling"].values()):
+                    raise TraceError("resource sampling parameters differ from plan")
+            if sequence:
+                if pending is None or event != ("resource_collection_finished" if closing else "resource_observation"):
+                    raise TraceError("resource response missing its request")
+                previous_end = _resource_end(pending, last, sampling, previous_end)
+                pending = None
+                if closing:
+                    finished = True
+                    continue
+            if (not sequence and event != "resource_preflight") or last.get("outcome") != "complete":
                 raise TraceError("incomplete or out-of-order resource observation")
             kind = "sample" if sequence else "preflight"
             prefix = f"{kind}-{sequence:010}"
             manifest = json.loads(verified_file(last.get("manifest"), f"{prefix}.json", budget.CAPTURE_MANIFEST_BYTES))
-            if (not isinstance(manifest, dict) or manifest.get("kind") != kind or manifest.get("sequence") != sequence
+            if (not isinstance(manifest, dict) or manifest.get("kind") != kind
+                    or _int(manifest.get("sequence"), "manifest sequence") != sequence
                     or not isinstance(manifest.get("peers"), list) or len(manifest["peers"]) != VALIDATORS):
                 raise TraceError("resource manifest differs from its scheduled capture")
+            identities = _capture_identities(manifest["peers"], executable_sha256)
+            if original is None:
+                original = identities
+            elif identities != original:
+                raise TraceError("resource sample changed a preflight validator lifetime")
             for index, peer in enumerate(manifest["peers"]):
                 for role, cap in (("status", options.status_body_bytes), ("metrics", options.metrics_body_bytes)):
-                    if not isinstance(peer, dict) or not isinstance(peer.get(role), dict):
+                    if not isinstance(peer.get(role), dict):
                         raise TraceError(f"missing {role} capture for peer{index}")
                     verified_file(peer[role].get("body"), f"{prefix}-peer-{index:04}-{role}.body", cap)
             manifests.append(manifest)
@@ -1148,14 +1225,31 @@ class GateNetwork(soak.Localnet):
     def validator_members(self) -> list[dict[str, str]]:
         """Every validator's BLS-normal consensus key and base64 proof of possession."""
         genesis = json.loads((self.net_dir / "genesis.json").read_text())
-        topology = genesis.get("topology") or []
+        transactions = genesis.get("transactions") if isinstance(genesis, dict) else None
+        if not isinstance(transactions, list):
+            raise GateError("genesis has no transaction list")
+        # RawGenesisTransaction carries topology on each transaction. Keep every
+        # proof with its original peer through the policy's canonical sort.
         members = []
-        for entry in topology:
-            peer = entry.get("peer") if isinstance(entry, dict) else None
-            pop_hex = entry.get("pop_hex") if isinstance(entry, dict) else None
-            if not peer or not pop_hex:
-                raise GateError("genesis topology entry without a peer key and proof of possession")
-            members.append({"peer": peer, "pop": base64.b64encode(bytes.fromhex(pop_hex.removeprefix("0x"))).decode()})
+        seen = set()
+        for transaction in transactions:
+            topology = transaction.get("topology", []) if isinstance(transaction, dict) else None
+            if not isinstance(topology, list):
+                raise GateError("invalid genesis transaction topology")
+            for entry in topology:
+                peer = entry.get("peer") if isinstance(entry, dict) else None
+                proof = entry.get("pop_hex") if isinstance(entry, dict) else None
+                # BLS-normal public keys are 48-byte G1 multihashes. Their PoPs
+                # are 96-byte G2 signatures, verified by the chain at admission.
+                if not isinstance(peer, str) or not re.fullmatch(r"ea0130[0-9a-f]{96}", peer, re.I):
+                    raise GateError("invalid genesis BLS-normal validator key")
+                if peer.lower() in seen:
+                    raise GateError("duplicate genesis validator")
+                seen.add(peer.lower())
+                if not isinstance(proof, str) or not re.fullmatch(r"(?:0x)?[0-9a-f]{192}", proof, re.I):
+                    raise GateError("invalid genesis validator proof of possession")
+                pop = bytes.fromhex(proof[-192:])
+                members.append({"peer": peer, "pop": base64.b64encode(pop).decode()})
         if len(members) != VALIDATORS:
             raise GateError(f"genesis names {len(members)} validators, expected {VALIDATORS}")
         return members
@@ -1667,7 +1761,10 @@ def judge(out: Path) -> int:
                 if (not 0 < size <= cap or receipt.get(f"{key}_bytes") != size
                         or receipt.get(f"{key}_sha256") != sha256_file(path)):
                     raise TraceError(f"{key} differs from the terminal receipt")
-            authorities, manifests = verified_captures(directory, options, pair, variant, seed)
+            binaries = plan.get("binaries")
+            daemon = binaries.get("iroha3d") if isinstance(binaries, dict) else None
+            digest = daemon.get("sha256") if isinstance(daemon, dict) else None
+            authorities, manifests = verified_captures(directory, options, pair, variant, seed, digest)
             if authorities != authorities_by_pair.setdefault(pair, authorities):
                 raise TraceError("matched runs used different signing authorities or account order")
             run["resources"] = resource_maxima(manifests, options.geometry.sample_count)

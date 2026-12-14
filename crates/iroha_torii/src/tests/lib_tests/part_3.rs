@@ -856,7 +856,7 @@ async fn ram_lfe_execute_requires_exact_signed_owner_before_evaluation() {
 #[test]
 fn ram_lfe_execute_dto_contains_opaque_output_without_a_fabricated_opening() {
     let owner = checked_torii_test_account_id(0xb2, "DTO owner");
-    let signer = checked_torii_test_ed25519_keypair(0xb3, "DTO signer");
+    let signer = identifier_attestation_signer(0xb3);
     let (_, program) = sample_identifier_policy(&owner, &signer, &"string#retail".parse().unwrap());
     let receipt = synthetic_execution_receipt(&program, &signer, 100, Some(200));
     let p = &receipt.payload;
@@ -974,7 +974,7 @@ async fn ram_lfe_receipt_verify_rejects_expired_receipt() {
 #[cfg(feature = "app_api")]
 #[tokio::test]
 async fn identifier_policies_lists_registered_hkdf_policy() {
-    let (app, _, _, policy, _) = registered_hkdf_identifier_app(0x10);
+    let (app, _, _, mut policy, mut program) = registered_hkdf_identifier_app(0x10);
     let response =
         handler_identifier_policies(State(app), HeaderMap::new(), crate::loopback_connect_info())
             .await
@@ -995,12 +995,22 @@ async fn identifier_policies_lists_registered_hkdf_policy() {
     assert!(dto.items[0].input_encryption.is_none());
     assert!(dto.items[0].input_encryption_public_parameters.is_none());
     assert!(dto.items[0].ram_fhe_profile.is_none());
+    policy.active = true;
+    program.active = false;
+    assert!(!identifier_policy_summary_dto(&policy, Some(&program)).active);
+    assert!(!identifier_policy_summary_dto(&policy, None).active);
+    program.active = true;
+    assert!(identifier_policy_summary_dto(&policy, Some(&program)).active);
+    program.resolver_public_key = checked_torii_test_ed25519_keypair(0x41, "invalid resolver")
+        .public_key()
+        .clone();
+    assert!(!identifier_policy_summary_dto(&policy, Some(&program)).active);
 }
 #[cfg(feature = "app_api")]
 #[tokio::test]
 async fn identifier_program_registration_rejects_both_diagnostic_bfv_profiles() {
     let owner = checked_torii_test_account_id(0x12, "unavailable program owner");
-    let signer = checked_torii_test_ed25519_keypair(0x13, "unavailable program signer");
+    let signer = identifier_attestation_signer(0x13);
     let (_, base) = sample_identifier_policy(&owner, &signer, &"string#retail".parse().unwrap());
     let app = mk_app_state_for_tests();
     let mut block = app
@@ -1221,9 +1231,10 @@ async fn identifier_receipt_dto_preserves_typed_bindings_without_execution_claim
         opening.payload.opened_output_hash,
         execution.output_ciphertext_hash
     );
-    opening.signature = SignatureOf::try_new(signer.private_key(), &opening.payload)
-        .unwrap()
-        .into();
+    opening.signature = opening
+        .payload
+        .sign_attestation(signer.private_key())
+        .unwrap();
     let payload = iroha_data_model::identifier::IdentifierResolutionReceiptPayload {
         network_id: iroha_data_model::NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
@@ -1240,9 +1251,7 @@ async fn identifier_receipt_dto_preserves_typed_bindings_without_execution_claim
     };
     let receipt = iroha_data_model::identifier::IdentifierResolutionReceipt {
         attestation: iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Signed(
-            SignatureOf::try_new(signer.private_key(), &payload)
-                .unwrap()
-                .into(),
+            payload.sign_attestation(signer.private_key()).unwrap(),
         ),
         payload,
         phone_retail_canonicality: None,
@@ -1324,7 +1333,7 @@ async fn identifier_owner_nonce_is_exact_lowerhex_nonzero_and_bounded() {
         (
             axum::http::Method::POST,
             "/v1/identifiers/resolve",
-            vec![b'a'; 16_385],
+            vec![b'a'; IDENTIFIER_OWNER_MAX_BODY_BYTES + 1],
         ),
     ] {
         assert!(
@@ -1333,7 +1342,8 @@ async fn identifier_owner_nonce_is_exact_lowerhex_nonzero_and_bounded() {
                 &HeaderMap::new(),
                 &method,
                 &uri.parse().unwrap(),
-                &body
+                &body,
+                IDENTIFIER_OWNER_MAX_BODY_BYTES,
             )
             .await
             .is_err()
@@ -1564,7 +1574,7 @@ fn identifier_beneficiary_fixture(
     let owner = AccountId::new(owner_key.public_key().clone());
     let beneficiary = checked_torii_test_account_id(0x52, "identifier receipt beneficiary");
     let other_owner = checked_torii_test_account_id(0x53, "independent identifier policy owner");
-    let signer = checked_torii_test_ed25519_keypair(0x54, "identifier beneficiary resolver");
+    let signer = identifier_attestation_signer(0x54);
     let owner_account = Account::new(owner.clone())
         .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
             b"policy-owner-uaid",
@@ -1593,21 +1603,21 @@ fn identifier_beneficiary_fixture(
     if phone {
         policy.normalization = IdentifierNormalization::PhoneE164;
         policy = policy.with_phone_retail_attestor_public_key(
-            checked_torii_test_ed25519_keypair(0x56, "independent phone beneficiary attestor")
-                .public_key()
-                .clone(),
+            identifier_attestation_signer(0x56).public_key().clone(),
         );
     }
     let (other_policy, other_program) =
         sample_identifier_policy(&other_owner, &signer, &"string#other".parse().unwrap());
     let resolver = identifier_resolution::IdentifierResolutionService::new();
-    resolver.register_program_runtime(
-        program.program_id.clone(),
-        iroha_crypto::RamLfeSecret::try_from(b"resolver-secret".to_vec()).unwrap(),
-        iroha_crypto::default_bfv_programmed_hidden_program(),
-        signer,
-        Some(30_000),
-    );
+    resolver
+        .register_program_runtime(
+            program.program_id.clone(),
+            iroha_crypto::RamLfeSecret::try_from(TEST_IDENTIFIER_SECRET.to_vec()).unwrap(),
+            iroha_crypto::default_bfv_programmed_hidden_program(),
+            signer,
+            Some(30_000),
+        )
+        .expect("registered ML-DSA-87 runtime");
     Arc::get_mut(&mut app).unwrap().identifier_resolver = Some(Arc::new(resolver));
     let mut block = app
         .state
@@ -1710,10 +1720,7 @@ async fn signed_identifier_owner_prepares_and_claims_for_distinct_registered_ben
         );
         prepared
             .output_opening
-            .verify_signature(
-                checked_torii_test_ed25519_keypair(0x54, "identifier beneficiary resolver")
-                    .public_key(),
-            )
+            .verify_signature(identifier_attestation_signer(0x54).public_key())
             .unwrap();
         let canonicality = prepared
             .phone_retail_canonicality_payload
@@ -1721,13 +1728,8 @@ async fn signed_identifier_owner_prepares_and_claims_for_distinct_registered_ben
             .map(|payload| {
                 assert_eq!(payload.account_id, beneficiary);
                 assert_eq!(payload.uaid.to_string(), prepared.uaid);
-                let key = checked_torii_test_ed25519_keypair(
-                    0x56,
-                    "independent phone beneficiary attestor",
-                );
-                let signature = SignatureOf::try_new(key.private_key(), &payload)
-                    .unwrap()
-                    .into();
+                let key = identifier_attestation_signer(0x56);
+                let signature = payload.sign_attestation(key.private_key()).unwrap();
                 iroha_data_model::identifier::PhoneRetailCanonicalityAttestationV1 {
                     payload,
                     signature,
@@ -1889,11 +1891,8 @@ async fn signed_identifier_owner_cannot_replace_phone_attestation_beneficiary() 
         let canonicality = if include_wrong_beneficiary {
             let mut payload = prepared.phone_retail_canonicality_payload.clone().unwrap();
             payload.account_id = owner.clone();
-            let attestor =
-                checked_torii_test_ed25519_keypair(0x56, "independent phone beneficiary attestor");
-            let signature = SignatureOf::try_new(attestor.private_key(), &payload)
-                .unwrap()
-                .into();
+            let attestor = identifier_attestation_signer(0x56);
+            let signature = payload.sign_attestation(attestor.private_key()).unwrap();
             Some(
                 iroha_data_model::identifier::PhoneRetailCanonicalityAttestationV1 {
                     payload,

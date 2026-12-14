@@ -3683,12 +3683,11 @@ pub mod nexus {
         pub const CONSENSUS_EVIDENCE_PREPARATION_BYTES: usize = CONSENSUS_EVIDENCE_ONE_PLAN_BYTES
             * CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS
             + 9 * 1024 * 1024;
-        /// Minimum original-owner backing for one public-lane stake-share key,
-        /// one validator group, three cloned Ed25519 account identifiers, and
-        /// four aggregate charge descriptors with three nonzero magnitudes.
-        /// The Core group is a transparent wrapper around this exact tuple
-        /// layout. Larger keys, multisig controllers and exact final quantity
-        /// magnitudes are measured against the configured finite pool.
+        /// Capacity floor for one public-lane stake-share key, one validator
+        /// group, four aggregate charge descriptors, three nonzero magnitudes
+        /// and fixed headroom of three 33-byte slots with descriptors.
+        /// Account identifiers are inline in the key and group. Core charges
+        /// those tuples and the actual magnitude layouts against the pool.
         pub const CONSENSUS_STAKE_INDEX_MIN_BYTES: usize = core::mem::size_of::<(
             iroha_model_base::topology::LaneId,
             iroha_data_model::account::AccountId,

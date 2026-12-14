@@ -1,8 +1,12 @@
 package org.hyperledger.iroha.sdk.client.queue
 
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.regex.Pattern
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
@@ -46,7 +50,21 @@ class DirectoryPendingTransactionQueue @Throws(IOException::class) constructor(
             }
             val id = storage.highestDirectoryId + 1
             val path = storage.path.resolve(formatEntryName(id))
-            Files.write(path, encoded, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            // ATOMIC_MOVE can replace an existing target. Preserve create-new semantics
+            // under the shared path lock when a record has appeared since we opened.
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(path.toString())
+            val temporary = Files.createTempFile(storage.path, ".pending-", ".tmp")
+            try {
+                FileChannel.open(temporary, StandardOpenOption.WRITE).use { it.writePendingRecord(encoded) }
+                Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE)
+            } catch (failure: Exception) {
+                try {
+                    Files.deleteIfExists(temporary)
+                } catch (cleanup: IOException) {
+                    failure.addSuppressed(cleanup)
+                }
+                throw failure
+            }
             storage.highestDirectoryId = id
         }
     }
@@ -81,9 +99,11 @@ class DirectoryPendingTransactionQueue @Throws(IOException::class) constructor(
 
         @Throws(IOException::class)
         private fun entryId(path: Path): Long? {
-            val matcher = ENTRY_PATTERN.matcher(path.fileName.toString())
+            val name = path.fileName.toString()
+            val matcher = ENTRY_PATTERN.matcher(name)
             if (!matcher.matches()) return null
             return matcher.group(1).toLongOrNull()
+                ?.takeIf { formatEntryName(it) == name }
                 ?: throw IOException("Invalid pending transaction directory entry id")
         }
 

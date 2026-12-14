@@ -143,6 +143,9 @@ def test_complete_fixed_peer_observation_retains_raw_replay_and_checked_aggregat
         result = probe.Probe(targets(url, reader=reader), POLICY).collect(2)
         assert len(requests) == 8
         assert all(request.count(b'Connection: close') == 1 for request in requests)
+        for status_request, metrics_request in zip(requests[::2], requests[1::2], strict=True):
+            assert b'Accept: application/json' in status_request.split(b'\r\n')
+            assert b'Accept: text/plain' in metrics_request.split(b'\r\n')
         assert [request.split(b' ')[1].decode() for request in requests] == [
             f'/peer{i}/{route}' for i in range(4) for route in ('status', 'metrics')]
     assert result.available is True

@@ -1,6 +1,7 @@
 //! Exact linked full and partial return controls with independent native certificates.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::{
     block::{BlockSignatures, builder::BlockBuilder},
@@ -103,10 +104,19 @@ fn request(original: VerifiedPaymentReceipt) -> NativePaymentFullReturnRequest {
 }
 #[test]
 fn native_payment_full_return_identity_is_canonical_and_original_stays_successful() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let (mut native, original) = original();
     let original_receipt = original.settlement().clone();
     let first = request(original.clone());
     let independent = request(original.clone());
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("returns");
+    first.open_finality(&path, &[7; 32]).unwrap();
+    independent
+        .payment()
+        .open_finality(&path, &[7; 32])
+        .unwrap();
+    assert_eq!(path.read_dir().unwrap().count(), 1);
     let link_json = norito::json::to_json(first.link()).unwrap();
     assert_eq!(
         norito::json::from_str::<NativePaymentReturnLink>(&link_json).unwrap(),
@@ -204,6 +214,46 @@ fn partial(
         NonZeroU64::new(100).unwrap(),
         return_fee(),
     )
+}
+
+#[test]
+fn shared_session_keeps_full_and_partial_return_workflows_distinct() {
+    use crate::{
+        client::{NativePaymentSession, evidence_http_tests::client_with_base_url},
+        workflow::FileWorkflowStorage,
+    };
+    use std::num::NonZeroUsize;
+
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
+    let (native, original) = original();
+    let full = request(original.clone());
+    let part = partial(original, 1, 100_000).unwrap();
+    let mut client = client_with_base_url("http://mock.local/".parse().unwrap());
+    client.chain = native.chain_id().parse().unwrap();
+    client.network_id = native.network_id();
+    client.key_pair = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    client.account = full.settlement_id().owner().clone();
+    let account = client.account_client().unwrap();
+    let session =
+        NativePaymentSession::new(native.verifier(), NonZeroUsize::new(3).unwrap()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let storage =
+        Arc::new(FileWorkflowStorage::open_or_create(root.path().join("journals")).unwrap());
+    let path = root.path().join("returns");
+    let full_finality = full.open_finality(&path, &[7; 32]).unwrap();
+    let part_finality = part.open_finality(&path, &[7; 32]).unwrap();
+    let full_op = account
+        .native_payment_return_with_session(full, storage.clone(), full_finality, session.clone())
+        .unwrap();
+    let expected = account.native_payment_workflow_id(part.payment()).unwrap();
+    let part_op = account
+        .native_payment_return_with_session(part, storage, part_finality, session)
+        .unwrap();
+    assert_eq!(part_op.id(), expected);
+    assert_ne!(part_op.id(), full_op.id());
+    assert_eq!(part_op.request().link(), full_op.request().link());
+    assert_ne!(part_op.settlement_id(), full_op.settlement_id());
+    assert_eq!(path.read_dir().unwrap().count(), 2);
 }
 
 #[test]

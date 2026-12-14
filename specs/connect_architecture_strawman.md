@@ -233,7 +233,8 @@ SDK-specific parity evidence is recorded in
 ### Journaling contract
 
 Swift, Kotlin and JavaScript store one queue per session and direction.
-The session key is `sha256(sid)`. Swift and Kotlin use `app_to_wallet.queue`
+The session key is the lowercase hex encoding of SHA-256 over the raw session
+ID bytes. Swift and Kotlin use `app_to_wallet.queue`
 and `wallet_to_app.queue` under the session directory. JavaScript uses
 IndexedDB by default.
 
@@ -245,7 +246,8 @@ IndexedDB by default.
 - Standalone journals prune expired entries before evicting the oldest live
   entries to meet the count and byte limits. A live entry too large to fit
   by itself fails before eviction. File-backed handles coordinate within one
-  process. IndexedDB serializes writes in read-write transactions.
+  process. IndexedDB serializes writes in read-write transactions. A failed
+  append or pop rolls back earlier changes made during that operation.
 - A `ConnectQueueState` struct in memory mirrors the file metadata (depth,
   bytes used, oldest/newest seq). It feeds the telemetry exporters and the
   SDK-local queue limiter. This is not a Connect wire control.
@@ -315,35 +317,29 @@ common across Swift (`ConnectSessionDiagnostics`), Android
   `disk_watermark_drop`, `max_disk_bytes`, `offline_timeout_ms`). When a host
   omits a value, SDKs fall back to their defaults and log a warning so configs
   can be audited from telemetry.
-- SDKs expose `ConnectQueueObserver` plus diagnostics helpers:
-  - Swift: `ConnectSessionDiagnostics.snapshot()` yields `{state, depth, bytes,
-    reason}` and `exportJournalBundle(url:)` persists both queues for support.
-  - Android: `ConnectDiagnostics.snapshot()` + `exportJournalBundle(path)`.
-  - JS: `ConnectQueueInspector.read()` returns the same struct and a blob handle
-    that UI code can upload to Torii support tools.
+- Swift's `ConnectSessionDiagnostics.snapshot()` and Node.js's
+  `readConnectQueueSnapshot()` read `<queue_root>/<session_key>/state.json`.
+  The snapshot stores the unpadded base64url session ID, state, reason,
+  watermarks and per-direction statistics. Missing optional statistics and
+  reasons are represented by explicit JSON nulls.
 - When an app toggles `deferred_queue_enabled=false`, SDKs immediately drain and
   purge both journals, mark the state as `Disabled`, and emit a terminal
   telemetry event. This preference is local and is not added to Open or Approve.
-- Operators run `connect queue inspect --sid <sid>` (CLI wrapper around the SDK
-  diagnostics) during chaos tests; this command prints the state transitions,
-  watermark history, and reconnect/termination evidence so governance reviews do not depend on
-  platform-specific tooling.
+- `iroha connect queue inspect --sid <sid>` checks the snapshot's session ID
+  and reports the current state. With `--metrics` it also summarizes sample
+  counts by state and the last sample time from the adjacent `metrics.ndjson`.
+  The shared fixture in `fixtures/sdk/connect_queue_v1` uses SID `-_8`
+  (bytes `fb ff`) and the maximum unsigned 64-bit sequence number.
 
 ### Evidence bundle workflow
 
-Support and compliance teams rely on deterministic evidence when auditing
-offline behaviour. Each SDK therefore implements the same three-step export:
-
-1. `exportJournalBundle(..)` writes `{app_to_wallet,wallet_to_app}.queue` plus a
-   manifest describing the build hash, feature flags, and disk watermarks.
-2. `exportQueueMetrics(..)` emits the last 1 000 telemetry samples so dashboards
-   can be reconstructed offline. Samples include the hashed session id when the
-   user opted in.
-3. The CLI helper zips both exports and attaches a signed Norito metadata file
-   (`ConnectQueueEvidenceV1`) so Torii ingest can archive the bundle in SoraFS.
-
-Bundles that fail validation are rejected with `connect.evidence_invalid`
-telemetry so the SDK team can reproduce and patch the exporter.
+Swift's `exportJournalBundle(to:)` and Node.js's `exportConnectQueueEvidence()`
+copy available `app_to_wallet.queue`, `wallet_to_app.queue` and `metrics.ndjson`
+files from the session directory. They publish `manifest.json` last with the
+session ID, creation time, snapshot and names of the copied files. A repeated
+export requires the existing bundle to belong to the session and its members
+to remain available. Swift's separate metrics export keeps the latest 1,000
+samples.
 
 ## Telemetry & Diagnostics
 

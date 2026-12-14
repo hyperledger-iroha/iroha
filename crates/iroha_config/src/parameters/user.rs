@@ -18304,11 +18304,11 @@ impl ToriiRamLfe {
 pub struct ToriiRamLfeProgram {
     /// On-chain RAM-LFE program identifier.
     pub program_id: String,
-    /// Hidden derivation secret encoded as hex.
+    /// Hex-encoded hidden derivation secret drawn from at least 32 random bytes.
     pub secret_hex: RamLfeSecret,
     /// Norito-encoded hidden BFV RAM-FHE program as exact `0x`-prefixed lowercase hex.
     pub hidden_program_hex: iroha_crypto::HiddenRamFheProgram,
-    /// Private key used to sign receipts for this program.
+    /// ML-DSA-87 private key used to sign receipts and openings for this program.
     pub signer_private_key: PrivateKey,
     /// Optional receipt TTL expressed in milliseconds.
     pub receipt_ttl_ms: Option<DurationMs>,
@@ -18384,10 +18384,20 @@ impl ToriiRamLfeProgram {
             );
             return None;
         }
-        if let Err(err) = KeyPair::from_private_key(self.signer_private_key.clone()) {
+        let signer = match KeyPair::from_private_key(self.signer_private_key.clone()) {
+            Ok(signer) => signer,
+            Err(err) => {
+                emit_torii_config_error(
+                    emitter,
+                    format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                );
+                return None;
+            }
+        };
+        if iroha_crypto::ram_lfe::require_attestation_key(signer.public_key()).is_err() {
             emit_torii_config_error(
                 emitter,
-                format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                format!("torii.ram_lfe.programs[{index}].signer_private_key must use ML-DSA-87"),
             );
             return None;
         }

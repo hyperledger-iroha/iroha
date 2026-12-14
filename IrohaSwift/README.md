@@ -1198,16 +1198,22 @@ Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify methods use
 the same required authentication contract; claim receipt additionally requires
 the exact canonical I105 path account to equal `canonicalAuth.accountId`.
 
-RAM execution responses contain ciphertext and an execution receipt. They do not
-supply a plaintext opening; identifier resolution requires the caller's independently
-authenticated `outputOpening`. Production rejects the insecure `bfv-affine-v1` and
-`bfv-programmed-v1` profiles. Private identifier execution remains unavailable until
-a secure encryption profile is implemented and qualified.
-The local `encryptInput` and plaintext `encryptedRequest` entry points throw
-`ToriiClientError.ramLfeEncryptionUnavailable` before handling the input. Public
-seed overrides are removed. Requests constructed from existing ciphertext remain
-DTOs; they do not establish encryption support. Exact-lift arithmetic is retained
-only in test fixtures.
+RAM-LFE owner requests send normalized input and a fresh 32-byte nonce to the
+trusted resolver. Use an authenticated confidential channel. The resolver sees the
+input and returns an opaque HKDF-SHA3-512 PRF result and signed execution receipt.
+Encrypted evaluation remains unavailable. The BFV profiles are codec diagnostics
+only and cannot pass production receipt verification.
+
+Pin an active policy independently before calling
+`verifyExecutionResolverAttestation(using:)` or
+`verifyResolverAttestation(using:intendedNetworkId:)`. Both require ML-DSA-87.
+The signed message is the UTF-8 domain (`iroha.ram_lfe.execution.v1` or
+`iroha.identifier.resolution.v1`), a zero byte and the complete bare Compact V1
+Norito payload. Verification uses pure ML-DSA with an empty context. The identifier
+helper also requires the independently selected network. A valid resolver signature
+does not authenticate the separate opening authority, phone canonicality authority
+or ledger admission. Verify those independently. The phone attestor must have a
+different ML-DSA-87 key from both the resolver and the opener.
 
 ### Sora VPN native lease flow
 
@@ -1803,6 +1809,12 @@ if #available(iOS 15, macOS 12, *) {
 
 ### Caller-managed transaction archive
 
+A single-key signed transaction carries the signature, payload, empty
+multisig option and [authority witness](../specs/account_id_commitment.md#52-transactions).
+The witness encodes the algorithm and key of the payload authority. Detached
+review rejects a missing or different witness. The signing prehash and
+external transaction ID remain bound to the payload.
+
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
 but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
 HTTP attempt: redirects, transport failures, and 429/5xx responses are surfaced immediately.
@@ -1820,6 +1832,47 @@ try archive.enqueue(envelope)
 `FilePendingTransactionQueue` stores base64-encoded `SignedTransactionEnvelope` blobs, so
 operators can archive or inspect them later. Archiving does not authorize automatic replay;
 the application owns reconciliation and any later explicit submission.
+
+### Native payment workflow
+
+`NativePaymentSession` uses the authenticated ABI-34 bridge. Supply
+independently pinned signed genesis, a runtime software signing key and a separate
+32-byte finality key. Keep that finality key outside configuration and journals.
+Recovery requires the same key, journal and checkpoint directories, intent and
+fee terms. Swift does not guarantee erasure of managed secret copies.
+
+```swift
+let session = try NativePaymentSession(
+    configuration: configuration, signedGenesis: genesis, pins: trustedPins,
+    softwareKey: signingKey, finalityKey: checkpointKey, workQueue: paymentQueue)
+defer { try? session.close() }
+let payment = try session.payment(intent: intent, fees: fees)
+defer { try? payment.close() }
+let outcome = try await payment.submit(options: NativePaymentRunOptions())
+defer { try? outcome.close() }
+if let receipt = try outcome.receipt() {
+    defer { try? receipt.close() }
+    let credit = try inbox.credit(receipt, customer: customer, destinationAsset: destination)
+}
+```
+
+Pass the complete SettleAtomic intent and fee policy as `NoritoJSON`. Use a
+background queue for blocking native waits. Cancellation signals observation
+and awaits accepted work. `resume` keeps the existing transaction identity and
+`recover` only observes it. Only `submit` with `retryRejectedStep` can authorize
+a replacement after authenticated rejection. Each submit can sign at most
+one new transaction. The payment retains up to eight transaction identities
+including the original. The allocation budget covers
+bridge input snapshots and retained output bytes. The in-memory verifier window
+is independent of the three encrypted checkpoints for each payment.
+
+`NativePaymentReceiver` verifies consecutive proofs and execution evidence
+against independent pins and expected terms. `NativePaymentInbox` accepts only
+an opaque verified receipt for credit. Deliver `pendingNotification` before
+calling `acknowledge`. For a full return, pass the original receipt, an unsigned
+decimal expiry and explicit fees to `session.fullReturn`. Obtain the verified
+link through `outcome.linkedReturn()` or `NativePaymentVerifiedReturn.verify`.
+The original settlement remains successful.
 
 ### Native privacy bridge
 

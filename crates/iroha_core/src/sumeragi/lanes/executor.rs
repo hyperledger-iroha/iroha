@@ -33,7 +33,7 @@ use crate::sumeragi::driver::{
     SharedCrypto,
     acquisition::{StoredAcquisition, StoredProgress},
     payload_build::PayloadBuild,
-    traits::{BlockStore, Executor, PublicationError},
+    traits::{BlockStore, Executor, PublicationDeferral, PublicationError},
 };
 use iroha_allocation::{AllocationBudget, ChargedShared};
 
@@ -63,10 +63,23 @@ pub enum LaneSelectionError {
     Publication(#[from] PublicationError),
 }
 
+/// Original lane selection retained through the first proposal signature.
+pub trait LaneLease: Send + Sync + 'static {
+    /// Recheck the exact source without waiting on a Queue writer or a publication.
+    fn admits_first_proposal(&self) -> bool;
+}
+
+#[cfg(test)]
+impl LaneLease for () {
+    fn admits_first_proposal(&self) -> bool {
+        true
+    }
+}
+
 /// Transactions the lane's payload builder may propose.
 pub trait LaneTransactions: Send + Sync {
     /// Move-only original admission retained beside the selected payload.
-    type Lease: Send;
+    type Lease: LaneLease;
 
     /// Observe only the completed actual EMPTY selection in native unit controls.
     #[cfg(test)]
@@ -243,6 +256,24 @@ struct LaneProposalRecovery {
     admission: Option<ProposalAdmission>,
 }
 
+/// The builder retains the selected rows on a failed reservation. After sizing,
+/// the signer and builder share that one table until both owners finish.
+enum LaneLeaseStorage<L> {
+    Selected(L),
+    Shared(ChargedShared<L>),
+}
+
+impl<L> std::ops::Deref for LaneLeaseStorage<L> {
+    type Target = L;
+
+    fn deref(&self) -> &L {
+        match self {
+            Self::Selected(lease) => lease,
+            Self::Shared(lease) => lease,
+        }
+    }
+}
+
 /// The selected source, original admission and funded encoding remain one local owner.
 /// The lease grants no monetary validity: Global merge still checks expiry and duplicates.
 struct LanePayloadBuild<L> {
@@ -250,7 +281,7 @@ struct LanePayloadBuild<L> {
     view: u64,
     max_bytes: u32,
     job: PayloadBuild<LaneBatch>,
-    lease: L,
+    lease: LaneLeaseStorage<L>,
     /// Retained charged admission belongs to this exact original batch.
     proposal_admission: Option<ProposalAdmission>,
 }
@@ -368,6 +399,35 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         }
         let batch = original.job.source();
         let time = self.proposal_batch_time(batch)?;
+        // Reserve the entire shared control before moving any selected rows. Both
+        // allocation refusal and a later receipt refusal leave this exact build live.
+        if matches!(original.lease, LaneLeaseStorage::Selected(_)) {
+            let mut reservation = self
+                .budget
+                .try_reserve(ChargedShared::<T::Lease>::allocation_layout())
+                .map_err(|error| {
+                    PublicationError::Deferred(
+                        crate::execution_attempt::ExecutionDeferred::from(error).into(),
+                    )
+                })?;
+            let shell =
+                ChargedShared::<T::Lease>::reserve_from(&mut reservation).map_err(|error| {
+                    PublicationError::Deferred(PublicationDeferral::SharedControl(error))
+                })?;
+            let mut build = self
+                .payload_build
+                .take()
+                .expect("original selected lane lease");
+            let LaneLeaseStorage::Selected(lease) = build.lease else {
+                unreachable!("exclusive lane payload builder")
+            };
+            build.lease = LaneLeaseStorage::Shared(shell.initialize(lease));
+            self.payload_build = Some(build);
+        }
+        let original = self.payload_build.as_ref().expect("original lane build");
+        let LaneLeaseStorage::Shared(lease) = &original.lease else {
+            unreachable!("original lane lease shared before signing")
+        };
         let admission = crate::sumeragi::proposal_admission::capture(
             crate::sumeragi::proposal_admission::ProposalSource {
                 instance: self.instance,
@@ -382,7 +442,9 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             time,
             &self.time_source,
             &self.budget,
-            None,
+            Some(crate::sumeragi::proposal_admission::SigningInputs::Lane(
+                lease.clone().project::<dyn LaneLease>(|lease| lease),
+            )),
         )?;
         self.payload_build
             .as_mut()
@@ -1037,6 +1099,16 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         };
         self.proposal_recovery = None;
         let height = self.applied.height;
+        // A worker may never lead again. Release its completed builder now, even
+        // when another view won. In-flight signers retain their own charged share.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC878"))
+            && self
+                .payload_build
+                .as_ref()
+                .is_some_and(|build| build.height <= height)
+        {
+            self.payload_build = None;
+        }
         self.cache.retain(|_, executed| executed.height > height);
         Ok(AppliedConfig::Continuation {
             after_next: ConfigSlot::Ready(self.config.clone()),
@@ -1144,7 +1216,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             view,
             max_bytes,
             job: PayloadBuild::new(batch, self.budget.clone(), max_bytes as usize),
-            lease,
+            lease: LaneLeaseStorage::Selected(lease),
             proposal_admission: None,
         });
         self.finish_built_payload()
@@ -1366,8 +1438,8 @@ mod tests {
         payload
     }
 
-    fn authored(
-        lane: &LaneExecutor<Global, Accept, Queue>,
+    fn authored<T: LaneTransactions>(
+        lane: &LaneExecutor<Global, Accept, T>,
         header: CoreHeader,
         payload: PayloadBytes,
     ) -> AvailableBody {
@@ -1385,8 +1457,8 @@ mod tests {
             .body
     }
 
-    fn block(
-        lane: &LaneExecutor<Global, Accept, Queue>,
+    pub(super) fn block<T: LaneTransactions>(
+        lane: &LaneExecutor<Global, Accept, T>,
         height: u64,
         parent: Hash32,
         payload: PayloadBytes,
@@ -1768,7 +1840,7 @@ mod tests {
         let queue = Arc::new(Queue(Mutex::new(vec![first.clone()])));
         let mut lane = executor(&global, Some(Arc::clone(&queue)));
         let payload = lane.build(1, 0, 1 << 20, 100).unwrap();
-        let payload = payload.expect("selected transaction work").payload;
+        let BuiltPayload { payload, admission } = payload.expect("selected transaction work");
 
         let batch = LaneBatch::from_payload(payload.as_slice()).expect("batch");
         assert_eq!(batch.anchor_height, 5);
@@ -1778,11 +1850,30 @@ mod tests {
         );
         let b1 = block(&lane, 1, Hash32::ZERO, payload);
         let h1 = b1.hash(&BlsCrypto::new());
+        assert!(matches!(
+            lane.commit(&b1, &qc(&b1, Hash32::ZERO)),
+            Err(PublicationError::Retryable(_))
+        ));
+        assert_eq!(
+            lane.payload_build
+                .as_ref()
+                .unwrap()
+                .proposal_admission
+                .as_ref(),
+            Some(&admission)
+        );
         let Ok(Some(ExecOutcome::Valid { result: r1, .. })) = lane.execute(&b1, &h1, false) else {
             panic!("valid");
         };
         assert_eq!(lane.prepare(&b1, &qc(&b1, r1)).unwrap(), Some(r1));
         lane.commit(&b1, &qc(&b1, r1)).expect("commit");
+        assert!(
+            lane.payload_build.is_none(),
+            "lane commit must release the completed builder before the next proposal"
+        );
+        let with_signer = lane.budget.reserved_bytes();
+        drop(admission);
+        assert!(lane.budget.reserved_bytes() < with_signer);
         // The committed transaction is not proposed again, and a block repeating it is invalid.
         assert!(lane.build(2, 0, 1 << 20, 100).unwrap().is_none());
         let repeat = LaneBatch {

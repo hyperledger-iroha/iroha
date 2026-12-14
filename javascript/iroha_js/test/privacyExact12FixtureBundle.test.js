@@ -379,16 +379,9 @@ function signedTransactionFields(signed) {
   const fields = [];
   let offset = 1;
   while (offset < signed.length) {
-    let count = 0;
-    let power = 1;
-    let octet;
-    do {
-      octet = signed[offset++];
-      count += (octet & 0x7f) * power;
-      power *= 128;
-    } while (octet & 0x80);
-    fields.push(signed.subarray(offset, offset + count));
-    offset += count;
+    const field = readCompactField(signed, offset, "signed transaction field");
+    fields.push(signed.subarray(field.payloadStart, field.end));
+    offset = field.next;
   }
   assert.equal(offset, signed.length);
   return fields;
@@ -408,16 +401,28 @@ function signedTransactionWith(fields) {
   return Uint8Array.from(Buffer.concat([Buffer.of(1), ...framed]));
 }
 
-test("Exact12 signed transactions carry a single-key witness that binds their authority", () => {
+test("Exact12 signed transactions carry an Ed25519 witness that binds their authority", () => {
   const bundle = noritoDecodePrivacyExact12FixtureBundleV1(BUNDLE_BYTES);
   const fields = signedTransactionFields(Buffer.from(bundle.rows[0].signedTransactionVersionedNorito));
   assert.equal(fields.length, 4);
   const witness = decodeAuthorityWitness(fields[3]);
   assert.equal(witness.kind, "single");
+  assert.equal(witness.algorithm, "ed25519");
   const otherKey = Buffer.from(witness.publicKey);
   otherKey[otherKey.length - 1] ^= 0x01;
   for (const [label, replacement, message] of [
     ["missing witness", signedTransactionWith(fields.slice(0, 3)), /authority_witness/u],
+    [
+      "valid secp256k1 witness from account commitment vector V2",
+      signedTransactionWith([
+        ...fields.slice(0, 3),
+        encodeAuthorityWitness(singleAuthorityWitness(
+          "secp256k1",
+          Buffer.from("0312273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcc", "hex"),
+        )),
+      ]),
+      /authority_witness must use Ed25519/u,
+    ],
     [
       "another account's key",
       signedTransactionWith([...fields.slice(0, 3), encodeAuthorityWitness(singleAuthorityWitness(witness.algorithm, otherKey))]),

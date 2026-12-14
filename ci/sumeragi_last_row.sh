@@ -63,7 +63,13 @@ run_case() {
       if (phase != before) bad = 1
       phase = after
     }
-    BEGIN { phase = "initial" }
+    BEGIN {
+      phase = "initial"
+      split("submitted survivors_applied certified survivors_verified", loss, " ")
+    }
+    (phase == "listing" || phase == "listed") && NF && $0 != "    " test_name && !/^test result:/ {
+      bad = 1
+    }
     /^running [0-9]+ tests?/ {
       if ($0 != "running 1 test") bad = 1
       advance("initial", "running")
@@ -86,17 +92,36 @@ run_case() {
     /^RS16_LAST_ROW certified / {
       if (kind != "hold" || $3 != "committee=" n) bad = 1
       advance("captured", "certified")
+      next
     }
-    /^RS16_LAST_ROW held / { advance("certified", "held") }
-    /^RS16_LAST_ROW recovered / { advance("held", "recovered") }
+    /^RS16_LAST_ROW held / { advance("certified", "held"); next }
+    /^RS16_DA_(EXPECTED|AUDIT) / {
+      if (kind != "hold" || phase != "held") bad = 1
+      next
+    }
+    /^RS16_LAST_ROW recovered / { advance("held", "recovered"); next }
+    /^RS16_VOTER_LOSS_PHASE / {
+      # All four observations use the same monotonic clock, rounded down to milliseconds.
+      step++
+      if (kind != "loss" || phase != "captured" || NF != 4 || $2 != "committee=" n ||
+          step > 4 || $3 != "phase=" loss[step] || $4 !~ /^elapsed_ms=[0-9]+$/) bad = 1
+      split($4, timing, "=")
+      if (timing[2] + 0 < elapsed) bad = 1
+      elapsed = timing[2] + 0
+      next
+    }
     /^RS16_VOTER_LOSS / {
-      if (kind != "loss" || $0 != "RS16_VOTER_LOSS committee=" n " stopped=" f " exact_signers=" (n-f) " height=2") bad = 1
+      if (kind != "loss" || step != 4 ||
+          $0 != "RS16_VOTER_LOSS committee=" n " stopped=" f " exact_signers=" (n-f) " height=2") bad = 1
       advance("captured", "recovered")
+      next
     }
     /^RS16_TRANSPORT_HOLD_CLEAN_EXITS/ {
       if ($0 != "RS16_TRANSPORT_HOLD_CLEAN_EXITS " (n + (kind == "hold" ? 2 : f))) bad = 1
       advance("recovered", "exited")
+      next
     }
+    /^RS16_/ { bad = 1 }
     $0 == "    " test_name { advance("listing", "listed") }
     /^test result:/ {
       if (!/^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(; finished in [0-9]+(\.[0-9]+)?s)?$/) bad = 1

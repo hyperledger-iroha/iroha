@@ -552,6 +552,13 @@ fn parse_native_proof(
                 native = Some(object.parse_value_with_parser_typed(|parser| {
                     let mut values = SeqVisitor::new(parser)?;
                     let count = values.total_entries();
+                    // Each JSON element is one wire byte. Reject impossible frames
+                    // before either allocation budget is charged for the proof.
+                    if !cfg!(all(test, sumeragi_core_mutation = "HC925"))
+                        && count > iroha_sumeragi::message::MAX_EVIDENCE_FRAME_BYTES
+                    {
+                        return Err(invalid("invalid native evidence proof"));
+                    }
                     norito::core::reserve_decode_allocation(count)
                         .map_err(json::Error::from_decode_resource)?;
                     let mut bytes = ChargedBuffer::new(count, budget)?;

@@ -968,13 +968,19 @@ fn configured_catalog_preflight_discards_uncommitted_restore_temp() {
     let journal_path = root.join(JOURNAL_FILE_NAME);
     let authoritative = fs::read(&journal_path).expect("authoritative journal bytes");
     let root_identity = configured_catalog_store_root_identity(&root).expect("root identity");
-    write_initial_configured_catalog_temp(
-        &root,
-        root_identity,
-        &root.join(JOURNAL_RESTORE_TEMP_FILE_NAME),
-        b"synced-but-uncommitted-restore-bytes",
-    )
-    .expect("simulate crash before restore-temp rename");
+    let restore_temp = root.join(JOURNAL_RESTORE_TEMP_FILE_NAME);
+    let bytes = b"synced-but-uncommitted-restore-bytes";
+    // The Windows startup creator only owns the initial publication name.
+    // A restore instead stages a private journal under its separate reserved name.
+    #[cfg(windows)]
+    let staged = native_private_geometry_fixture(&restore_temp, bytes);
+    #[cfg(not(windows))]
+    let staged = write_initial_configured_catalog_temp(&root, root_identity, &restore_temp, bytes)
+        .expect("simulate crash before restore-temp rename");
+    assert_eq!(
+        configured_catalog_reserved_temp_identity(&root, root_identity, &restore_temp).unwrap(),
+        Some(staged)
+    );
     Kura::new_with_configured_lane_catalog(&kura_config(&root), &lane_config, &configured)
         .expect("the final journal is the sole restore commit point");
     assert!(!root.join(JOURNAL_RESTORE_TEMP_FILE_NAME).exists());

@@ -1039,6 +1039,8 @@ pub mod json {
         write_json_container, write_json_field_prefix, write_json_field_value,
         write_json_named_field, write_json_unit_variant, write_json_variant_header,
     };
+    #[doc(hidden)]
+    pub use bounded_frame_hex::write_upper_hex_json_string_to;
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
     pub use canonical_base64::{
@@ -1048,14 +1050,6 @@ pub mod json {
     };
     #[doc(hidden)]
     pub use validated::write_validated_json_to;
-    /// Stream bytes as one uppercase-hex JSON string through a checked sink.
-    #[doc(hidden)]
-    pub fn write_upper_hex_json_string_to(
-        bytes: &[u8],
-        output: &mut dyn JsonWriteSink,
-    ) -> Result<(), BoundedJsonError> {
-        bounded::write_hex_to(bytes, output)
-    }
     impl From<String> for Error {
         fn from(s: String) -> Self {
             Error::Message(s)
@@ -1928,28 +1922,6 @@ pub mod json {
         key_hash::hash_const(s)
     }
 
-    #[inline]
-    fn write_f64_json(x: f64, out: &mut String) {
-        if !x.is_finite() {
-            out.push_str("null");
-            return;
-        }
-        let mut buffer = ryu::Buffer::new();
-        let formatted = buffer.format_finite(x);
-        if let Some(exp_index) = formatted.as_bytes().iter().position(|byte| *byte == b'e') {
-            out.push_str(&formatted[..=exp_index]);
-            match formatted.as_bytes().get(exp_index + 1) {
-                Some(b'+') | Some(b'-') => out.push_str(&formatted[exp_index + 1..]),
-                Some(_) => {
-                    out.push('+');
-                    out.push_str(&formatted[exp_index + 1..]);
-                }
-                None => {}
-            }
-        } else {
-            out.push_str(formatted);
-        }
-    }
     // Native variants for Value
     fn write_value_to_string(v: &Value, out: &mut String, pretty: bool, depth: usize) {
         use native::Value as V;
@@ -1979,10 +1951,10 @@ pub mod json {
                     V::Null => out.push_str("null"),
                     V::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
                     V::Number(value) => match value {
-                        native::Number::I64(value) => out.push_str(&value.to_string()),
-                        native::Number::U64(value) => out.push_str(&value.to_string()),
-                        native::Number::U128(value) => out.push_str(&value.to_string()),
-                        native::Number::F64(value) => write_f64_json(*value, out),
+                        native::Number::I64(value) => value.write_json(out),
+                        native::Number::U64(value) => value.write_json(out),
+                        native::Number::U128(value) => value.write_json(out),
+                        native::Number::F64(value) => value.write_json(out),
                     },
                     V::String(value) => write_json_string(value, out),
                     V::Array(values) => {
@@ -3292,17 +3264,6 @@ pub mod json {
             Ok(())
         }
     }
-    #[inline]
-    fn encode_hex(bytes: &[u8], out: &mut String) {
-        const LOOKUP: &[u8; 16] = b"0123456789ABCDEF";
-        out.reserve(bytes.len() * 2 + 2);
-        out.push('"');
-        for &byte in bytes {
-            out.push(LOOKUP[(byte >> 4) as usize] as char);
-            out.push(LOOKUP[(byte & 0x0f) as usize] as char);
-        }
-        out.push('"');
-    }
     fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Error> {
         if s.len() != N * 2 {
             return Err(Error::Message(format!(
@@ -3373,17 +3334,11 @@ pub mod json {
         }
     }
     #[inline]
-    fn write_u64_json(out: &mut String, v: u64) {
-        write_u128_json(out, v as u128)
-    }
-    #[inline]
-    fn write_i64_json(out: &mut String, v: i64) {
-        if v >= 0 {
-            write_u64_json(out, v as u64);
-        } else {
+    fn write_i64_json(out: &mut String, value: i64) {
+        if value < 0 {
             out.push('-');
-            write_u64_json(out, v.unsigned_abs());
         }
+        write_u128_json(out, u128::from(value.unsigned_abs()));
     }
     impl<T: JsonDeserialize> JsonDeserialize for Box<T> {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
@@ -5408,10 +5363,10 @@ pub mod json {
     }
     impl<const N: usize> FastJsonWrite for [u8; N] {
         fn write_json(&self, out: &mut String) {
-            encode_hex(self, out);
+            bounded_frame_hex::write_upper_hex_json_string(self, out);
         }
         fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-            bounded::write_hex_to(self, out)
+            write_upper_hex_json_string_to(self, out)
         }
     }
     impl<const N: usize> JsonObjectKey for [u8; N] {
@@ -5419,11 +5374,9 @@ pub mod json {
             &self,
             mut visitor: impl FnMut(&str) -> Result<(), E>,
         ) -> Result<(), E> {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for byte in self {
-                let chunk = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
-                // SAFETY: both bytes come from the ASCII hexadecimal alphabet.
-                visitor(unsafe { std::str::from_utf8_unchecked(&chunk) })?;
+            for &byte in self {
+                let chunk = bounded_frame_hex::upper_hex_pair(byte);
+                visitor(std::str::from_utf8(&chunk).expect("hex digits are ASCII"))?;
             }
             Ok(())
         }
@@ -5587,55 +5540,6 @@ pub mod json {
             } else {
                 json_from_value_via_string(value)
             }
-        }
-    }
-    impl<T> FastJsonWrite for std::collections::HashSet<T>
-    where
-        T: JsonSerialize + Eq + core::hash::Hash + Ord,
-    {
-        fn write_json(&self, out: &mut String) {
-            let mut values: Vec<&T> = self.iter().collect();
-            values.sort();
-            out.push('[');
-            let mut iter = values.into_iter();
-            if let Some(first) = iter.next() {
-                first.json_serialize(out);
-                for value in iter {
-                    out.push(',');
-                    value.json_serialize(out);
-                }
-            }
-            out.push(']');
-        }
-        fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-            out.begin_container()?;
-            let result = (|| {
-                out.push('[')?;
-                let mut previous: Option<&T> = None;
-                for index in 0..self.len() {
-                    let mut next: Option<&T> = None;
-                    for candidate in self {
-                        if previous.is_some_and(|value| candidate <= value) {
-                            continue;
-                        }
-                        if next.is_none_or(|value| candidate < value) {
-                            next = Some(candidate);
-                        }
-                    }
-                    let Some(value) = next else {
-                        return Err(BoundedJsonError::LengthMismatch);
-                    };
-                    if index != 0 {
-                        out.push(',')?;
-                    }
-                    value.json_serialize_to(out)?;
-                    previous = Some(value);
-                }
-                out.push(']')?;
-                Ok(())
-            })();
-            out.end_container();
-            result
         }
     }
     impl FastJsonWrite for Url {

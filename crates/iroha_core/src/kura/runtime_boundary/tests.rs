@@ -273,9 +273,14 @@ fn lane_retirement_rechecks_the_original_durable_boundary() {
         let chain = chain();
         let kura = chain.kura();
         let floor = boundary(kura, 2);
-        kura.set_upgrade_checkpoint(&floor).unwrap();
         assert!(kura.lane_retirement_root(&floor).is_err());
-        kura.record_history_boundary(&floor).unwrap();
+        // An existing store persists the checkpoint immediately. Model restart
+        // before the durable record is loaded, with only configuration visible.
+        kura.set_upgrade_checkpoint(&floor).unwrap();
+        assert_eq!(kura.runtime_history_boundary.lock().take(), Some(floor));
+        assert_eq!(kura.history_boundary(), Some(floor));
+        assert!(kura.lane_retirement_root(&floor).is_err());
+        kura.load_runtime_history_boundary().unwrap();
         let root = kura.lane_retirement_root(&floor).unwrap();
         assert_eq!(root.path(), kura.store_root());
         assert!(kura.lane_retirement_root(&boundary(kura, 1)).is_err());

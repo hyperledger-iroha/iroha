@@ -293,12 +293,21 @@ fn object_key_scalars_roundtrip_with_canonical_quoted_text() {
 
     fn check<K>(key: K, expected_key: &str)
     where
-        K: JsonObjectKey + JsonObjectKeyOwned + Clone + Debug + Eq + Ord,
+        K: JsonObjectKey + JsonObjectKeyOwned + json::JsonSerialize + Clone + Debug + Eq + Ord,
     {
+        assert_eq!(json::to_json(&key).unwrap(), expected_key);
+        assert_eq!(
+            json::to_json_bounded(&key, expected_key.len()).unwrap(),
+            expected_key
+        );
         let map = std::collections::BTreeMap::from([(key.clone(), 7_u8)]);
         let expected = format!(r#"{{"{expected_key}":7}}"#);
         let encoded = json::to_json(&map).expect("serialize typed object key");
         assert_eq!(encoded, expected);
+        assert_eq!(
+            json::to_json_bounded(&map, expected.len()).unwrap(),
+            expected
+        );
         assert_eq!(
             json::from_json::<std::collections::BTreeMap<K, u8>>(&encoded)
                 .expect("decode typed object key"),

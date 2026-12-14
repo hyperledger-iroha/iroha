@@ -5186,7 +5186,8 @@ impl VerifiedPinIntent {
     pub(super) fn commitment_digest(&self) -> &BlobDigest {
         &self.commitment_digest
     }
-    /// The verified intent, by value.
+    /// The verified intent, by value, for the spool and replay tests.
+    #[cfg(test)]
     pub(super) fn into_intent(self) -> DaPinIntent {
         self.intent
     }

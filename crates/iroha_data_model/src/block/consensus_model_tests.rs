@@ -16,10 +16,19 @@ include!("consensus/wire_schema_tests.rs");
 fn ordered_evidence_projection_preserves_the_native_frame_identity() {
     use norito::NoritoSchema as _;
 
-    assert_eq!(OrderedEvidence::nominal_name(), NativeEvidence::nominal_name());
-    assert_eq!(OrderedEvidence::static_nominal_name(), NativeEvidence::static_nominal_name());
+    assert_eq!(
+        OrderedEvidence::nominal_name(),
+        NativeEvidence::nominal_name()
+    );
+    assert_eq!(
+        OrderedEvidence::static_nominal_name(),
+        NativeEvidence::static_nominal_name()
+    );
     assert_eq!(OrderedEvidence::frame_name(), NativeEvidence::frame_name());
-    assert_eq!(OrderedEvidence::static_frame_name(), NativeEvidence::static_frame_name());
+    assert_eq!(
+        OrderedEvidence::static_frame_name(),
+        NativeEvidence::static_frame_name()
+    );
 }
 
 #[derive(Encode)]

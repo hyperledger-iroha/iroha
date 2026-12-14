@@ -1691,6 +1691,16 @@ class EntryPoints(Base):
         self.assertTrue(all(row["route"] in classes for row in census["occurrences"]))
         self.assertGreater(len([row for row in census["occurrences"] if row["route"] == "restore"]), 15)
 
+    def test_arena_awards_require_the_history_bound_verifier(self) -> None:
+        census = INVENTORY["admission_routes"]["entry_point_census"]
+        calls = [
+            (row["count"], row["route"])
+            for row in census["occurrences"]
+            if row["path"] == "crates/iroha_core/src/smartcontracts/isi/game_arena.rs"
+            and row["token"] == "game_history_proof"
+        ]
+        self.assertEqual(calls, [(1, "direct_protocol_instructions")])
+
     def test_new_verifier_calls_in_five_route_classes_fail(self) -> None:
         additions = {
             "crates/iroha_core/src/queue.rs": "\nfn admit_early(e: &E, c: C) -> bool { verify_privacy_envelope_v1(e, c).is_ok() }\n",

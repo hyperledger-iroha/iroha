@@ -377,7 +377,17 @@ fn torii_ram_lfe_parses() {
     let program = &runtime.programs[0];
     let expected_program_id = "phone_retail".parse().expect("program id");
     assert_eq!(program.program_id, expected_program_id);
-    assert_eq!(program.secret.as_bytes(), &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(
+        program.secret.as_bytes(),
+        [0x01, 0x02, 0x03, 0x04].repeat(8)
+    );
+    let expected_signer = KeyPair::try_from_seed(vec![0x5a; 32], Algorithm::MlDsa87).unwrap();
+    assert_eq!(
+        KeyPair::from_private_key(program.signer_private_key.clone())
+            .unwrap()
+            .public_key(),
+        expected_signer.public_key()
+    );
     assert_eq!(
         program.hidden_program,
         iroha_crypto::default_bfv_programmed_hidden_program(),

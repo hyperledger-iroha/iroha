@@ -371,11 +371,13 @@ If capacity changes after pinning, those pins may remain without a deployment.
 
 The status fields `inrou_requirements` and `inrou_placement` describe the
 current revision's scheduling inputs and unexpired reservations, respectively.
-The former includes the committed height and accounted storage. The CLI
-projects upgrade terms at the next height, the earliest possible inclusion.
-It rejects a lease that expires at that height even if the proposal extends
-the term. The latter includes unavailable slots and is omitted when no slots
-are reserved. Only `inrou_readiness` reports whether the revision can serve.
+The CLI requires a common committed height for all Inrou scheduling inputs
+and projects both placement and upgrade terms at the next block. A lease
+expiring at that height releases its assigned slots and stops competing for
+new ones. Its service name stays occupied and an upgrade cannot extend the
+lapsed lease. Until expiry, unavailable, suspended and exhausted reservations
+still count against capacity. Torii omits `inrou_placement` when no slots are
+reserved. Only `inrou_readiness` reports whether the revision can serve.
 
 - `iroha soracloud service deploy`
   - validates a single `SoraDeploymentBundleV1` locally and submits it to

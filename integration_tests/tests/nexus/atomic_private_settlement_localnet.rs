@@ -1,10 +1,12 @@
 //! Release-only real-process tests for atomic private settlement.
 //!
-//! The ignored test deliberately uses the production wallet prover, encrypted
+//! The ignored tests deliberately use the production wallet prover, encrypted
 //! auditor capsule, Torii restricted-DA routes, and node-held BLS committee
 //! keys.  There is no fixture proof, hand-made vote, or QC verification bypass.
-//! The primary N=3 topology settles one public participant dataspace and two
-//! restricted participant dataspaces in the same confidential atomic bundle.
+//! The primary N=3 topology settles one public participant data space and two
+//! restricted participant data spaces in the same confidential atomic bundle.
+//! The read-only restart test submits the paid settlement once, then checks
+//! its original receipt, fee, signed finality and ledger across all 16 restarts.
 //! The included release-harness entrypoint parameterizes the same production
 //! workflow across N=2,3,4,8,16 and publishes only measured process evidence.
 
@@ -2765,6 +2767,7 @@ enum SmokeDiagnosticPhaseV1 {
     FinancialApplicationVerified,
     SignedFinalityEvidence,
     ReplayValidation,
+    ReadOnlyValidation,
     RestartReconciliation,
 }
 
@@ -2794,6 +2797,7 @@ impl SmokeDiagnosticPhaseV1 {
             Self::FinancialApplicationVerified => "financial_application_verified",
             Self::SignedFinalityEvidence => "signed_finality_evidence",
             Self::ReplayValidation => "replay_validation",
+            Self::ReadOnlyValidation => "read_only_validation",
             Self::RestartReconciliation => "restart_reconciliation",
         }
     }
@@ -3621,6 +3625,78 @@ enum N3SettlementExperimentV1 {
     HappyDay,
     RestartRecovery,
     ColdRestartRecovery,
+    ReadOnlyRestart,
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+impl N3SettlementExperimentV1 {
+    fn bind_kind(self, requested: &str) -> Result<&'static str> {
+        let expected = match self {
+            Self::HappyDay => "happy_day",
+            Self::RestartRecovery => "smoke",
+            Self::ColdRestartRecovery => "cold_one_call",
+            Self::ReadOnlyRestart => READ_ONLY_RESTART_KIND,
+        };
+        ensure!(
+            requested == expected,
+            "request names a different N=3 experiment"
+        );
+        Ok(expected)
+    }
+
+    // Keep both operations lazy. In particular, failure of a read must never invoke the
+    // idempotent submission used by the other experiments.
+    fn observe_after_finality<T>(
+        self,
+        read: impl FnOnce() -> Result<T>,
+        retry: impl FnOnce() -> Result<T>,
+    ) -> Result<(&'static str, T)> {
+        match self {
+            Self::ReadOnlyRestart => Ok(("state-read-only.json", read()?)),
+            Self::HappyDay | Self::RestartRecovery | Self::ColdRestartRecovery => {
+                Ok(("state-replay.json", retry()?))
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[test]
+fn read_only_restart_never_submits_even_when_observation_fails() -> Result<()> {
+    use N3SettlementExperimentV1::{
+        ColdRestartRecovery, HappyDay, ReadOnlyRestart, RestartRecovery,
+    };
+    assert_eq!(
+        ReadOnlyRestart.bind_kind("read_only_restart")?,
+        "read_only_restart"
+    );
+    assert_eq!(
+        SmokeDiagnosticPhaseV1::ReadOnlyValidation.label(),
+        "read_only_validation"
+    );
+    assert_eq!(
+        ReadOnlyRestart.observe_after_finality(|| Ok(42), || panic!("submitted again"))?,
+        ("state-read-only.json", 42)
+    );
+    let failure = ReadOnlyRestart.observe_after_finality(
+        || Err::<(), _>(eyre!("read failed")),
+        || panic!("retried a failed read with a submission"),
+    );
+    assert_eq!(failure.unwrap_err().to_string(), "read failed");
+    for (experiment, kind) in [
+        (HappyDay, "happy_day"),
+        (RestartRecovery, "smoke"),
+        (ColdRestartRecovery, "cold_one_call"),
+    ] {
+        assert!(ReadOnlyRestart.bind_kind(kind).is_err());
+        assert!(experiment.bind_kind("read_only_restart").is_err());
+        assert_eq!(experiment.bind_kind(kind)?, kind);
+        assert_eq!(
+            experiment.observe_after_finality(|| panic!("omitted replay"), || Ok(43))?,
+            ("state-replay.json", 43)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "atomic-private-settlement-smoke")]
@@ -3631,15 +3707,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
     let RealProcessBoundRequestV1::Smoke(smoke_request) = bound else {
         return Err(eyre!("positive smoke received a non-smoke request"));
     };
-    let expected_kind = match experiment {
-        N3SettlementExperimentV1::HappyDay => "happy_day",
-        N3SettlementExperimentV1::RestartRecovery => "smoke",
-        N3SettlementExperimentV1::ColdRestartRecovery => "cold_one_call",
-    };
-    ensure!(
-        smoke_request.kind == expected_kind,
-        "request names a different N=3 experiment"
-    );
+    let expected_kind = experiment.bind_kind(&smoke_request.kind)?;
     let evidence_root = fault_evidence_root().wrap_err("initialize smoke evidence directory")?;
     let mut evidence_files = vec![write_smoke_evidence(
         &evidence_root,
@@ -3663,7 +3731,11 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             ],
         "primary N=3 must mix one public and two restricted participant dataspaces"
     );
-    let context = "atomic_private_settlement_n3_real_process_smoke";
+    let context = if experiment == N3SettlementExperimentV1::ReadOnlyRestart {
+        "atomic_private_settlement_n3_read_only_restart"
+    } else {
+        "atomic_private_settlement_n3_real_process_smoke"
+    };
     let builder = n3_smoke_builder(shape).with_base_seed(format!(
         "aps-smoke:{}:{}:{}",
         smoke_request.seed, smoke_request.run, smoke_request.invocation_nonce
@@ -4062,35 +4134,46 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             "positive smoke lacks a signed RS16 finality observation from every process"
         );
         signed_finality_timing.complete();
-        let replay_timing =
-            SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::ReplayValidation, None);
-        // Replay the original signed carrier while it is live. The acknowledgment must
-        // retain its finalized identity without creating another financial effect.
-        let replayed = observe_idempotent_finalized_retry(
-            &sponsor,
-            &network,
-            &final_manifest,
-            &request,
-            &receipt,
+        let observation_timing = SmokeDiagnosticSpanV1::start(
+            if experiment == N3SettlementExperimentV1::ReadOnlyRestart {
+                SmokeDiagnosticPhaseV1::ReadOnlyValidation
+            } else {
+                SmokeDiagnosticPhaseV1::ReplayValidation
+            },
+            None,
+        );
+        let (state_file, observed) = experiment.observe_after_finality(
+            || {
+                ensure!(
+                    wait_for_identical_receipt(&network, final_manifest.bundle_id)? == receipt,
+                    "read-only observation changed the original receipt"
+                );
+                wait_for_converged_fault_state_snapshot(&network, "smoke-read-only")
+            },
+            || {
+                observe_idempotent_finalized_retry(
+                    &sponsor,
+                    &network,
+                    &final_manifest,
+                    &request,
+                    &receipt,
+                )
+            },
         )?;
         ensure!(
             sponsor_nexus_fee_balance(&sponsor)? == fee_after_finalization,
-            "acknowledged finalization retry charged a third carrier fee"
+            "post-finality observation charged a third carrier fee"
         );
-        ensure_fault_state_reverted(&after, &replayed)?;
+        ensure_fault_state_reverted(&after, &observed)?;
         prepared_operation::require_final_tip(
-            replayed
+            observed
                 .validators
                 .iter()
                 .map(|observation| (observation.peer_index, observation.height)),
             receipt.finalized_height,
         )?;
-        evidence_files.push(write_smoke_evidence(
-            &evidence_root,
-            "state-replay.json",
-            &replayed,
-        )?);
-        let (summaries, observations) = observer.finish_with_evidence(&replayed)?;
+        evidence_files.push(write_smoke_evidence(&evidence_root, state_file, &observed)?);
+        let (summaries, observations) = observer.finish_with_evidence(&observed)?;
         ensure!(
             summaries.len() == shape.process_count()
                 && observations.len() == shape.process_count()
@@ -4109,7 +4192,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 },
             )?);
         }
-        replay_timing.complete();
+        observation_timing.complete();
         if experiment == N3SettlementExperimentV1::HappyDay {
             let final_inventory = smoke_process_inventory(
                 &network,
@@ -4158,6 +4241,11 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             );
             return Ok(());
         }
+        let restart_marker = if experiment == N3SettlementExperimentV1::ReadOnlyRestart {
+            expected_kind
+        } else {
+            "smoke"
+        };
         let mut restarts = Vec::new();
 
         // Recover each durable store while preserving a live 3-of-4 quorum in
@@ -4244,7 +4332,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 after_pid,
             });
             println!(
-                "APS smoke restart verified: peer_index={peer_index} before_pid={before_pid} after_pid={after_pid}"
+                "APS {restart_marker} restart verified: peer_index={peer_index} before_pid={before_pid} after_pid={after_pid}"
             );
         }
         let recovered_finality_timing =
@@ -4290,6 +4378,10 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
         if experiment == N3SettlementExperimentV1::ColdRestartRecovery {
             evidence_files.extend(operation.write_evidence(&evidence_root)?);
         }
+        ensure!(
+            restarts.len() == shape.process_count(),
+            "serial recovery did not restart every original validator"
+        );
         operation.require_original_deadline()?;
         write_real_process_result(&RealProcessSmokeResultV1 {
             version: 1,
@@ -4314,7 +4406,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             "APS {expected_kind} completed: participants={} processes={} restarted={} finalized_height={}",
             shape.participants,
             shape.process_count(),
-            shape.process_count(),
+            restarts.len(),
             receipt.finalized_height,
         );
         Ok(())
@@ -4337,6 +4429,18 @@ fn atomic_private_settlement_n3_real_process_smoke() -> Result<()> {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[test]
+#[ignore = "release-only: one paid settlement with read-only recovery across 16 serial restarts"]
+fn atomic_private_settlement_n3_read_only_restart() -> Result<()> {
+    thread::Builder::new()
+        .name("atomic-private-settlement-n3-read-only".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| run_n3_real_process_experiment(N3SettlementExperimentV1::ReadOnlyRestart))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(feature = "atomic-private-settlement-smoke")]

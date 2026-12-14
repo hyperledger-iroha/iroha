@@ -5,11 +5,11 @@ func canonicalSignedTransactionPayload(_ signedTransaction: Data) throws -> Data
     var reader = CanonicalNoritoReader(data: signedTransaction)
     _ = try reader.readCompactField()
     let payload = try reader.readCompactField()
-    _ = try reader.readCompactField()
-    _ = try reader.readCompactField()
-    guard reader.remaining() == 0 else {
+    let multisig = try reader.readCompactField()
+    let witness = try reader.readCompactField()
+    guard reader.remaining() == 0, multisig == Data([0]), try isBoundSingleKeyWitness(witness, payload: payload) else {
         throw CanonicalNoritoDecodingError.invalidField(
-            "signed transaction must contain exactly four fields"
+            "signed transaction must contain exactly four fields with a matching single-key authority witness"
         )
     }
     return payload
@@ -17,25 +17,21 @@ func canonicalSignedTransactionPayload(_ signedTransaction: Data) throws -> Data
 
 /// The fourth signed-transaction field is a single-key witness that builds the payload's
 /// authority (`specs/account_id_commitment.md` section 5.2).
+private func isBoundSingleKeyWitness(_ witnessField: Data, payload: Data) throws -> Bool {
+    let witness = try AuthorityWitness.decode(witnessField)
+    guard case .single = witness else { return false }
+    let authority = try SingleInstructionSwiftNoritoEncoder.payloadAuthority(payload, layout: .compact)
+    return AccountIdCodec.binds(witness, authorityPayload: authority)
+}
+
 func XCTAssertBoundSingleKeyWitness(
     _ witnessField: Data,
     payload: Data,
     file: StaticString = #filePath,
     line: UInt = #line
 ) throws {
-    let witness = try AuthorityWitness.decode(witnessField)
-    guard case .single = witness else {
-        return XCTFail("expected a single-key witness, got \(witness)", file: file, line: line)
-    }
-    XCTAssertTrue(
-        AccountIdCodec.binds(
-            witness,
-            authorityPayload: try SingleInstructionSwiftNoritoEncoder.payloadAuthority(payload, layout: .compact)
-        ),
-        "the witness does not build the payload's authority",
-        file: file,
-        line: line
-    )
+    let bound = try isBoundSingleKeyWitness(witnessField, payload: payload)
+    XCTAssertTrue(bound, "expected a single-key witness bound to the payload authority", file: file, line: line)
 }
 
 /// Compare hedged Ed25519 output without hiding invalid signatures or changing payload framing.
@@ -64,7 +60,7 @@ func canonicalSignedTransactionUsingReferenceSignature(
     _ = try actualReader.readCompactField()
     var referenceReader = CanonicalNoritoReader(data: Data(referenceWire.dropFirst()))
     _ = try referenceReader.readCompactField()
-    // Retain all original payload/attachment bytes, including their length prefixes.
+    // Retain all original payload, multisig and authority witness bytes, including their length prefixes.
     return Data(referenceWire.prefix(1 + referenceReader.offset))
         + Data(envelope.norito.dropFirst(1 + actualReader.offset))
 }

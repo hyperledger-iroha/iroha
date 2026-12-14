@@ -389,6 +389,35 @@ if TYPE_CHECKING:
         def from_json(cls, payload: str, *, chain_discriminant: int) -> Instruction: ...
 
         @classmethod
+        def register_ram_lfe_program_policy(
+            cls, policy_json: str, *, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @classmethod
+        def deactivate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @staticmethod
+        def register_identifier_policy(
+            policy_id: str, owner: str, normalization: str, program_id: str,
+            *, chain_discriminant: int, phone_retail_attestor_public_key: Optional[str] = None,
+            note: Optional[str] = None,
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_identifier_policy(cls, policy_id: str) -> Instruction: ...
+
+        @classmethod
+        def claim_identifier(
+            cls, account: str, receipt_json: str, *, network_id: NetworkId, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def revoke_identifier(cls, policy_id: str, opaque_id: str) -> Instruction: ...
+
+        @classmethod
         def ensure_alias(
             cls,
             intent_json: str,

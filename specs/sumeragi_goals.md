@@ -145,7 +145,10 @@ once. After `ci/sumeragi_last_row.sh run`, the `committees` phase uses those
 same programs for cold voter loss and selective withholding at every supported
 size. Each test gets one startup attempt. Its terminal, captured phases,
 success listing and summary must agree, with clean exits for every boot.
-Loss requires `n + f` exits and exactly `n − f` surviving signers. The
+Loss requires `n + f` exits and exactly `n − f` surviving signers. Its
+submission, survivor application, certification and survivor custody records
+must refer to the selected committee in that order, with nondecreasing
+elapsed milliseconds. A loss record cannot appear in an observer hold. The
 selective hold requires `n + 2` exits, including both observer boots. It binds
 the incomplete basis, final parity row, custody and application to one observer
 acquisition and the original certified payload. The `prove` phase rechecks the

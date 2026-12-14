@@ -1301,17 +1301,24 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
         DomainId::try_new("axt", "universal").expect("domain"),
         "rose".parse().expect("asset name"),
     );
+    let from = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+    let to = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P";
+    for literal in [from, to] {
+        let (network, id) = crate::account::AccountIdBytes::from_i105(literal)
+            .expect("remote-spend fixture uses a committed account ID");
+        assert_eq!(id.to_i105(network), literal);
+    }
     let expected = compute_remote_spend_intent_commitment_v1(
         replay_key,
         &asset_definition,
         "transfer",
-        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+        from,
+        to,
         &amount,
     );
     assert_eq!(
         hex::encode(expected),
-        "95d9bb334cb47eab805b80f1b18c94747c49b1d6bb51ec1e01c6cde688cca281",
+        "ed0363f4a1fa5c55eda20051470207419f05879c6d96b497a2940ace720a3dc1",
         "V1 remote-spend commitment wire preimage changed"
     );
     assert_eq!(
@@ -1320,8 +1327,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             replay_key,
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         )
     );
@@ -1330,8 +1337,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA4; 32], 11, 12, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1345,8 +1352,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             ),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1360,32 +1367,32 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             ),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 10, 12, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 11, 13, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 11, 12, LaneId::new(4)),
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1395,40 +1402,40 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
                 "iris".parse().expect("asset name"),
             ),
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "mint",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            to,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            from,
+            from,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            from,
+            to,
             &Quantity::from(6_u64),
         ),
     ];

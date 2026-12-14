@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.client.queue
 
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Path
 import java.util.WeakHashMap
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
@@ -47,6 +49,15 @@ interface PendingTransactionQueue {
      * override this to provide a stable name across releases.
      */
     fun telemetryQueueName(): String = this::class.java.simpleName
+}
+
+/** Finish writing one record before the queue reports success or publishes its filename. */
+internal fun FileChannel.writePendingRecord(record: ByteArray) {
+    val bytes = ByteBuffer.wrap(record)
+    while (bytes.hasRemaining()) {
+        if (write(bytes) <= 0) throw IOException("No progress writing the pending transaction record")
+    }
+    force(true)
 }
 
 /** All handles on one backing path share this monitor and its directory sequence within the JVM. */

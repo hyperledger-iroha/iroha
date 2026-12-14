@@ -305,6 +305,7 @@ fn frozen_self_unbond_counts_only_while_liable_for_every_target_height() {
 #[test]
 fn frozen_floors_and_exit_obligations_do_not_follow_mutable_configuration() {
     let (mut world, policy, keys, _) = custody_pool(5);
+    let budget = AllocationBudget::new(1 << 20);
     let peer = PeerId::new(keys[0].public_key().clone());
     let owner = AccountId::new(peer.public_key().clone());
     let mut record = world
@@ -314,6 +315,18 @@ fn frozen_floors_and_exit_obligations_do_not_follow_mutable_configuration() {
         .unwrap()
         .clone();
     record.election_exit_height = Some(20);
+    world
+        .public_lane_validators
+        .insert((LaneId::SINGLE, owner.clone()), record.clone());
+    assert!(matches!(
+        CheckedElectionView::new(&world.view(), &policy, &budget),
+        Err(Attempt::Rejected(BoundaryCaptureError::Invalid(reason)))
+            if reason.contains("already has an exit request")
+    ));
+    assert_eq!(budget.reserved_bytes(), 0);
+    // The exit instruction changes the lifecycle label and the election
+    // boundary together. Only certified replacement closes global tenure.
+    record.status = PublicLaneValidatorStatus::Exiting(0);
     world
         .public_lane_validators
         .insert((LaneId::SINGLE, owner), record);
@@ -333,7 +346,6 @@ fn frozen_floors_and_exit_obligations_do_not_follow_mutable_configuration() {
         entry.commit();
     }
     let view = world.view();
-    let budget = AllocationBudget::new(1 << 20);
     let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
     assert!(
         source.eligible(&peer, 21, 30).is_none(),

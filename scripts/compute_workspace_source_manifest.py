@@ -107,11 +107,16 @@ def _git_read_only_environment() -> dict[str, str]:
     environment["GIT_OPTIONAL_LOCKS"] = "0"
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
     environment["GIT_CONFIG_GLOBAL"] = os.devnull
-    environment["GIT_CONFIG_COUNT"] = "2"
+    environment["GIT_CONFIG_COUNT"] = "3" if os.name == "nt" else "2"
     environment["GIT_CONFIG_KEY_0"] = "core.hooksPath"
     environment["GIT_CONFIG_VALUE_0"] = os.devnull
     environment["GIT_CONFIG_KEY_1"] = "core.fsmonitor"
     environment["GIT_CONFIG_VALUE_1"] = "false"
+    if os.name == "nt":
+        # A checkout-only override isn't inherited here. Otherwise Git can
+        # exit successfully after skipping untracked files beyond MAX_PATH.
+        environment["GIT_CONFIG_KEY_2"] = "core.longpaths"
+        environment["GIT_CONFIG_VALUE_2"] = "true"
     return environment
 
 
@@ -146,8 +151,11 @@ def _active_git_operations(root: Path) -> list[str]:
     active = []
     for label, name in _ACTIVE_GIT_OPERATION_PATHS:
         path = _git_path(root, name)
-        if os.path.lexists(path):
-            active.append(label)
+        try:
+            _source_io_path(path).lstat()
+        except FileNotFoundError:
+            continue
+        active.append(label)
     return active
 
 
@@ -250,24 +258,9 @@ def _git_source_paths(root: Path) -> list[str]:
             "workspace has untracked ignore policy: "
             + ", ".join(untracked_ignore_policy)
         )
-    result = subprocess.run(
-        _git_command(
-            root,
-            "ls-files",
-            "-co",
-            "--exclude-per-directory=.gitignore",
-            "-z",
-        ),
-        cwd=root,
-        check=True,
-        env=_git_read_only_environment(),
-        stdout=subprocess.PIPE,
-    )
-    paths = {
-        os.fsdecode(raw)
-        for raw in result.stdout.split(b"\0")
-        if raw
-    }
+    paths = set(_git_paths(
+        root, "ls-files", "--cached", "--others", "--exclude-per-directory=.gitignore"
+    ))
     # Cargo.lock is tracked, but keep its mandatory build-input inclusion
     # explicit so future ignore-policy drift cannot remove it from evidence.
     paths.add(_WORKSPACE_LOCKFILE)
@@ -341,13 +334,19 @@ def _git_paths(root: Path, *arguments: str) -> list[str]:
     if not arguments:
         raise ValueError("a Git subcommand is required")
     command, *rest = arguments
+    discovery = _windows_host_semantics() and command == "ls-files" and "--others" in rest
     result = subprocess.run(
         _git_command(root, command, "-z", *rest),
         cwd=root,
         check=True,
         env=_git_read_only_environment(),
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if discovery else None,
     )
+    # Git for Windows can exit zero and emit only a localized warning when
+    # it cannot enumerate a directory. A partial inventory cannot prove clean source.
+    if discovery and result.stderr:
+        raise SourceSealError(f"Git source discovery reported a diagnostic: {os.fsdecode(result.stderr).strip()}")
     return [os.fsdecode(raw) for raw in result.stdout.split(b"\0") if raw]
 
 
@@ -538,6 +537,16 @@ def _windows_host_semantics() -> bool:
     return os.name == "nt"
 
 
+def _source_io_path(path: Path) -> Path:
+    """Use extended local paths for Windows I/O without resolving any member."""
+    # Git's core.longpaths only covers Git. Python can otherwise report a
+    # checked-out member as missing once its absolute name reaches MAX_PATH.
+    # Keep normal paths as the keys of the original-handle census.
+    if os.name == "nt" and path.is_absolute() and len(path.drive) == 2 and ".." not in path.parts:
+        return Path("\\\\?\\" + str(path))
+    return path
+
+
 def _stable_metadata_changed(
     before: os.stat_result,
     after: os.stat_result,
@@ -569,7 +578,8 @@ def _stable_regular_reader(
 ) -> Iterator[tuple[BinaryIO, os.stat_result]]:
     """Open one bounded regular file without following a replaced pathname."""
 
-    before = path.lstat()
+    io_path = _source_io_path(path)
+    before = io_path.lstat()
     if (
         not stat.S_ISREG(before.st_mode)
         or (require_single_link and before.st_nlink != 1)
@@ -594,7 +604,7 @@ def _stable_regular_reader(
             stream = stack.enter_context(keeper.reader(path))
         else:
             try:
-                descriptor = os.open(path, flags)
+                descriptor = os.open(io_path, flags)
             except OSError as error:
                 raise SourceSealError(f"{label} changed before it was opened") from error
             stream = stack.enter_context(os.fdopen(descriptor, "rb"))
@@ -618,7 +628,7 @@ def _stable_regular_reader(
         if _stable_metadata_changed(opened, after):
             raise SourceSealError(f"{label} changed while it was read")
         try:
-            path_after = path.lstat()
+            path_after = io_path.lstat()
         except OSError as error:
             raise SourceSealError(f"{label} changed after it was read") from error
         if _stable_metadata_changed(before, path_after):
@@ -648,7 +658,7 @@ def _retained_source_readlink(path: Path, leaf: bytes | None = None,
         return keeper.readlink(path)
     if parent_descriptor is not None:
         return os.readlink(leaf, dir_fd=parent_descriptor)
-    return os.readlink(path)
+    return os.readlink(_source_io_path(path))
 
 
 def _stable_file_sha256(
@@ -786,6 +796,14 @@ def _validate_source_path_bytes(raw: bytes) -> None:
         or raw.split(b"/", 1)[0] == b".git"
     ):
         raise SourcePathListError("source path list contains an unsafe path")
+    if os.name == "nt":
+        # Extended I/O must reach exactly the same names as a regular Git
+        # checkout. Reject drives, alternate streams and Win32 name aliases.
+        for name in os.fsdecode(raw).split("/"):
+            reserved = ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else Path(name).is_reserved()
+            if (reserved or "\\" in name or ":" in name or name.endswith((".", " "))
+                    or name.lower() == ".git"):
+                raise SourcePathListError("source path list contains an unsafe path")
 
 
 def write_source_path_list(path: Path, paths: Iterable[str]) -> None:
@@ -800,7 +818,7 @@ def write_source_path_list(path: Path, paths: Iterable[str]) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
+    descriptor = os.open(_source_io_path(path), flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb", closefd=False) as stream:
             stream.write(_PATH_LIST_DOMAIN)
@@ -1960,12 +1978,19 @@ def _source_custody_module():
 
 def _retained_path_manifest(root: Path, paths: Iterable[str]) -> str:
     """Observe actual checkout metadata and bytes through original file handles."""
-    members = sorted(set(paths), key=os.fsencode)
+    selected = set()
+    for relative in paths:
+        selected.add(relative)
+        if len(selected) > _MAX_PATH_COUNT:
+            raise SourcePathListError("source path list count is outside its bound")
+    members = sorted(selected, key=os.fsencode)
     for relative in members:
         _validate_source_path_bytes(os.fsencode(relative))
     custody = _source_custody_module()
     digest = hashlib.sha256(_DOMAIN)
-    with custody.SourceKeeper(root, maximum_members=_MAX_PATH_COUNT) as keeper:
+    with custody.SourceKeeper(
+        root, maximum_members=_MAX_PATH_COUNT, prepare_directories=members
+    ) as keeper:
         keeper.capture(members)
         for relative in members:
             path = root / relative
@@ -1976,7 +2001,7 @@ def _retained_path_manifest(root: Path, paths: Iterable[str]) -> str:
             # The keeper binds this name, every ancestor and the original metadata
             # until after the aggregate is complete. Record the host's observed
             # permission bits just as the descriptor-relative POSIX walk does.
-            metadata = path.lstat()
+            metadata = _source_io_path(path).lstat()
             digest.update(struct.pack(">I", stat.S_IMODE(metadata.st_mode)))
             if stat.S_ISLNK(metadata.st_mode):
                 digest.update(b"L")
@@ -2044,7 +2069,7 @@ def _portable_source_member_path(
 ) -> tuple[Path, list[tuple[Path, os.stat_result]]]:
     """Resolve one member while rejecting symlink or reparse-point parents."""
 
-    current = root
+    current = _source_io_path(root)
     parents = []
     for component in member.split(b"/")[:-1]:
         current /= os.fsdecode(component)
@@ -2063,7 +2088,7 @@ def _portable_source_member_path(
                 "source member has a non-directory, symlink, or reparse-point parent"
             )
         parents.append((current, metadata))
-    return current / os.fsdecode(member.rsplit(b"/", 1)[-1]), parents
+    return root / os.fsdecode(member), parents
 
 
 def _require_same_portable_source_parents(
@@ -2131,7 +2156,8 @@ def _portable_clean_index_manifest_snapshot(
         and _git_config_bool(root, "core.filemode") is not False
     )
     hasher = hashlib.sha256(_DOMAIN)
-    root_before = root.lstat()
+    io_root = _source_io_path(root)
+    root_before = io_root.lstat()
     if not stat.S_ISDIR(root_before.st_mode) or stat.S_ISLNK(root_before.st_mode):
         raise SourceSealError("workspace root must be a real directory")
 
@@ -2156,12 +2182,13 @@ def _portable_clean_index_manifest_snapshot(
             raise RuntimeError("Git returned a malformed stage-zero object ID")
         _frame(hasher, member)
         path, parents = _portable_source_member_path(root, member)
+        io_path = _source_io_path(path)
 
         if observe_lock and expected_mode not in {"100644", "100755"}:
             raise DirtyReleaseSourceError(f"release requires a regular workspace {_WORKSPACE_LOCKFILE}")
         if expected_mode in {"100644", "100755"}:
             try:
-                metadata = path.lstat()
+                metadata = io_path.lstat()
             except OSError as error:
                 if observe_lock:
                     raise DirtyReleaseSourceError(
@@ -2216,7 +2243,7 @@ def _portable_clean_index_manifest_snapshot(
 
         if expected_mode == "120000":
             try:
-                metadata = path.lstat()
+                metadata = io_path.lstat()
             except OSError as error:
                 raise DirtyReleaseSourceError(
                     f"portable clean source has tracked changes: {relative}"
@@ -2224,7 +2251,7 @@ def _portable_clean_index_manifest_snapshot(
             if stat.S_ISLNK(metadata.st_mode):
                 try:
                     target = _retained_source_readlink(path)
-                    after = path.lstat()
+                    after = io_path.lstat()
                     repeated_target = _retained_source_readlink(path)
                 except OSError as error:
                     raise SourceSealError(
@@ -2274,9 +2301,9 @@ def _portable_clean_index_manifest_snapshot(
 
         if expected_mode == "160000":
             try:
-                metadata = path.lstat()
-                members = os.listdir(path)
-                after = path.lstat()
+                metadata = io_path.lstat()
+                members = os.listdir(io_path)
+                after = io_path.lstat()
             except OSError as error:
                 raise DirtyReleaseSourceError(
                     f"portable clean source has tracked changes: {relative}"
@@ -2300,7 +2327,7 @@ def _portable_clean_index_manifest_snapshot(
         raise RuntimeError(f"unsupported Git index mode: {expected_mode}")
 
     try:
-        root_after = root.lstat()
+        root_after = io_root.lstat()
     except OSError as error:
         raise SourceSealError("workspace root changed while inspected") from error
     if _stable_metadata_changed(root_before, root_after):

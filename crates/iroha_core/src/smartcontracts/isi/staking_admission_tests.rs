@@ -562,20 +562,30 @@ fn pending_rebind_requires_network_bound_replacement_peer_consent() {
 #[test]
 fn missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent() {
     use crate::state::validator_committee::tests::{fixture_with_native_selection, outcome};
-    use iroha_crypto::{HashOf, SignatureOf};
+    use iroha_crypto::SignatureOf;
 
     let state = setup_state();
-    let hashes = (1_u64..=20)
-        .map(|height| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
-        .collect::<Vec<_>>();
-    // The renewal reads the committed cancellation, not the execution
-    // overlay's single prepaid successor slot. Seed the parent journal first.
+    // The renewal reads the committed parent. Hydration must find the exact
+    // signed body for every hash before the successor overlay can open.
+    let leader = checked_keypair();
+    let mut hashes = Vec::with_capacity(20);
     let mut history = state.block_hashes.block();
-    for hash in &hashes {
-        history.push_for_tests(*hash);
+    for height in 1..=20 {
+        let parent = ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| {
+            header.set_height(NonZeroU64::new(height).unwrap());
+            header.set_prev_block_hash(hashes.last().copied());
+        })
+        .commit_unchecked(crate::block::reserve_block_for_tests())
+        .unpack(|_| {});
+        let hash = parent.as_ref().hash();
+        state.kura().store_block(parent.into_shared()).unwrap();
+        history.push_for_tests(hash);
+        hashes.push(hash);
     }
     history.commit_for_tests();
-    let mut block = state.block(block_header_with_height(21));
+    let mut successor = block_header_with_height(21);
+    successor.set_prev_block_hash(hashes.last().copied());
+    let mut block = state.block(successor);
     let mut stx = block.transaction_for_callback_testing();
     let network = *stx.network_id();
     let mut fixture = fixture_with_native_selection(4, network, hashes[8], [0x31; 32]);

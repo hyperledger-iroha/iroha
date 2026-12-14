@@ -1,5 +1,5 @@
-// A populated private-settlement governance snapshot frozen at the series base restores,
-// re-encodes byte for byte, and reproduces its governance digests and World state root.
+// The frozen governance rows re-encode byte for byte and reproduce their original
+// digests and World root. The pre-account-cutover native owner cannot resume execution.
 //
 // `tests/fixtures/private_settlement_rotated_pool_world.json` is the canonical World
 // snapshot JSON of a default World holding one governed pool after one rotation (current
@@ -88,6 +88,30 @@ fn frame_hex<T: norito::NoritoSerialize>(value: &T) -> String {
 }
 
 #[test]
+fn rotated_pool_world_from_base_cannot_restart_with_the_retired_native_owner() {
+    // The account commitment cutover retires this implementation. Exercise all
+    // restore checks up to the runtime gate and require that exact refusal.
+    let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
+    omit_members_added_after_the_base(&mut map);
+    let ivm = IVM::new(0);
+    let result = parse_world(
+        &iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        ),
+        map,
+        &IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(StateRestoreError::RuntimeUnsupported(id))
+            if hex::encode(id.0) == "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1"
+    ));
+}
+
+#[test]
 fn rotated_pool_world_from_base_replays() {
     let ivm = IVM::new(0);
     let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
@@ -108,7 +132,8 @@ fn rotated_pool_world_from_base_replays() {
         ],
         "the World members added after the base"
     );
-    let restored = parse_world(
+    // Audit the stored rows independently of permission to run the old selection.
+    let restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
@@ -119,7 +144,7 @@ fn rotated_pool_world_from_base_replays() {
         },
     )
     .map_err(crate::state::deserialize::snapshot_format_error_for_test)
-    .expect("the base World restores");
+    .expect("the base World fields decode");
     assert!(restored.account_controllers.view().is_empty());
     assert!(restored.private_settlement_padding.view().is_empty());
     assert!(restored.sccp_release_at.view().is_empty());

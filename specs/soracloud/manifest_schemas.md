@@ -87,7 +87,10 @@ placement inputs refreshes just the host row. New or changed capabilities,
 withdrawals, service mutations and explicit reconciliation still evaluate
 placements. Unchanged placement evidence keeps its original timestamp.
 Ingress rechecks eligibility on every request, including expiry between
-blocks. Only aggregate reservations are cached by committed block hash.
+blocks. `advertised_at_ms` records the refresh observation. A client clock
+can trail that observation, so heartbeat validity ends at
+`heartbeat_expires_at_ms` without a local start-time check. Only aggregate
+reservations are cached by committed block hash.
 
 ## Hosted-service reporting epochs
 
@@ -201,6 +204,16 @@ no assignment. Runtime reconciliation removes state for unavailable or
 identity/incarnation-mismatched placements. Serving health and Torii routing
 require `Available`, the exact placement incarnation and host identity, and
 authoritative `Healthy` state and at least one byte left in the slot's share.
+
+For replica health, `updated_at_ms` is the timestamp of the committed ledger
+view reconciled by the daemon. The process start is the deploy, upgrade or
+rollback event at `process_started_sequence`. Torii counts a report only
+between that start and the current committed time, inclusive. This excludes
+delayed observations when a rollback reuses the original revision and disks.
+The daemon republishes out-of-window rows, scopes duplicate suppression to
+the process generation and measures retry delays on its own clock, even if
+the ledger is idle. The host still attests to the observation. The Set and
+Clear instructions do not carry a process-generation precondition.
 
 An upgrade within the same economic lease cannot change the replica count,
 placement-target allowlist, or guest-platform manifest. Both upgrade and

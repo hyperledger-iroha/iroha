@@ -513,21 +513,29 @@ the instruction commits; only a receipt read from committed WSV state uses
 `settled`. The parser also retains the exact `disconnected`, `expired`, and
 `replaced` lifecycle values.
 
-Encrypted RAM-LFE is unavailable: the diagnostic exact-lift BFV profile must be
-replaced before production activation. `RamLfeExecuteResponse` represents
-ciphertext and an execution receipt; it never supplies a plaintext opening.
-Identifier requests require an independently authenticated opening bound to the
-same execution. The parser rejects the retired execute `output_opening` field.
-Local `encryptInput` and plaintext request factories throw
-`RamLfeEncryptionUnavailableException` with code `ram_lfe_encryption_unavailable`
-before processing input. Seed overrides and the insecure encryptor are absent
-from the shipped JAR. JSON and Norito accept only the three exact backend tags
-and `signed`/`proof`; accepting metadata does not activate either encrypted backend.
+The active RAM-LFE backend uses HKDF-SHA3-512. The authenticated owner sends a
+normalized input and a fresh private 32-byte nonce to Torii. Torii sees that input.
+`RamLfeExecuteResponse` carries the opaque output and execution receipt. Both BFV
+profiles remain diagnostic only. Reading their metadata does not enable encrypted
+evaluation.
+
+Select the active policy independently before calling
+`RamLfeExecuteResponse.verifyResolverSignature` or
+`IdentifierResolutionReceipt.verifyResolverAttestation`. The latter also requires
+the intended network. Both use the native bridge to check a pure ML-DSA-87
+signature over the statement domain, a zero byte and the complete compact
+Norito payload. They fail closed if the bridge is unavailable. The resolver and
+opening keys must both be ML-DSA-87. For `phone#retail` an independent ML-DSA-87
+attestor signs `PhoneRetailCanonicalityPayloadV1.attestationMessage()` with an empty
+FIPS context and no prehash. Torii and Core check the original opening, phone
+attestation and ledger state separately. Resolver verification alone grants no
+claim or account authority.
 
 Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require a per-call
 `ToriiCanonicalRequestAuth` and `ClientConfig.localSigningContext`. The auth context accepts a
 `RequestSigner` callback; applications retain ownership of software, hardware, or remote keys.
-Use `RequestSigner.ed25519(privateKey)` for a JCA Ed25519 signer. The SDK builds the exact
+The caller's request signature is separate from the resolver attestation.
+Use `RequestSigner.ed25519(privateKey)` for an Ed25519 caller. The SDK builds the exact
 canonical message, rejects empty, all-zero or oversized callback signatures, and propagates
 signing failures without retrying. Auth contexts do not expose private-key properties.
 Every auth context also carries the signer's canonical public-key bytes without an algorithm
@@ -538,8 +546,9 @@ fresh timestamp and nonce for every request. An explicit `timestampMs`/`nonce`
 pair is single-use: a second signing attempt fails locally with
 `IllegalStateException` instead of sending a replay that Torii would reject.
 The transport signs the exact
-POST path and body once, rejects caller-supplied canonical headers, and requires a claim-receipt
-path account to be the same exact canonical I105 account as the signer.
+POST path and body once and rejects caller-supplied canonical headers. The identifier
+policy owner authenticates the request. The claim-receipt path identifies the
+beneficiary, who can differ from the owner.
 For a local development node, call
 `ClientConfig.Builder.setAllowLocalDevelopmentHttp(true)` to allow http only when the base URL host is
 loopback (`127.0.0.0/8`, `::1`, `localhost`) or a private IPv4 address (`10.0.0.0/8`, `172.16.0.0/12`,
@@ -583,9 +592,13 @@ submission neither fills nor drains them.
 
 Within one JVM, handles to the same file or directory coordinate enqueues and drains.
 Both queues decode the whole batch before removing records, so a read or decode failure
-leaves the batch available for recovery. Directory entries use ASCII sequence numbers
-independent of the device locale. Use a single process per backing path. Removal of
-multiple files can still be interrupted by a crash or an I/O failure.
+leaves the batch available for recovery. The file queue separates a complete final
+record missing its newline before appending. An incomplete tail blocks the append and
+leaves the file intact. The directory queue writes to a temporary file and requires
+an atomic move in the same directory to publish a complete record. Published names
+use `pending-`, exactly 20 ASCII decimal digits and `.bin`. The queue rejects alternate
+numeric spellings to keep each sequence unambiguous. Use a single process per backing
+path. A crash or an I/O failure can still interrupt removal of multiple files.
 
 Public pipeline status contains only the canonical transaction hash—exactly
 `[0-9a-f]{63}[13579bdf]`, including the Iroha `HashOf` marker—closed status kind,
@@ -1043,6 +1056,22 @@ include a positive gas bound in the intent.
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.
 
+### Asset transfer batches
+
+Use `TransferWirePayloadEncoder.encodeAssetTransferBatch(mode, entries)` for
+one `iroha.transfer_batch` instruction. Each `BatchLeg` takes a unique unpadded
+leg ID, source and destination I105 accounts, a Base58 asset definition ID
+and a positive canonical quantity. A scoped balance literal cannot stand in
+for a definition ID. Use a single asset transfer to specify a balance scope.
+
+`BatchMode.ATOMIC` rolls back every leg on failure. With
+`BatchMode.INDEPENDENT`, a leg can fail while others settle. Both modes
+preserve the order and receipt IDs. Governed SBD payment batches require
+atomic settlement. Decode the frame with
+`decodeAssetTransferBatchPayload(bytes, chainDiscriminant)`. Detached
+transaction review uses the same mode and leg types. Check execution receipts
+before treating any leg as settled.
+
 ### Atomic mixed executable batches
 
 Use `Executable.batchBuilder()` when one transaction must interleave native
@@ -1143,6 +1172,48 @@ the first history page in `AccountHistoryStreamListener.onOpen` and
 deduplicating by row id is gap-free. `accountHistorySubscription(...)` returns a
 reconnecting `ToriiEventStreamSubscription.Builder` that calls `onOpen` for
 every connection.
+
+### Native payment workflow
+
+Kotlin and Java consumers use `NativePaymentSession` with the same-source
+ABI-34 JNI bridge and a caller-supplied executor for blocking waits. Supply
+independently pinned signed genesis, a runtime software signing key and a separate
+32-byte finality key. Keep that finality key outside configuration and journals.
+Recovery requires the same key, journal and checkpoint directories, intent and
+fee terms. Callers retain responsibility for their own secret copies.
+
+```kotlin
+NativePaymentSession.open(
+    config, genesis, trustedPinsJson, signingKey, bearerToken, checkpointKey, executor,
+).use { session ->
+    session.payment(intentJson, feeJson).use { payment ->
+        payment.submit(NativePaymentRunOptions()).get().use { outcome ->
+            outcome.receipt()?.use { receipt ->
+                inbox.credit(receipt, customer, destinationAsset)
+            }
+        }
+    }
+}
+```
+
+Pass the complete SettleAtomic intent and fee policy as Norito JSON bytes.
+Use try-with-resources in Java. Cancelling the future signals observation and
+leaves accepted work with the executor until native teardown. `resume` keeps
+the existing transaction identity and `recover` only observes it. Only `submit`
+with `retryRejectedStep` can authorize a replacement after authenticated rejection.
+Each submit can sign at most one new transaction. The payment retains up to
+eight transaction identities including the original.
+The allocation budget covers bridge input snapshots and retained output bytes.
+The in-memory verifier window is independent of the three encrypted checkpoints
+for each payment.
+
+`NativePaymentReceiver` verifies consecutive proofs and execution evidence
+against independent pins and expected terms. `NativePaymentInbox` accepts only
+an opaque verified receipt for credit. Deliver `pendingNotification` before
+calling `acknowledge`. For a full return, pass the original receipt, an unsigned
+decimal expiry and explicit fees to `session.fullReturn`. Obtain the verified
+link through `outcome.linkedReturn()` or `NativePaymentVerifiedReturn.verify`.
+The original settlement remains successful.
 
 ### Native privacy bridge
 
@@ -1260,6 +1331,16 @@ and decodes dense payloads. `TransactionBuilder` signs the hash of the bytes tha
 adapter produced, so a dense payload is signed over its dense hash.
 `SignedTransactionEncoder.encode(transaction, layout)` and `decode(bytes, layout)`
 carry the bare signed transaction. Bytes of one layout are refused by the other.
+
+The builder checks the signing algorithm and public key against the payload authority
+before requesting a signature. Both layouts require the exact
+[authority witness](../specs/account_id_commitment.md#52-transactions) as field four.
+The payload carries a 50-byte account commitment. Before emitting an envelope,
+the encoder checks that the supplied witness builds that account. Decoding checks
+the record structure, strictly increasing multisig member indexes and agreement
+between the first bundle signature and the primary signature. The decoded witness
+is untrusted until `AuthorityWitness.binds` succeeds. The ledger verifies signatures
+and enforces the threshold. The transaction identifier covers the external payload alone.
 
 Instructions keep one typed form in both layouts: the framed `WirePayload` that
 the typed builders produce. A dense envelope carries the instruction's bare dense

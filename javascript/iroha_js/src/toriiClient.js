@@ -166,6 +166,7 @@ import { strictDecodeBase64 } from "./toriiClientEncoding.js";
 import {
   assertOwnerClaimResponse, assertOwnerExecuteConsistency, assertOwnerReceiptNetwork,
   buildOwnerIdentifierRequest, normalizeOwnerPrepareResponse, normalizeTypedPhoneAttestation,
+  ML_DSA_87_SIGNATURE_HEX_LENGTH, ramLfeResolverKey, verifyResolverAttestation,
   requireOwnerInput, requireOwnerInputNonce, requireOwnerNetwork, requireOwnerProgram,
 } from "./identifierOwnerPrf.js";
 import {
@@ -179,7 +180,6 @@ import {
   NumericV1,
   NumericV1Error,
 } from "./numericV1.js";
-import { SM2_DEFAULT_DISTINGUISHED_ID, verifyEd25519, verifySm2 } from "./crypto.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
 } from "./curveRegistry.js";
@@ -15312,13 +15312,6 @@ function requireExactAssetHoldingId(value, context) {
   if (canonical !== literal) {
     rejectType(`${context} must be an exact canonical asset holding id`);
   }
-  const parts = literal.split("#");
-  if (parts.length === 3) {
-    const match = /^dataspace:(0|[1-9][0-9]*)$/u.exec(parts[2]);
-    if (match === null) {
-      rejectType(`${context} must use a canonical dataspace scope`);
-    }
-  }
   return literal;
 }
 
@@ -21746,6 +21739,15 @@ function normalizeIdentifierClaimLookupResponse(
   };
 }
 
+function normalizeRamLfeExecutionReceipt(receipt, context) {
+  const record = ensureRecord(receipt ?? {}, context);
+  assertSupportedOptionKeys(record, new Set(["payload", "attestation"]), context);
+  return {
+    payload: normalizeIdentifierResolutionExecutionPayload(record.payload, `${context}.payload`),
+    attestation: normalizeIdentifierReceiptAttestation(record.attestation, `${context}.attestation`),
+  };
+}
+
 function normalizeRamLfeExecuteResponse(
   payload,
   context = "ram-lfe execute response",
@@ -21775,12 +21777,6 @@ function normalizeRamLfeExecuteResponse(
     record.verification_mode,
     `${context}.verification_mode`,
   );
-  const receiptRecord = ensureRecord(record.receipt ?? {}, `${context}.receipt`);
-  assertSupportedOptionKeys(
-    receiptRecord,
-    new Set(["payload", "attestation"]),
-    `${context}.receipt`,
-  );
   const normalized = {
     program_id: requireExactNonEmptyString(record.program_id, `${context}.program_id`),
     opaque_hash: requireExactReceiptHash(record.opaque_hash, `${context}.opaque_hash`),
@@ -21807,16 +21803,7 @@ function normalizeRamLfeExecuteResponse(
         ),
     backend,
     verification_mode: verificationMode,
-    receipt: {
-      payload: normalizeIdentifierResolutionExecutionPayload(
-        receiptRecord.payload,
-        `${context}.receipt.payload`,
-      ),
-      attestation: normalizeIdentifierReceiptAttestation(
-        receiptRecord.attestation,
-        `${context}.receipt.attestation`,
-      ),
-    },
+    receipt: normalizeRamLfeExecutionReceipt(record.receipt, `${context}.receipt`),
   };
   const receiptPayload = normalized.receipt.payload;
   const matchingTopLevelFields = [
@@ -28708,38 +28695,6 @@ function decodeVarintBuffer(buffer, startIndex, context) {
   rejectError(`${context} contains a truncated multihash varint`);
 }
 
-function decodeIdentifierReceiptPublicKey(value, context) {
-  const literal = requireNonEmptyString(value, context).trim();
-  let prefixedAlgorithm = null;
-  let multihashLiteral = literal;
-  const separator = literal.indexOf(":");
-  if (separator > 0) {
-    prefixedAlgorithm = literal.slice(0, separator).trim().toLowerCase();
-    multihashLiteral = literal.slice(separator + 1);
-  }
-  const canonical = canonicalizeMultihashHex(multihashLiteral, context);
-  const bytes = Buffer.from(canonical, "hex");
-  const functionCode = decodeVarintBuffer(bytes, 0, context);
-  const digestLength = decodeVarintBuffer(bytes, functionCode.nextIndex, context);
-  const payload = bytes.subarray(digestLength.nextIndex);
-  if (payload.length !== digestLength.value) {
-    rejectError(`${context} multihash payload length does not match its digest header`);
-  }
-  const entry = getCurveEntryByPublicKeyMulticodec(functionCode.value);
-  if (!entry) {
-    rejectError(`${context} uses unsupported multihash code 0x${functionCode.value.toString(16)}`);
-  }
-  const algorithm = entry.algorithm;
-  if (
-    prefixedAlgorithm &&
-    prefixedAlgorithm !== algorithm &&
-    !(prefixedAlgorithm === "mldsa" && algorithm === "ml-dsa")
-  ) {
-    rejectError(`${context} algorithm prefix does not match the multihash payload`);
-  }
-  return { algorithm, publicKey: payload };
-}
-
 function irohaPrehash(messageBytes) {
   const digest = Buffer.from(blake2b256(messageBytes));
   digest[digest.length - 1] |= 1;
@@ -29084,6 +29039,9 @@ export function buildIdentifierRequestForPolicy(policySummary, options) {
   const context = "buildIdentifierRequestForPolicy";
   const policy = normalizeIdentifierPolicySummary(policySummary, `${context}.policy`);
   if (policy.backend !== "hkdf-sha3-512-prf-v1" || !policy.active) rejectType(`${context} requires a current active native HKDF identifier policy`);
+  if (!ramLfeResolverKey(policy)) {
+    rejectType(`${context} requires ML-DSA-87 authorities and an independent attestor for phone#retail`);
+  }
   const record = ensureRecord(options, `${context} options`);
   assertSupportedOptionKeys(record, new Set(["normalizedInput", "inputNonce", "outputOpening", "phoneRetailCanonicality", "networkId"]), `${context} options`);
   const expectedNetwork = requireOwnerNetwork(record.networkId, `${context}.networkId`);
@@ -29093,18 +29051,23 @@ export function buildIdentifierRequestForPolicy(policySummary, options) {
   const { networkId: _selected, ...fields } = record;
   const request = buildOwnerIdentifierRequest({ policyId: policy.policy_id, ...fields }, "claim", context, expectedNetwork);
   if (request.output_opening.payload.program_id.name !== policy.program_id) rejectType(`${context} original opening differs from the current policy program`);
-  if (policy.normalization === "phone_e164" || policy.program_id === "phone_retail" || policy.policy_id.split("#")[0] === "phone") {
-    if (policy.policy_id !== "phone#retail" || policy.program_id !== "phone_retail" || policy.normalization !== "phone_e164"
-        || policy.phone_retail_attestor_public_key === undefined
-        || policy.phone_retail_attestor_public_key === policy.resolver_public_key
-        || policy.phone_retail_attestor_public_key === policy.output_opening_public_key) rejectType(`${context} requires the exact phone policy and an independent attestor`);
-  }
   return { policyId: request.policy_id, normalizedInput: request.normalized_input, inputNonce: request.input_nonce,
     outputOpening: request.output_opening,
     ...(request.phone_retail_canonicality === undefined ? {} : { phoneRetailCanonicality: request.phone_retail_canonicality }),
   };
 }
 
+/** Verify a program-only receipt with the resolver from a separately selected active policy. */
+export function verifyRamLfeExecutionReceipt(receipt, policySummary) {
+  const { payload, attestation } = normalizeRamLfeExecutionReceipt(receipt, "verifyRamLfeExecutionReceipt.receipt");
+  const policy = normalizeRamLfeProgramPolicySummary(policySummary, "verifyRamLfeExecutionReceipt.policy");
+  if (attestation.kind !== "signed") return false;
+  return verifyResolverAttestation(
+    policy, payload, attestation.signature, "execution", identifierExecutionPayload(payload),
+  );
+}
+
+/** Verify the resolver only. Opening and phone signatures have their own independent authorities. */
 export function verifyIdentifierResolutionReceipt(receipt, policySummary, intendedNetwork) {
   const normalizedReceipt = normalizeIdentifierResolveResponse(
     receipt,
@@ -29121,29 +29084,14 @@ export function verifyIdentifierResolutionReceipt(receipt, policySummary, intend
   if (normalizedReceipt.attestation.kind !== "signed") {
     rejectError("verifyIdentifierResolutionReceipt: proof attestations require an external verifier");
   }
-  const signedPayload = identifierReceiptPayload(normalizedReceipt.payload);
-  const prehash = irohaPrehash(signedPayload);
-  const signature = Buffer.from(normalizedReceipt.attestation.signature, "hex");
-  const verifyingKey = decodeIdentifierReceiptPublicKey(
-    normalizedPolicy.resolver_public_key,
-    "verifyIdentifierResolutionReceipt.policy.resolver_public_key",
+  const { payload, attestation } = normalizedReceipt;
+  if (payload.opening.payload.program_id !== normalizedPolicy.program_id ||
+      payload.opening.signature.length !== ML_DSA_87_SIGNATURE_HEX_LENGTH ||
+      /^0+$/u.test(payload.opening.signature)) return false;
+  return verifyResolverAttestation(
+    normalizedPolicy, payload.execution, attestation.signature, "resolution",
+    identifierReceiptPayload(payload),
   );
-  switch (verifyingKey.algorithm) {
-    case "ed25519":
-      return verifyEd25519(prehash, signature, verifyingKey.publicKey);
-    case "sm2":
-      return verifySm2(
-        prehash,
-        signature,
-        verifyingKey.publicKey,
-        SM2_DEFAULT_DISTINGUISHED_ID,
-      );
-    case "secp256k1":
-    case "ml-dsa":
-      rejectError(`verifyIdentifierResolutionReceipt: ${verifyingKey.algorithm} verification is not available in the JS SDK without additional native support`);
-    default:
-      rejectError(`verifyIdentifierResolutionReceipt: unsupported algorithm ${verifyingKey.algorithm}`);
-  }
 }
 
 export function buildConnectWebSocketUrl(baseUrl, options = {}) {

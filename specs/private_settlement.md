@@ -609,7 +609,12 @@ policy names one, there is no default, and the policy digest covers it, so one
 authenticated policy revision fixes one class. Different policies, and so
 different legs of one bundle, can have different classes. The sealer takes the
 class from its supplied policy; no caller argument, request field, node
-setting or default selects it. Shared capsule validation,
+setting or default selects it. The single-key fixtures encode seven fixed-width
+account commitments and four signature entries. With one Ed25519 auditor the
+canonical capsules for `KiB16`, `KiB64` and `KiB256` occupy 18,004, 67,156
+and 263,764 bytes respectively. The ML-DSA-65 fixture fits `KiB64` and still
+seals to `KiB256` when its policy requires that class. Preflight sizes each
+actual authorized plaintext. Shared capsule validation,
 `PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
 order: the policy itself (its recomputed body digest), the version, the AAD
 binding (`AuditCapsuleBindingMismatch`), the class, which must equal
@@ -912,6 +917,11 @@ The standalone mixed-class and rotation cases in
 `integration_tests/tests/nexus/atomic_private_settlement_padding_class_cases.rs`
 exercise the digest-bound baseline instructions. They cannot qualify the
 successor's public rows or its activation guard.
+
+The frozen rotated-pool fixture predates the [account commitment
+cutover](account_id_commitment.md#92-owner-decision-and-taira). Its test
+checks the stored governance bytes, lineage and World root independently
+of runtime support. Startup must refuse the retired native definition.
 
 No pool activation or rotation can run in the genesis block: block `h` resolves
 the route at anchor `h - 1`, and anchor zero authorizes no route.
@@ -1304,7 +1314,7 @@ check above.
 
 Before proof verification or a quota reservation, admission measures the
 extra copy of the delta in the verified leg. It also measures each governed
-auditor's complete account identity and a signature of the exact width for
+auditor's fixed-width account commitment and a signature of the exact width for
 that auditor's signing algorithm. These measurements use standalone canonical
 Norito frames, which include their own headers. Each identity can appear in
 the ordered approvals at most once. The bound covers the full roster even

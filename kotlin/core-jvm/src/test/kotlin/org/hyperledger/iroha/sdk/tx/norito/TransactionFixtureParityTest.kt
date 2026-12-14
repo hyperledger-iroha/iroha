@@ -588,7 +588,6 @@ class TransactionFixtureParityTest {
         val payload = AndroidFixtureSupport.loadPayloadFixtures()
             .single { it.name == "transfer_asset" }
             .materializePayload()
-        val payloadBytes = adapter.encodeTransaction(payload)
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
         val witness = AuthorityWitness.multisig(
@@ -596,6 +595,7 @@ class TransactionFixtureParityTest {
             1,
             listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, memberPublicKey, 1)),
         )
+        val payloadBytes = adapter.encodeTransaction(payload.copy(authority = witness.account().toI105Default()))
         // The primary signature is the first bundle entry's (`specs/account_id_commitment.md` 5.4).
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
@@ -623,7 +623,6 @@ class TransactionFixtureParityTest {
         val payload = AndroidFixtureSupport.loadPayloadFixtures()
             .single { it.name == "transfer_asset" }
             .materializePayload()
-        val payloadBytes = adapter.encodeTransaction(payload)
         val memberPublicKey = ByteArray(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH) {
             ((it % 251) + 1).toByte()
         }
@@ -635,6 +634,7 @@ class TransactionFixtureParityTest {
             1,
             listOf(AuthorityWitnessMember(SigningAlgorithm.ML_DSA, memberPublicKey, 1)),
         )
+        val payloadBytes = adapter.encodeTransaction(payload.copy(authority = witness.account().toI105Default()))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
             .setSignature(memberSignature)
@@ -652,9 +652,8 @@ class TransactionFixtureParityTest {
         assertEquals(witness, decoded.authorityWitness())
         assertContentEquals(encoded, SignedTransactionEncoder.encode(decoded))
 
-        // The witness carries the member key unchecked (binding admits it); the bundle entry's
-        // signature is checked against the member's algorithm. Zero the primary signature and
-        // the entry's alike, so that only the signature shape is wrong.
+        // The bundle entry's signature is checked against the algorithm of its witness member.
+        // Zero the primary signature and the entry's alike, so that only the signature shape is wrong.
         val encodedSignatureElements = encodeByteVectorElements(memberSignature)
         val allZeroSignatureWire = encoded.copyOf()
         var zeroed = 0
@@ -910,6 +909,7 @@ class TransactionFixtureParityTest {
         val payloadField = readField(decoder, "$name.signed.payload")
         val multisigField = readField(decoder, "$name.signed.multisig_signatures")
         val witnessField = readField(decoder, "$name.signed.authority_witness")
+        assertEquals(50, witnessField.size, "$name: Ed25519 witness length")
         require(decoder.remaining() == 0) { "$name: signed transaction has trailing bytes" }
 
         val signature = decodeSignature(name, signatureField)

@@ -157,7 +157,21 @@ fn distinct_payment_roles(
     terms.payer != terms.recipient && &terms.payer != sponsor && &terms.recipient != sponsor
 }
 
+// The SDK honors Retry-After for a rate-limited context read only when the
+// transport has an absolute deadline. All reads share the original step budget.
+fn step_deadline(start: Instant, remaining: Duration) -> Result<Instant> {
+    ensure!(
+        !remaining.is_zero() && remaining <= COLD_CASE_LIMIT,
+        "invalid or expired wallet case deadline"
+    );
+    Ok(start + remaining.min(FINALITY_TIMEOUT))
+}
+
 fn execute(input: &Input) -> Result<()> {
+    let deadline = step_deadline(
+        Instant::now(),
+        Duration::from_millis(input.deadline_unix_ms.saturating_sub(child::unix_ms()?)),
+    )?;
     let intent = &input.intent;
     let height = intent.authority_context_height;
     let mut verifier = child::pinned_verifier(&input.pins, intent, &input.original_genesis)?;
@@ -166,7 +180,9 @@ fn execute(input: &Input) -> Result<()> {
         intent,
         input.account_chain_discriminant,
         &input.endpoint,
-    )?;
+    )?
+    .with_request_deadline(deadline)
+    .account_client()?;
     ensure!(
         (2..=u64::from(PrivateSettlementRunOptions::default().max_finality_proof_reads))
             .contains(&height)
@@ -195,7 +211,7 @@ fn execute(input: &Input) -> Result<()> {
                 .history
                 .iter()
                 .all(|receipt| receipt.validate_shape().is_ok() && receipt.legs.len() == legs)
-            && child::unix_ms()? < input.deadline_unix_ms,
+            && Instant::now() < deadline,
         "invalid pool reuse input or expired case"
     );
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -623,9 +639,14 @@ impl Journey<'_> {
             .collect();
         let before = wait_for_converged_fault_state_snapshot(self.network, "reuse-before")?;
         ensure!(before.validators.len() == 16);
+        let started = Instant::now();
+        let client = self.sponsor.with_request_deadline(step_deadline(
+            started,
+            self.deadline.saturating_duration_since(started),
+        )?)?;
         let proof_owner = benchmark_one_call::Case::from_staged_wallet(
             self.network,
-            self.sponsor,
+            &client,
             &self.committees,
             &manifest,
             None,
@@ -635,10 +656,10 @@ impl Journey<'_> {
         )?;
         let applied = proof_owner.measure(
             self.network,
-            self.sponsor,
+            &client,
             &self.governed,
             &self.committees,
-            Instant::now(),
+            started,
         )?;
         ensure!(applied.proof_bytes == 3 * 2_527_280);
         ensure!(wait_for_identical_receipt(self.network, manifest.bundle_id)? == applied.receipt);
@@ -783,6 +804,17 @@ pub(in super::super) fn run() -> Result<()> {
     })();
     runtime.block_on(network.shutdown());
     result
+}
+
+#[test]
+fn pool_reuse_context_retries_share_the_original_deadline() -> Result<()> {
+    let start = Instant::now();
+    ensure!(step_deadline(start, COLD_CASE_LIMIT)? == start + FINALITY_TIMEOUT);
+    let last = Duration::from_millis(1);
+    ensure!(step_deadline(start, last)? == start + last);
+    ensure!(step_deadline(start, Duration::ZERO).is_err());
+    ensure!(step_deadline(start, COLD_CASE_LIMIT + last).is_err());
+    Ok(())
 }
 
 #[test]

@@ -338,6 +338,73 @@ fn availability_requires_exact_current_slots_and_allows_recovering_hosts() {
 }
 
 #[test]
+fn availability_projects_competing_leases_at_the_earliest_inclusion_height() {
+    let (dir, _) = service_fixture("inrou_availability_expiry", InitTemplate::HttpService);
+    prepare_http_service_bundle(&dir, "upgrade");
+    let mut status =
+        mock_prior_service_status(&dir, &mock_control_plane_status_payload(&["echo_console"]));
+    let original = advertise_fixture(&dir, &soracloud_fixture_key_pair(0x3F), &mut status);
+    let (_, snapshot) = decode_network_control_plane_snapshot(&status).unwrap();
+    let targets = &original.service.placement_targets;
+    let mut candidate = original.clone();
+    candidate.service.service_name = "zzz".parse().unwrap();
+    candidate.service.replicas = NonZeroU16::new(u16::try_from(targets.len()).unwrap()).unwrap();
+    let check = |s: &NetworkControlPlaneSnapshotV1, bundle: &SoraDeploymentBundleV1| {
+        availability::preflight(
+            targets,
+            s,
+            [(bundle, &SoraServiceMutationPreconditionV1::ServiceAbsent)],
+        )
+    };
+    for (placed, status) in [
+        (false, SoraServiceLeaseStatusV1::Active),
+        (true, SoraServiceLeaseStatusV1::Active),
+        (true, SoraServiceLeaseStatusV1::Suspended),
+        (true, SoraServiceLeaseStatusV1::Exhausted),
+    ] {
+        let mut view = snapshot.clone();
+        let service = &mut view.services[0];
+        if !placed {
+            service.inrou_placement = None;
+        }
+        let report = service.inrou_readiness.as_mut().unwrap();
+        report.ready = false;
+        report.healthy_replicas = 0;
+        let lease = service.service_lease.as_mut().unwrap();
+        lease.authoritative_state.status = status;
+        lease.effective_status = status;
+        let expiry = lease.authoritative_state.lease_expires_height;
+        service.inrou_requirements.as_mut().unwrap().block_height = expiry - 2;
+        service.validate_inrou_readiness().unwrap();
+        let error = check(&view, &candidate).unwrap_err();
+        assert!(
+            error.to_string().contains("reserved by `echo_console`"),
+            "{error}"
+        );
+        view.services[0]
+            .inrou_requirements
+            .as_mut()
+            .unwrap()
+            .block_height = expiry - 1;
+        check(&view, &candidate).expect("expiry frees capacity at the next block");
+        let error = check(&view, &original).unwrap_err();
+        assert!(error.to_string().contains("no longer absent"), "{error}");
+    }
+    let mut mixed = snapshot.clone();
+    let mut waiting = mixed.services[0].clone();
+    waiting.service_name = "another".to_owned();
+    waiting.inrou_placement = None;
+    waiting.inrou_requirements.as_mut().unwrap().block_height += 1;
+    mixed.services.push(waiting);
+    let error = check(&mixed, &candidate).unwrap_err();
+    assert!(
+        error.to_string().contains("different snapshot height"),
+        "{error}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn availability_reconciles_unfilled_services_in_name_order_after_each_request() {
     let (dir, _) = service_fixture("inrou_availability_competition", InitTemplate::HttpService);
     prepare_http_service_bundle(&dir, "upgrade");

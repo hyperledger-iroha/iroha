@@ -8,7 +8,7 @@ use super::*;
 use eyre::{ensure, eyre};
 use iroha::data_model::{
     asset::{AssetBalancePolicy, AssetDefinition, AssetId},
-    block::consensus::NexusFeeReceipt,
+    block::{ExternalExecutionContext, consensus::NexusFeeReceipt},
     domain::Domain,
     isi::{InstructionBox, Mint, register::RegisterCommitteePeerWithPop},
     prelude::{FindAssetById, FindAssetDefinitionById, Identifiable},
@@ -24,7 +24,8 @@ use iroha_primitives::{
     unique_vec::UniqueVec,
 };
 use iroha_test_network::{
-    CommitteeValidatorP2pBootstrap, unexecuted_genesis_factory_with_post_topology,
+    CommitteeValidatorP2pBootstrap, PeerLifecycleEvent,
+    unexecuted_genesis_factory_with_post_topology,
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use std::{collections::BTreeSet, num::NonZeroU64};
@@ -32,6 +33,7 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 const LANES: [LaneId; 2] = [LaneId::new(2), LaneId::new(3)];
 const MEMBERS: usize = 4;
 const AUTHORITY_FEE_SEED: u32 = 1_000_000;
+const DISJOINT_CADENCE: Duration = Duration::from_millis(333);
 // This carrier must remain valid while the other lane commits and four stopped seats replay Kura.
 const RESTART_CARRIER_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -41,6 +43,11 @@ fn policy(entries: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
         SumeragiParameters::default(),
         iroha_sumeragi::availability::recommended_data_availability_layout(),
     );
+    // Global rescue uses two anchor windows of committed time, independently
+    // of the stall window. Only a lane merge can settle this test's live work.
+    policy.anchor_freshness =
+        u64::try_from(RESTART_CARRIER_TTL.as_millis() / (2 * DISJOINT_CADENCE.as_millis()) + 1)
+            .expect("bounded disjoint fixture window");
     policy.stall_window = 10_000;
     policy.fixed = entries
         .as_chunks::<MEMBERS>()
@@ -78,6 +85,7 @@ fn policy(entries: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
 
 fn disjoint_builder() -> Result<NetworkBuilder> {
     Ok(lane_network_builder()
+        .with_block_cadence(DISJOINT_CADENCE)
         .with_committee_validator_p2p_bootstrap(CommitteeValidatorP2pBootstrap::new(
             LANES.len() * MEMBERS,
         )?)?
@@ -432,8 +440,14 @@ fn verify_paid_work(
             receipt
                 .validate_for_network_input(input, height)
                 .map_err(|error| eyre!(error))?;
+            let expected_route =
+                ExternalExecutionContext::new(input.hash(), LANES[payer], DataSpaceId::UNIVERSAL);
             ensure!(
                 output.result.0.is_ok()
+                    && block
+                        .execution_context()
+                        .and_then(|context| context.external.get(index))
+                        == Some(&expected_route)
                     && block.network_entrypoint_count() - index <= block.merged_entrypoint_count()
                     && block.lane_merge().is_some_and(|section| section
                         .merges
@@ -460,6 +474,43 @@ fn verify_paid_work(
     Ok(receipts)
 }
 
+/// Joining the harness alone cannot establish that this boot exited cleanly.
+async fn stop_disjoint_seat(peer: &NetworkPeer) -> Result<()> {
+    let mut events = peer.events();
+    let pid = peer
+        .process_id()
+        .await
+        .filter(|_| peer.is_running())
+        .ok_or_else(|| eyre!("seat {} already stopped", peer.id()))?;
+    #[cfg(unix)]
+    let broker = peer.disposable_broker_shutdown_evidence().await?;
+    peer.shutdown().await;
+    #[cfg(unix)]
+    peer.verify_disposable_broker_shutdown(&broker, pid)?;
+
+    let mut exited = false;
+    loop {
+        use tokio::sync::broadcast::error::TryRecvError;
+        match events.try_recv() {
+            Ok(PeerLifecycleEvent::Terminated { status }) => {
+                ensure!(!exited && status.success(), "seat {pid} exit {status}");
+                exited = true;
+            }
+            Ok(PeerLifecycleEvent::ServerStarted | PeerLifecycleEvent::BlockApplied { .. }) => {}
+            Ok(PeerLifecycleEvent::Spawned | PeerLifecycleEvent::Killed) => {
+                bail!("seat {pid} was replaced or killed");
+            }
+            Err(TryRecvError::Lagged(_)) => bail!("seat {pid} lost lifecycle events"),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    ensure!(
+        exited && !peer.is_running() && peer.process_id().await.is_none(),
+        "seat {pid} lacks a clean shutdown"
+    );
+    Ok(())
+}
+
 #[test]
 fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Result<()> {
     init_instruction_registry();
@@ -471,6 +522,10 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         return Ok(());
     };
     let result = (|| -> Result<()> {
+        ensure!(
+            network.block_cadence() == DISJOINT_CADENCE,
+            "signed global cadence differs from the disjoint rescue bound"
+        );
         ensure!(
             network.validators().len() == MEMBERS
                 && network.committee_validators().len() == 2 * MEMBERS,
@@ -496,7 +551,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         let first_height = applied_on(network.all_peers(), &first)?;
         let second_height = applied_on(network.all_peers(), &second)?;
         for peer in &network.committee_validators()[..MEMBERS] {
-            rt.block_on(peer.shutdown());
+            rt.block_on(stop_disjoint_seat(peer))?;
         }
         let stalled = submit_lane_work(
             &network,
@@ -544,8 +599,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             "fresh work finalized or failed while its entire lane committee was stopped"
         );
         for peer in &network.committee_validators()[..MEMBERS] {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            rt.block_on(peer.start_checked(layers.iter(), None))?;
+            restart_peer(&network, &rt, peer)?;
         }
         let recovered = wait_frontiers(&network, [after[0] + 1, after[1]])?;
         // Finality is for the exact original pending carrier, with no replay submission.
@@ -565,11 +619,10 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         );
         let height = committed_height(&network)?;
         for peer in network.all_peers() {
-            rt.block_on(peer.shutdown());
+            rt.block_on(stop_disjoint_seat(peer))?;
         }
         for peer in network.all_peers() {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            rt.block_on(peer.start_checked(layers.iter(), None))?;
+            restart_peer(&network, &rt, peer)?;
         }
         wait_for_committed(&network, height, Duration::from_secs(120))?;
         ensure!(
@@ -602,6 +655,11 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         settled.push((&new_first, applied_on(network.all_peers(), &new_first)?));
         settled.push((&new_second, applied_on(network.all_peers(), &new_second)?));
         verify_paid_work(&network, &baseline, &settled)?;
+        for stopped in rt.block_on(futures_util::future::join_all(
+            network.all_peers().map(stop_disjoint_seat),
+        )) {
+            stopped?;
+        }
         Ok(())
     })();
     rt.block_on(network.shutdown());
@@ -698,6 +756,17 @@ fn disjoint_original_genesis_funds_both_authorities_under_exact_paid_policy() {
         "both original fee balances are explicitly funded"
     );
     assert_eq!(lanes, vec![expected_lanes.clone()]);
+    let rescue_ms = 2 * u128::from(lanes[0].anchor_freshness) * DISJOINT_CADENCE.as_millis();
+    assert!(
+        rescue_ms
+            > RESTART_CARRIER_TTL
+                .max(DEFAULT_TRANSACTION_TIME_TO_LIVE)
+                .as_millis()
+    );
+    assert_eq!(
+        disjoint_builder().unwrap().configured_block_cadence(),
+        Some(DISJOINT_CADENCE)
+    );
     let actual: BTreeSet<_> = committee_registrations.iter().cloned().collect();
     let expected: BTreeSet<_> = expected_lanes
         .fixed

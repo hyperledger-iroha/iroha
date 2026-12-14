@@ -153,6 +153,7 @@ use connect_approval_ffi::{
 };
 mod confidential_note_ffi;
 mod confidential_prover_ffi;
+mod native_payment_ffi;
 mod zk_x509_holder_ffi;
 mod zk_x509_transaction_ffi;
 pub use zk_x509_holder_ffi::connect_norito_zk_x509_prepare_ownership_signing_v1;
@@ -14014,9 +14015,12 @@ mod tests {
     #[test]
     fn parse_identifier_receipt_accepts_mldsa_signed_attestation() {
         let payload = sample_identifier_receipt_payload();
-        let signer = KeyPair::try_from_seed(b"identifier-receipt-mldsa".to_vec(), Algorithm::MlDsa)
-            .expect("derive ML-DSA identifier receipt attestation signer");
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        let signer =
+            KeyPair::try_from_seed(b"identifier-receipt-mldsa".to_vec(), Algorithm::MlDsa87)
+                .expect("derive ML-DSA identifier receipt attestation signer");
+        use iroha_data_model::ram_lfe::RamLfeAttestationPayload as _;
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign ML-DSA identifier receipt fixture payload");
         let signature_hex = hex::encode(signature.payload());
         let receipt = parse_identifier_receipt_value(sample_identifier_receipt_json(
@@ -14041,10 +14045,12 @@ mod tests {
         let payload = sample_identifier_receipt_payload();
         let signer = KeyPair::try_from_seed(
             b"identifier-receipt-mldsa-length".to_vec(),
-            Algorithm::MlDsa,
+            Algorithm::MlDsa87,
         )
         .expect("derive ML-DSA identifier receipt attestation signer");
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        use iroha_data_model::ram_lfe::RamLfeAttestationPayload as _;
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign ML-DSA identifier receipt fixture payload");
         for label in ["short", "overlong"] {
             let mut signature_bytes = signature.payload().to_vec();

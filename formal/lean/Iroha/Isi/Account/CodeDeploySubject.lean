@@ -22,23 +22,39 @@ theorem lift_iff (l : Lens State σ) (p : Prog σ Unit) (r : World σ → World 
   | error _ => simp
   | ok pair => obtain ⟨⟨⟩,s⟩ := pair; simp [eq_comm]
 
-def restore (who subject : AccountId) (known : Bool) (src : Reopen.PolicySource) : Prog State Unit :=
+/-- Only the address-derived subject verified by `setup` reaches this native write.
+Ordinary controllerless protocol registration remains restricted to genesis. -/
+def materialize (subject : AccountId) : Prog LifecycleAccount.State Unit := do
+  let w ← view
+  ledger (.account subject true)
+  setFam (LifecycleAccount.insertBare w.fam subject [])
+
+theorem materialize_ok (subject w t) :
+    (materialize subject).run w = .ok ((),t) ↔ t = LifecycleAccount.afterBare w subject [] := by
+  isi_ok [materialize, LifecycleAccount.afterBare, LedgerEvent.apply, Except.ok.injEq]
+  rfl
+
+theorem materialize_within (subject) :
+    (materialize subject).Within {fam := true, registers := true} := by
+  unfold materialize
+  effects []
+
+def restore (subject : AccountId) (known : Bool) (src : Reopen.PolicySource) : Prog State Unit :=
   if known then pure () else do
-    (LifecycleAccount.execBare who subject []).lift registryLens
+    (materialize subject).lift registryLens
     (Reopen.exec src subject).lift walletLens
 
 def Restored (subject : AccountId) (known : Bool) (src : Reopen.PolicySource) (w t : World State) : Prop :=
   if known then t = w else
-    ∃ m, Along registryLens (fun x y => LifecycleAccount.admitted x subject [] ∧
-      y = LifecycleAccount.afterBare x subject []) w m ∧
+    ∃ m, Along registryLens (fun x y => y = LifecycleAccount.afterBare x subject []) w m ∧
       Along walletLens (fun x y => (Reopen.exec src subject).run x = .ok ((),y)) m t
 
-theorem restore_iff (who sub known src w t) :
-    (restore who sub known src).run w = .ok ((),t) ↔ Restored sub known src w t := by
+theorem restore_iff (sub known src w t) :
+    (restore sub known src).run w = .ok ((),t) ↔ Restored sub known src w t := by
   cases known with
   | true => simp [restore,Restored,eq_comm]
   | false =>
-    have hb := lift_iff registryLens (LifecycleAccount.execBare who sub []) _ (LifecycleAccount.bare_ok who sub [])
+    have hb := lift_iff registryLens (materialize sub) _ (materialize_ok sub)
     have ho := lift_iff walletLens (Reopen.exec src sub) _ (fun _ _ => Iff.rfl)
     simp only [restore,Restored,Bool.false_eq_true,↓reduceIte,bind_ok_iff]
     constructor
@@ -69,7 +85,7 @@ def ensureSubject (who : AccountId) (i : Input) (p : Prepared) : Prog State Unit
   let w ← view
   let (b,s) ← Alias.readResult (setup w who i p)
   setFam s
-  restore who b.subject (w.ledger.account b.subject) s.reopenSource
+  restore b.subject (w.ledger.account b.subject) s.reopenSource
   let m ← view
   require ((m.fam.activation.subjectAddresses b.subject).all (· == i.addr)) .policy
   setFam (pin m.fam b.subject i.addr)
@@ -81,8 +97,8 @@ def HasSubject (who : AccountId) (i : Input) (p : Prepared) (w t : World State) 
     t = {m with fam := pin m.fam b.subject i.addr}
 
 theorem ensure_iff (who i p w t) : (ensureSubject who i p).run w = .ok ((),t) ↔ HasSubject who i p w t := by
-  have hu (a b known src) (u : Unit) (v z : World State) :
-      (restore a b known src).run v = .ok (u,z) ↔ Restored b known src v z := restore_iff .. 
+  have hu (b known src) (u : Unit) (v z : World State) :
+      (restore b known src).run v = .ok (u,z) ↔ Restored b known src v z := restore_iff ..
   isi_ok [ensureSubject,HasSubject,Alias.readResult_ok,hu,Prod.exists]
 
 def bounds : Effects := {fam := true,authz := true,moves := true,registers := true}
@@ -94,9 +110,9 @@ theorem fits {p : Prog σ Unit} {c : Effects} (h : p.Within c)
   · intro _; rfl
   · intro ev; cases ev <;> simp [Effects.allows,bounds,hm,hb,hr]
 
-theorem restore_within (who sub known src) : (restore who sub known src).Within bounds := by
+theorem restore_within (sub known src) : (restore sub known src).Within bounds := by
   unfold restore
-  have hb := fits ((LifecycleAccount.bare_within who sub []).lift registryLens) rfl rfl rfl
+  have hb := fits ((materialize_within sub).lift registryLens) rfl rfl rfl
   have ho := fits ((Reopen.exec_within src sub).lift walletLens) rfl rfl rfl
   effects [hb,ho]
 

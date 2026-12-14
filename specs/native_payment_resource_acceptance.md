@@ -96,7 +96,11 @@ An exhausted allowance prints `remaining=0`.
 ## Return accounting at the idle tip
 
 The ordinary paid and two-gateway cases check the original allowance against
-all four signed World snapshots before and after restart. The competing
+all four signed World snapshots before and after restart. A connection
+failure or timeout while requesting a snapshot permits one fresh challenge
+to that same validator within the original 60-second read deadline. The
+read never resubmits a transaction. Invalid attestations and mismatched
+state fail immediately. The competing
 gateway's carrier may be unresolved or included at height two or three. If
 included, it must carry the exact second signature and a fee-free replay
 of the original success. The insufficient-funds case verifies absence of

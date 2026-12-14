@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { createHash } from "node:crypto";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
   ConnectDirection,
@@ -18,7 +18,7 @@ export class ConnectQueueJournal {
     if (sessionId === undefined || sessionId === null) {
       throw new ConnectJournalError("sessionId must be provided");
     }
-    this.#sessionId = normalizeSessionId(sessionId);
+    this.#sessionKey = toHex(sha256(normalizeSessionId(sessionId)));
     this.#config = {
       maxRecordsPerQueue: normalizePositive(
         options.maxRecordsPerQueue ?? DEFAULT_MAX_RECORDS,
@@ -35,7 +35,6 @@ export class ConnectQueueJournal {
       indexedDbFactory: options.indexedDbFactory ?? globalThis.indexedDB,
     };
     this.#mutex = Promise.resolve();
-    this.#ready = this.#initialize();
   }
 
   async append(direction, sequence, ciphertext, options = {}) {
@@ -58,16 +57,14 @@ export class ConnectQueueJournal {
       encoded: record.encode(),
       expiresAtMs: record.expiresAtMs,
     };
-    await this.#ready;
-    return this.#runLocked(() => this.#store.append(entry, nowMs));
+    return this.#runLocked((store) => store.append(entry, nowMs));
   }
 
   async records(direction, options = {}) {
     const canonical = normalizeDirection(direction);
     const nowMs = options.nowMs;
-    await this.#ready;
-    return this.#runLocked(() =>
-      this.#store.records(
+    return this.#runLocked((store) =>
+      store.records(
         canonical,
         normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
       ),
@@ -80,9 +77,8 @@ export class ConnectQueueJournal {
     }
     const canonical = normalizeDirection(direction);
     const nowMs = options.nowMs;
-    await this.#ready;
-    return this.#runLocked(() =>
-      this.#store.popOldest(
+    return this.#runLocked((store) =>
+      store.popOldest(
         canonical,
         count,
         normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
@@ -94,23 +90,21 @@ export class ConnectQueueJournal {
     return this.#sessionKey;
   }
 
-  async #initialize() {
-    this.#sessionKey = await hashSessionId(this.#sessionId);
-    this.#store = await selectStore(this.#sessionKey, this.#config);
-  }
-
   #runLocked(callback) {
-    const result = this.#mutex.then(callback);
+    const result = this.#mutex.then(async () => {
+      // Open inside the operation so failures reach its caller and the next
+      // queued operation can retry without creating another journal.
+      this.#store ??= await selectStore(this.#sessionKey, this.#config);
+      return callback(this.#store);
+    });
     // Only the caller of the failed operation should receive its error.
     this.#mutex = result.then(() => {}, () => {});
     return result;
   }
 
-  #sessionId;
   #sessionKey;
   #config;
   #store;
-  #ready;
   #mutex;
 }
 
@@ -260,9 +254,19 @@ class IndexedDbJournalStore {
   async #withStore(callback) {
     const tx = this.db.transaction("records", "readwrite");
     const store = tx.objectStore("records");
-    const result = await callback(store);
-    await transactionComplete(tx);
-    return result;
+    try {
+      const [, result] = await Promise.all([transactionComplete(tx), callback(store)]);
+      return result;
+    } catch (error) {
+      // A JavaScript exception after a successful request does not abort the
+      // transaction automatically. Roll back any earlier adds or deletions.
+      try {
+        tx.abort();
+      } catch {
+        // A request error may already have aborted the transaction.
+      }
+      throw error;
+    }
   }
 }
 
@@ -335,17 +339,6 @@ function normalizeByteArray(value, name) {
     return entry;
   });
   return new Uint8Array(normalized);
-}
-
-async function hashSessionId(bytes) {
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle) {
-    const digest = await subtle.digest("SHA-256", bytes);
-    return toHex(new Uint8Array(digest));
-  }
-  const hash = createHash("sha256");
-  hash.update(Buffer.from(bytes));
-  return hash.digest("hex");
 }
 
 function decodeBase64Url(input) {

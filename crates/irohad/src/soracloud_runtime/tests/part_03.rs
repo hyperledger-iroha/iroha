@@ -98,15 +98,22 @@ fn insert_service_deployment_fixture(
         .map_or(lifecycle_lower_bound, |head| {
             head.saturating_add(1).max(lifecycle_lower_bound)
         });
+    let mut event = sample_service_audit_event(bundle, audit_sequence);
+    if audit_sequence == deployment.process_started_sequence {
+        // The fixture's first committed header is at 100 ms. Audit sequence
+        // numbers count events and can exceed the height of their block.
+        event.block_height = 1;
+        event.block_timestamp_ms = 100;
+        event.process_generation = deployment.process_generation;
+        event.service_manifest_hash = deployment.current_service_manifest_hash;
+        event.container_manifest_hash = deployment.current_container_manifest_hash;
+    }
     world
         .soracloud_service_deployments_mut_for_testing()
         .insert(bundle.service.service_name.clone(), deployment);
     world
         .soracloud_service_audit_events_mut_for_testing()
-        .insert(
-            audit_sequence,
-            sample_service_audit_event(bundle, audit_sequence),
-        );
+        .insert(audit_sequence, event);
 }
 fn insert_service_runtime_fixture(
     world: &mut World,
@@ -3109,6 +3116,37 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         Hash::new(b"placement-1")
     );
     let submitted_state = &submitted_states[0].state;
+    assert_eq!(submitted_state.updated_at_ms, 100);
+    assert_eq!(submitted_states[1].state.updated_at_ms, 100);
+    let mut prior = submitted_state.clone();
+    prior.updated_at_ms -= 1;
+    let window = 100..=200;
+    assert!(!inrou_runtime_state_matches_authoritative_snapshot(
+        &prior,
+        submitted_state,
+        &window
+    ));
+    assert!(inrou_runtime_state_matches_authoritative_snapshot(
+        submitted_state,
+        submitted_state,
+        &window
+    ));
+    prior.updated_at_ms = 201;
+    assert!(!inrou_runtime_state_matches_authoritative_snapshot(
+        &prior,
+        submitted_state,
+        &window
+    ));
+    assert_ne!(
+        inrou_runtime_state_submission_commitment(submitted_state, 1),
+        inrou_runtime_state_submission_commitment(submitted_state, 3),
+        "a pending update from before rollback cannot delay the new worker"
+    );
+    assert_eq!(
+        inrou_runtime_state_submission_commitment(submitted_state, 3),
+        inrou_runtime_state_submission_commitment(&prior, 3),
+        "only advancing the ledger clock must not trigger a duplicate"
+    );
     assert_eq!(submitted_state.service_name, bundle.service.service_name);
     assert_eq!(
         submitted_state.service_version,

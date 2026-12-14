@@ -22,9 +22,9 @@ use super::{
     RamLfeProgramKeyV1, clearing::ClearingArray, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{
-    BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys, PlaintextPrecision,
-    SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout, SlotLinearMap,
-    SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
+    BgvCandidate, BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys,
+    PlaintextPrecision, SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout,
+    SlotLinearMap, SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
 };
 use std::fmt;
 use thiserror::Error;
@@ -46,6 +46,9 @@ pub enum RamLfeBgvAffineErrorV1 {
     /// Only the affine class has an encrypted normal-form implementation here.
     #[error("BGV affine evaluation requires affine.v1")]
     ClassNotAffine,
+    /// The full ring, modulus chains, roots and decomposition must match the review profile.
+    #[error("affine evaluation requires the exact N32768/q6 F257 review parameters")]
+    UnreviewedParameters,
     /// The algorithm requires F257 with 128 scalar slots.
     #[error("BGV affine evaluation requires 128 F257 slots")]
     UnsupportedProfile,
@@ -76,7 +79,20 @@ pub struct RamLfeBgvAffinePlanV1 {
 }
 
 impl RamLfeBgvAffinePlanV1 {
-    /// Accept a fresh input and select the lowest level that holds the complete
+    // Compare all canonical parameters rather than trusting the supplied degree,
+    // limb counts or a caller-provided estimate. This permits local evaluation
+    // only. It cannot authorize an encrypted backend in the policy registry.
+    fn require_review_parameters(profile: &BgvProfile) -> Result<(), RamLfeBgvAffineErrorV1> {
+        let expected = BgvCandidate::AffineF257
+            .review_parameters()
+            .map_err(BgvError::from)?;
+        if profile.parameters() != &expected {
+            return Err(RamLfeBgvAffineErrorV1::UnreviewedParameters);
+        }
+        Ok(())
+    }
+
+    /// Accept a fresh input on the affine review profile and select the lowest level that holds the complete
     /// padded evaluation. Selection sees only the public profile. Each request
     /// performs the admitted modulus switches before routing.
     ///
@@ -86,8 +102,16 @@ impl RamLfeBgvAffinePlanV1 {
         profile: &BgvProfile,
         precision: PlaintextPrecision,
     ) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        Self::require_review_parameters(profile)?;
+        Self::plan_arithmetic(profile, precision)
+    }
+
+    fn plan_arithmetic(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+    ) -> Result<Self, RamLfeBgvAffineErrorV1> {
         for level in 0..profile.top_level() {
-            match Self::at_level(profile, precision, level) {
+            match Self::plan_arithmetic_at_level(profile, precision, level) {
                 Ok(mut plan) => {
                     plan.input = profile.plan_fresh(precision)?;
                     return Ok(plan);
@@ -101,7 +125,7 @@ impl RamLfeBgvAffinePlanV1 {
                 Err(error) => return Err(error),
             }
         }
-        Self::at_level(profile, precision, profile.top_level())
+        Self::plan_arithmetic_at_level(profile, precision, profile.top_level())
     }
 
     /// Plan evaluation at a public source level, including the complete transfer
@@ -109,9 +133,19 @@ impl RamLfeBgvAffinePlanV1 {
     /// All tapes at this level share the same layout, bounds and key set.
     ///
     /// # Errors
-    /// Rejects an incompatible encoding, an invalid source level or an
+    /// Rejects parameters outside the review profile, an incompatible encoding,
+    /// an invalid source level or an
     /// intermediate noise bound that exceeds the available modulus.
     pub fn at_level(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+        source_level: usize,
+    ) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        Self::require_review_parameters(profile)?;
+        Self::plan_arithmetic_at_level(profile, precision, source_level)
+    }
+
+    fn plan_arithmetic_at_level(
         profile: &BgvProfile,
         precision: PlaintextPrecision,
         source_level: usize,

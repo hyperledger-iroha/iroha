@@ -313,11 +313,11 @@ Run from this directory and preserve the warm target across iterations:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-cargo iroha-fast -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib -- --test-threads=1
+../../scripts/cargo_fast.sh -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib -- --test-threads=1
 run_dir="$PWD/output/full-backend-run-$(date -u +%Y%m%dT%H%M%SZ)"
 KAGEMUSHA_SPARTAN_TEST_LAYOUT=p18-s17 \
   KAGEMUSHA_SPARTAN_TEST_OUTPUT="$run_dir" \
-  cargo iroha-fast -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib \
+  ../../scripts/cargo_fast.sh -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib \
   full::backend_chain_tests::complete_recursive_bootstrap_load_send_receive \
   -- --ignored --exact --nocapture --test-threads=1
 ```

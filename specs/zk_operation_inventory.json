@@ -7827,9 +7827,10 @@
      "name": "RamLfeOutputOpening",
      "path": "crates/iroha_data_model/src/ram_lfe.rs",
      "relation": "ram_lfe.signed_receipt",
-     "what": "An opening authority's signature over the opened-output hash. No decryption proof.",
+     "what": "ML-DSA-87 authenticates the opening payload in its own signing domain. This signature gives no decryption proof.",
      "evidence": [
-      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "/// Signature over the canonical opening payload bytes."}
+      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "impl RamLfeAttestationPayload for RamLfeOutputOpeningPayload {"},
+      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "self.payload.verify_attestation(public_key, &self.signature)"}
      ]
     },
     {
@@ -8342,7 +8343,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -8399,7 +8402,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": [
       {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.cs", "via": ["route_path"]}
      ]
@@ -8429,7 +8434,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -8457,7 +8464,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": [
       {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.IdentifierResolution.cs", "via": ["route_path"]}
      ]
@@ -8715,7 +8724,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -11034,6 +11045,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for BootstrapPrivacyPgcAccountsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for VerifyExecutionProofV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "fn validate_program_receipt("},
@@ -11634,6 +11646,13 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
      "count": 1,
      "route": "direct_protocol_instructions"
+    },
+    {
+     "token": "game_history_proof",
+     "path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs",
+     "count": 1,
+     "route": "direct_protocol_instructions",
+     "note": "Arena awards require the retained session history. The installed RaceV1 adapter cannot prove allocations, so the profile check refuses the candidate before verification."
     },
     {"token": "game_history_proof", "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "count": 1, "route": "definition"},
     {"token": "generic_backend", "path": "crates/iroha_core_zk/src/lib.rs", "count": 2, "route": "definition"},
@@ -12747,7 +12766,7 @@
    {
     "product": "ram_lfe",
     "owner_paths": ["crates/iroha_crypto/src/ram_lfe.rs", "crates/iroha_crypto/src/ram_lfe"],
-    "census": {"blake2b": 7, "blake3": 2, "hkdf": 4, "iroha_hash": 2, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 2, "hkdf": 4, "iroha_hash": 1, "sha3_384": 6, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -12760,13 +12779,34 @@
       "algorithm": "HKDF-SHA3-512",
       "path": "crates/iroha_crypto/src/ram_lfe.rs",
       "symbol": "HkdfSha3_512PrfV1,"
+     },
+     {
+      "role": "domain-separated public commitments",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "pub(super) fn public_digest(domain: &[u8], bytes: &[u8]) -> [u8; 48] {"
+     },
+     {
+      "role": "domain-separated private commitments over streamed canonical Norito frames",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "let mut writer = CommitmentWriter(Sha3_384::new().chain_update(context.as_bytes()));"
+     },
+     {
+      "role": "digest paired with the length in opaque byte commitments",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "digest: Sha3_384::digest(bytes).into(),"
      }
     ],
     "in_circuit": {"none": "No execution relation is compiled."},
     "primitive_roles": [
-     {"inventory": "primitive", "key": "digest_roles/ram-lfe.private-commitment-blake3"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.private-commitment-sha3-384"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.public-commitment-sha3-384"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.policy-secret-blake3"},
      {"inventory": "primitive", "key": "digest_roles/ram-lfe.prf-hkdf-sha3-512"}
-    ]
+    ],
+    "note": "Public and private commitments in canonical.rs use 48-byte SHA3-384 digests. Receipt hashes and the initializer XOF have separate roles."
    },
    {
     "product": "soracloud_fhe",
@@ -14756,6 +14796,7 @@
      "prepareIdentifierClaimReceipt",
      "resolveIdentifier",
      "verifyIdentifierResolutionReceipt",
+     "verifyRamLfeExecutionReceipt",
      "verifyRamLfeReceipt"
     ]
    },
@@ -14950,6 +14991,12 @@
     "path": "javascript/iroha_js/src/electionTallyV1.js",
     "product": "voting",
     "symbols": ["parseElectionTallyResponseV1"]
+   },
+   {
+    "family": "javascript",
+    "path": "javascript/iroha_js/src/identifierOwnerPrf.js",
+    "product": "ram_lfe",
+    "symbols": ["ramLfeAttestationKey", "ramLfeResolverKey"]
    },
    {
     "family": "javascript",
@@ -15290,7 +15337,6 @@
      "buildIdentifierResolveRequest",
      "buildRamLfeExecuteRequest",
      "buildRamLfeReceiptVerifyRequest",
-     "decodeIdentifierReceiptPublicKey",
      "encodeIdentifierResolutionReceiptAttestation",
      "encodeIdentifierResolutionReceiptPayload",
      "executeRamLfeProgram",
@@ -15309,6 +15355,7 @@
      "normalizeIdentifierResolutionPayload",
      "normalizeIdentifierResolveResponse",
      "normalizeRamLfeExecuteResponse",
+     "normalizeRamLfeExecutionReceipt",
      "normalizeRamLfeOutputOpening",
      "normalizeRamLfeProgramPolicyListResponse",
      "normalizeRamLfeProgramPolicySummary",
@@ -15322,6 +15369,7 @@
      "requireIdentifierPolicyId",
      "resolveIdentifier",
      "verifyIdentifierResolutionReceipt",
+     "verifyRamLfeExecutionReceipt",
      "verifyRamLfeReceipt"
     ]
    },
@@ -15630,6 +15678,20 @@
    {
     "family": "python",
     "path": "python/iroha_python/src/iroha_python/crypto.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "activate_identifier_policy",
+     "activate_ram_lfe_program_policy",
+     "claim_identifier",
+     "deactivate_ram_lfe_program_policy",
+     "register_identifier_policy",
+     "register_ram_lfe_program_policy",
+     "revoke_identifier"
+    ]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/crypto.py",
     "product": "vega",
     "symbols": ["inspect_signed_privacy_vega_action_v1", "privacy_vega_device_authentication_digest_v1"]
    },
@@ -15754,6 +15816,22 @@
    },
    {
     "family": "python",
+    "path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "_identifier_policies",
+     "get_identifier_claim_by_receipt",
+     "get_identifier_policy",
+     "get_ram_lfe_program_policy",
+     "issue_identifier_claim_receipt",
+     "list_identifier_policies",
+     "list_ram_lfe_program_policies",
+     "prepare_identifier_claim",
+     "resolve_identifier"
+    ]
+   },
+   {
+    "family": "python",
     "path": "python/iroha_python/src/iroha_python/tx.py",
     "product": "confidential_assets",
     "symbols": ["register_zk_asset"]
@@ -15765,6 +15843,20 @@
     "symbols": ["add_lane_privacy_merkle_proof", "bind_privacy_exact12_capability_manifest_v1", "clear_lane_privacy_attachments"]
    },
    {"family": "python", "path": "python/iroha_python/src/iroha_python/tx.py", "product": "generic_proof", "symbols": ["verify_proof"]},
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/tx.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "activate_identifier_policy",
+     "activate_ram_lfe_program_policy",
+     "claim_identifier",
+     "deactivate_ram_lfe_program_policy",
+     "register_identifier_policy",
+     "register_ram_lfe_program_policy",
+     "revoke_identifier"
+    ]
+   },
    {
     "family": "python",
     "path": "python/iroha_python/src/iroha_python/tx.py",

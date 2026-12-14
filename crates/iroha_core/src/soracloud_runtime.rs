@@ -51,6 +51,49 @@ pub(crate) fn maximum_reporter_delta(elapsed_blocks: u64, terminal: bool) -> u64
     windows.saturating_mul(SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1)
 }
 
+/// Committed observation times that can describe this process, including its start block.
+///
+/// A rollback can reuse the version, bundle, disk and open usage checkpoint. The
+/// daemon dates each health observation with its reconciled ledger view, so a
+/// delayed observation of the earlier process predates this activation. Local
+/// clocks cannot establish that ordering. This checks freshness of a report,
+/// leaving the validator responsible for the truth of its health observations.
+#[must_use]
+pub fn inrou_process_observation_window(
+    view: &crate::state::StateView<'_>,
+    deployment: &SoraServiceDeploymentStateV1,
+) -> Option<std::ops::RangeInclusive<u64>> {
+    use crate::state::StateReadOnly as _;
+    use iroha_data_model::soracloud::SoraServiceLifecycleActionV1 as Action;
+
+    let tip = view.authenticated_query_ledger_time_ms()?;
+    let start = view
+        .world()
+        .soracloud_service_audit_events()
+        .get(&deployment.process_started_sequence)?;
+    let activated_release = (
+        &start.to_version,
+        &start.service_manifest_hash,
+        &start.container_manifest_hash,
+    );
+    let current_release = (
+        &deployment.current_service_version,
+        &deployment.current_service_manifest_hash,
+        &deployment.current_container_manifest_hash,
+    );
+    (matches!(
+        start.action,
+        Action::Deploy | Action::Upgrade | Action::Rollback
+    ) && start.sequence == deployment.process_started_sequence
+        && start.service_name == deployment.service_name
+        && activated_release == current_release
+        && start.process_generation == deployment.process_generation
+        && start.block_height > 0
+        && start.block_height <= u64::try_from(view.height()).ok()?
+        && (1..=tip).contains(&start.block_timestamp_ms))
+    .then_some(start.block_timestamp_ms..=tip)
+}
+
 /// Check retained runtime health against the open reporter for this service's lease.
 /// A later usage update can advance the checkpoint while the preceding health
 /// observation is still current. An observation ahead of the ledger is invalid.

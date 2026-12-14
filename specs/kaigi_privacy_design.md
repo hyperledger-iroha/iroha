@@ -131,9 +131,10 @@ its slot, and lifting a ban frees the decision slot. A public join that would
 leave too few slots is rejected. Lifting a ban requires a registered current
 target, so bans on unregistered accounts can reduce the remaining admission capacity.
 Each decision key consists of `kaigi_admission_v1_` and the lowercase
-hex canonical account digest, with JSON value `true`. The signer, target and
-decision remain visible on the ledger. For an invitation with no retained
-private seat, a change of account ID requires a fresh invitation.
+hex canonical account digest. A stored invitation or ban must carry the JSON
+boolean `true`. Validation rejects the string `"true"` and all other values.
+The signer, target and decision remain visible on the ledger. For an invitation
+with no retained private seat, a change of account ID requires a fresh invitation.
 
 Every call expires at creation plus 86,400,000 ms, saturating at the protocol
 timestamp ceiling. Scheduled start is descriptive. All time checks use committed

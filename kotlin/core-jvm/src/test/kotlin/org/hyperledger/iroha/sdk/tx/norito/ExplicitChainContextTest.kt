@@ -264,7 +264,7 @@ class ExplicitChainContextTest {
     )
 
     private fun signed(payload: ByteArray, schemaName: String): SignedTransaction =
-        SignedTransaction(payload, ByteArray(64) { 0x55.toByte() }, TestEd25519Keys.witness(0x55), schemaName)
+        SignedTransaction(payload, ByteArray(64) { 0x55.toByte() }, TestEd25519Keys.witness(0x46), schemaName)
 
     private fun swapMetadataEntries(canonicalPayload: ByteArray): ByteArray {
         val fields = decodeSizedFields(canonicalPayload, 9)

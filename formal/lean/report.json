@@ -2206,6 +2206,7 @@
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
@@ -24306,7 +24307,7 @@
      "id": "Iroha.Isi.Identity.ActivatePolicy.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivatePolicy.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.policies.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold [(a == p.owner, Iroha.Err.unauthorized), (!p.active, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                  accounts := __src.accounts, programs := __src.programs,\n                  policies :=\n                    w.fam.policies.put id\n                      { id := p.id, phoneKind := p.phoneKind, retailRule := p.retailRule, owner := p.owner,\n                        e164 := p.e164, program := p.program, attestor := p.attestor, active := true, note := p.note },\n                  claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivatePolicy.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.policies.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (!p.active, Iroha.Err.policy),\n              (p.phoneOk w.fam, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                  accounts := __src.accounts, programs := __src.programs,\n                  policies :=\n                    w.fam.policies.put id\n                      { id := p.id, phoneKind := p.phoneKind, retailRule := p.retailRule, owner := p.owner,\n                        e164 := p.e164, program := p.program, attestor := p.attestor, active := true, note := p.note },\n                  claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24321,7 +24322,9 @@
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (id : Nat), Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Identity.ActivatePolicy.exec a id)",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     },
@@ -24357,7 +24360,9 @@
      "status": "proved",
      "title": "(Iroha.Isi.Identity.ActivatePolicy.exec Iroha.Isi.Witness.IdentityPolicy.alice 7).succeeds\n    (Iroha.Isi.Witness.IdentityPolicy.mk Iroha.Isi.Witness.IdentityPolicy.st) =\n  true",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     }
@@ -24660,7 +24665,7 @@
      "id": "Iroha.Isi.Identity.RegisterPolicy.permissionless",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (g : Iroha.Isi.Identity.Program) (k : Nat)\n  (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.policies.get p.id = none →\n      p.phoneRetail = true →\n        p.e164 = true →\n          p.program = w.fam.phoneProgram →\n            p.attestor = some k →\n              w.fam.programs.get p.program = some g →\n                g.id = p.program →\n                  g.owner = a →\n                    g.valid = true →\n                      g.backend = Iroha.Isi.Identity.Backend.hkdf →\n                        k ≠ g.resolver →\n                          k ≠ g.opener →\n                            (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w =\n                              Except.ok\n                                ((),\n                                  { ledger := w.ledger, authz := w.authz,\n                                    fam :=\n                                      have __src := w.fam;\n                                      { nowMs := __src.nowMs, network := __src.network,\n                                        phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                                        programs := __src.programs, policies := w.fam.policies.put p.id p,\n                                        claims := __src.claims, opaqueUaids := __src.opaqueUaids } })",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (g : Iroha.Isi.Identity.Program)\n  (k : Iroha.Isi.Identity.AttestationKey) (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.policies.get p.id = none →\n      p.phoneRetail = true →\n        p.e164 = true →\n          p.program = w.fam.phoneProgram →\n            p.attestor = some k →\n              w.fam.programs.get p.program = some g →\n                g.id = p.program →\n                  g.owner = a →\n                    g.valid = true →\n                      g.backend = Iroha.Isi.Identity.Backend.hkdf →\n                        k ≠ g.resolver →\n                          k ≠ g.opener →\n                            k.mlDsa87 = true →\n                              (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w =\n                                Except.ok\n                                  ((),\n                                    { ledger := w.ledger, authz := w.authz,\n                                      fam :=\n                                        have __src := w.fam;\n                                        { nowMs := __src.nowMs, network := __src.network,\n                                          phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                                          programs := __src.programs, policies := w.fam.policies.put p.id p,\n                                          claims := __src.claims, opaqueUaids := __src.opaqueUaids } })",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -24762,7 +24767,7 @@
      "id": "Iroha.Isi.Identity.RegisterProgram.sound",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Identity.Program} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') →\n    w.fam.programs.get p.id = none ∧\n      w'.fam.programs.get p.id = some p ∧ p.proofMode = false ∧ p.backend = Iroha.Isi.Identity.Backend.hkdf",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Identity.Program} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') →\n    w.fam.programs.get p.id = none ∧\n      w'.fam.programs.get p.id = some p ∧\n        p.proofMode = false ∧\n          p.backend = Iroha.Isi.Identity.Backend.hkdf ∧ p.resolver.mlDsa87 = true ∧ p.opener.mlDsa87 = true",
      "location": null,
      "axioms": [
       "Quot.sound",

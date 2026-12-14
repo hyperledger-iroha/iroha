@@ -19,7 +19,9 @@ Warm-ups are excluded from the median. For a warm no-op require a valid report,
 the requested sample count, zero compiled artifacts and a stable workload.
 Source or toolchain drift and failed builds invalidate the report.
 If you pass `--manifest-path`, its directory and the manifest itself must
-resolve inside the checkout selected by `--root`.
+resolve inside the checkout selected by `--root`. The source inventory must
+include the selected manifest and any symlink destination. A Git-ignored
+project under `target/` cannot supply a measured workload.
 
 For the direct comparison, add `--direct` before the Cargo separator and use
 a fresh report path. This times the pinned Cargo executable with incremental

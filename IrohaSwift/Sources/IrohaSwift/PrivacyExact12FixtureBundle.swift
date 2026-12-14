@@ -926,10 +926,8 @@ public enum PrivacyExact12FixtureCodecV1 {
             label: "signed payload"
         )
         let multisig = try reader.readField(maximum: 1, label: "multisig option")
-        let witnessBytes = try reader.readField(
-            maximum: maximumSignedTransactionBytes,
-            label: "authority witness"
-        )
+        // All Exact12 rows use the model's fixed Ed25519 signing key.
+        let witnessBytes = try reader.readField(maximum: 50, label: "Ed25519 authority witness")
         try reader.requireFinished(label: "signed transaction")
         var transaction = Exact12Reader(unsignedPayload)
         _ = try transaction.readField(maximum: maximumUnsignedTransactionBytes, label: "network")
@@ -938,7 +936,8 @@ public enum PrivacyExact12FixtureCodecV1 {
               embeddedPayload == unsignedPayload,
               multisig == Data([0]),
               let witness = try? AuthorityWitness.decode(witnessBytes),
-              case .single = witness,
+              case let .single(.ed25519, publicKey) = witness,
+              publicKey.count == 32,
               AccountIdCodec.binds(witness, authorityPayload: authority) else {
             throw PrivacyExact12FixtureCodecErrorV1.invalidCrossFieldBinding(
                 row: rowIndex,

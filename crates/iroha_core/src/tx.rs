@@ -765,11 +765,11 @@ fn sealed_commitment_checks_before_decode(
                 }
                 _ => TransactionSignatureError::UnsupportedMultisigAuthority,
             };
-            return Err(AcceptTransactionFail::TransactionLimit(
+            Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
                     reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
-            ));
+            ))
         }
         Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
             Err(malformed(&error))
@@ -18075,6 +18075,14 @@ pub mod tests {
                 TransactionSignatureError::ProtocolAuthority
             )
         );
+        // Lane merging must reject both authority classes before computing an identity.
+        for commitment in [&multisig, &protocol] {
+            assert!(matches!(
+                sealed_commitment_checks_before_identity(commitment, &test_network_id(), &both),
+                Err(AcceptTransactionFail::TransactionLimit(error))
+                    if error.reason == refusal(commitment, &both)
+            ));
+        }
     }
     /// A sealed commitment whose signed payload this node could not encode defers; it is
     /// never the limit rejection a forged signature gets (`specs/account_id_commitment.md`

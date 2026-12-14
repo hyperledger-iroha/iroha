@@ -894,19 +894,53 @@ fn qualification_closes_original_sources_on_physical_and_ordinary_errors() {
     ));
 
     let moved = archive.root.join("original-records");
+    #[cfg(windows)]
+    let mut blocked_record = None;
     let result =
         archive.qualify_against_certified_tip_observed(&view, state.kura(), 0, |released| {
             assert!(released);
-            fs::rename(&archive.records, &moved).unwrap();
-            fs::create_dir(&archive.records).unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+
+                let error = fs::rename(&archive.records, &moved)
+                    .expect_err("the archive pins the original records directory");
+                assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+                assert!(!moved.try_exists().unwrap());
+                // Deny the final read of the selected record until qualification returns.
+                blocked_record = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&path)
+                        .unwrap(),
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&archive.records, &moved).unwrap();
+                fs::create_dir(&archive.records).unwrap();
+            }
             Err(ordinary())
         });
-    assert!(
-        matches!(result, Err(ProviderIngestFinalizedArchiveErrorV1::Read { path, .. }) if path == archive.records),
-        "original native source refusal must supersede ordinary error"
-    );
-    fs::remove_dir(&archive.records).unwrap();
-    fs::rename(&moved, &archive.records).unwrap();
+    #[cfg(windows)]
+    {
+        assert!(
+            matches!(&result, Err(ProviderIngestFinalizedArchiveErrorV1::Read { path, source })
+                if path == &archive.root && source.raw_os_error() == Some(32)),
+            "the original record sharing violation must supersede the ordinary error: {result:?}"
+        );
+        drop(blocked_record.expect("selection blocked the original record"));
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            matches!(result, Err(ProviderIngestFinalizedArchiveErrorV1::Read { path, .. }) if path == archive.records),
+            "original native source refusal must supersede ordinary error"
+        );
+        fs::remove_dir(&archive.records).unwrap();
+        fs::rename(&moved, &archive.records).unwrap();
+    }
     let qualification = archive
         .qualify_against_certified_tip(&view, state.kura(), 0)
         .unwrap();

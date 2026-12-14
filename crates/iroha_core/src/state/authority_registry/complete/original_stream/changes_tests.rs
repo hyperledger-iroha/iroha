@@ -4,22 +4,22 @@ type CapturedChange = (&'static str, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[test]
 fn storage_rows_encode_each_present_value_twice_across_capture_modes() {
-    let state = state();
+    // Only these three one-byte values belong to the encoder census. State
+    // startup also installs the mandatory SNS policies in this same table.
+    let world = World::new();
+    let budget = iroha_allocation::AllocationBudget::new(16 * 1024 * 1024);
     let untouched = path("rows/untouched");
     let removed = path("rows/removed");
     let added = path("rows/added");
     {
-        let mut seed = state.world.smart_contract_state.block();
+        let mut seed = world.smart_contract_state.block();
         seed.insert(untouched.clone(), vec![0]);
         seed.insert(removed.clone(), vec![1]);
         seed.commit();
     }
-    let mut block = state.block(header(1));
-    block.world.smart_contract_state.remove(removed.clone());
-    block
-        .world
-        .smart_contract_state
-        .insert(added.clone(), vec![2]);
+    let mut block = world.try_block(&budget).unwrap();
+    block.smart_contract_state.remove(removed.clone());
+    block.smart_contract_state.insert(added.clone(), vec![2]);
 
     let check_row = |rows: &[Row], key: &StatePath, expected: Option<u8>| {
         let key = norito::codec::encode_adaptive(key);
@@ -29,19 +29,20 @@ fn storage_rows_encode_each_present_value_twice_across_capture_modes() {
     };
     for executing in [true, false] {
         if !executing {
-            freeze(&mut block);
+            block.begin_freeze();
+            block.finish_freeze();
+            block.retire_frozen_cleanup();
         }
         for intent in [CaptureIntent::Complete, CaptureIntent::Changes] {
-            let mut output =
-                Collector::new(state.ivm_execution_budget(), limits(), intent).unwrap();
+            let mut output = Collector::new(budget.clone(), limits(), intent).unwrap();
             output.executing = executing;
             let calls: [std::cell::Cell<usize>; 3] = Default::default();
             output
                 .storage(
                     "world.smart_contract_state",
-                    &block.world.smart_contract_state,
-                    &block.state_ref.world.smart_contract_state,
-                    block.world.parameters.mode(),
+                    &block.smart_contract_state,
+                    &world.smart_contract_state,
+                    block.parameters.mode(),
                     |value, writer| {
                         let count = &calls[usize::from(value[0])];
                         count.set(count.get() + 1);

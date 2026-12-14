@@ -99,8 +99,17 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     assert 64 * sha < Fraction(1, 2**158)
     excluded = 1 + 741 * (n + 2**22) + 110 * (2**12 + 2**16)
     degree = 32 * 589_824 + n + 4 * 9216 + 2**12
-    joint = Fraction(128, p**4) + Fraction(64 * degree, p**4 - excluded)
+    assert excluded == 3_504_136_193
+    assert 64 * degree == 1_244_135_424
+    # A flag can arise on either alpha chain. Both use the same z, so
+    # charge the sum of the two degrees against one admissible support.
+    cancellation = Fraction(2 * 64, p**4)
+    point = Fraction(64 * degree, p**4 - excluded)
+    assert cancellation < Fraction(1, 2**245)
+    assert point < Fraction(1, 2**220)
+    joint = cancellation + point
     assert joint < Fraction(1, 2**219)
+    assert Fraction(1, 2**188) + Fraction(1, 2**220) + joint < Fraction(1, 2**187)
     allowances = (160, 187, 160, 199, 164, 165, 158)
     assert sum(Fraction(1, 2**b) for b in allowances) < Fraction(1, 2**157)
 

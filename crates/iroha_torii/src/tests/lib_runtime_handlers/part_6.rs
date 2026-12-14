@@ -1728,7 +1728,7 @@ fn seed_authoritative_hosted_http_revision(
     placement_record
         .validate()
         .expect("positive hosted HTTP placement must be production-valid");
-    {
+    let process_start = {
         use iroha_data_model::soracloud::{
             SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1, SoraServiceLeaseEgressCheckpointV1,
             SoraServiceLeaseReporterAssignmentV1,
@@ -1739,7 +1739,7 @@ fn seed_authoritative_hosted_http_revision(
         let deployment = deployments
             .get_mut(&bundle.service.service_name)
             .expect("hosted deployment");
-        if deployment.current_service_version == bundle.service.service_version
+        let start = if deployment.current_service_version == bundle.service.service_version
             && let Some(lease) = deployment.service_lease.as_mut()
         {
             lease.egress_reporter_checkpoints = placements
@@ -1758,8 +1758,21 @@ fn seed_authoritative_hosted_http_revision(
                 })
                 .collect();
             lease.refresh_accounted_egress_bytes().expect("usage sum");
-        }
+            let mut event = soracloud::fixture_service_deploy_audit_event(bundle);
+            event.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(lease),
+            );
+            Some(event)
+        } else {
+            None
+        };
         deployments.commit();
+        start
+    };
+    if let Some(event) = process_start {
+        world
+            .soracloud_service_audit_events_mut_for_testing()
+            .insert(event.sequence, event);
     }
     world
         .soracloud_inrou_service_placements_mut_for_testing()

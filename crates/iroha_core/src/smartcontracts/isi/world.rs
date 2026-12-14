@@ -117,7 +117,7 @@ pub mod isi {
                 GovernanceEvent, GovernanceParliamentAttemptCreated,
                 GovernanceParliamentLifecycleTransitionApplied, GovernanceSlashReason,
             },
-            prelude::{AccountEvent, AccountPermissionChanged, TriggerEvent},
+            prelude::{AccountCreated, AccountEvent, AccountPermissionChanged, TriggerEvent},
             smart_contract::{
                 ContractCodeRegistered, ContractCodeRemoved, ContractEmergencyHoldPlaced,
                 ContractEmergencyHoldRetrospectiveCompleted, ContractInstanceActivated,
@@ -5848,9 +5848,17 @@ pub mod isi {
                 .insert(contract_address.clone(), binding);
             subject
         };
-        if state_transaction.world.account(&contract_subject).is_err() {
-            Register::account(Account::new(contract_subject.clone()))
-                .execute(authority, state_transaction)?;
+        // Both binding paths above validate the address-derived protocol ID.
+        // Only its lifecycle owner can create this subject after genesis.
+        if crate::smartcontracts::isi::helpers::ensure_custody_account(
+            &contract_subject,
+            state_transaction,
+        )? {
+            let account = Account::new(contract_subject.clone()).build(authority);
+            crate::retail_fee::reopen_account(state_transaction, &contract_subject)?;
+            state_transaction
+                .world
+                .emit_events(Some(AccountEvent::Created(AccountCreated::new(account))));
         }
         match state_transaction
             .world

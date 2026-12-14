@@ -256,6 +256,25 @@ struct LaneScan {
 pub struct QueueLaneLease {
     incarnation: [u8; 32],
     original: crate::queue::PendingPayloadLease,
+    queue: std::sync::Weak<Queue>,
+    state: std::sync::Weak<State>,
+    generation: u64,
+}
+
+impl super::executor::LaneLease for Option<QueueLaneLease> {
+    fn admits_first_proposal(&self) -> bool {
+        let Some(lease) = self else { return false };
+        let (Some(queue), Some(state)) = (lease.queue.upgrade(), lease.state.upgrade()) else {
+            return false;
+        };
+        // The original publication pins the lane incarnation, anchor policy and
+        // route. A new global cut needs a new selection before a first signature.
+        queue.admits_first_proposal(&lease.original)
+            && crate::state::is_stable_state_view_generation(
+                lease.generation,
+                state.state_view_generation(),
+            )
+    }
 }
 
 impl QueueLaneTransactions {
@@ -421,6 +440,9 @@ impl QueueLaneTransactions {
             Some(QueueLaneLease {
                 incarnation: self.incarnation,
                 original: lease,
+                queue: Arc::downgrade(&self.queue),
+                state: Arc::downgrade(&self.state),
+                generation,
             }),
         ))
     }

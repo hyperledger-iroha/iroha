@@ -64,6 +64,8 @@ fn stake_index_demand_compares_validator_totals_without_quantity_clones() {
 
 #[test]
 fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
+    // The configured capacity floor includes fixed headroom. Runtime admission
+    // accounts for the actual layouts retained by the selected rows.
     assert_eq!(
         std::mem::size_of::<PublicLaneStakeShareKey>()
             + std::mem::size_of::<IndexedValidatorStake>()
@@ -71,7 +73,7 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             + 4 * std::mem::size_of::<AllocationCharge>()
             + 3 * std::mem::size_of::<usize>(),
         iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES,
-        "configured minimum must cover fixed owners, every key and exact quantity magnitudes"
+        "the configured stake-index capacity floor must remain unchanged"
     );
     let first = stake_index_demand_account(0x11);
     let second = stake_index_demand_account(0x22);
@@ -87,17 +89,25 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    assert_eq!(demand.account_clone_charges, 8);
-    assert_eq!(demand.account_clone_bytes, 8 * 33);
+    // Two inline AccountIds per key and one per group are already paid for
+    // by the three key slots and two group slots.
+    let allocations = crate::test_allocations::allocations_during(|| {
+        for account in [&first, &second, &delegator] {
+            let cloned = account.try_clone_for_admission().unwrap();
+            assert_eq!(std::hint::black_box(&cloned), account);
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(demand.account_clone_charges, 0);
+    assert_eq!(demand.account_clone_bytes, 0);
     let (_, _, charges, retained_bytes) = demand.checked_retained_layouts().unwrap();
     assert_eq!(demand.quantity_charges, 8);
     assert_eq!(demand.quantity_bytes, 6 * std::mem::size_of::<usize>());
-    assert_eq!(charges, Layout::array::<AllocationCharge>(16).unwrap());
+    assert_eq!(charges, Layout::array::<AllocationCharge>(8).unwrap());
     assert_eq!(
         retained_bytes,
         3 * std::mem::size_of::<PublicLaneStakeShareKey>()
             + 2 * std::mem::size_of::<IndexedValidatorStake>()
-            + 8 * (33 + std::mem::size_of::<AllocationCharge>())
             + 8 * std::mem::size_of::<AllocationCharge>()
             + 6 * std::mem::size_of::<usize>()
     );
@@ -445,6 +455,59 @@ fn stake_index_quantity_state(
         shares.commit();
     }
     (state, key, share)
+}
+
+#[test]
+fn slash_row_array_uses_only_live_rows_and_preserves_original_refusals() {
+    let validator = stake_index_demand_account(0x35);
+    let (state, key, share) =
+        stake_index_quantity_state(&validator, Quantity::from(1_000_u64), Quantity::from(9_u64));
+    let view = state.view();
+    let removed = (key.0, validator.clone(), stake_index_demand_account(0x36));
+    let mut indexed = [key.clone(), removed];
+    indexed.sort_unstable();
+    let layout = Layout::new::<(PublicLaneStakeShareKey, PublicLaneStakeShare)>();
+    let pool = AllocationBudget::new(layout.size());
+    let read = |keys: Option<&[PublicLaneStakeShareKey]>| {
+        validator_share_updates(view.world(), key.0, &validator, keys, &pool)
+    };
+    let held = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(matches!(
+        read(Some(&[key.clone(), key.clone()])),
+        Err(Attempt::Rejected(Error::InvariantViolation(_)))
+    ));
+    for keys in [Some(indexed.as_slice()), None] {
+        assert!(
+            matches!(read(keys), Err(Attempt::Deferred(original))
+                if original.allocation_refusal() == Some(&expected)),
+            "HC924 slash rows must defer on the original execution pool"
+        );
+        assert_eq!(pool.reserved_bytes(), 1);
+    }
+    drop(held);
+    for keys in [Some(indexed.as_slice()), None] {
+        let (result, refused) =
+            crate::test_allocations::refuse_one_layout_during(layout, || read(keys));
+        assert!(refused);
+        let Err(Attempt::Deferred(original)) = result else {
+            panic!("physical refusal must leave the slash unfinished");
+        };
+        assert!(original.allocation_refusal().is_none());
+        assert!(matches!(
+            original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+            Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+                if *requested_bytes == layout.size()
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+        let rows = read(keys).unwrap();
+        assert!(rows.belongs_to(&pool));
+        assert_eq!(rows.capacity(), 1);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+        assert_eq!(rows.as_slice(), &[(key.clone(), share.clone())]);
+        drop(rows);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
 
 #[test]

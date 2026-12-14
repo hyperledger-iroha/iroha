@@ -9654,13 +9654,25 @@ fn durable_directory_initialization_rejects_parent_replacement_during_sync() {
     let error = prepare_real_directory_with_sync(&directory, |_| {
         synchronized += 1;
         if synchronized == 1 {
+            // Windows allows renaming a directory opened with delete sharing, but
+            // refuses to move its parent while the open child is still beneath it.
+            #[cfg(windows)]
+            let original_store = holder.path().join("retained-original-store");
+            #[cfg(windows)]
+            fs::rename(&directory, &original_store)?;
             fs::rename(&parent, &retired)?;
+            #[cfg(windows)]
+            fs::rename(&original_store, retired.join("iso-store"))?;
             fs::create_dir(&parent)?;
             fs::create_dir(&directory)?;
         }
         Ok(())
     })
     .expect_err("replacing both names must not replace the original open identity");
+    assert_eq!(
+        synchronized, 2,
+        "both syncs must precede the identity check"
+    );
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(is_real_directory(&retired.join("iso-store")));
     assert!(is_real_directory(&directory));

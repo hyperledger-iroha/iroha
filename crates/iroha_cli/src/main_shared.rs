@@ -1624,6 +1624,9 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
         )
         .map(|()| std::process::ExitCode::SUCCESS);
     }
+    if let Some(result) = run_local_payment_credit(&args, io::stdout()) {
+        return result.map(|()| std::process::ExitCode::SUCCESS);
+    }
     if let Some(result) = run_local_dataspace_profile(&args, io::stdout()) {
         return result.map(|()| std::process::ExitCode::SUCCESS);
     }
@@ -1813,6 +1816,27 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
         context.transaction_metadata = Some(metadata);
     }
     map_command_result(args.command.run(&mut context)).map(|()| std::process::ExitCode::SUCCESS)
+}
+// Receiver credit verifies its own inputs without opening even a default payer configuration.
+fn run_local_payment_credit(
+    args: &Args,
+    mut output: impl std::io::Write,
+) -> Option<ReportResult<(), MainError>> {
+    let Command::App(app::Command::Nexus(nexus::Command::Payment(
+        nexus::payment::Command::Credit(credit),
+    ))) = &args.command
+    else {
+        return None;
+    };
+    if let Err(error) = reject_irrelevant_local_tool_globals(args, "app nexus payment credit") {
+        return Some(Err(error));
+    }
+    let result = nexus::payment::credit(credit).and_then(|value| {
+        output
+            .write_all(render_json_output(&value, effective_output(args).json_lines)?.as_bytes())?;
+        Ok(())
+    });
+    Some(map_command_result(result))
 }
 fn run_local_dataspace_profile(
     args: &Args,

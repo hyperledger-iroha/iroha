@@ -4391,17 +4391,23 @@ fn stable_inrou_runtime_state_submission_view(
     stable_state.updated_at_ms = 0;
     stable_state
 }
-fn inrou_runtime_state_submission_commitment(state: &SoraInrouReplicaRuntimeStateV1) -> Hash {
-    Hash::new(Encode::encode(&stable_inrou_runtime_state_submission_view(
-        state,
+fn inrou_runtime_state_submission_commitment(
+    state: &SoraInrouReplicaRuntimeStateV1,
+    process_generation: u64,
+) -> Hash {
+    Hash::new(Encode::encode(&(
+        process_generation,
+        stable_inrou_runtime_state_submission_view(state),
     )))
 }
 fn inrou_runtime_state_matches_authoritative_snapshot(
     authoritative: &SoraInrouReplicaRuntimeStateV1,
     desired: &SoraInrouReplicaRuntimeStateV1,
+    observation_window: &std::ops::RangeInclusive<u64>,
 ) -> bool {
-    stable_inrou_runtime_state_submission_view(authoritative)
-        == stable_inrou_runtime_state_submission_view(desired)
+    observation_window.contains(&authoritative.updated_at_ms)
+        && stable_inrou_runtime_state_submission_view(authoritative)
+            == stable_inrou_runtime_state_submission_view(desired)
 }
 fn write_verified_sorafs_manifest_payload_to_cache(
     manifest: &StoredManifest,
@@ -5253,11 +5259,24 @@ impl SoracloudRuntimeManager {
                     continue;
                 }
             };
-            let Some((lease_started_height, reporting_epoch)) =
-                Self::authoritative_service_lease_identity(view, service_name)
+            let Some(deployment) = view
+                .world()
+                .soracloud_service_deployments()
+                .get(&service_name_id)
             else {
                 continue;
             };
+            let Some(lease) = deployment.service_lease.as_ref() else {
+                continue;
+            };
+            let lease_started_height = lease.lease_started_height;
+            let reporting_epoch = lease.reporting_epoch;
+            let observation_window = iroha_core::soracloud_runtime::inrou_process_observation_window(
+                view, deployment,
+            )
+            .ok_or_else(|| eyre::eyre!(
+                "cannot publish Inrou health for `{service_name}` without a committed process start and ledger time"
+            ))?;
             for replica in &plan.local_replicas {
                 let Some(assignment) = view
                     .world()
@@ -5354,11 +5373,17 @@ impl SoracloudRuntimeManager {
                     materialized_bundle_hash: bundle.container.bundle_hash,
                     reporting_epoch,
                     accounted_egress_bytes: reporter_accounted_egress_bytes,
-                    updated_at_ms: soracloud_runtime_observed_at_ms(),
+                    // An older worker must not appear current after A → B → A,
+                    // even when submission is delayed or its local clock leads.
+                    updated_at_ms: *observation_window.end(),
                     last_error,
                 };
                 if authoritative_state.is_some_and(|state| {
-                    inrou_runtime_state_matches_authoritative_snapshot(state, &desired_state)
+                    inrou_runtime_state_matches_authoritative_snapshot(
+                        state,
+                        &desired_state,
+                        &observation_window,
+                    )
                 }) {
                     self.last_runtime_state_submission_commitments
                         .lock()
@@ -5370,8 +5395,12 @@ impl SoracloudRuntimeManager {
                         ));
                     continue;
                 }
-                let commitment = inrou_runtime_state_submission_commitment(&desired_state);
-                let attempted_at_ms = desired_state.updated_at_ms;
+                let commitment = inrou_runtime_state_submission_commitment(
+                    &desired_state,
+                    deployment.process_generation,
+                );
+                // The ledger can be idle while a submission needs retrying.
+                let attempted_at_ms = soracloud_runtime_observed_at_ms();
                 let key = (
                     service_name.clone(),
                     service_version.clone(),
@@ -12492,7 +12521,7 @@ fn provider_advert_is_fresh(advert: &sorafs_manifest::ProviderAdvertV1, now: u64
         && advert.validate_with_body(now).is_ok()
         && advert.verify_signature().is_ok()
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 fn open_inrou_runtime_log(
     directory: &PinnedInrouDirectory,
     name: &OsStr,

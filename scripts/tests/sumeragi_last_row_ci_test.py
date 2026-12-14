@@ -89,17 +89,31 @@ case " $* " in
       f=$(((n-1)/3))
       q=$((n-f))
       if [ "${{WRONG_QUORUM:-}}" = "$n" ]; then q=$((q+1)); fi
+      if [ "${{ALTER_LOSS_AT:-}}" = "$n" ]; then
+        printf '%s\\n' "$LOSS_PHASES"
+      else
+        elapsed=0
+        for phase in submitted survivors_applied certified survivors_verified; do
+          echo "RS16_VOTER_LOSS_PHASE committee=$n phase=$phase elapsed_ms=$elapsed"
+          elapsed=$((elapsed+1))
+        done
+      fi
       echo "RS16_VOTER_LOSS committee=$n stopped=$f exact_signers=$q height=2"
       echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $((n+f))"
     else
     echo "RS16_LAST_ROW certified committee=$n block=123"
+    if [ -n "${{FOREIGN_HOLD_PHASE:-}}" ]; then echo "$FOREIGN_HOLD_PHASE"; fi
     echo 'RS16_LAST_ROW held block=123'
+    echo 'RS16_DA_EXPECTED block=123'
+    echo 'RS16_DA_AUDIT 0 {{}}'
     if [ "${{EARLY_EXITS:-}}" = 1 ]; then echo 'RS16_TRANSPORT_HOLD_CLEAN_EXITS 6'; fi
     if [ -z "${{OMIT_RELEASE:-}}" ]; then echo 'RS16_LAST_ROW recovered block=123'; fi
     for count in ${{CLEAN_EXITS-$((n+2))}}; do echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $count"; done
     fi
     echo 'successes:'
+    if [ "${{EXTRA_SUCCESS:-}}" = before ]; then echo "    another_test"; fi
     echo "    $1"
+    if [ "${{EXTRA_SUCCESS:-}}" = after ]; then echo "    another_test"; fi
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; ${{MEASURED:-0}} measured; 104 filtered out; finished in 81.03s"
     ;;
 esac
@@ -209,6 +223,9 @@ def test_receipt_requires_one_clean_exit_per_boot_after_recovery(checkout, count
     {"TERMINAL": f"test {SELECTOR} ... ok\ntest {SELECTOR} ... ok"},
     {"TERMINAL": f"test {SELECTOR} ... DEBUG startup\ntest foreign ... ok"},
     {"MEASURED": "1"},
+    {"EXTRA_SUCCESS": "before"},
+    {"EXTRA_SUCCESS": "after"},
+    {"FOREIGN_HOLD_PHASE": "RS16_VOTER_LOSS_PHASE committee=4 phase=submitted elapsed_ms=1"},
 ])
 def test_daemon_markers_cannot_replace_a_single_successful_terminal(checkout, changes):
     run, receipt, _ = checkout
@@ -237,6 +254,37 @@ def test_nightly_uses_producer_attempt_for_the_proof_job():
     assert 'RS16_TEST_ATTEMPT: ${{ needs.lane_soak.outputs.last_row_attempt }}' in consumer
     assert 'name: sumeragi-last-row-${{ github.run_id }}-${{ env.RS16_TEST_ATTEMPT }}' in consumer
     assert 'bash ci/install_pinned_lean.sh' in consumer and 'bash ci/sumeragi_last_row.sh prove' in consumer
+
+
+@pytest.mark.parametrize("change", [
+    "equal-times", "absent", "reordered", "repeated", "wrong-size", "backwards", "malformed", "foreign",
+])
+def test_voter_loss_requires_the_original_survivor_phases(checkout, change):
+    run, receipt, _ = checkout
+    for phase in ("build-daemons", "run"):
+        assert run(phase).returncode == 0
+    records = [
+        f"RS16_VOTER_LOSS_PHASE committee=13 phase={phase} elapsed_ms={elapsed}"
+        for phase, elapsed in zip(
+            ("submitted", "survivors_applied", "certified", "survivors_verified"), (1, 2, 2, 3), strict=True
+        )
+    ]
+    if change == "absent":
+        records.clear()
+    elif change == "reordered":
+        records[1], records[2] = records[2], records[1]
+    elif change == "repeated":
+        records.insert(1, records[0])
+    elif change == "wrong-size":
+        records[2] = records[2].replace("committee=13", "committee=16")
+    elif change in ("backwards", "malformed"):
+        records[2] = records[2].replace("elapsed_ms=2", "elapsed_ms=1" if change == "backwards" else "elapsed_ms=-1")
+    elif change == "foreign":
+        records.append("RS16_DA_EXPECTED height=3")
+    result = run("committees", ALTER_LOSS_AT="13", LOSS_PHASES="\n".join(records))
+    assert (result.returncode == 0) == (change == "equal-times"), result.stderr
+    assert (receipt / "committees.sha256").exists() == (change == "equal-times")
+    assert (receipt / "committees/loss-31.log").exists()
 
 
 @pytest.mark.parametrize("changes", [{}, {"WRONG_QUORUM": "13"}, {"CLEAN_EXITS": "6"}])

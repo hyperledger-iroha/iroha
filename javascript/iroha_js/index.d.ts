@@ -3346,11 +3346,16 @@ export function buildIdentifierRequestForPolicy(
   policySummary: IdentifierPolicyClientSummary,
   options: IdentifierRequestForPolicyOptions,
 ): IdentifierRequestForPolicy;
-/** Verify the resolver signature for an independently selected network. Core admission also checks policy, opener and independent phone authority. */
+/** Verify the ML-DSA-87 resolver signature for an independently selected network. Core admission also checks the opener and independent phone authority. */
 export function verifyIdentifierResolutionReceipt(
   receipt: IdentifierResolutionReceipt,
   policySummary: IdentifierPolicyClientSummary,
   intendedNetwork: NetworkId,
+): boolean;
+/** Check a signed HKDF execution receipt against an independent active ML-DSA-87 resolver policy. The authenticated transport supplies the network scope. */
+export function verifyRamLfeExecutionReceipt(
+  receipt: RamLfeExecutionReceipt,
+  policySummary: RamLfeProgramPolicySummary,
 ): boolean;
 
 type IrohaJsPublicApi = typeof import("./index.js");
@@ -3422,7 +3427,8 @@ type ToriiRuntimeNamespaceExport =
   | "openConnectWebSocket"
   | "openSorafsOrderbookEventsWebSocket"
   | "statusLivenessElapsedMs"
-  | "verifyIdentifierResolutionReceipt";
+  | "verifyIdentifierResolutionReceipt"
+  | "verifyRamLfeExecutionReceipt";
 
 type NoritoRuntimeNamespaceExport =
   | "encodeRetailFeeQuoteRequestV1"
@@ -3853,12 +3859,12 @@ export type ConnectQueueState =
   | "disabled";
 
 export interface ConnectQueueDirectionStats {
-  depth: number;
-  bytes: number;
-  oldest_sequence: number | null;
-  newest_sequence: number | null;
-  oldest_timestamp_ms: number | null;
-  newest_timestamp_ms: number | null;
+  depth: number | bigint;
+  bytes: number | bigint;
+  oldest_sequence: number | bigint | null;
+  newest_sequence: number | bigint | null;
+  oldest_timestamp_ms: number | bigint | null;
+  newest_timestamp_ms: number | bigint | null;
 }
 
 export interface ConnectQueueSnapshot {
@@ -3868,16 +3874,16 @@ export interface ConnectQueueSnapshot {
   reason: string | null;
   warning_watermark: number;
   drop_watermark: number;
-  last_updated_ms: number;
+  last_updated_ms: number | bigint;
   app_to_wallet: ConnectQueueDirectionStats;
   wallet_to_app: ConnectQueueDirectionStats;
 }
 
 export interface ConnectQueueMetricsSample {
-  timestamp_ms?: number;
+  timestamp_ms?: number | bigint;
   state?: ConnectQueueState;
-  app_to_wallet_depth?: number;
-  wallet_to_app_depth?: number;
+  app_to_wallet_depth?: number | bigint;
+  wallet_to_app_depth?: number | bigint;
   reason?: string | null;
 }
 
@@ -3945,7 +3951,8 @@ export function updateConnectQueueSnapshot(
   sid: BinaryLike | string,
   updater:
     | Partial<ConnectQueueSnapshot>
-    | ((snapshot: ConnectQueueSnapshot) => ConnectQueueSnapshot | void),
+    | ((snapshot: ConnectQueueSnapshot) =>
+        ConnectQueueSnapshot | void | Promise<ConnectQueueSnapshot | void>),
   options?: ConnectQueueRootOptions & {
     warningWatermark?: number;
     dropWatermark?: number;
@@ -15250,3 +15257,113 @@ export function inspectToriiAccountIdentityViaNativeTransport(
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";
 export type { PrivacyX509DirectTransactionInputV1, PrivacyX509BytesV1 } from "./privacy-x509.js";
+
+/** Native Rust workflow context. Credentials are runtime-only and never journalled. */
+export interface NativePaymentSessionOptions {
+  readonly networkId: string;
+  readonly chainId: string;
+  readonly authority: string;
+  readonly accountChainDiscriminant: number;
+  readonly toriiUrl: string;
+  readonly signingAlgorithm: string;
+  readonly privateKey: Uint8Array;
+  readonly apiToken?: string;
+  readonly journals: string;
+  /** Private root. Rust selects a dedicated subdirectory for each original request. */
+  readonly finalityCheckpoints: string;
+  /** Separate nonzero 32-byte encryption key. Supply the same key when reopening. */
+  readonly finalityKey: Uint8Array;
+  readonly retainedDecisions: number;
+}
+/** Local observation limits. Cancellation stops observation, never a possible ledger effect. */
+export interface NativePaymentRunOptions {
+  readonly observationTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly maxFinalityProofReads?: number;
+  readonly retransmitIdenticalBytes?: boolean;
+  readonly retryRejectedStep?: boolean;
+  readonly signal?: AbortSignal;
+}
+/** Complete exact expected intent and fees are retained independently and supplied on restart. */
+export class NativePaymentSession {
+  private constructor();
+  static open(options: NativePaymentSessionOptions, signedGenesisWire: Uint8Array, independentPinsJson: string): NativePaymentSession;
+  payment(intentJson: string, feePaymentJson: string, options?: { readonly expectedWorkflowId?: string }): NativePaymentOperation;
+  /** Full reverse principal derived from an independently verified original. Expiry is canonical positive u64 decimal. */
+  fullReturn(original: VerifiedPaymentReceipt, expiryHeight: string, feePaymentJson: string, options?: { readonly expectedWorkflowId?: string }): NativePaymentOperation;
+}
+export class NativePaymentOperation {
+  private constructor();
+  readonly workflowId: string;
+  /** Exact native return intent, fee authorization and link; null for an ordinary payment. */
+  readonly returnTermsJson: string | null;
+  /** Explicitly authorize a paid attempt; existing successful business settlement is recovered first. */
+  submit(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+  /** Resume exact retained signed bytes, with no replacement signing authority. */
+  resume(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+  /** Read-only authentication; no signing or dispatch. */
+  recover(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+}
+export interface NativePaymentOutcome {
+  /** Present only for a verified full return. The ordinary receipt is its reverse payment. */
+  readonly linkedReturn: VerifiedPaymentReturn | null;
+  readonly receipt: VerifiedPaymentReceipt | null;
+  /** Informational journal state; this is never payment verification. */
+  readonly carrierJson: string | null;
+  readonly failureKind: "new_attempt_authorization_required" | "invalid_request" | "workflow" | "observation" | "unresolved" | null;
+  readonly failureReason: string | null;
+}
+/** Opaque native capability; JSON, status and included rejected transactions cannot construct it. */
+export class VerifiedPaymentReceipt {
+  private constructor();
+  readonly transactionHash: string;
+  readonly settlementJson: string;
+  /** Null is authenticated absence of a fee receipt, distinct from an invented zero fee. */
+  readonly feeJson: string | null;
+  /** Canonical untrusted-on-import evidence; receipt verification is never serialized. */
+  evidenceNorito(): Buffer;
+}
+/** Receiver verification requires no payer signing key or writable payment journal. */
+export class NativePaymentReceiptVerifier {
+  private constructor();
+  static open(signedGenesisWire: Uint8Array, independentPinsJson: string, expectedIntentJson: string, options: {
+    readonly expectedTransactionHash?: string;
+    readonly allocationBudgetBytes: number;
+    readonly accountChainDiscriminant: number;
+  }): NativePaymentReceiptVerifier;
+  /** Await consecutive proof verification serially, through the payment's own block. */
+  verifyNext(proofNorito: Uint8Array): Promise<void>;
+  receipt(evidenceNorito: Uint8Array): Promise<VerifiedPaymentReceipt>;
+}
+export type PaymentCreditStatus = "recorded" | "already_recorded_notification_pending" | "already_recorded_notification_acknowledged";
+/** One immutable credit entry and notification in the same durable uniqueness record. */
+export class PaymentInbox {
+  private constructor();
+  static open(path: string, options: { readonly accountChainDiscriminant: number }): PaymentInbox;
+  /** Do not follow this with a separate non-idempotent balance increment. */
+  credit(receipt: VerifiedPaymentReceipt, customer: string, destination: string): PaymentCreditStatus;
+  pendingNotificationNorito(receipt: VerifiedPaymentReceipt, customer: string, destination: string): Buffer | null;
+  acknowledgeNotification(receipt: VerifiedPaymentReceipt, customer: string, destination: string): void;
+}
+
+/** Original receiver failure retained by the native owner; no raw cause or credential is logged. */
+export class NativePaymentVerificationError extends Error {
+  private constructor();
+  readonly kind: "local_unavailable" | "finality_rejected" | "receipt_verification_failed" | "no_authenticated_block";
+  readonly localUnavailable: boolean;
+}
+
+/** Native linked relationship; projections cannot construct this capability. */
+export class VerifiedPaymentReturn {
+  private constructor();
+  static verify(original: VerifiedPaymentReceipt, reverse: VerifiedPaymentReceipt, expiryHeight: string, feePaymentJson: string): VerifiedPaymentReturn;
+  readonly original: VerifiedPaymentReceipt;
+  readonly reverse: VerifiedPaymentReceipt;
+  readonly linkJson: string;
+}
+/** Original typed Rust failure remains retained by this closed projection. */
+export class NativePaymentReturnVerificationError extends Error {
+  private constructor();
+  readonly kind: NonNullable<NativePaymentOutcome["failureKind"]>;
+  readonly reason: string;
+}

@@ -26,6 +26,23 @@ mod kaigi_proof_v1;
 mod kaigi_usage_v1;
 pub use kaigi_authorization_v1::{JsKaigiAuthorizationProofV1, build_kaigi_authorization_proof_v1};
 pub use kaigi_usage_v1::{JsKaigiUsageProofV1, build_kaigi_usage_proof_v1};
+mod native_payment_workflow;
+pub use native_payment_workflow::{
+    native_payment_call_cancel_v1, native_payment_call_wait_v1, native_payment_create_v1,
+    native_payment_full_return_create_v1, native_payment_full_return_verify_v1,
+    native_payment_inbox_acknowledge_v1, native_payment_inbox_credit_v1,
+    native_payment_inbox_notification_v1, native_payment_linked_return_link_json_v1,
+    native_payment_linked_return_original_v1, native_payment_linked_return_reverse_v1,
+    native_payment_outcome_carrier_json_v1, native_payment_outcome_failure_kind_v1,
+    native_payment_outcome_failure_reason_v1, native_payment_outcome_linked_return_v1,
+    native_payment_outcome_receipt_v1, native_payment_receipt_evidence_norito_v1,
+    native_payment_receipt_fee_json_v1, native_payment_receipt_settlement_json_v1,
+    native_payment_receipt_transaction_hash_v1, native_payment_receiver_outcome_failure_kind_v1,
+    native_payment_receiver_outcome_receipt_v1, native_payment_receiver_receipt_v1,
+    native_payment_receiver_verify_next_v1, native_payment_recover_v1, native_payment_resume_v1,
+    native_payment_return_terms_json_v1, native_payment_submit_v1, native_payment_workflow_id_v1,
+    open_native_payment_receipt_verifier_v1, open_native_payment_session_v1, open_payment_inbox_v1,
+};
 mod private_settlement_response;
 mod private_settlement_session;
 mod secure_private_fs;

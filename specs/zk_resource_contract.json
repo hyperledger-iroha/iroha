@@ -21389,6 +21389,16 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/arena.rs",
+        "reason": "ArenaTermsV1, GamePayoutAllocationV1 and ArenaResultV1 use this byte limit for canonical application payload decoding. It governs no proof, verifier input or ZK transaction envelope.",
+        "symbols": [
+          "APPLICATION_LIMIT"
+        ],
+        "exprs": {
+          "APPLICATION_LIMIT": "65_536"
+        }
+      },
+      {
         "path": "crates/iroha_data_model/src/bech32.rs",
         "reason": "The Bech32 and Bech32m codec (BIP-173, BIP-350) that spells contract addresses and checks the checksum of I105 account addresses: the six-character checksum width, the 83-byte ceiling of the human-readable part and the 1,023-byte ceiling of a whole string, the length up to which its BCH checksum is specified. Each bounds one string the codec parses or builds and no amount; a string that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) whatever its own ceiling says.",
         "symbols": [
@@ -22616,6 +22626,17 @@
               "CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1": "3 * 1024 * 1024 / 4",
               "CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1": "Algorithm::MlDsa87.signature_payload_len()",
               "CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1": "canonical_padded_base64_len(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES)"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/application_account_auth.rs",
+            "symbols": [
+              "OWNER_EXECUTE_MAX_BODY_BYTES",
+              "IDENTIFIER_OWNER_MAX_BODY_BYTES"
+            ],
+            "exprs": {
+              "OWNER_EXECUTE_MAX_BODY_BYTES": "16 * 1024",
+              "IDENTIFIER_OWNER_MAX_BODY_BYTES": "24 * 1024"
             }
           },
           {
@@ -31342,8 +31363,7 @@
                 "(32..=256).contains(&token.len())": 1,
                 "(8 * 1024..=1024 * 1024).contains(&max_header_bytes)": 1,
                 "config.max_headers.get() > 1024": 1,
-                "url.len() > 2 * 1024": 1,
-                "body.len() > 16_384": 1
+                "url.len() > 2 * 1024": 1
               }
             },
             {
@@ -31517,12 +31537,6 @@
               "sites": {
                 "norito::json::to_vec(&response) .map_err(|e| inconsistent(e.to_string()))? .len() > 1024 * 1024": 1,
                 "norito::json::to_vec(&response) .map_err(|e| inconsistent(e.to_string()))? .len() > 8 * 1024 * 1024": 2
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/application_account_auth.rs",
-              "sites": {
-                "$max_body_bytes.min(16_384)": 1
               }
             },
             {
@@ -32163,6 +32177,17 @@
                 "m <= 2": 1,
                 "month <= 2": 1,
                 "month > 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The native payment client caps the local genesis pins file at one MiB before Norito JSON decoding. This input configures local trust and carries no ZK proof or witness.",
+          "files": [
+            {
+              "path": "crates/iroha/src/client/native_payment/session.rs",
+              "sites": {
+                "bytes.len() > 1024 * 1024": 1
               }
             }
           ]

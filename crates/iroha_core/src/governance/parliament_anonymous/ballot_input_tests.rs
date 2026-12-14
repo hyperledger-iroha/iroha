@@ -111,11 +111,11 @@ const FIXTURES: [Fixture; 5] = [
 /// `print_fixture_stamp_targets` prints; the `mine_fixture_stamp` example of
 /// `iroha_parliament_ballot` finds one.
 const STAMPS: [u64; 5] = [
-    320_215_013,
-    2_641_794,
-    351_904_051,
-    153_063_640,
-    123_913_680,
+    1_101_099_917,
+    88_060_810,
+    7_044_663,
+    597_593_914,
+    154_566_946,
 ];
 
 /// Byte of the proof flipped in a forged fixture.

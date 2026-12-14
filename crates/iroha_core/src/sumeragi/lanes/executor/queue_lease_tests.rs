@@ -502,6 +502,83 @@ fn lane_original_queue_lease_rechecks_withdrawal_after_actual_encoding() {
 }
 
 #[test]
+fn lane_first_signature_rechecks_original_admission_after_signed_row_authoring() {
+    use crate::sumeragi::crypto::BlsCrypto;
+    use iroha_sumeragi::{crypto::SigningError, testing::proposal_signing_request};
+
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let payload = fixture.lane.finish_payload().unwrap().unwrap();
+    let budget = fixture.lane.budget.clone();
+    let limit = budget.limit_bytes();
+    let reserved = budget.reserved_bytes();
+    budget.set_limit_bytes(reserved);
+    assert!(matches!(
+        fixture.lane.finish_built_payload(),
+        Err(PublicationError::Deferred(PublicationDeferral::Execution(
+            _
+        )))
+    ));
+    assert_eq!(budget.reserved_bytes(), reserved);
+    budget.set_limit_bytes(limit);
+    let built = fixture.lane.finish_built_payload().unwrap().unwrap();
+    assert!(std::ptr::eq(payload.as_slice(), built.payload.as_slice()));
+    let before = budget.reserved_bytes();
+    let retry = fixture.lane.finish_built_payload().unwrap().unwrap();
+    assert_eq!(retry.admission, built.admission);
+    assert_eq!(budget.reserved_bytes(), before);
+    let body = block(
+        &fixture.lane,
+        1,
+        fixture.lane.applied.block_hash,
+        built.payload,
+    );
+    let hash = body.hash(&BlsCrypto::new());
+    let request = proposal_signing_request(&body, hash, 0, Hash32::ZERO, false);
+    assert_eq!(built.admission.check(&request), Ok(()));
+
+    // The signing task outlives the builder. A byte-identical replacement
+    // cannot authorize the original asynchronous first signature.
+    fixture.lane.payload_build = None;
+    assert_eq!(built.admission.check(&request), Ok(()));
+    fixture.queue.clear_all();
+    fixture
+        .queue
+        .push(fixture.accepted.clone(), fixture.chain.state().view())
+        .unwrap();
+    assert_eq!(
+        built.admission.check(&request),
+        Err(SigningError::Refused),
+        "lane signature cannot borrow a later admission of the original input"
+    );
+    let certified = proposal_signing_request(&body, hash, 0, Hash32::ZERO, true);
+    assert_eq!(built.admission.check(&certified), Ok(()));
+    let restored = fixture.lane.recover_proposal_admission(&body).unwrap();
+    assert_eq!(restored.check(&request), Ok(()));
+}
+
+#[test]
+fn lane_signature_lease_retains_expiry_and_publication_through_authoring() {
+    for advance in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.lane_clock.set(Duration::from_millis(5_000));
+        let (_, lease) = fixture
+            .source
+            .candidates(4, 1 << 20, &BTreeSet::new(), &fixture.lane.budget)
+            .unwrap();
+        assert!(lease.admits_first_proposal());
+        if advance {
+            fixture.chain.commit_at(4_000, Vec::new());
+        } else {
+            fixture.queue_clock.advance(Duration::from_secs(4));
+        }
+        assert!(!lease.admits_first_proposal());
+        assert_eq!(fixture.queue.queued_len(), 1);
+    }
+}
+
+#[test]
 fn lane_original_queue_lease_preserves_same_output_across_clock_rewind_and_retires_readmission() {
     let mut fixture = Fixture::new();
     fixture.wait_for_clock();

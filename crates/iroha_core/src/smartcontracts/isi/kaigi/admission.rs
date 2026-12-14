@@ -43,7 +43,8 @@ pub(super) fn validate(record: &KaigiRecord) -> Result<(), String> {
                     || !digest
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    || value.as_ref() != "true")
+                    // Json::as_ref strips quotes, making a string look like a decision.
+                    || value.get() != "true")
             {
                 return Err("malformed Kaigi admission decision".into());
             }
@@ -313,6 +314,32 @@ mod tests {
     }
 
     #[test]
+    fn stored_decisions_require_the_boolean_true_in_both_room_policies() {
+        let (mut record, host, subject) = new_record(KaigiPrivacyMode::Transparent);
+        let name = key(&subject).unwrap();
+        for policy in [KaigiRoomPolicy::Authenticated, KaigiRoomPolicy::Public] {
+            record.room_policy = policy;
+            for (value, accepted) in [
+                (Json::new(true), true),
+                (Json::new("true"), false),
+                (Json::new(false), false),
+                (Json::new(1_u8), false),
+            ] {
+                record
+                    .participant_metadata
+                    .entry(host.clone())
+                    .or_default()
+                    .insert(name.clone(), value);
+                let stored: KaigiRecord = Json::try_new(&record)
+                    .unwrap()
+                    .try_into_any_norito()
+                    .unwrap();
+                assert_eq!(validate(&stored).is_ok(), accepted);
+            }
+        }
+    }
+
+    #[test]
     fn standing_tracks_consent_and_unregistered_grants_can_be_cancelled() {
         let (mut record, host, subject) = new_record(KaigiPrivacyMode::Transparent);
         let (_, _, retired) = super::super::tests::sample_ids();
@@ -473,7 +500,8 @@ mod tests {
 
         let keys = iroha_crypto::KeyPair::try_from_seed(vec![0x4e; 32], Algorithm::MlDsa).unwrap();
         let host = AccountId::new(keys.public_key().clone());
-        let host_bytes = Json::try_new(&host).unwrap().as_ref().len();
+        // The host ID becomes a quoted JSON object key on the first ban.
+        let host_bytes = Json::try_new(&host).unwrap().get().len();
         for mode in [KaigiPrivacyMode::Transparent, KaigiPrivacyMode::ZkRosterV1] {
             let (mut record, _, subject) = new_record(mode);
             record.host = host.clone();
@@ -482,7 +510,7 @@ mod tests {
             let released = match mode {
                 KaigiPrivacyMode::Transparent => {
                     joined.push_participant(subject.clone());
-                    Json::try_new(&subject).unwrap().as_ref().len()
+                    Json::try_new(&subject).unwrap().get().len()
                 }
                 KaigiPrivacyMode::ZkRosterV1 => {
                     let seat = sample_commitment();

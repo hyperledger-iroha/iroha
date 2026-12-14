@@ -1144,6 +1144,14 @@ impl GenesisSourceTemplate {
         })
     }
 
+    /// The chain identifier authored in this template, before materialization.
+    #[must_use]
+    pub fn chain_id(&self) -> Option<&str> {
+        self.value
+            .get("chain")
+            .and_then(norito::json::Value::as_str)
+    }
+
     /// Bind the explicit `NPoS` XOR selection to election, fee and staking policies.
     /// Produce a complete Raw manifest without changing any other authored policy term.
     ///
@@ -1169,11 +1177,7 @@ impl GenesisSourceTemplate {
             ));
         }
         if let Some(asset) = xor_asset_definition_id {
-            let chain = self
-                .value
-                .get("chain")
-                .and_then(norito::json::Value::as_str)
-                .unwrap_or_default();
+            let chain = self.chain_id().unwrap_or_default();
             if chain == "00000000-0000-0000-0000-000000000753"
                 && asset.to_string() == "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             {

@@ -84,6 +84,30 @@ fn measured<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 #[test]
+fn built_in_keys_append_without_allocating_scratch() {
+    fn check(key: impl json::JsonKeyCodec, expected: &str) {
+        let mut output = String::with_capacity(1 + expected.len());
+        output.push('{');
+        let ((), count, bytes) = measured(|| key.encode_json_key(&mut output));
+        assert_eq!((count, bytes), (0, 0));
+        assert_eq!(output, format!("{{{expected}"));
+    }
+
+    check(u64::MAX, r#""18446744073709551615""#);
+    check([0xab, 0x00, 0xff], r#""AB00FF""#);
+    check(("a\n".to_owned(), "雪".to_owned()), r#""a\n\u001f雪""#);
+    check(
+        ("a".to_owned(), "b".to_owned(), "c".to_owned()),
+        r#""a\u001fb\u001fc""#,
+    );
+    check(("a".to_owned(), 42_u32), r#""a\u001f42""#);
+    check(
+        ("a".to_owned(), "b".to_owned(), u16::MAX),
+        r#""a\u001fb\u001f65535""#,
+    );
+}
+
+#[test]
 fn oversized_string_and_hex_keys_fail_before_allocating_output_or_scratch() {
     let text = "x".repeat(32 * 1024);
     let bytes = [0xab_u8; 32 * 1024];

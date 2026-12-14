@@ -191,6 +191,17 @@ impl NativePaymentReturnRequest {
         })
     }
 
+    /// Open the reverse payment's dedicated encrypted finality record.
+    /// # Errors
+    /// See [`NativePaymentRequest::open_finality`].
+    pub fn open_finality(
+        &self,
+        root: impl AsRef<std::path::Path>,
+        key: &[u8; 32],
+    ) -> Result<Arc<FileNativePaymentFinality>, super::NativePaymentFinalityStorageError> {
+        self.payment.open_finality(root, key)
+    }
+
     /// Canonical receiver-owned identity to review before authorization or submission.
     #[must_use]
     pub fn settlement_id(&self) -> &SettlementId {
@@ -305,6 +316,22 @@ pub struct NativePaymentReturnOperation {
     payment: NativePaymentOperation,
 }
 impl AccountClient {
+    /// Prepare a full or partial return on a shared, independently authenticated prefix.
+    /// # Errors
+    /// The receiver, session, workflow storage or finality binding is invalid.
+    pub fn native_payment_return_with_session(
+        &self,
+        request: impl Into<NativePaymentReturnRequest>,
+        storage: Arc<dyn WorkflowStorage>,
+        finality: Arc<FileNativePaymentFinality>,
+        session: super::NativePaymentSession,
+    ) -> Result<NativePaymentReturnOperation, NativePaymentError> {
+        let request = request.into();
+        let payment =
+            self.native_payment_with_session(request.payment.clone(), storage, finality, session)?;
+        Ok(NativePaymentReturnOperation { request, payment })
+    }
+
     /// Bind a full or partial return to the receiver's account, durable storage and independent finality root.
     /// # Errors
     /// Account is not the original receiver, trust differs, or storage/request is invalid.
@@ -321,6 +348,18 @@ impl AccountClient {
     }
 }
 impl NativePaymentReturnOperation {
+    /// Exact reverse terms and verified original used for this return.
+    #[must_use]
+    pub fn request(&self) -> &NativePaymentReturnRequest {
+        &self.request
+    }
+
+    /// Stable workflow identity of the reverse payment.
+    #[must_use]
+    pub fn id(&self) -> crate::workflow::WorkflowId {
+        self.payment.id()
+    }
+
     /// Canonical return identity, stable across gateways and restarts.
     #[must_use]
     pub fn settlement_id(&self) -> &SettlementId {

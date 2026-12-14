@@ -13,6 +13,17 @@ use iroha_data_model::{
 };
 use std::{future::Future, num::NonZeroUsize, task::Poll};
 
+#[test]
+fn pending_finality_refuses_wrong_size_zero_and_direct_signing_key_reuse() {
+    let signer = [41; 32];
+    for key in [&[0; 32][..], &[11; 31], &[11; 33], &signer] {
+        assert!(NativePaymentSession::check_finality_key(key, &signer).is_err());
+    }
+    let independent = [11; 32];
+    let checked = NativePaymentSession::check_finality_key(&independent, &signer).unwrap();
+    assert!(std::ptr::eq(checked, &independent));
+}
+
 fn cold(native: &NativeFinalityFixture) -> SumeragiFinalityVerifier {
     SumeragiFinalityVerifier::new(
         native.genesis(),
@@ -142,6 +153,8 @@ fn next_payment(
         carrier_height: Some(header.height().get()),
         exact_absence: AtomicBool::new(false),
         fail_read: AtomicBool::new(false),
+        fail_next_proof: AtomicBool::new(false),
+        fail_lookup_after_dispatch: AtomicBool::new(false),
         proof_reads: AtomicUsize::new(0),
         submitted: AtomicBool::new(false),
         capacity_refusals: AtomicUsize::new(0),
@@ -825,4 +838,43 @@ async fn unrelated_authenticated_carrier_pin_refuses_even_with_original_success_
     assert_eq!(source.proof_reads.load(Ordering::Relaxed), 0);
     assert_eq!(account.signs.load(Ordering::Relaxed), 0);
     assert_eq!(account.dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn payment_pins_require_bounded_json_and_one_digest_spelling() {
+    let (native, _, _, _) = fixture(false);
+    let verifier = native.verifier();
+    let epoch = verifier.initial_epoch();
+    let roster: Vec<_> = epoch
+        .committee
+        .iter()
+        .map(|v| v.validator.clone())
+        .collect();
+    let key = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+    let pins = |digest: &str| {
+        norito::json::to_vec(&norito::json!({
+            "chain_id": (native.chain_id()),
+            "network_id": (native.network_id()),
+            "genesis_hash": (native.genesis().hash()),
+            "signed_genesis_sha256": digest,
+            "genesis_public_key": (key.public_key().clone()),
+            "roster": (roster.clone()),
+            "mode": (epoch.mode),
+        }))
+        .unwrap()
+    };
+    let parsed = NativePaymentSession::parse_genesis_pins(&pins(&"ab".repeat(32))).unwrap();
+    assert_eq!(parsed.signed_genesis_sha256, [0xab; 32]);
+    assert_eq!(parsed.roster, roster);
+    for digest in [
+        "AB".repeat(32),
+        "ab".repeat(31),
+        "ab".repeat(33),
+        "zz".repeat(32),
+    ] {
+        assert!(NativePaymentSession::parse_genesis_pins(&pins(&digest)).is_err());
+    }
+    for bad in [Vec::new(), b"{}".to_vec(), vec![b' '; 1024 * 1024 + 1]] {
+        assert!(NativePaymentSession::parse_genesis_pins(&bad).is_err());
+    }
 }

@@ -672,6 +672,26 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Role-specific signing contexts for supplied execution, opening, identifier resolution and phone canonicality attestations. Each signature binds a record without committing State or selecting an authority",
+        literals: &[
+            r"iroha.identifier.phone_retail_canonicality.v1",
+            r"iroha.identifier.resolution.v1",
+            r"iroha.ram_lfe.execution.v1",
+            r"iroha.ram_lfe.opening.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "Exact terminated signing contexts used to check the attestation message bytes and separation of signer roles",
+        literals: &[
+            r"iroha.identifier.phone_retail_canonicality.v1\0",
+            r"iroha.identifier.resolution.v1\0",
+            r"iroha.ram_lfe.execution.v1\0",
+            r"iroha.ram_lfe.opening.v1\0",
+        ],
+    },
+    OtherDomains {
         usage: Use::BlockContent,
         reason: "Digests of the normalized ordered transaction intent, one ordered action statement and one proof-free proof-carrier attachment. They bind transaction content and generated-proof exclusions, not State tables or cells",
         literals: &[

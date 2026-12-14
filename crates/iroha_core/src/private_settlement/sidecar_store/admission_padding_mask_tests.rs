@@ -31,7 +31,7 @@ use crate::{
     },
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{State, StorageReadOnly as _, World},
+    state::{State, StorageReadOnly as _},
     sumeragi::test_chain::install_private_settlement_committee_lane_v1,
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair};
@@ -39,7 +39,7 @@ use iroha_data_model::{
     NetworkId,
     account::AccountId,
     asset::AssetDefinitionId,
-    block::BlockHeader,
+    block::{BlockHeader, consensus::SumeragiRootScope},
     isi::private_settlement::{
         ActivatePrivateSettlementPoolV1, RotatePrivateSettlementPoolPolicyV1,
     },
@@ -303,7 +303,8 @@ impl MaskChainV1 {
     /// private-settlement policy.
     fn new(policy: PrivateSettlementPolicyV1) -> Self {
         let (authority, committee) = committee();
-        let mut world = World::default();
+        let mut world =
+            crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         install_private_settlement_committee_lane_v1(&mut world, &authority);
         world
             .set_parameter_for_testing(Parameter::Custom(

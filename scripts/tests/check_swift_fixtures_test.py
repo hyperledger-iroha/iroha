@@ -10,11 +10,10 @@ from pathlib import Path
 import pytest
 
 import check_swift_fixtures as MODULE
-from norito_fixture_builders import canonical_frame, charge_limit
+from norito_fixture_builders import canonical_frame, charge_limit, signed_transaction
 from norito_fixture_frame import (
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
-    compact_length,
     iroha_hash_hex,
     signed_transaction_entrypoint_hash_hex,
 )
@@ -35,17 +34,6 @@ def write(root: Path, relative: str, contents: str | bytes) -> None:
 
 def dump(root: Path, relative: str, value: object) -> None:
     write(root, relative, json.dumps(value, indent=2, sort_keys=True) + "\n")
-
-
-def signed_envelope(name: str, payload: bytes) -> bytes:
-    signature = name.encode("utf-8")
-    return (
-        compact_length(len(signature))
-        + signature
-        + compact_length(len(payload))
-        + payload
-        + b"\x01\x00\x07witness"
-    )
 
 
 def payload_body(name: str, *, shared: bool) -> dict:
@@ -83,7 +71,7 @@ def payload_body(name: str, *, shared: bool) -> dict:
 
 
 def manifest_entry(name: str, body: dict, payload: bytes, *, shared: bool = False) -> dict:
-    signed_bare = signed_envelope(name, payload)
+    signed_bare = signed_transaction(payload, name.encode("utf-8"))
     payload_bytes = (
         canonical_frame(payload, TRANSACTION_PAYLOAD_SCHEMA)
         if shared

@@ -325,12 +325,23 @@ pub(super) fn reopen_and_spend() {
         Err(Error::IncompleteHistory)
     ));
     assert!(index(&wallet) == backup);
+    let spent_cursor = wallet
+        .scan_pool(&latest_cut, &latest.block, &[], &receipts[1..], &[])
+        .unwrap();
     assert_eq!(
-        wallet
-            .scan_pool(&latest_cut, &latest.block, &[], &receipts[1..], &[])
-            .unwrap()
-            .spendable,
-        0
+        (
+            spent_cursor.height,
+            spent_cursor.epoch,
+            spent_cursor.tree_size
+        ),
+        (4, 4, 11)
+    );
+    assert_eq!(spent_cursor.spendable, 0);
+    drop(wallet);
+    let wallet = open_wallet(&restored);
+    assert_eq!(
+        wallet.pool_cursor(head.network(), head.key()).unwrap(),
+        Some(spent_cursor)
     );
     let retry = make_intent(latest_cut.height(), latest_cut.height() + 2);
     assert!(matches!(
@@ -366,6 +377,16 @@ pub(super) fn reopen_and_spend() {
             )
             .unwrap();
     }
+    drop(reopened);
+    let reopened = open_wallet(&root);
+    let expired_cursor = reopened
+        .pool_cursor(head.network(), head.key())
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired_cursor.height, spent_cursor.height + 3);
+    assert_eq!(expired_cursor.epoch, spent_cursor.epoch);
+    assert_eq!(expired_cursor.tree_size, spent_cursor.tree_size);
+    assert_eq!(expired_cursor.spendable, 0);
     let pending = reopened.load().unwrap().0;
     assert!(pending.inputs.reservations[0].pending.is_some());
     assert_eq!(pending.inputs.reservations[0].round, Some([84; 32]));

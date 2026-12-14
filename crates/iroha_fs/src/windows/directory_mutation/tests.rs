@@ -18,6 +18,58 @@ fn child(parent: &DirectoryMutation, path: &Path) -> DirectoryMutation {
 }
 
 #[test]
+fn parent_sync_and_child_mutations_coexist_with_a_pinned_sibling() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temporary.path()).unwrap();
+    let top = DirectoryMutation::open_parent(&root).unwrap();
+    let shared = root.join("shared");
+    let shared_owner = child(&top, &shared);
+    let identity = shared_owner.identity().unwrap();
+    drop(shared_owner);
+    let pin = crate::OwnerDirectory::open_or_create(shared.join("kura")).unwrap();
+    assert_eq!(
+        DirectoryMutation::open(&shared).unwrap_err().raw_os_error(),
+        Some(32)
+    );
+    let parent = DirectoryMutation::open_parent(&shared).unwrap();
+    assert_eq!(parent.identity().unwrap(), identity);
+    let path = shared.join("cold");
+    let target = shared.join("retired");
+    let cold = child(&parent, &path);
+    parent.sync_at(&shared).unwrap();
+    let mut published = false;
+    cold.rename_no_replace(&parent, &path, &parent, &target, &mut published)
+        .unwrap();
+    assert!(published);
+    let mut removed = false;
+    cold.remove_empty(&parent, &target, &mut removed).unwrap();
+    assert!(removed);
+    parent.sync_at(&shared).unwrap();
+    pin.revalidate().unwrap();
+    drop(pin);
+
+    // Even after the external pin closes, a parent cannot act as a target.
+    let mut moved = false;
+    let mut disposed = false;
+    assert_eq!(
+        parent
+            .rename_no_replace(&top, &shared, &top, &root.join("other"), &mut moved)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        parent
+            .remove_empty(&top, &shared, &mut disposed)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!moved && !disposed);
+    parent.require_at(&shared).unwrap();
+}
+
+#[test]
 fn created_original_survives_postcreation_error_and_orders_directory() {
     let (_temporary, root, parent) = fixture();
     let path = root.join("created");

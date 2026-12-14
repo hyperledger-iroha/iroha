@@ -49,6 +49,23 @@ registries reject keys that contradict their embedded identifier or program iden
 including entries with no current claim. This path does not
 provide encrypted-input execution or the canonical V1 execution and opening proofs.
 
+The authenticated-owner path requires ML-DSA-87 for the resolver, output
+opening authority and any phone canonicality attestor. The phone attestor
+must be independent of both other authorities. Each signs the ASCII domain,
+a single zero byte and the complete compact V1 bare Norito payload, in order.
+The FIPS 204 context is empty. The domains are `iroha.ram_lfe.execution.v1`,
+`iroha.ram_lfe.opening.v1`, `iroha.identifier.resolution.v1` and
+`iroha.identifier.phone_retail_canonicality.v1`. The resolver signature
+alone does not verify the opening, phone evidence, policy or expiry.
+
+Provision independent resolver and nullifier keys from OS entropy. Import and
+evaluation reject short (under 32 bytes) and all-zero keys. Length cannot
+establish 256 bits of entropy. Use `RamLfeSecret::generate` for new material.
+The 128-bit quantum target also depends on the complete construction.
+The live identifier hashes, account authentication, network transport,
+ledger and proof system have separate security assumptions. These changes
+do not qualify that composition or establish quantum confidentiality.
+
 Execution produces ciphertext. The former execute response incorrectly signed a
 ciphertext hash as an opened-plaintext hash; that issuer and response field are
 removed. An identifier's independent plaintext opening currently comes from its
@@ -738,6 +755,14 @@ from the function identity and associated data, and returns the ciphertext
 and the execution-context-bound commitment to those lanes. The locally
 computed commitment still requires an execution proof for a remote verifier.
 
+Public affine and nonlinear plan constructors compare the complete parameters
+with `BgvCandidate::review_parameters` for the requested class before planning.
+The local review rings use F257 with N32768/q6 for affine, N65536/q22 for
+bounded and N131072/q32 for refresh. Matching a ring supplies neither
+production admission nor a working bootstrap schedule. The bounded noise and
+refresh precision requirements still apply. Smaller and experimental rings
+are arithmetic controls in private tests.
+
 The default plan accepts the original fresh top-level input. At plan creation
 it selects the lowest level that admits the complete padded arithmetic, and at
 execution it switches the actual ciphertext before routing. An explicit
@@ -749,8 +774,8 @@ well-formedness still require proof. Routing retains its public scratch budget
 of up to 15 cached/temporary ciphertext residue buffers beyond its output.
 No circuit-privacy sanitizer, complete execution/input proof, security approval
 or complete resource qualification is supplied. The explicit
-`bgv_affine_maximum_tests` exercise two 256-instruction tapes on N16384/q6
-and on the proposed N16384/q4 profile. The dense-input and 64-output tapes
+`bgv_affine_maximum_tests` exercise two 256-instruction tapes on N32768/q6
+and the N16384/q6 and N16384/q4 arithmetic controls. The dense-input and 64-output tapes
 each run once at the top level and once at the automatically selected level.
 The tests compare all 128 decrypted slots with independent scalar expectations
 and check the centered inner-product norm through an independent CRT oracle.
@@ -1065,8 +1090,11 @@ compared with the definition in code by a test: the borrowed frames record
 their field order where they are declared, and the public records are read
 from their schema.
 
-Public records use the Iroha Blake2b-256 `Hash`, whose last byte has its low
-bit set. No domain is a prefix of another.
+Canonical V1 commitments here retain all 48 bytes of SHA3-384. Hash the
+domain bytes followed directly by the canonical frame (or the indicated
+descriptor). The domains are prefix-free. This width targets 128 bits of
+generic quantum collision resistance. It does not widen the ledger identities
+inside a frame or change the separate live HKDF receipt format.
 
 | Commitment | Domain | Frame fields, in order |
 | --- | --- | --- |
@@ -1089,9 +1117,8 @@ bit set. No domain is a prefix of another.
 | Opening `RamLfeOpeningCommitmentV1` | `iroha.ram_lfe.v1.opening` | `RamLfeOpeningV1`: `receipt`, `output`, `opening_key`, `prf_key` |
 | Any byte string above | the domain of its role | `RamLfeOpaqueBytesInputV1`: `length`, `digest` |
 
-A byte string is committed through the last row: `length` is a u64 and `digest`
-is the Iroha Blake2b-256 `Hash` of the bytes, with the low bit of its last byte
-set (`Hash::new`); it is not the unmarked Blake2b output. Every byte string
+For a byte string in the last row, `length` is a u64 and `digest` is the full
+SHA3-384 of the bytes. The outer hash includes the role domain. Every byte string
 except associated data must be nonempty. A key commitment covers the public form of its key. The
 opening and PRF secrets never enter a commitment. Each role has its own type, so
 a commitment cannot be used in another role.
@@ -1103,9 +1130,10 @@ widths. Packed kind tags 2 and 3 identify the relinearization and Galois layouts
 in the profile's fixed NTT evaluation order.
 The candidate format is specified in [the encryption replacement design](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
 
-The commitments with a private preimage use BLAKE3 derive-key over the
-canonical frame, with a clearing hash state. They are raw 32-byte values and
-carry no Iroha hash marker.
+For private preimages the SHA3-384 input is the context's ASCII bytes
+followed directly by the canonical frame. The frame streams into a clearing
+hash state. Commitments and the derived memory blinding are raw 48-byte
+values. The initial lane generator retains its separate BLAKE3 XOF.
 
 | Value | Context | Frame fields, in order |
 | --- | --- | --- |
@@ -1514,9 +1542,9 @@ this table or of the V1 tables is a prefix of another.
 | Control evidence of one claim | none of its own | `PhoneControlEvidenceV1`: `challenge`, `credential` |
 
 The provider key identity commits the algorithm tag and the public key bytes.
-The three identities and the policy commitment are Iroha Blake2b-256 `Hash`
-values. The signature is over the domain bytes followed by the frame, not over
-a digest of them.
+The provider key and challenge identities and the provider policy commitment
+use the full SHA3-384 of their domain and canonical frame. The signature covers
+the domain bytes followed directly by the complete credential frame.
 
 ### What the credential binds
 
@@ -1545,12 +1573,10 @@ admitted once the named provider really signs it.
 Rotation of the encryption key changes the policy commitment. An outstanding
 credential then matches no policy, and the client repeats the challenge.
 
-Provider keys are Ed25519 or ML-DSA-65. No other algorithm is admitted.
-Verification is strict for the algorithm of the key. An Ed25519 signature must
-have a canonical `R` in the prime-order subgroup and satisfy the cofactorless
-equation, so a second signature that only an unchecked verifier accepts is
-rejected. An ML-DSA-65 signature must have the exact detached length. A
-provider uses a dedicated key for credentials.
+Provider keys must use ML-DSA-87. A provider uses a dedicated key for
+credentials. Verification checks the complete domain and canonical credential
+frame with a 2,592-byte public key and a 4,627-byte detached signature. Other
+suites are refused for registration, signing and verification.
 
 ### Validity, replay and expiry
 

@@ -90,11 +90,9 @@ pub enum RuntimeCredentialErrorV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[cfg(unix)]
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt as _, symlink},
-    };
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     fn fixture(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
         // Keep the fixture below the checkout so writable global temporary
@@ -202,6 +200,53 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn runtime_credential_requires_an_absolute_single_link_file() {
+        let (directory, path) = fixture(&[0xB7; 32]);
+        let hard = path.with_file_name("hard");
+        fs::hard_link(&path, &hard).expect("credential hardlink fixture");
+        for invalid in [&path, &hard, Path::new("runtime-secret"), directory.path()] {
+            assert!(matches!(
+                load_bounded_runtime_credential_v1(invalid, 32, 32),
+                Err(RuntimeCredentialErrorV1::InvalidSource)
+            ));
+        }
+        fs::remove_file(hard).expect("remove fixture hardlink");
+        assert_eq!(
+            load_bounded_runtime_credential_v1(&path, 32, 32)
+                .unwrap()
+                .as_slice(),
+            &[0xB7; 32]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_credential_rejects_inherited_access_and_competing_writers() {
+        let (directory, path) = fixture(&[0xD7; 32]);
+        let inherited = directory.path().join("inherited");
+        fs::write(&inherited, [0xD7; 32]).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for unsafe_path in [&inherited, &path] {
+            assert!(matches!(
+                load_bounded_runtime_credential_v1(unsafe_path, 32, 32),
+                Err(RuntimeCredentialErrorV1::InvalidSource)
+            ));
+        }
+        drop(writer);
+        assert_eq!(
+            load_bounded_runtime_credential_v1(&path, 32, 32)
+                .unwrap()
+                .as_slice(),
+            &[0xD7; 32]
+        );
+        assert_eq!(fs::read(&inherited).unwrap(), [0xD7; 32]);
+        assert!(matches!(
+            load_bounded_runtime_credential_v1(&inherited, 32, 32),
+            Err(RuntimeCredentialErrorV1::InvalidSource)
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn runtime_credential_rejects_links_public_modes_and_unsafe_ancestors() {
@@ -212,13 +257,6 @@ mod tests {
             load_bounded_runtime_credential_v1(&symbolic, 32, 32),
             Err(RuntimeCredentialErrorV1::InvalidSource)
         ));
-        let hard = path.with_file_name("hard");
-        fs::hard_link(&path, &hard).expect("credential hardlink fixture");
-        assert!(matches!(
-            load_bounded_runtime_credential_v1(&path, 32, 32),
-            Err(RuntimeCredentialErrorV1::InvalidSource)
-        ));
-        fs::remove_file(hard).expect("remove fixture hardlink");
         for mode in [0o644, 0o440, 0o004, 0o1400] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("unsafe mode");
             assert!(matches!(
@@ -235,14 +273,6 @@ mod tests {
         ));
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
             .expect("restore private parent");
-        assert!(matches!(
-            load_bounded_runtime_credential_v1(Path::new("runtime-secret"), 32, 32),
-            Err(RuntimeCredentialErrorV1::InvalidSource)
-        ));
-        assert!(matches!(
-            load_bounded_runtime_credential_v1(directory.path(), 32, 32),
-            Err(RuntimeCredentialErrorV1::InvalidSource)
-        ));
     }
 
     #[cfg(unix)]

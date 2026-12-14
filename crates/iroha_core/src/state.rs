@@ -21825,6 +21825,7 @@ impl World {
     }
     fn validate_identifier_claims(&self) -> Result<(), String> {
         let identifier_policies = self.identifier_policies.view();
+        let programs = self.ram_lfe_program_policies.view();
         for (policy_id, policy) in identifier_policies.iter() {
             if policy_id != &policy.id {
                 return Err(format!(
@@ -21832,6 +21833,13 @@ impl World {
                     policy.id
                 ));
             }
+            // Carry the same attestor checks through restore, even for inactive
+            // policies or a policy whose final claim has already expired.
+            crate::smartcontracts::isi::identifier::isi::validate_phone_retail_policy(
+                policy,
+                programs.get(&policy.program_id),
+            )
+            .map_err(|error| format!("Identifier policy {policy_id} is invalid: {error}"))?;
         }
         let identifier_claims = self.identifier_claims.view();
         let opaque_uaids = self.opaque_uaids.view();
@@ -21864,21 +21872,6 @@ impl World {
                     .ok_or_else(|| {
                         format!("Phone retail claim {opaque_id} lacks its pinned policy")
                     })?;
-                let program = self
-                    .ram_lfe_program_policies
-                    .view()
-                    .get(&policy.program_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("Phone retail claim {opaque_id} lacks its pinned program")
-                    })?;
-                crate::smartcontracts::isi::identifier::isi::validate_phone_retail_policy(
-                    &policy,
-                    Some(&program),
-                )
-                .map_err(|error| {
-                    format!("Phone retail claim {opaque_id} has untrusted policy or program metadata: {error}")
-                })?;
                 let program_id_bytes = norito::encode_canonical(&policy.program_id)
                     .map_err(|err| format!("Phone retail program encoding failed: {err}"))?;
                 let (expected_id, expected_receipt_hash) =

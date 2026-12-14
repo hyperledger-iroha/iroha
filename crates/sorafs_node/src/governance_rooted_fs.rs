@@ -1401,8 +1401,8 @@ pub(crate) fn rename_path_exclusive(_source: &Path, _destination: &Path) -> io::
 #[cfg(windows)]
 mod platform {
     use super::{
-        FileIdentity, NativeMetadata, PrivateStorageFileSharing, RootedDirectory, file_identity,
-        named_metadata, native_metadata, windows_dacl,
+        FileIdentity, PrivateStorageFileSharing, RootedDirectory, file_identity, named_metadata,
+        native_metadata, windows_dacl,
     };
     use std::{
         ffi::{OsStr, OsString, c_void},
@@ -1814,7 +1814,7 @@ mod platform {
         }
         Ok(())
     }
-    pub(super) fn validate_non_reparse(metadata: &NativeMetadata) -> io::Result<()> {
+    pub(super) fn validate_non_reparse(metadata: &std::fs::Metadata) -> io::Result<()> {
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::other(
                 "Windows governance object is backed by a reparse point",
@@ -2413,6 +2413,31 @@ mod platform {
             .checked_sub(descriptor_start)
             .ok_or_else(|| io::Error::other("Windows security descriptor pointer underflow"))
     }
+    // Creating or removing an unrelated sibling updates the shared parent's
+    // last-write and change times. Bind the handle used for relative descent
+    // by its native identity and directory attributes. Keep the full snapshot
+    // for the selected root, its ACL, and all entries under it.
+    fn validate_traversal_parent(directory: &File) -> io::Result<()> {
+        let identity = iroha_fs::FileIdentity::of(directory)?;
+        let before = directory.metadata()?;
+        validate_non_reparse(&before)?;
+        if !before.is_dir() {
+            return Err(io::Error::other(
+                "Windows governance ancestor is not a directory",
+            ));
+        }
+        let after = directory.metadata()?;
+        if before.file_attributes() != after.file_attributes()
+            || before.creation_time() != after.creation_time()
+            || identity != iroha_fs::FileIdentity::of(directory)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Windows governance ancestor changed during inspection",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn open_root(path: &Path, writable: bool) -> io::Result<File> {
         if !path.is_absolute() {
             return Err(io::Error::new(
@@ -2458,14 +2483,6 @@ mod platform {
         options.read(true);
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
         let mut directory = options.open(&volume_root)?;
-        let volume_metadata = native_metadata(&directory)?;
-        if !volume_metadata.is_dir() {
-            return Err(io::Error::other(
-                "Windows governance volume root is not a directory",
-            ));
-        }
-        validate_non_reparse(&volume_metadata)?;
-        let _ = file_identity(&volume_metadata)?;
         for (position, component) in components[first_normal..].iter().enumerate() {
             let Component::Normal(name) = component else {
                 return Err(io::Error::new(
@@ -2474,17 +2491,11 @@ mod platform {
                 ));
             };
             let is_last = position + 1 == components.len() - first_normal;
+            validate_traversal_parent(&directory)?;
             directory = open_directory(&directory, name, writable && is_last)?;
-            let metadata = native_metadata(&directory)?;
-            if !metadata.is_dir() {
-                return Err(io::Error::other(format!(
-                    "Windows governance ancestor `{}` is not a directory",
-                    path.display()
-                )));
-            }
-            validate_non_reparse(&metadata)?;
-            let _ = file_identity(&metadata)?;
         }
+        let selected = native_metadata(&directory)?;
+        super::validate_directory_metadata(path, &selected)?;
         if first_normal == components.len() && writable {
             let mut writable_options = OpenOptions::new();
             writable_options.read(true).write(true);
@@ -2499,7 +2510,8 @@ mod platform {
         let linked = named_metadata(path)?;
         validate_non_reparse(&linked)?;
         if !linked.is_dir()
-            || file_identity(&linked)? != file_identity(&native_metadata(&directory)?)?
+            || file_identity(&linked)? != file_identity(&selected)?
+            || file_identity(&selected)? != file_identity(&native_metadata(&directory)?)?
         {
             return Err(io::Error::other(
                 "Windows governance root changed during component-wise open",
@@ -2993,6 +3005,61 @@ mod platform {
         use super::*;
         use std::process::Command;
         use tempfile::tempdir;
+        #[test]
+        fn windows_root_walk_allows_unrelated_sibling_changes() {
+            use std::{fs, sync::Barrier, thread};
+
+            let temp = tempdir().unwrap();
+            let parent = temp.path().join("shared");
+            let selected = parent.join("selected");
+            fs::create_dir_all(&selected).unwrap();
+            let retained = open_root(&selected, false).unwrap();
+            let expected = iroha_fs::FileIdentity::of(&retained).unwrap();
+            let shared = OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&parent)
+                .unwrap();
+            let ready = Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let sibling = parent.join("sibling");
+                    ready.wait();
+                    for tick in 0..1024 {
+                        fs::create_dir(&sibling).unwrap();
+                        fs::remove_dir(&sibling).unwrap();
+                        // NTFS can coalesce directory updates. Make a distinct
+                        // last-write time observable for each sibling cycle.
+                        shared
+                            .set_modified(
+                                std::time::UNIX_EPOCH
+                                    + std::time::Duration::from_secs(1_700_000_000 + tick),
+                            )
+                            .unwrap();
+                    }
+                });
+                ready.wait();
+                for _ in 0..1024 {
+                    let opened = open_root(&selected, false)
+                        .expect("open during sibling creation and removal");
+                    assert_eq!(iroha_fs::FileIdentity::of(&opened).unwrap(), expected);
+                }
+            });
+        }
+
+        #[test]
+        fn windows_root_walk_rejects_indirect_parent_of_the_same_directory() {
+            let temp = tempdir().unwrap();
+            let parent = temp.path().join("real");
+            let alias = temp.path().join("alias");
+            std::fs::create_dir_all(parent.join("selected")).unwrap();
+            std::os::windows::fs::symlink_dir(&parent, &alias).unwrap();
+            let redirected = alias.join("selected");
+            assert!(redirected.is_dir());
+            assert!(open_root(&redirected, false).is_err());
+            assert!(open_root(&redirected, true).is_err());
+        }
+
         fn write_entry(
             buffer: &mut [u8],
             offset: usize,

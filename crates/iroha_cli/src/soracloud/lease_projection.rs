@@ -4,6 +4,15 @@ use iroha_core::smartcontracts::isi::soracloud::project_http_service_lease_state
 
 use super::*;
 
+impl InrouRequirements {
+    /// A transaction cannot be included in the already committed block.
+    pub(super) fn earliest_inclusion_height(&self, service: &str) -> Result<u64> {
+        self.block_height
+            .checked_add(1)
+            .ok_or_else(|| eyre!("Inrou service `{service}` has no possible next block height"))
+    }
+}
+
 /// A depleted revision can recover with a larger cumulative allowance. Evaluate the
 /// proposed terms before rejecting any slot, without trusting an old readiness flag.
 pub(super) fn check_upgrade(
@@ -36,11 +45,7 @@ pub(super) fn check_upgrade(
             "Inrou upgrade `{name}` has inconsistent lease and placement data"
         ));
     }
-    // Torii reports the committed tip. Even immediate inclusion needs one more block.
-    let earliest_height = requirements
-        .block_height
-        .checked_add(1)
-        .ok_or_else(|| eyre!("Inrou upgrade `{name}` has no possible next block height"))?;
+    let earliest_height = requirements.earliest_inclusion_height(name.as_ref())?;
     let next =
         project_http_service_lease_state(bundle, Some((lease, storage)), earliest_height, true)
             .map_err(|error| {

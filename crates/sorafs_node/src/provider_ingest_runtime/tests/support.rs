@@ -60,8 +60,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-// Keep the mock lease clock and the runtime's renewal timer on the same timeline,
-// including when a test advances Tokio's virtual time.
 use tokio::time::Instant;
 const LOCAL_PROVIDER: [u8; 32] = [0x11; 32];
 const SOURCE_PROVIDER: [u8; 32] = [0x22; 32];

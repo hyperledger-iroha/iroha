@@ -323,8 +323,12 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   moves the original header owners without copying their nested fields. Pair
   ordering borrows the signed artifacts, including boxed fields, in either
   order. Lane restoration reads the same retained bytes it later authenticates.
-  Mutable World storage, semantic proof decoding, nested history decoding and
-  slash application scratch still need original-pool coverage.
+  Snapshot restore rejects native proof arrays above the wire cap before
+  allocating the frame. Slash planning and application charge the exact
+  live share array to the execution pool, skipping rows already exhausted by
+  an earlier ordered penalty. Mutable World storage, semantic proof decoding,
+  nested history, share contents and remaining slash arithmetic still need
+  original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
   asset and scope. Bonded and pending stake, unpaid rewards and retained fee
   proceeds cannot supply available capacity for Nexus fees or pipeline gas.
@@ -351,7 +355,11 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   cancellation. Across peers the certified result ID and block hash must agree.
   The selecting certificate must match the reporting peer's verified history
   byte for byte, since exact quorums can have different signers. The first
-  paid successor remains a separate check. Following
+  paid successor remains a separate check. The SCCP key-change case checks
+  the same selection attachment and verifies actual XOR receipts at both
+  the preparation and activation successors. Committee reads and witness
+  observations must finish within their original deadlines, including the
+  final poll that returns a successful response. Following
   retention and restart the missing operator renews readiness against the exact
   certified cancellation hash. Replay must fail without altering either draw.
   The connected Parliament
@@ -513,10 +521,11 @@ suites (`validation_fee/runtime_rewards_tests.rs`,
 `validation_fee_rewards/automatic_tests.rs`, `signed_claim_tests.rs`,
 `exposure_lifecycle_tests.rs`). The production pool fixture also exercises two
 validators and two nominators through certified recovery and signed claims.
-The component fixture mints its test liquidity and checks XOR and SBD issued
-supply against all holdings through conversion, claims and crash recovery.
-These tests seed the registry and historical inputs
-and are component evidence only. TODO: qualify a positive funded conversion and
+The component fixture signs genesis registration with eligible self-bonds and
+uses two owner-signed nominations. It checks the original lots, stake escrow
+and issued XOR and SBD against all holdings through conversion, claims and
+crash recovery. The registry and earning-month inputs are component fixtures.
+TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 

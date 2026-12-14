@@ -16612,6 +16612,9 @@ fn inrou_heartbeat_skips_placement_only_across_continuous_eligibility() {
     let mut next = previous.clone();
     next.advertised_at_ms = 100;
     next.heartbeat_expires_at_ms = 200;
+    // A reader's wall clock can trail the committed refresh observation.
+    assert!(next.can_host_replicas_at(99));
+    assert!(!next.can_host_replicas_at(200));
     assert!(inrou_host_heartbeat_only(&previous, &next, 100));
     assert!(!inrou_host_heartbeat_only(&previous, &next, 110));
     assert!(!inrou_host_heartbeat_only(&next, &previous, 100));
@@ -21091,7 +21094,8 @@ fn atomic_inrou_upgrade_refuses_insufficient_capacity_before_admission() -> Resu
 
 #[test]
 fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(), eyre::Report> {
-    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, header, state_block, stx, 100);
     let service_name = "atomic_inrou_upgrade";
     let baseline_version = "1.0.0";
     let candidate_version = "1.1.0";
@@ -21247,6 +21251,40 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     state_block.commit_world_overlay_for_testing()?;
     crate::state::deserialize::decode_world_component_for_testing(&state.world)
         .expect("restore a placed and rolled-back Inrou deployment");
+
+    // Commit the test header separately from the world overlay. The same
+    // version, disk and reporter now serve a different process generation.
+    state.append_committed_block_header_for_tests(iroha_data_model::block::BlockHeader::new(
+        NonZeroU64::MIN,
+        None,
+        None,
+        1,
+        0,
+    ));
+    state.append_committed_block_header_for_tests(header);
+    let view = state.view();
+    let current = view
+        .world()
+        .soracloud_service_deployments()
+        .get(&service)
+        .unwrap();
+    let window = crate::soracloud_runtime::inrou_process_observation_window(&view, current)
+        .expect("the rollback audit event starts the new observation window");
+    assert_eq!(window, 100..=100);
+    let mut wrong_version = current.clone();
+    wrong_version.current_service_version = candidate_version.to_owned();
+    let mut wrong_service = current.clone();
+    wrong_service.current_service_manifest_hash = Hash::new(b"other service manifest");
+    let mut wrong_container = current.clone();
+    wrong_container.current_container_manifest_hash = Hash::new(b"other container manifest");
+    for mismatched in [&wrong_version, &wrong_service, &wrong_container] {
+        assert!(
+            crate::soracloud_runtime::inrou_process_observation_window(&view, mismatched).is_none()
+        );
+    }
+    let mut stale = current.clone();
+    stale.process_generation -= 1;
+    assert!(crate::soracloud_runtime::inrou_process_observation_window(&view, &stale).is_none());
     Ok(())
 }
 

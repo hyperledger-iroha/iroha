@@ -171,9 +171,9 @@ mod tests {
             iroha_crypto::KeyPair::try_from_seed(vec![0x31; 32], iroha_crypto::Algorithm::MlDsa)
                 .unwrap();
         let first = AccountId::new(pair.public_key().clone());
-        let owner = Json::try_new(&host).unwrap().as_ref().len() + ":{}".len();
-        let a = Json::try_new(&first).unwrap().as_ref().len();
-        let b = Json::try_new(&second).unwrap().as_ref().len();
+        let owner = Json::try_new(&host).unwrap().get().len() + ":{}".len();
+        let a = Json::try_new(&first).unwrap().get().len();
+        let b = Json::try_new(&second).unwrap().get().len();
         record.push_participant(first);
         let growth = |record: &KaigiRecord| {
             eviction_growth(record, &Json::try_new(record).unwrap()).unwrap()

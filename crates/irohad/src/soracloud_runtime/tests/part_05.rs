@@ -1240,16 +1240,22 @@ fn inrou_host_command_runner_enforces_deadline() -> Result<()> {
 #[test]
 fn inrou_host_command_capture_caps_output_and_enforces_deadline() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let oversized = temp_dir.path().join("inrou-oversized-output");
-    fs::write(
-        &oversized,
-        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 70000 ]; do printf x; i=$((i + 1)); done\n",
-    )?;
-    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o700))?;
-    let error =
-        run_host_command_capture_stdout_bounded(&oversized, &[], Duration::from_secs(5), 64 * 1024)
-            .expect_err("oversized host-command output must be rejected");
-    assert!(error.to_string().contains("stdout limit"));
+    // Emit the boundary in one printf. Tens of thousands of one-byte writes
+    // can hit the independent execution deadline before exercising the cap.
+    let producer = temp_dir.path().join("inrou-bounded-output");
+    fs::write(&producer, "#!/bin/sh\nprintf '%65536s%s' '' \"$1\"\n")?;
+    fs::set_permissions(&producer, fs::Permissions::from_mode(0o700))?;
+    let capture = |suffix: &str| {
+        run_host_command_capture_stdout_bounded(
+            &producer,
+            &[suffix],
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+    };
+    assert_eq!(capture("")?, vec![b' '; 64 * 1024]);
+    let error = capture("x").expect_err("one byte over the stdout limit must be rejected");
+    assert!(error.to_string().contains("stdout limit"), "{error:#}");
 
     let stalled = temp_dir.path().join("inrou-stalled-output");
     fs::write(&stalled, "#!/bin/sh\nwhile :; do :; done\n")?;
@@ -1260,13 +1266,17 @@ fn inrou_host_command_capture_caps_output_and_enforces_deadline() -> Result<()> 
     assert!(error.to_string().contains("execution deadline"));
     Ok(())
 }
-#[cfg(unix)]
 #[test]
 fn inrou_runtime_log_drain_caps_output_and_marks_truncation() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
+    #[cfg(unix)]
     let directory = secure_test_inrou_disk_directory(&temp_dir)?;
     let log_path = temp_dir.path().join("bounded.log");
+    #[cfg(unix)]
     let log = open_inrou_runtime_log(&directory, OsStr::new("bounded.log"), "test Inrou log")?;
+    // The drain only needs a writable file. The pinned log opener belongs to the Unix host.
+    #[cfg(not(unix))]
+    let log = fs::File::create_new(&log_path)?;
     let oversized = vec![
         b'x';
         usize::try_from(SORACLOUD_INROU_LOG_MAX_BYTES)

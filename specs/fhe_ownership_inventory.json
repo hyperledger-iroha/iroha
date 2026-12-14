@@ -6111,6 +6111,7 @@
      "identifier_hashes_from_program_output",
      "map_bfv_error",
      "ram_lfe_output_hash",
+     "require_attestation_key",
      "try_bfv_programmed_public_parameters",
      "try_bfv_programmed_public_parameters_with_program",
      "validate_programmed_encryption_capacity",
@@ -6161,10 +6162,12 @@
      "RamLfeSecret::deref",
      "RamLfeSecret::fmt",
      "RamLfeSecret::from_str",
+     "RamLfeSecret::generate",
      "RamLfeSecret::is_empty",
      "RamLfeSecret::json_deserialize",
      "RamLfeSecret::len",
-     "RamLfeSecret::try_from"
+     "RamLfeSecret::try_from",
+     "weak_resolver_secret"
     ]
    },
    "test_gated": {
@@ -6189,6 +6192,9 @@
      "RamLfeBgvAffinePlanV1::galois_elements",
      "RamLfeBgvAffinePlanV1::new",
      "RamLfeBgvAffinePlanV1::output_shape",
+     "RamLfeBgvAffinePlanV1::plan_arithmetic",
+     "RamLfeBgvAffinePlanV1::plan_arithmetic_at_level",
+     "RamLfeBgvAffinePlanV1::require_review_parameters",
      "RamLfeBgvAffineProgramV1::evaluate",
      "RamLfeBgvAffineProgramV1::evaluate_preflighted",
      "RamLfeBgvAffineProgramV1::fmt",
@@ -6231,6 +6237,7 @@
      "RamLfeBgvNonlinearPlanV1::operations",
      "RamLfeBgvNonlinearPlanV1::output_shape",
      "RamLfeBgvNonlinearPlanV1::owned_residue_bytes",
+     "RamLfeBgvNonlinearPlanV1::plan_arithmetic",
      "RamLfeBgvNonlinearPlanV1::preparation_requirement",
      "RamLfeBgvNonlinearPlanV1::prepared_refresh_plans",
      "RamLfeBgvNonlinearPlanV1::scalar_word_operations",
@@ -6350,6 +6357,8 @@
    "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
    "production": {
     "ram_lfe.canonical_v1_commitments": [
+     "CommitmentWriter::flush",
+     "CommitmentWriter::write",
      "RamLfeAssociatedDataHashV1::commit",
      "RamLfeFunctionIdentityV1::commit",
      "RamLfeFunctionIdentityV1::id",
@@ -6374,6 +6383,8 @@
      "nonempty_opaque_commitment",
      "opaque_commitment",
      "private_commitment",
+     "private_commitment_into",
+     "private_commitment_into::require_clearing_state",
      "private_commitment_type::as_bytes",
      "public_commitment",
      "public_commitment_type::as_hash",
@@ -7155,6 +7166,7 @@
     "rns_bgv.profile": [
      "BgvCandidate::name",
      "BgvCandidate::parameters",
+     "BgvCandidate::review_parameters",
      "BgvParameters::all_primes",
      "BgvParameters::all_roots",
      "BgvParameters::canonical_bytes",
@@ -12280,6 +12292,7 @@
     {"path": "javascript/iroha_js/index.d.ts", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
     {"path": "javascript/iroha_js/src/toriiClient.js", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
     {"path": "javascript/iroha_js/test/toriiClient.identifier.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
+    {"path": "javascript/iroha_js/test/identifierOwnerPrf.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
     {"path": "javascript/iroha_js/test/toriiClient.ramLfe.test.js", "kind": "test", "literals": ["hkdf-sha3-512-prf-v1"], "test_only": true},
     {
      "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeWireTags.kt",
@@ -12306,6 +12319,13 @@
     },
     {
      "path": "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/ClaimIdentifierWirePayloadEncoderParityTest.kt",
+     "kind": "test",
+     "literals": ["hkdf-sha3-512-prf-v1"],
+     "test_only": true
+    },
+    {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "kind": "wire_tag", "literals": ["hkdf-sha3-512-prf-v1"]},
+    {
+     "path": "python/iroha_python/tests/identifier_native_instruction_test.py",
      "kind": "test",
      "literals": ["hkdf-sha3-512-prf-v1"],
      "test_only": true
@@ -12465,6 +12485,7 @@
     },
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "kind": "test", "literals": ["An active production HKDF program"]},
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "kind": "test", "literals": ["A production HKDF program owned by alice"]},
+    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "kind": "test", "literals": ["the live HKDF policy secret"], "test_only": true},
     {
      "path": "formal/lean/report.json",
      "kind": "source_anchor",
@@ -15875,7 +15896,7 @@
     {"path": "IrohaSwift/Sources/IrohaSwift/ToriiIdentifierOwnerContract.swift", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {
      "path": "IrohaSwift/Tests/IrohaSwiftTests/CurrentIdentifierOwnerContractTests.swift",
-     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "patterns": ["fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
      "test_only": true
     },
     {
@@ -16082,6 +16103,7 @@
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "negacyclic", "ram_lfe", "rns"],
      "test_only": true
     },
+    {"path": "javascript/iroha_js/test/identifierOwnerPrf.test.js", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"], "test_only": true},
     {"path": "javascript/iroha_js/test/toriiClient.ramLfe.test.js", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"], "test_only": true},
     {"path": "javascript/iroha_js/torii.d.ts", "patterns": ["bfv", "ram_lfe"]}
    ]
@@ -16099,10 +16121,24 @@
    "component": "python",
    "role": "sdk",
    "tasks": ["R.6", "S.5"],
-   "summary": "Python Torii client identifier receipts and strict wire profile tests.",
+   "summary": "Python identifier policy and receipt clients, native RAM-LFE instruction builders and their wire profile tests.",
    "files": [
+    {"path": "python/iroha_python/iroha_python_rs/src/identifier.rs", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/iroha_python_rs/src/lib.rs", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/crypto.py", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/tx.py", "patterns": ["ram_lfe"]},
+    {
+     "path": "python/iroha_python/tests/identifier_native_instruction_test.py",
+     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "test_only": true
+    },
     {"path": "python/iroha_torii_client/identifier_receipts.py", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "python/iroha_torii_client/tests/test_strict_wire_profiles.py", "patterns": ["hkdf", "hkdf_ram_lfe"], "test_only": true}
+    {
+     "path": "python/iroha_torii_client/tests/test_strict_wire_profiles.py",
+     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "test_only": true
+    }
    ]
   },
   {
@@ -16159,7 +16195,7 @@
      "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe"],
      "test_only": true
     },
-    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "patterns": ["mkhe", "ram_lfe", "rns"], "test_only": true},
+    {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "patterns": ["hkdf", "mkhe", "ram_lfe", "rns"], "test_only": true},
     {"path": "scripts/tests/check_zk_resource_contract_test.py", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
     {"path": "scripts/tests/check_zk_runtime_validity_test.py", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "scripts/tests/large_static_contract_asset_compaction_test.py", "patterns": ["fhe"], "test_only": true},

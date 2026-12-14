@@ -478,7 +478,7 @@ fn maximum_roster_fixture(member_count: u8) -> SidecarFixtureV1 {
         account::{MultisigMember, MultisigPolicy},
         nexus::{PRIVATE_SETTLEMENT_MAX_AUDITORS_V1, PrivateSettlementCapsulePaddingV1},
     };
-    let keys: Vec<_> = (0..member_count)
+    let keys: Vec<_> = (1..=member_count)
         .map(|i| KeyPair::from_seed(vec![i; 32], Algorithm::MlDsa87))
         .collect();
     let auditors = (1..PRIVATE_SETTLEMENT_MAX_AUDITORS_V1)
@@ -510,27 +510,47 @@ fn oversized_approval_roster_is_refused_before_reservation_or_publication() {
     use PrivateSettlementSidecarStoreErrorV1::CapacityExceeded;
     let fixture = maximum_roster_fixture(16);
     let material = provisional_material_fixture(&fixture);
+    // Each approval carries a fixed-width account commitment. Even a full
+    // roster of large multisig identities fits, but the store must reserve
+    // the entire growth allowance before promising custody.
+    let reserve = PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+    assert!(lifecycle_growth_bound_v1(&material).unwrap() <= reserve);
+    let short = PrivateSettlementSidecarStoreConfigV1::new(
+        1,
+        provisional_record_len(&material, 11) + reserve - 1,
+    )
+    .unwrap();
+
+    // Exercise the independent growth check before upload verification.
+    // Eight copies exceed the reserve in ML-DSA-87 signatures alone.
+    let mut oversized = material.clone();
+    for _ in 0..3 {
+        oversized.audit_policy.body.auditors.extend_from_within(..);
+    }
+    assert!(oversized.audit_policy.validate().is_err());
     assert!(
-        provisional_record_len(&material, 11)
+        provisional_record_len(&oversized, 11)
             <= PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
     );
-    assert!(
-        lifecycle_growth_bound_v1(&material).unwrap()
-            > PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
-    );
+    assert!(lifecycle_growth_bound_v1(&oversized).unwrap() > reserve);
     let temp = tempfile::tempdir().unwrap();
-    let store =
-        PrivateSettlementFileSidecarStoreV1::open(temp.path().join("journal"), Default::default())
-            .unwrap();
-    let (result, events) = fault_tests::cut(1, || {
-        store.store_provisional_unverified_for_tests(material, 11)
-    });
-    assert_eq!(result, Err(CapacityExceeded));
-    assert!(events.is_empty());
-    let state = store.state.lock().unwrap();
-    assert!(state.pending.is_empty() && state.provisional_index.is_empty());
-    assert_eq!(state.accounting, SidecarAccountingV1::default());
-    assert!(!state.poisoned);
+    for (name, material, config) in [
+        ("short", material, short),
+        ("oversized", oversized, Default::default()),
+    ] {
+        let store =
+            PrivateSettlementFileSidecarStoreV1::open(temp.path().join(name), config).unwrap();
+        let (result, events) = fault_tests::cut(1, || {
+            store.store_provisional_unverified_for_tests(material, 11)
+        });
+        assert_eq!(result, Err(CapacityExceeded), "{name}");
+        assert!(events.is_empty());
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.next_pending_ticket, 0);
+        assert!(state.pending.is_empty() && state.provisional_index.is_empty());
+        assert_eq!(state.accounting, SidecarAccountingV1::default());
+        assert!(!state.poisoned);
+    }
 }
 
 #[test]

@@ -227,6 +227,44 @@ fn retained_record_restore_proof_and_final_shell_refusals_keep_typed_original_ca
 }
 
 #[test]
+fn native_restore_checks_frame_limit_before_proof_allocation() {
+    use iroha_sumeragi::message::MAX_EVIDENCE_FRAME_BYTES as LIMIT;
+
+    let pool = AllocationBudget::new(LIMIT);
+    let held = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve_bytes(LIMIT).unwrap_err();
+    let mut source = format!(r#"{{"native":[0{}]}}"#, ",0".repeat(LIMIT - 1));
+    assert!(matches!(
+        parse_native_proof(&mut Parser::new(&source), &pool),
+        Err(EvidenceRecordRestoreError::Preparation(
+            EvidencePreparationError::Admission(actual)
+        )) if actual == expected
+    ));
+    assert_eq!(pool.reserved_bytes(), 1);
+
+    // Norito charges each map and sequence entry during lexical preflight.
+    // Admit exactly that work, leaving no credit for the proof's own buffer.
+    source.insert_str(source.len() - 2, ",0");
+    let entries = 1 + (LIMIT + 1);
+    let limits = norito::DecodeLimits::new(LIMIT + 1, source.len(), entries, entries, 32);
+    let mut failure = None;
+    let allocations = norito::core::with_decode_limits_scope(limits, || {
+        allocations_during(|| {
+            failure = parse_native_proof(&mut Parser::new(&source), &pool).err();
+        })
+    });
+    assert_eq!(allocations, 0);
+    let Some(EvidenceRecordRestoreError::Json(error @ json::Error::WithPos { .. })) = failure
+    else {
+        panic!("HC925 oversized evidence must fail before decoder and pool admission");
+    };
+    assert_eq!(restored_rejection(&error), Rejection::Proof);
+    assert_eq!(pool.reserved_bytes(), 1);
+    drop(held);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn native_restore_funds_both_comparison_frames_from_the_original_proof_pool() {
     let original = claim();
     let source = json::to_json(&original).unwrap();

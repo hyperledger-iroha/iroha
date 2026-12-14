@@ -157,6 +157,17 @@ final class AuthorityWitnessTests: XCTestCase {
             envelope.norito, context: "signed"
         )
         XCTAssertEqual(inspected.signerPublicKey, try key.publicKey())
+        let locallySigned = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload, signingKey: key
+        )
+        XCTAssertEqual(try canonicalSignedTransactionUsingReferenceSignature(
+            locallySigned, referenceWire: envelope.norito
+        ), envelope.norito)
+        XCTAssertEqual(locallySigned.transactionHash, envelope.transactionHash)
+        XCTAssertEqual(try canonicalSignedTransactionPayload(locallySigned.signedTransaction), payload)
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload, signingKey: other
+        ))
 
         // A key that does not build the authority forms no signed transaction.
         XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
@@ -169,6 +180,15 @@ final class AuthorityWitnessTests: XCTestCase {
             signature: try other.sign(InstructionTransactionV1.signingMessage(payload: payload)),
             ed25519PublicKey: try other.publicKey()
         ))
+        // A matching public key still has to verify the supplied signature.
+        XCTAssertThrowsError(try InstructionTransactionV1.envelope(
+            payload: payload,
+            signature: try other.sign(InstructionTransactionV1.signingMessage(payload: payload)),
+            ed25519PublicKey: try key.publicKey()
+        ))
+        XCTAssertEqual(try InstructionTransactionV1.envelope(
+            payload: payload, signature: signature, ed25519PublicKey: key.publicKey()
+        ).norito, envelope.norito)
 
         // The three-field form without a witness is no signed transaction.
         var threeFields = NoritoLayoutWriter(layout: .compact)
@@ -177,14 +197,63 @@ final class AuthorityWitnessTests: XCTestCase {
         XCTAssertThrowsError(try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(
             Data([1]) + threeFields.data, context: "three fields"
         ))
+        XCTAssertThrowsError(try canonicalSignedTransactionPayload(threeFields.data))
+        var substituted = threeFields
+        substituted.writeField(try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: other).encode())
+        XCTAssertThrowsError(try canonicalSignedTransactionPayload(substituted.data))
         // A multisig witness is refused by the single-signature inspection.
-        var multisig = NoritoLayoutWriter(layout: .compact)
-        fields = CanonicalNoritoReader(data: envelope.signedTransaction)
-        for _ in 0..<3 { multisig.writeField(try fields.readField(layout: .compact)) }
+        var multisig = threeFields
         multisig.writeField(try v5Witness().encode())
         XCTAssertThrowsError(try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(
             Data([1]) + multisig.data, context: "multisig witness"
         ))
+    }
+
+    func testSigningRequiresBoundAuthorityBeforeCallingSigner() throws {
+        let key = try Keypair(privateKeyBytes: Data(repeating: 0x35, count: 32))
+        let other = try Keypair(privateKeyBytes: Data(repeating: 0x36, count: 32))
+        let payload = try CanonicalUnsignedTransactionTestSupport.genericPayload(authority: key.accountId())
+        let witness = AuthorityWitness.single(algorithm: .ed25519, publicKey: key.publicKey)
+        var calls = 0
+        func sign() throws -> Data {
+            calls += 1
+            return try key.sign(IrohaHash.hash(payload))
+        }
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload,
+            authorityWitness: .single(algorithm: .ed25519, publicKey: other.publicKey),
+            makeSignature: sign
+        ))
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: Data(), authorityWitness: witness, makeSignature: sign
+        ))
+        XCTAssertEqual(calls, 0)
+        let signed = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload, authorityWitness: witness, makeSignature: sign
+        )
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(
+            signed.norito, context: "bound signer"
+        ).signerPublicKey, key.publicKey)
+    }
+
+    func testSingleSignatureCannotAuthorizeMatchingMultisigAccountWithoutBundle() throws {
+        let witness = try v5Witness()
+        let account = AccountAddress(idBytes: try XCTUnwrap(AccountIdCodec.id(of: witness)))
+        let payload = try CanonicalUnsignedTransactionTestSupport.genericPayload(
+            authority: account.toI105(chainDiscriminant: 753)
+        )
+        let authority = try SingleInstructionSwiftNoritoEncoder.payloadAuthority(payload, layout: .compact)
+        XCTAssertTrue(AccountIdCodec.binds(witness, authorityPayload: authority))
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload, signature: Data(repeating: 0, count: 64), authorityWitness: witness
+        ))
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload, authorityWitness: witness
+        ) {
+            XCTFail("A multisig authority cannot request a single signature without a bundle")
+            return Data()
+        })
     }
 
     func testDetachedFinalizeWritesTheWitnessAndRefusesAnotherSigner() throws {

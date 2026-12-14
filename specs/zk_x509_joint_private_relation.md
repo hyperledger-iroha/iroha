@@ -127,7 +127,21 @@ The accepted FRI coefficient caps are K_MAIN=144*2^12=589,824 and K_CA=144*2^6=9
 
 For each domain, take agreement a≥7/16 and pairwise intersection bound r=K/N=9/64. For L distinct complete vector configurations, any pair agrees on at most K points (choose one differing component). L=1 is trivial. For L>=2, the normalized incidence mean is at least L*a>=7/8, where the function mu^2−mu is increasing, so replacing the mean by its lower bound in the next inequality is valid. If s_x counts configurations agreeing with the oracle vector at x, Cauchy gives sum s_x(s_x−1) >= N*(L^2*a^2−L*a), whereas pairwise intersection gives <=L(L−1)K. Hence L <= (a−r)/(a^2−r). At a=7/16, r=9/64 this is 76/13<6. Using eight per domain and 64 pairs is conservative. This is a list of complete jointly agreeing vector configurations, not independent choices per column. If using only the coarser r<=1/7, the ratio is <=528/87≈6.07, still below eight; the '<6' statement specifically uses 9/64.
 
-For fixed base oracles, the projected base configurations also form such lists before bus challenges. For fixed base+aux oracles, their paired configurations form such lists before alphas. For fixed base+aux+composition+mask oracles, they form such lists before z. Taking Cartesian products of the two local lists gives at most 64 candidate pairs in each stage; it does not require the two query sets or their agreement sets to intersect. The common z imposes the cross identity on candidate polynomials, not on intersecting native domains. The lists here are the entire lists defined by the already committed oracle words, never chosen post-challenge extractions. Immediately after paired openings define Bad_MAIN and Bad_CA as the fixed predicates that the respective batch lacks correlated agreement. At every prefix, each local FRI theorem bounds Pr[joint acceptance AND Bad_i] by its local error. In a serial interactive replay the completed MAIN transcript supplies no future CA verifier coins. Adding these two bounds neither conditions on eventual acceptance nor assumes independent acceptance events. Outside these bad events, the restoration/projection argument applies to both domains. Independent review found no contradiction in this fresh-coin interactive argument; it supplies no round-by-round or Fiat–Shamir lift.
+Take the entire lists defined by the committed words at three points.
+The base lists precede the bus challenges, the base and auxiliary lists
+precede alphas, and adding composition and mask words gives the lists before z.
+Each Cartesian product has at most 64 pairs. The common z imposes the
+cross identity on candidate polynomials even if the local agreement
+sets are disjoint.
+
+Immediately after the paired openings and **before either mix**, fix the
+predicate on each domain that its component words lack correlated agreement.
+Starting at this prefix with fresh verifier coins, acceptance on a deficient
+domain requires a later lucky move on that domain. Joint acceptance implies
+local acceptance, so one can add the two local error bounds without assuming
+independent acceptance. At later prefixes the event may already have occurred.
+Only the probability of the **first** flag at the next move is bounded there.
+The weighted invariant below gives that stronger, conditional statement.
 
 ## Explicit degree census
 
@@ -149,7 +163,17 @@ Let D=589,824 and C=9,216 be the restored degree bounds. All public fixed polyno
 
 No power32 evaluation occurs inside a product. Every active MAIN divisor is square-free and divides V_MAIN=X^(2^19)−1; the CA divisor is V_CA=X^(2^12)−1. Consequently conservative cleared relation degrees are B_MAIN=32D+2^19=19,398,656 and B_CA=4C+2^12=40,960. Honest cross quotient degree 532,297 is deliberately not used as an adversarial extraction bound.
 
-For a fixed invalid paired configuration, an active independent alpha corresponding to a nonzero residue makes cancellation modulo V possible: for its active divisor d, the polynomial N*(V/d) is nonzero modulo V because d is square-free and divides the square-free V. Cancellation is possible for at most one field value after the other alphas are fixed. Union over at most 64 pairs gives 64/|F|. If that event does not occur, at least one cleared relation is nonzero. Its shared-z root event is bounded by 64*(B_MAIN+B_CA)/(|F|−E). No independence between the two relation checks is assumed. Using |F|>2^252, E<2^64, and64*(B_MAIN+B_CA)=1,244,135,424<2^31 gives alpha<2^-246 and point<2^-220; their sum is<2^-219.
+For a fixed invalid pair, choose a residue N that fails modulo its active
+divisor d. Since d divides V, divisibility of `N·(V/d)` by V would imply
+divisibility of N by d, a contradiction. After fixing the other alphas,
+two distinct canceling choices for this coefficient would force their
+nonzero scalar difference times that residue to vanish modulo V. Thus
+at most one choice cancels. Charge `64/|F|` per chain over all pairs.
+Outside cancellation at least one cleared identity is nonzero. The
+shared-z charge is at most `64·(B_MAIN+B_CA)/(|F|−E)`. Using
+`|F| > 2^252`, `E < 2^64` and `64·(B_MAIN+B_CA) = 1,244,135,424 < 2^31`,
+both chains together cost less than `2^-245` for cancellation and
+`2^-220` for z. Their sum fits `2^-219` without independent point checks.
 
 ## RFC mixed-domain copy normalization
 
@@ -547,20 +571,30 @@ carry statement values, so each is digested at five reference statements
 fixed in source, one per disclosure count. The digests are computed once per
 process before the pin comparison. The same pass requires the DER closed
 forms and the shifted affine sums to equal direct interpolation at a fixed
-extension point and at its next-row translate. No constraint, column,
-opening, transcript operation or proof byte changes. The pin, captured from
-the actual compilers, is `694620f9`. Its predecessor `82e3b93f`, exactly its
-first 29 fields, is a rejection fixture; the earlier fixtures keep their
-29-field frame. The canonical form of every digest is the descriptor in
+extension point and at its next-row translate. The canonical form of every digest is the descriptor in
 field 29 (`stark/main_fixed_binding.rs`). A census test matches each fixed
 source the verifier evaluates to its field, and one changed cell in each
 table moves the pin. Computing the digests takes about 8 s of CPU once per
 process, mostly the five RFC 5280 compiles, and a transient 390 MB.
 
+With fixed-width account commitments, the compiled profile is
+`e8688e55ba38b8d2f5f42f53eafc5db0add165fe8d3594d1100a26c2550db225`.
+The ownership challenge binds the wallet encoding and the statement digest.
+Of the 36 fields captured from both sets of compilers, only field 33 changed.
+It commits to the Projection rows for all five disclosure counts. Restoring
+that field alone reconstructs the rejected `694620f9` profile. The first
+29 fields still give `82e3b93f`. The proof geometry and byte caps are unchanged.
+Prior review and resource measurements remain specific to their original profiles.
+
 ## Round-by-round state function and Fiat–Shamir lift
 
-Review target: X5S1, q136, compiled profile
-`694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018`.
+The review target is X5S1, q136, with the fixed-width wallet commitment
+in profile `e8688e55ba38b8d2f5f42f53eafc5db0add165fe8d3594d1100a26c2550db225`.
+Field 33 changes the public reference table and the transcript context.
+The number and order of moves and degree budgets are unchanged. Check
+`compiled_profile_rejects_the_pre_commitment_wallet_projection` and
+`maximum_carrier_ownership_uses_fixed_width_wallet_commitments` when
+reviewing this instantiation.
 The conclusions below are conditional. The final checklist separates the
 hypotheses still requiring proof or independent review. The consensus result
 remains `JointSecurityReductionIncomplete`.
@@ -931,7 +965,10 @@ issuer keys and serials can test them offline. Attribute digests bind the
 index, value and opening salt within the identifier scope. Salt reuse or
 low entropy requires a separate leakage analysis. The ownership signature
 binds the statement digest, Norito account bytes, wallet challenge and
-transaction intent. A fresh proof nonce changes the proof hash context
+transaction intent. The counted 50-byte account commitment in
+`iroha_data_model/src/account.rs` enters both the statement and the
+ownership message. Its fixed width hides no equality of wallet identifiers.
+A fresh proof nonce changes the proof hash context
 while leaving those public identifiers intact. No unlinkability claim is
 made for distinguishable public statements. Check
 `public_linkability_scopes_survive_fresh_session_and_crl_changes`,

@@ -475,6 +475,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs",
+        "generation_offences",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs",
         "verify_source_proof",
         1,

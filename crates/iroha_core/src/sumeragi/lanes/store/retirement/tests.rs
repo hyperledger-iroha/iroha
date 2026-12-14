@@ -9,7 +9,10 @@ use crate::sumeragi::{
         lane_policy,
         merge::{advance_retirement, assert_original_burn, paid_instruction},
         record::{PreparedLaneWrite, tests::fixture},
-        store::{LaneFrameRead, tests::schedule},
+        store::{
+            LaneFrameRead,
+            tests::{at_height, schedule},
+        },
     },
     runtime_availability::tests::npos_fixed_lane_chain_at,
     test_chain::{CertifiedTestChain, TestChainConfig},
@@ -211,6 +214,99 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
                 !path.exists(),
                 "suffix replay must not reopen the expired incarnation"
             );
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+}
+
+#[test]
+fn retirement_resumes_a_certified_prefix_after_releasing_the_upper_frame() {
+    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement-prefix")
+        .spawn(|| {
+            let config = TestChainConfig::new(crate::state::World::new(), 1_000);
+            let mut chain = CertifiedTestChain::start(config).unwrap();
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+            let kura = chain.kura();
+            let floor = UpgradeCheckpointV1 {
+                height: 2,
+                block_hash: kura
+                    .get_durable_block_hash(NonZeroUsize::new(2).unwrap())
+                    .unwrap(),
+            };
+            kura.record_history_boundary(&floor).unwrap();
+            // Fund two small frames around a larger one. A real allocation
+            // refusal at height two must leave a readable, contiguous prefix.
+            let (first, qc, source, small, crypto) = fixture(1025);
+            let (large, _, _, big, _) = fixture(1 << 20);
+            let (second, second_qc) =
+                at_height(&large, &qc, &source, &big, &crypto, 2, qc.block_hash);
+            let (third, third_qc) = at_height(
+                &first,
+                &second_qc,
+                &source,
+                &small,
+                &crypto,
+                3,
+                second_qc.block_hash,
+            );
+            let root = kura
+                .store_root()
+                .join("lanes")
+                .join(hex::encode(source.instance().0));
+            let directory = OwnerDirectory::open_or_create(&root).unwrap();
+            let lock = super::super::lock_instance(&directory).unwrap();
+            let mut middle_size = 0;
+            for (body, certificate, budget) in [
+                (first, qc, &small),
+                (second, second_qc.clone(), &big),
+                (third, third_qc, &small),
+            ] {
+                let height = certificate.height;
+                let mut prepared = PreparedLaneWrite::new(body, certificate);
+                let bytes = prepared.prepare(budget).unwrap();
+                if height == 2 {
+                    middle_size = bytes.len();
+                }
+                directory
+                    .write_private_atomic(
+                        frame_name(height),
+                        bytes,
+                        iroha_fs::PublishMode::CreateNew,
+                    )
+                    .unwrap();
+            }
+            drop(lock);
+            let authority = LaneStoreAuthority {
+                schedule: schedule(&source),
+            };
+            let crypto: SharedCrypto = Arc::new(crypto);
+            let constrained = AllocationBudget::new(middle_size - 1);
+            assert!(remove_released_frames(
+                kura, &floor, &directory, &authority, &crypto, &constrained,
+            ).is_err());
+            assert_eq!(constrained.reserved_bytes(), 0);
+            drop(directory);
+            assert!(!root.join(frame_name(3)).exists());
+            let mut reader = LaneFrameRead::open(
+                &root.join(frame_name(2)),
+                2,
+                crypto.clone(),
+                small.clone(),
+                schedule(&source),
+            )
+            .unwrap();
+            assert_eq!(reader.poll().unwrap().1, second_qc);
+            let reopened = OwnerDirectory::open(&root).unwrap();
+            let resume =
+                || remove_released_frames(kura, &floor, &reopened, &authority, &crypto, &small);
+            assert!(resume().is_err());
+            assert!(root.join(frame_name(1)).exists() && root.join(frame_name(2)).exists());
+            drop(reader);
+            resume().unwrap();
+            assert!(!root.join(frame_name(1)).exists() && !root.join(frame_name(2)).exists());
+            assert!(root.join(LOCK_NAME).exists());
         })
         .unwrap()
         .join()

@@ -7,9 +7,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from sumeragi_mutation_gate import TEST_COMPLETION, TEST_RUNNING, serial_test_terminals
+
 MEASUREMENT = ROOT / "docs/validation/sumeragi_rs16_daemon/optimized_measurement.json"
 LAST_ROW = "rs16_last_row::observer_recovers_on_the_last_required_signed_row"
 LARGE_HOLD = "rs16_last_row::production_committee_recovers_on_the_last_required_signed_row"
@@ -130,16 +134,37 @@ def observed(original, held, expected, lines, recovered):
     return geometry(expected, prefix, released[0], accepted)
 
 
+def captured_output(text):
+    """Bind the audit records to the only test that actually finished successfully."""
+    terminals, valid = serial_test_terminals(text)
+    runs = list(TEST_RUNNING.finditer(text))
+    summaries = list(TEST_COMPLETION.finditer(text))
+    sections = list(re.finditer(r"^successes:$", text, re.M))
+    headers = list(re.finditer(r"^---- (\S+) stdout ----$", text, re.M))
+    require(valid and len(terminals) == len(runs) == len(summaries) == len(headers) == 1
+            and len(sections) == 2 and runs[0][0] == "running 1 test"
+            and len(re.findall(r"^test result:", text, re.M)) == 1
+            and summaries[0].groups()[:5] == ("ok", "1", "0", "0", "0")
+            and not re.search(r"^failures:", text, re.M),
+            "expected one successful daemon test with --show-output")
+    name, status, start, end = terminals[0]
+    header = headers[0]
+    require(name in (LAST_ROW, LARGE_HOLD, WORKLOAD) and status == "ok" and header[1] == name
+            and runs[0].end() < start < end < sections[0].start() < header.start()
+            < sections[1].start() < summaries[0].start()
+            and text[sections[1].end():summaries[0].start()].split() == [name],
+            "daemon result and captured output disagree")
+    require(all(header.end() < match.start() < sections[1].start()
+                for match in re.finditer(r"^RS16_", text, re.M)), "unowned daemon observation")
+    return name, text[header.end():sections[1].start()].splitlines()
+
+
 def transcript(text, *, committee=None):
     """Accept one exact libtest success with the phases of each paid block in order."""
-    lines = text.splitlines()
-    selectors = [s for s in (LAST_ROW, LARGE_HOLD, WORKLOAD) if lines.count("    " + s) == 1]
-    require(len(selectors) == 1 and lines.count("---- " + selectors[0] + " stdout ----") == 1
-            and len([line for line in lines if line.startswith("test result:")]) == 1
-            and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines),
-            "expected one successful daemon test with --show-output")
-    single = selectors[0] != WORKLOAD
+    selector, lines = captured_output(text)
+    single = selector != WORKLOAD
     require(single or committee is None, "workload cannot replace a committee hold")
+    heights = [3] if single else list(range(3, 11))
     originals, result = [], []
     observers, acquisitions = set(), set()
     held = expected = None
@@ -148,7 +173,7 @@ def transcript(text, *, committee=None):
         if line.startswith("RS16_LAST_ROW certified " if single else "RS16_REPAIR_ORIGINAL "):
             originals.append(fields(line.split(" ", 2 if single else 1)[-1]))
         elif line.startswith("RS16_LAST_ROW held "):
-            require(held is None, "repeated hold")
+            require(held is None and len(originals) == len(heights), "premature or repeated hold")
             held = fields(line.removeprefix("RS16_LAST_ROW held "))
         elif line.startswith("RS16_DA_EXPECTED "):
             require(held is not None and expected is None, "reordered signed expectation")
@@ -165,17 +190,22 @@ def transcript(text, *, committee=None):
                                    fields(line.removeprefix("RS16_LAST_ROW recovered "))))
             held = expected = None
             audits = []
-    heights = [3] if single else list(range(3, 11))
+        elif line.startswith("RS16_"):
+            require(line.startswith("RS16_TRANSPORT_HOLD_CLEAN_EXITS ")
+                    or (not single and line.startswith("RS16_REPAIR_")),
+                    "observation from another daemon case")
     require(held is None and len(result) == len(heights)
             and len(observers) == 1 and len(acquisitions) == len(heights)
             and [number(o["height"]) for o in originals] == heights
             and len({o["block"] for o in originals}) == len(heights), "missing or repeated target")
+    n = number(originals[0].get("committee")) if single else 4
     if single:
-        n = number(originals[0].get("committee"))
-        require(n in COMMITTEES and (n == 4) == (selectors[0] == LAST_ROW)
+        require(n in COMMITTEES and (n == 4) == (selector == LAST_ROW)
                 and (committee is None or committee == n), "unexpected committee")
-        exits = [line for line in lines if line.startswith("RS16_TRANSPORT_HOLD_CLEAN_EXITS")]
-        require(exits == [f"RS16_TRANSPORT_HOLD_CLEAN_EXITS {n + 2}"], "wrong observer boot count")
+    records = [line for line in lines if line.startswith("RS16_")]
+    exits = [line for line in records if line.startswith("RS16_TRANSPORT_HOLD_CLEAN_EXITS")]
+    require(exits == [f"RS16_TRANSPORT_HOLD_CLEAN_EXITS {n + 2}"] and records[-1] == exits[0],
+            "missing, premature or wrong observer boot count")
     return result
 
 

@@ -199,7 +199,7 @@ def git_environment(environment):
     return result
 
 
-def source_snapshot(root, environment, git, api):
+def source_snapshot(root, environment, git, api, *, manifest=None):
     """Fingerprint stable local membership, including only uninitialized gitlinks.
 
     The optional sibling documentation checkout may be absent or an empty
@@ -211,6 +211,13 @@ def source_snapshot(root, environment, git, api):
     api.validate_git_worktree(root, environment, git, root)
     index = api.git_index_entries(root, environment, git, root)
     paths = api.tracked_and_untracked_paths(root, environment, git, root)
+    if manifest is not None:
+        # A project under an ignored directory can be inside the checkout
+        # without contributing any bytes to this fingerprint. Bind both the
+        # manifest Cargo selected and the file it reads through a symlink.
+        for path in (Path(os.path.abspath(manifest)), manifest.resolve(strict=True)):
+            if not path.is_relative_to(root) or path.relative_to(root).as_posix() not in paths:
+                raise ValueError("local manifest is outside the source inventory")
     gitlink_paths = {path for path, mode, _oid, _stage in index if mode == "160000"}
     gitlinks = {}
     for path in gitlink_paths:
@@ -309,7 +316,7 @@ def run(argv, api):
                     def snapshot(phase):
                         started = time.perf_counter()
                         try:
-                            return asdict(source_snapshot(root, environment, git, api))
+                            return asdict(source_snapshot(root, environment, git, api, manifest=manifest))
                         finally:
                             report.setdefault("source_check_seconds", {})[phase] = time.perf_counter() - started
                     report.update(root=str(root), target=str(target), host=platform.platform(),

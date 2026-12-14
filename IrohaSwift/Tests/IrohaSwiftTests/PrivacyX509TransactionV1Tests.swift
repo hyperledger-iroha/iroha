@@ -210,6 +210,11 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
             )
             XCTAssertEqual(try Wire.signedTransactionByteCount(payloadBytes: count), envelope.norito.count)
         }
+        for count in [0, 1] {
+            // Version, framed signature, payload, empty multisig and Ed25519 witness.
+            XCTAssertEqual(try Wire.signedTransactionByteCount(payloadBytes: count),
+                           1 + 140 + (1 + count) + 2 + 51)
+        }
         // A payload without the signer's authority forms no signed transaction.
         XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
             transactionPayload: Data(repeating: 1, count: 128),

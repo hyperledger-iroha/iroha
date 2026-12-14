@@ -1014,6 +1014,10 @@ def test_signed_transactions_carry_a_single_key_witness_that_binds_their_authori
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     )
     other_key = encode_authority_witness(single_authority_witness("ed25519", rfc8032_test1))
+    secp_key = bytes.fromhex(
+        "0312273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcc"
+    )
+    other_algorithm = encode_authority_witness(single_authority_witness("secp256k1", secp_key))
     multisig = encode_authority_witness(
         multisig_authority_witness(1, 1, [AuthorityWitnessMember("ed25519", rfc8032_test1, 1)])
     )
@@ -1022,7 +1026,10 @@ def test_signed_transactions_carry_a_single_key_witness_that_binds_their_authori
     ).to_bytes(8, "little") + bytes(32)
     for signed, match in (
         (b"\x01" + _encode_fields(signed_fields[:3]), "truncated"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], b""]), "malformed"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], signed_fields[3][:-1]]), "malformed"),
         (b"\x01" + _encode_fields([*signed_fields[:3], other_key]), "does not bind"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], other_algorithm]), "must use Ed25519"),
         (b"\x01" + _encode_fields([*signed_fields[:3], multisig]), "single-key witness"),
         (b"\x01" + _encode_fields([*signed_fields[:3], zero_key]), "malformed"),
         (b"\x01" + _encode_fields([*signed_fields, b""]), "trailing"),
@@ -1032,6 +1039,13 @@ def test_signed_transactions_carry_a_single_key_witness_that_binds_their_authori
             0,
             replace(row, signed_transaction_versioned_norito=signed),
             match,
+        )
+    for offset in (0, 5, 10, -1):
+        witness = bytearray(signed_fields[3])
+        witness[offset] ^= 1
+        signed = b"\x01" + _encode_fields([*signed_fields[:3], bytes(witness)])
+        _assert_row_rejected(
+            bundle, 0, replace(row, signed_transaction_versioned_norito=signed), "authority_witness"
         )
 
 

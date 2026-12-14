@@ -33,7 +33,6 @@ use crate::{
     registered_bfv_parameter_digest, registered_bfv_rns_modulus_chain,
     subtract_ciphertexts_rns_exact, validate_registered_bfv_parameters,
 };
-use hex::FromHex as _;
 use hkdf::SimpleHkdf;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
@@ -162,9 +161,30 @@ const RAM_LFE_PROOF_BACKEND_MAX_BYTES: usize = 128;
 const RAM_LFE_PROOF_CIRCUIT_ID_MAX_BYTES: usize = 256;
 const RAM_LFE_PROOF_VERIFYING_KEY_MAX_BYTES: usize = 1_048_576;
 const MAX_INPUT_BYTES: usize = 1_048_576;
+/// Minimum byte length for a uniformly generated resolver key targeting 128-bit quantum search.
+/// Length alone cannot establish entropy. Provision keys using an OS cryptographic RNG.
+pub const RAM_LFE_SECRET_MIN_BYTES: usize = 32;
 /// Maximum hidden RAM-LFE secret size accepted by evaluators and runtime configuration.
 pub const RAM_LFE_SECRET_MAX_BYTES: usize = 4096;
 const RAM_LFE_SECRET_REDACTED: &str = "[REDACTED RAM-LFE secret]";
+
+/// Check the pinned signing suite and public-key envelope for RAM-LFE and identifier attestations.
+///
+/// # Errors
+/// Returns [`crate::Error::BadSignature`] for every other suite or a malformed key.
+pub fn require_attestation_key(key: &crate::PublicKey) -> Result<(), crate::Error> {
+    let (algorithm, bytes) = key.try_to_bytes().map_err(|_| crate::Error::BadSignature)?;
+    if algorithm != crate::Algorithm::MlDsa87 {
+        return Err(crate::Error::BadSignature);
+    }
+    crate::validate_public_key_structure(algorithm, bytes).map_err(|_| crate::Error::BadSignature)
+}
+
+fn weak_resolver_secret(secret: &[u8]) -> bool {
+    secret.len() < RAM_LFE_SECRET_MIN_BYTES
+        || secret.iter().fold(0_u8, |acc, &byte| acc | byte) == 0
+}
+
 /// Validated, zeroizing hidden RAM-LFE secret material.
 ///
 /// Clones share one allocation so passing configuration into a runtime does not leave additional
@@ -173,6 +193,22 @@ const RAM_LFE_SECRET_REDACTED: &str = "[REDACTED RAM-LFE secret]";
 #[derive(Clone, PartialEq, Eq)]
 pub struct RamLfeSecret(Arc<Zeroizing<Vec<u8>>>);
 impl RamLfeSecret {
+    /// Generate a fresh 256-bit resolver secret using operating-system entropy.
+    ///
+    /// # Errors
+    /// Returns [`RamLfeSecretError::EntropyUnavailable`] if the entropy source fails.
+    #[cfg(feature = "rand")]
+    pub fn generate() -> Result<Self, RamLfeSecretError> {
+        use rand_core::TryRng as _;
+        let mut bytes = Zeroizing::new(vec![0_u8; RAM_LFE_SECRET_MIN_BYTES]);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| RamLfeSecretError::EntropyUnavailable)?;
+        if bytes.iter().all(|&byte| byte == bytes[0]) {
+            return Err(RamLfeSecretError::EntropyUnavailable);
+        }
+        Ok(Self(Arc::new(bytes)))
+    }
     /// Borrow the validated secret bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -220,6 +256,9 @@ impl TryFrom<Vec<u8>> for RamLfeSecret {
                 maximum: RAM_LFE_SECRET_MAX_BYTES,
             });
         }
+        if weak_resolver_secret(&bytes) {
+            return Err(RamLfeSecretError::Weak);
+        }
         Ok(Self(Arc::new(bytes)))
     }
 }
@@ -231,8 +270,15 @@ impl FromStr for RamLfeSecret {
             .strip_prefix("0x")
             .or_else(|| value.strip_prefix("0X"))
             .unwrap_or(value);
-        let bytes = Vec::from_hex(value).map_err(RamLfeSecretError::InvalidHex)?;
-        Self::try_from(bytes)
+        if value.len() > RAM_LFE_SECRET_MAX_BYTES * 2 {
+            return Err(RamLfeSecretError::TooLarge {
+                actual: value.len().div_ceil(2),
+                maximum: RAM_LFE_SECRET_MAX_BYTES,
+            });
+        }
+        let mut bytes = Zeroizing::new(vec![0_u8; value.len() / 2]);
+        hex::decode_to_slice(value, &mut bytes).map_err(RamLfeSecretError::InvalidHex)?;
+        Self::try_from(std::mem::take(&mut *bytes))
     }
 }
 #[cfg(feature = "json")]
@@ -248,9 +294,17 @@ impl json::JsonDeserialize for RamLfeSecret {
 /// Errors raised while constructing hidden RAM-LFE secret material.
 #[derive(Debug, Clone, Copy, Error)]
 pub enum RamLfeSecretError {
+    /// The OS random source failed or produced a constant block.
+    #[error("RAM-LFE key generation could not obtain fresh entropy")]
+    EntropyUnavailable,
     /// The secret is empty.
     #[error("RAM-LFE secret must not be empty")]
     Empty,
+    /// The secret is too short or all zero.
+    #[error(
+        "RAM-LFE secret must contain at least {RAM_LFE_SECRET_MIN_BYTES} bytes and cannot be all zero"
+    )]
+    Weak,
     /// The secret exceeds the evaluator limit.
     #[error("RAM-LFE secret is {actual} bytes; maximum is {maximum} bytes")]
     TooLarge {
@@ -548,6 +602,11 @@ pub enum RamLfeError {
     /// The hidden policy secret must not be empty.
     #[error("policy secret must not be empty")]
     EmptySecret,
+    /// The resolver secret does not meet the minimum length and nonzero requirements.
+    #[error(
+        "resolver secret must contain at least {RAM_LFE_SECRET_MIN_BYTES} bytes and cannot be all zero"
+    )]
+    WeakResolverSecret,
     /// The hidden policy secret exceeded the backend limit.
     #[error("policy secret exceeds the maximum supported length")]
     SecretTooLarge,
@@ -573,7 +632,7 @@ pub enum RamLfeError {
     #[error("phone nullifier requires canonical E.164 input")]
     NonCanonicalPhone,
     /// The private phone-nullifier key must carry at least 256 bits of entropy.
-    #[error("phone nullifier secret must be at least 32 bytes")]
+    #[error("phone nullifier secret must contain at least 32 bytes and cannot be all zero")]
     WeakPhoneNullifierSecret,
     /// The declared class does not admit an instruction of the hidden program.
     #[error("instruction {instruction} ({opcode}) is not admitted by RAM-LFE class {class}")]
@@ -649,8 +708,8 @@ pub enum RamLfeError {
 ///
 /// Returns [`RamLfeError::NonCanonicalPhone`] unless `canonical_phone` is exact
 /// E.164 (`+`, a nonzero leading digit, 2..=15 digits in total),
-/// [`RamLfeError::WeakPhoneNullifierSecret`] when `secret` is shorter than 32
-/// bytes, and [`RamLfeError::DerivationFailed`] if HKDF expansion fails.
+/// [`RamLfeError::WeakPhoneNullifierSecret`] when `secret` is all zero or shorter than
+/// 32 bytes, and [`RamLfeError::DerivationFailed`] if HKDF expansion fails.
 pub fn derive_phone_retail_nullifier_v1(
     secret: &[u8],
     network_id: &[u8; Hash::LENGTH],
@@ -665,7 +724,7 @@ pub fn derive_phone_retail_nullifier_v1(
     {
         return Err(RamLfeError::NonCanonicalPhone);
     }
-    if secret.len() < Hash::LENGTH {
+    if weak_resolver_secret(secret) {
         return Err(RamLfeError::WeakPhoneNullifierSecret);
     }
     let hkdf = SimpleHkdf::<Sha3_512>::new(Some(network_id), secret);
@@ -787,6 +846,10 @@ pub fn policy_commitment(
     secret: &[u8],
     public_parameters: Vec<u8>,
 ) -> Result<PolicyCommitment, RamLfeError> {
+    validate_secret(secret)?;
+    if weak_resolver_secret(secret) {
+        return Err(RamLfeError::WeakResolverSecret);
+    }
     build_policy_commitment(secret, public_parameters, RamLfeBackend::HkdfSha3_512PrfV1)
 }
 /// Return the default public execution profile for the programmed BFV backend.
@@ -2079,10 +2142,12 @@ mod tests {
     };
     #[test]
     fn ram_lfe_secret_is_validated_shared_and_redacted() {
-        let secret: RamLfeSecret = "0X01020304".parse().expect("valid RAM-LFE secret");
+        let secret: RamLfeSecret = format!("0X{}", "01020304".repeat(8))
+            .parse()
+            .expect("valid RAM-LFE secret");
         let clone = secret.clone();
-        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4]);
-        assert_eq!(secret.len(), 4);
+        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4].repeat(8));
+        assert_eq!(secret.len(), 32);
         assert!(Arc::ptr_eq(&secret.0, &clone.0));
         let debug = format!("{secret:?}");
         assert!(debug.contains("REDACTED"));
@@ -2092,16 +2157,23 @@ mod tests {
     #[test]
     fn ram_lfe_secret_json_parsing_validates_bounds() {
         let secret: RamLfeSecret =
-            norito::json::from_str("\"0x01020304\"").expect("valid RAM-LFE secret JSON");
-        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4]);
+            norito::json::from_str(&format!("\"0x{}\"", "01020304".repeat(8)))
+                .expect("valid RAM-LFE secret JSON");
+        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4].repeat(8));
         assert!("".parse::<RamLfeSecret>().is_err());
+        assert!("a".repeat(65).parse::<RamLfeSecret>().is_err());
+        assert!(matches!(
+            "ab".repeat(RAM_LFE_SECRET_MAX_BYTES + 1)
+                .parse::<RamLfeSecret>(),
+            Err(super::RamLfeSecretError::TooLarge { .. })
+        ));
         let oversized = vec![0_u8; RAM_LFE_SECRET_MAX_BYTES + 1];
         assert!(RamLfeSecret::try_from(oversized).is_err());
         assert!(norito::json::from_str::<RamLfeSecret>("\"not-hex\"").is_err());
     }
     #[test]
     fn policy_commitment_roundtrip_evaluates() {
-        let secret = b"resolver-secret";
+        let secret = &[0x64; 32];
         let commitment = policy_commitment(secret, b"phone#retail".to_vec()).expect("commitment");
         let request = ClientRequest {
             normalized_input: b"+15551234567".to_vec(),
@@ -2114,12 +2186,12 @@ mod tests {
     #[test]
     fn policy_commitment_rejects_wrong_secret() {
         let commitment =
-            policy_commitment(b"secret-a", b"phone#retail".to_vec()).expect("commitment");
+            policy_commitment(&[0x61; 32], b"phone#retail".to_vec()).expect("commitment");
         let request = ClientRequest {
             normalized_input: b"+15551234567".to_vec(),
             associated_data: b"phone#retail".to_vec(),
         };
-        let err = evaluate_commitment(b"secret-b", &commitment, &request)
+        let err = evaluate_commitment(&[0x62; 32], &commitment, &request)
             .expect_err("wrong secret must fail");
         assert_eq!(err, RamLfeError::CommitmentMismatch);
     }
@@ -2161,7 +2233,7 @@ mod tests {
         );
         assert_eq!(opaque_id, legacy_opaque_id);
         assert_eq!(receipt_hash, legacy_receipt_hash);
-        let secret = b"resolver-secret";
+        let secret = &[0x64; 32];
         let public_parameters = b"phone#retail".to_vec();
         let commitment =
             policy_commitment(secret, public_parameters.clone()).expect("policy commitment");

@@ -75,9 +75,16 @@ pub struct ProposalSource {
     pub(crate) block_hash: Option<Hash32>,
 }
 
+/// The original funded selection lives through asynchronous RS16 authoring.
+/// Neither variant owns the Queue or grants execution authority.
+pub(super) enum SigningInputs {
+    Global(ProposalInputs),
+    Lane(iroha_allocation::shared::ErasedShared<dyn super::lanes::executor::LaneLease>),
+}
+
 struct NativeProposalAdmission {
     source: ProposalSource,
-    inputs: Option<ProposalInputs>,
+    inputs: Option<SigningInputs>,
     payload: PayloadBytes,
     creation_time: std::time::Duration,
     clock: TimeSource,
@@ -114,15 +121,24 @@ impl ProposalAdmissionOwner for NativeProposalAdmission {
         {
             return Err(SigningError::InvalidInput);
         }
-        if fresh
-            && !cfg!(all(test, sumeragi_core_mutation = "HC876"))
-            && let Some(inputs) = &self.inputs
-            && !inputs
-                .queue
-                .upgrade()
-                .is_some_and(|queue| queue.admits_first_proposal(inputs))
-        {
-            return Err(SigningError::Refused);
+        if fresh {
+            let current = match &self.inputs {
+                Some(SigningInputs::Global(inputs)) => {
+                    cfg!(all(test, sumeragi_core_mutation = "HC876"))
+                        || inputs
+                            .queue
+                            .upgrade()
+                            .is_some_and(|queue| queue.admits_first_proposal(inputs))
+                }
+                Some(SigningInputs::Lane(lease)) => {
+                    cfg!(all(test, sumeragi_core_mutation = "HC877"))
+                        || lease.admits_first_proposal()
+                }
+                None => true,
+            };
+            if !current {
+                return Err(SigningError::Refused);
+            }
         }
         if !request.certified() && !cfg!(all(test, sumeragi_core_mutation = "HC377")) {
             let now = self.clock.now();
@@ -151,7 +167,7 @@ pub(super) fn capture(
     creation_time: std::time::Duration,
     clock: &TimeSource,
     budget: &AllocationBudget,
-    inputs: Option<&ProposalInputs>,
+    inputs: Option<SigningInputs>,
 ) -> Result<ProposalAdmission, PublicationError> {
     if !payload.admitted_to(budget) {
         return Err(PublicationError::RecoveryRequired(
@@ -168,7 +184,7 @@ pub(super) fn capture(
     let owner = ChargedShared::from_reservation(
         NativeProposalAdmission {
             source,
-            inputs: inputs.cloned(),
+            inputs,
             payload: payload.clone(),
             creation_time,
             clock: clock.clone(),

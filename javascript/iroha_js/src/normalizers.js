@@ -504,6 +504,15 @@ export function tryNormalizeAssetDefinitionId(value, name = "asset_definition_id
   }
 }
 
+/** Read one exact asset balance suffix. Zero is a valid data space ID. */
+export function parseAssetBalanceScope(scope) {
+  if (typeof scope !== "string") return null;
+  const match = /^dataspace:(0|[1-9][0-9]{0,19})$/u.exec(scope);
+  if (!match) return null;
+  const id = BigInt(match[1]);
+  return id <= 0xffff_ffff_ffff_ffffn ? id : null;
+}
+
 export function normalizeAssetHoldingId(value, name) {
   const raw = assertString(value, name).trim();
   if (raw.length === 0) {
@@ -523,30 +532,32 @@ export function normalizeAssetHoldingId(value, name) {
   if (scope === undefined) {
     return `${normalizedAssetId}#${normalizedAccountId}`;
   }
-  const scopeMatch = /^dataspace:(\d+)$/.exec(scope);
-  if (!scopeMatch) {
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
       `${name}.scope must use 'dataspace:<id>' when present`,
       name,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scopeMatch[1]}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function composeAssetHoldingId(assetId, accountId, dataspaceId, name = "asset_holding_id") {
   const normalizedAssetId = normalizeAssetDefinitionId(assetId, `${name}.assetId`);
   const normalizedAccountId = normalizeAccountId(accountId, `${name}.accountId`);
-  const scope = String(dataspaceId ?? "").trim();
-  if (!scope) return `${normalizedAssetId}#${normalizedAccountId}`;
-  if (!/^\d+$/.test(scope)) {
+  if (dataspaceId === null || dataspaceId === undefined) {
+    return `${normalizedAssetId}#${normalizedAccountId}`;
+  }
+  const exact = typeof dataspaceId === "string" || Number.isSafeInteger(dataspaceId);
+  const scope = exact ? `dataspace:${dataspaceId}` : null;
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
-      `${name}.scope must use decimal digits when present`,
+      `${name}.scope must be an exact unsigned 64-bit decimal data space ID`,
       `${name}.scope`,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scope}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function extractAssetDefinitionId(value, name = "asset_id") {

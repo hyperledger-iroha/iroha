@@ -131,14 +131,19 @@ struct RealProcessSmokeRequestV1 {
     run: u64,
 }
 
+const READ_ONLY_RESTART_KIND: &str = "read_only_restart";
+const SMOKE_REQUEST_KINDS: [&str; 4] = [
+    "smoke",
+    "happy_day",
+    "cold_one_call",
+    READ_ONLY_RESTART_KIND,
+];
+
 fn validate_real_process_smoke_request(request: &RealProcessSmokeRequestV1) -> Result<()> {
     ensure!(
         request.version == 1
             && request.protocol == "AtomicPrivateSettlementV1"
-            && matches!(
-                request.kind.as_str(),
-                "smoke" | "happy_day" | "cold_one_call"
-            )
+            && SMOKE_REQUEST_KINDS.contains(&request.kind.as_str())
             && request.run < 10
             && lowercase_digest(&request.request_id, &[64])
             && lowercase_digest(&request.invocation_nonce, &[64])
@@ -1869,15 +1874,22 @@ fn read_bound_real_process_request() -> Result<(RealProcessBoundRequestV1, Strin
         .take(u64::try_from(HARNESS_MAX_JSON_BYTES + 1).expect("bound fits u64"))
         .read_to_end(&mut raw)
         .wrap_err("read real-process request")?;
-    ensure!(raw.len() <= HARNESS_MAX_JSON_BYTES, "request is too large");
-    let request_sha = hex::encode(Sha256::digest(&raw));
     let expected_sha =
         std::env::var(HARNESS_REQUEST_SHA_ENV).wrap_err("missing real-process request digest")?;
+    decode_bound_real_process_request(&raw, &expected_sha)
+}
+
+fn decode_bound_real_process_request(
+    raw: &[u8],
+    expected_sha: &str,
+) -> Result<(RealProcessBoundRequestV1, String)> {
+    ensure!(raw.len() <= HARNESS_MAX_JSON_BYTES, "request is too large");
+    let request_sha = hex::encode(Sha256::digest(raw));
     ensure!(
-        lowercase_digest(&expected_sha, &[64]) && request_sha == expected_sha,
+        lowercase_digest(expected_sha, &[64]) && request_sha == expected_sha,
         "request bytes do not match the launcher binding"
     );
-    let text = std::str::from_utf8(&raw).wrap_err("request is not UTF-8")?;
+    let text = std::str::from_utf8(raw).wrap_err("request is not UTF-8")?;
     let value: HarnessJsonValue =
         norito::json::from_str(text).wrap_err("decode strict real-process request")?;
     let kind = value
@@ -1885,7 +1897,7 @@ fn read_bound_real_process_request() -> Result<(RealProcessBoundRequestV1, Strin
         .and_then(HarnessJsonValue::as_str)
         .ok_or_else(|| eyre!("real-process request lacks kind"))?;
     let request = match kind {
-        "smoke" | "happy_day" | "cold_one_call" => {
+        kind if SMOKE_REQUEST_KINDS.contains(&kind) => {
             let request: RealProcessSmokeRequestV1 =
                 norito::json::from_value(value).wrap_err("decode strict smoke request")?;
             validate_real_process_smoke_request(&request)?;
@@ -18374,4 +18386,51 @@ fn cold_one_call_request_has_a_distinct_bound_experiment_kind() {
     assert!(validate_real_process_smoke_request(&request).is_ok());
     request.kind = "cold".to_owned();
     assert!(validate_real_process_smoke_request(&request).is_err());
+}
+
+#[test]
+fn read_only_restart_request_binds_exact_kind_digest_and_fields() -> Result<()> {
+    let mut request = RealProcessSmokeRequestV1 {
+        version: 1,
+        protocol: "AtomicPrivateSettlementV1".to_owned(),
+        kind: "read_only_restart".to_owned(),
+        request_id: "a".repeat(64),
+        invocation_nonce: "b".repeat(64),
+        commit: "c".repeat(40),
+        seed: 19,
+        run: 9,
+    };
+    let raw = norito::json::to_vec(&request)?;
+    let digest = sha256_hex(&raw);
+    let (bound, actual_digest) = decode_bound_real_process_request(&raw, &digest)?;
+    let RealProcessBoundRequestV1::Smoke(decoded) = bound else {
+        return Err(eyre!(
+            "read-only restart selected a different request family"
+        ));
+    };
+    assert_eq!(actual_digest, digest);
+    assert_eq!(norito::json::to_vec(&decoded)?, raw);
+    for kind in ["smoke", "happy_day", "cold_one_call"] {
+        request.kind = kind.to_owned();
+        let changed = norito::json::to_vec(&request)?;
+        assert!(decode_bound_real_process_request(&changed, &digest).is_err());
+        assert!(decode_bound_real_process_request(&changed, &sha256_hex(&changed)).is_ok());
+    }
+    for kind in ["read_only", "read-only-restart", "read_only_restart "] {
+        request.kind = kind.to_owned();
+        let changed = norito::json::to_vec(&request)?;
+        assert!(decode_bound_real_process_request(&changed, &sha256_hex(&changed)).is_err());
+    }
+    let mut altered = norito::json::to_value(&decoded)?;
+    altered
+        .as_object_mut()
+        .unwrap()
+        .insert("resubmit".to_owned(), false.into());
+    let changed = norito::json::to_vec(&altered)?;
+    assert!(decode_bound_real_process_request(&changed, &sha256_hex(&changed)).is_err());
+    request.kind = "read_only_restart".to_owned();
+    request.run = 10;
+    let changed = norito::json::to_vec(&request)?;
+    assert!(decode_bound_real_process_request(&changed, &sha256_hex(&changed)).is_err());
+    Ok(())
 }

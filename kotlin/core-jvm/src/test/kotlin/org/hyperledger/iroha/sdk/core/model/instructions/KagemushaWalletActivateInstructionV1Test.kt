@@ -110,7 +110,8 @@ class KagemushaWalletActivateInstructionV1Test {
         assertContentEquals(signed.encodedPayload(), retained.encodedPayload())
         assertContentEquals(signed.signature(), retained.signature())
         // The signer's key rides the wire as the single-key authority witness (section 5.2).
-        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, signer.publicKey()), retained.authorityWitness())
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, signer.publicKey()), signed.authorityWitness())
+        assertEquals(signed.authorityWitness(), retained.authorityWitness())
         val decoded = codec.decodeTransaction(retained.encodedPayload())
         assertEquals(instruction.toInstructionBox(), assertIs<Executable.Instructions>(decoded.executable).instructions.single())
         fun verify(bytes: ByteArray, signature: ByteArray = retained.signature()): Boolean = BcEd25519Signer().run {

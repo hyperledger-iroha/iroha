@@ -7837,7 +7837,7 @@ pub struct ToriiRamLfeProgram {
     pub secret: RamLfeSecret,
     /// Hidden BFV RAM-FHE program executed by this runtime entry.
     pub hidden_program: iroha_crypto::HiddenRamFheProgram,
-    /// Private key used to sign receipts for this program.
+    /// ML-DSA-87 private key used to sign receipts and openings for this program.
     pub signer_private_key: PrivateKey,
     /// Optional receipt TTL enforced by the runtime.
     pub receipt_ttl: Option<Duration>,

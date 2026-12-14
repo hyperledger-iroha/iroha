@@ -5,14 +5,21 @@ macro_rules! authenticated_application_query {
         catalog_post($handler).authenticated_canonical_account_body($app_state, $max_body_bytes)
     };
 }
+#[cfg(feature = "app_api")]
+const OWNER_EXECUTE_MAX_BODY_BYTES: usize = 16 * 1024;
+// A phone claim or resolution carries two 4,627-byte ML-DSA-87 signatures as
+// hex (18,508 bytes) plus the two statements and the owner's request fields.
+#[cfg(feature = "app_api")]
+const IDENTIFIER_OWNER_MAX_BODY_BYTES: usize = 24 * 1024;
+
 // The owner PRF handlers authenticate the original method, URI and bytes themselves.
 // Keep the bounded body and private response policy without consuming the nonce twice.
 #[cfg(feature = "app_api")]
 macro_rules! identifier_owner_query {
-    ($handler:expr, $max_body_bytes:expr) => {
+    ($handler:expr, $max_body_bytes:expr, $route_limit:expr) => {
         catalog_post($handler)
             .layer(axum::extract::DefaultBodyLimit::max(
-                $max_body_bytes.min(16_384),
+                $max_body_bytes.min($route_limit),
             ))
             .layer(axum::middleware::map_response(
                 |mut response: AxResponse| async move {
@@ -151,7 +158,11 @@ fn add_authenticated_application_compute_routes(
     );
     builder.route(
         &route_catalog::application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
-        identifier_owner_query!(handler_ram_lfe_execute, max_body_bytes),
+        identifier_owner_query!(
+            handler_ram_lfe_execute,
+            max_body_bytes,
+            OWNER_EXECUTE_MAX_BODY_BYTES
+        ),
     );
     builder.route(
         &route_catalog::application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
@@ -160,11 +171,19 @@ fn add_authenticated_application_compute_routes(
     );
     builder.route(
         &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
-        identifier_owner_query!(handler_identifier_claim_receipt, max_body_bytes),
+        identifier_owner_query!(
+            handler_identifier_claim_receipt,
+            max_body_bytes,
+            IDENTIFIER_OWNER_MAX_BODY_BYTES
+        ),
     );
     builder.route(
         &route_catalog::application_api::IDENTIFIERS_RESOLVE_POST,
-        identifier_owner_query!(handler_identifier_resolve, max_body_bytes),
+        identifier_owner_query!(
+            handler_identifier_resolve,
+            max_body_bytes,
+            IDENTIFIER_OWNER_MAX_BODY_BYTES
+        ),
     );
 }
 #[cfg(feature = "app_api")]
@@ -353,13 +372,17 @@ mod application_account_auth_tests {
                 "private, no-store"
             );
         }
-        for (configured_limit, effective_limit) in [(32_768, 16_384), (1_024, 1_024)] {
+        for configured_limit in [32_768, 1_024] {
             let router = router_for_body_limit(configured_limit);
-            for path in [
-                claim_uri.as_str(),
-                "/v1/identifiers/resolve",
-                "/v1/ram-lfe/programs/string_retail/execute",
+            for (path, route_limit) in [
+                (claim_uri.as_str(), IDENTIFIER_OWNER_MAX_BODY_BYTES),
+                ("/v1/identifiers/resolve", IDENTIFIER_OWNER_MAX_BODY_BYTES),
+                (
+                    "/v1/ram-lfe/programs/string_retail/execute",
+                    OWNER_EXECUTE_MAX_BODY_BYTES,
+                ),
             ] {
+                let effective_limit = configured_limit.min(route_limit);
                 let response = router
                     .clone()
                     .oneshot(

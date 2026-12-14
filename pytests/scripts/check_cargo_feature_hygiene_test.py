@@ -44,6 +44,20 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
+def test_model_base_scratch_allocation_probe_is_test_only() -> None:
+    manifest = _guarded_document("iroha_model_base")
+    assert "iroha_allocation" not in manifest["dependencies"]
+    assert manifest["dev-dependencies"]["iroha_allocation"]["workspace"] is True
+
+
+def test_adoption_import_uses_test_only_json_and_seeded_keys() -> None:
+    manifest = _guarded_document("iroha_adoption_import")
+    assert "norito" not in manifest["dependencies"]
+    assert "json" in manifest["dev-dependencies"]["norito"]["features"]
+    assert "rand" not in manifest["dependencies"]["iroha_crypto"].get("features", [])
+    assert "iroha_crypto" not in manifest["dev-dependencies"]
+
+
 def _guarded_errors(package: str, document: dict) -> list[str]:
     return FEATURE_HYGIENE._check_expected_features(document, _manifest_path(package))
 

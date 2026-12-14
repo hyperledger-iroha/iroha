@@ -413,9 +413,15 @@ impl fmt::Debug for FundedEvidenceFrame {
 // two references never copies proposal graphs, timeout certificates or bitmaps.
 #[derive(norito::SerializePayload)]
 enum OrderedEvidence<'a> {
-    ProposalEquivocation(PayloadRef<'a, Box<native::Proposal>>, PayloadRef<'a, Box<native::Proposal>>),
+    ProposalEquivocation(
+        PayloadRef<'a, Box<native::Proposal>>,
+        PayloadRef<'a, Box<native::Proposal>>,
+    ),
     VoteEquivocation(PayloadRef<'a, native::Vote>, PayloadRef<'a, native::Vote>),
-    TimeoutEquivocation(PayloadRef<'a, Box<native::TimeoutVote>>, PayloadRef<'a, Box<native::TimeoutVote>>),
+    TimeoutEquivocation(
+        PayloadRef<'a, Box<native::TimeoutVote>>,
+        PayloadRef<'a, Box<native::TimeoutVote>>,
+    ),
     InvalidProposal {
         proposal: PayloadRef<'a, Box<native::Proposal>>,
         defect: PayloadRef<'a, native::Defect>,
@@ -447,7 +453,8 @@ impl Evidence {
     /// Native shape, bound or canonical serialization failure.
     pub fn from_native(native: &NativeEvidence) -> Result<Self, CodecError> {
         let canonical = Self::ordered_native(native, |_| Ok::<_, CodecError>(()))?;
-        let len = norito::core::classify_decode_attempt(|| norito::canonical_frame_len(&canonical))?;
+        let len =
+            norito::core::classify_decode_attempt(|| norito::canonical_frame_len(&canonical))?;
         if len > native::MAX_EVIDENCE_FRAME_BYTES {
             return Err(CodecError::TooLarge {
                 len,
@@ -481,29 +488,41 @@ impl Evidence {
         native: &NativeEvidence,
         admit: impl Fn(Layout) -> Result<Owner, E>,
     ) -> Result<OrderedEvidence<'_>, E> {
+        fn pair<'a, T>(
+            reverse: bool,
+            first: &'a T,
+            second: &'a T,
+            variant: impl FnOnce(PayloadRef<'a, T>, PayloadRef<'a, T>) -> OrderedEvidence<'a>,
+        ) -> OrderedEvidence<'a> {
+            let (a, b) = if reverse {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            variant(PayloadRef(a), PayloadRef(b))
+        }
+
         native.check_limits()?;
         let reverse = Self::pair_reversed(native, admit)?;
         Ok(match native {
-            NativeEvidence::ProposalEquivocation(first, second) => {
-                let (a, b) = if reverse { (second, first) } else { (first, second) };
-                OrderedEvidence::ProposalEquivocation(PayloadRef(a), PayloadRef(b))
+            NativeEvidence::ProposalEquivocation(a, b) => {
+                pair(reverse, a, b, OrderedEvidence::ProposalEquivocation)
             }
-            NativeEvidence::VoteEquivocation(first, second) => {
-                let (a, b) = if reverse { (second, first) } else { (first, second) };
-                OrderedEvidence::VoteEquivocation(PayloadRef(a), PayloadRef(b))
+            NativeEvidence::VoteEquivocation(a, b) => {
+                pair(reverse, a, b, OrderedEvidence::VoteEquivocation)
             }
-            NativeEvidence::TimeoutEquivocation(first, second) => {
-                let (a, b) = if reverse { (second, first) } else { (first, second) };
-                OrderedEvidence::TimeoutEquivocation(PayloadRef(a), PayloadRef(b))
+            NativeEvidence::TimeoutEquivocation(a, b) => {
+                pair(reverse, a, b, OrderedEvidence::TimeoutEquivocation)
             }
-            NativeEvidence::ConflictingCertificates(first, second) => {
-                let (a, b) = if reverse { (second, first) } else { (first, second) };
-                OrderedEvidence::ConflictingCertificates(PayloadRef(a), PayloadRef(b))
+            NativeEvidence::ConflictingCertificates(a, b) => {
+                pair(reverse, a, b, OrderedEvidence::ConflictingCertificates)
             }
-            NativeEvidence::InvalidProposal { proposal, defect } => OrderedEvidence::InvalidProposal {
-                proposal: PayloadRef(proposal),
-                defect: PayloadRef(defect),
-            },
+            NativeEvidence::InvalidProposal { proposal, defect } => {
+                OrderedEvidence::InvalidProposal {
+                    proposal: PayloadRef(proposal),
+                    defect: PayloadRef(defect),
+                }
+            }
         })
     }
 

@@ -81,6 +81,48 @@ fn sorafs_provider_governance_proposer_must_be_a_fully_bonded_citizen() {
         .expect("a fully bonded citizen may propose provider governance");
 }
 #[test]
+fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding() {
+    use crate::smartcontracts::code::ContractSubjectBinding;
+    use iroha_data_model::{events::data::DataEvent, isi::error::AccountAdmissionError};
+
+    original_alice_state_transaction!(state, header, block, stx);
+    let address = ContractAddress::derive(stx.network_id(), &ALICE_ID, 41, DataSpaceId::UNIVERSAL)
+        .expect("valid payout contract address");
+    let subject = address.subject_id();
+    stx.world.internal_event_buf.clear();
+    assert!(matches!(
+        Register::account(Account::new(subject.clone())).execute(&ALICE_ID, &mut stx),
+        Err(InstructionExecutionError::AccountAdmission(
+            AccountAdmissionError::ProtocolAccountRegistration
+        ))
+    ));
+    let binding = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    let mut substituted = binding.clone();
+    substituted.subject = BOB_ID.clone();
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(substituted))
+            .is_err()
+    );
+    assert!(stx.world.contract_subject_bindings.get(&address).is_none());
+    assert!(stx.world.account(&subject).is_err());
+    assert!(stx.world.internal_event_buf.is_empty());
+
+    for new_binding in [Some(binding), None] {
+        assert_eq!(
+            super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, new_binding)
+                .expect("the lifecycle owns this protocol subject"),
+            subject
+        );
+        assert!(stx.world.account(&subject).is_ok());
+        assert!(stx.world.account_controller(&subject).is_none());
+        assert_eq!(stx.world.internal_event_buf.len(), 1);
+        assert!(matches!(
+            stx.world.internal_event_buf[0].as_ref(),
+            DataEvent::Account(AccountEvent::Created(_))
+        ));
+    }
+}
+#[test]
 fn contract_subject_binding_materializes_missing_account_and_preserves_existing_account() {
     let state = component_state_with_crypto_policy(State::new_for_testing(
         World::default(),

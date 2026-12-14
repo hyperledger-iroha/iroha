@@ -679,6 +679,17 @@ when the old build received the admission wakeup. Successful selection restarts 
 on the next build, so a capacity limit leaves the suffix available in FIFO order. The global builder
 keeps its own scan and rescue policy (§5.1). These local cursors confer no consensus authority.
 
+After sizing, the lane builder and its asynchronous first-signature task share the
+same funded admission table. A refused allocation leaves the original builder and
+encoded bytes available for retry. Before signing a fresh proposal the signer checks
+the original Queue rows, their expiry and the State publication that authorized that
+incarnation. Re-admission of identical bytes cannot revive a withdrawn selection.
+A certified reproposal or recovery of an authenticated reservation remains bound to
+its original body and authority without depending on the previous process's Queue.
+Successful lane apply releases the local builder through the applied height, even
+if another view won. Any outstanding signer keeps its own share charged until it
+finishes. This does not remove the transaction from the Queue.
+
 ### 5.3 Retirement from the queue
 
 A transaction leaves the queue when a `G` block that executed it (merged or directly) is applied.
@@ -796,3 +807,20 @@ Current-source qualification remains open for paid disjoint recovery, O9 isolati
 saturation, elastic drain and recreation across restarts, replay after physical release,
 and the five matched pairs in `scripts/sumeragi_scaling_gate.py`. The ignored real-peer soak
 exercises lifecycle transitions separately from its timed workload.
+
+The disjoint fixture checks the execution context at each original paid input's
+canonical index, the merged suffix, the fee receipt and both payer balances.
+Each stopped seat must report one successful terminal event for its original
+boot. The separate N=3 read-only restart fixture checks the original settlement
+and fee on all sixteen replacements without an idempotency submission.
+
+For scaling, the four-validator fixture reads each genesis transaction's
+`topology` and keeps each BLS-normal peer paired with its proof when sorting
+the fixed committee. Reanalysis follows the receipted collector journal from
+preflight through the last scheduled drain sample and finish. Each sample must
+meet the collector's timing bounds and retain the same four distinct process
+identities and pinned executable across both sides of the observation.
+The probe requests JSON from `/status` and `text/plain` from `/metrics`.
+The exposition version parameter is optional on the renderer's response.
+The probe still checks the returned media type, body bounds and exact Kura
+projection. An unavailable response leaves that sample incomplete.

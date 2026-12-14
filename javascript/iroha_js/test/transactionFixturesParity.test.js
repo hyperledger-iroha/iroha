@@ -1581,6 +1581,7 @@ const envelopeSigned = envelopeRecord([
 
 function assertFixtureSignature(transaction, signingHash) {
   const { authorityWitness, signature, payload } = transaction;
+  assert.equal(transaction.multisigSignatures, null);
   checkAuthorityWitnessStructure(authorityWitness);
   assert.equal(authorityWitness.kind, "single");
   assert.equal(authorityWitness.algorithm, "ed25519");

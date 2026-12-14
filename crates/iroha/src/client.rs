@@ -12596,6 +12596,19 @@ mod evidence_http_tests {
         assert_status_scope(&snapshots[0], "global");
     }
     #[test]
+    fn pipeline_status_requires_positive_block_height_for_state_applied() {
+        let hash = transaction_hash(0x23).to_string();
+        for status in [
+            norito::json!({ "kind": "Applied" }),
+            norito::json!({ "kind": "Applied", "block_height": 0 }),
+        ] {
+            let response = pipeline_response(&hash, &status, "global", "state");
+            let (result, _) = captured_pipeline_status(0x23, response, true);
+            let error = result.expect_err("Applied requires a positive block height");
+            assert!(error.to_string().contains("block height"), "{error:#}");
+        }
+    }
+    #[test]
     fn pipeline_status_cached_applied_is_not_confirmation() {
         let hash = transaction_hash(0x25).to_string();
         let response = pipeline_response(
@@ -13064,27 +13077,39 @@ mod evidence_http_tests {
     ) -> (Result<TransactionWaitOutcome>, String, Vec<RequestSnapshot>) {
         let hash = transaction_hash(seed);
         let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": status,
-            "scope": "global",
-            "resolved_from": resolved_from
-        });
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_string(&payload).expect("status payload"),
-        );
-        let (outcome, snapshots) = capture_requests(response, |mock_transport| {
+        // A terminal state response must stop after the first read. A cache hit
+        // must advance to the second read, whose distinct height identifies it.
+        let responses = [
+            pipeline_response(&expected_hash, status, "global", resolved_from),
+            pipeline_response(
+                &expected_hash,
+                &norito::json!({ "kind": "Applied", "block_height": 9 }),
+                "global",
+                "state",
+            ),
+        ];
+        let snapshots: SnapshotStore = Arc::default();
+        let observed = Arc::clone(&snapshots);
+        let responder = move |snapshot| {
+            let mut requests = observed.lock().expect("snapshot store");
+            let response = responses
+                .get(requests.len())
+                .expect("unexpected third poll");
+            requests.push(snapshot);
+            Ok(response.clone())
+        };
+        let outcome = with_mock_http(responder, |mock_transport| {
             client_with_base_url(base_url())
-                .with_test_http_transport(mock_transport.clone())
+                .with_test_http_transport(mock_transport)
                 .wait_for_transaction_applied(
                     hash,
                     TransactionWaitOptions {
-                        timeout: Duration::from_millis(25),
+                        timeout: Duration::from_secs(5),
                         poll_interval: Duration::from_millis(1),
                     },
                 )
         });
+        let snapshots = snapshots.lock().expect("snapshot store").clone();
         (outcome, expected_hash, snapshots)
     }
     #[test]
@@ -13097,41 +13122,77 @@ mod evidence_http_tests {
         let outcome = outcome.expect("state-resolved Applied should be returned");
         assert_eq!(outcome.hash, expected_hash);
         assert_eq!(outcome.terminal_kind, "Applied");
+        assert_eq!(outcome.block_height, Some(7));
         assert_eq!(outcome.attempts, 1);
         assert_eq!(snapshots.len(), 1);
         assert_status_scope(&snapshots[0], "global");
     }
+    fn assert_cached_status_waits_for_state(seed: u8, status: &Value) {
+        let (result, expected_hash, snapshots) = wait_status_case(seed, status, "cache");
+        let outcome = result.expect("a cache hit must leave the wait open for state");
+        assert_eq!(outcome.hash, expected_hash);
+        assert_eq!(outcome.terminal_kind, "Applied");
+        assert_eq!(outcome.resolved_from, "state");
+        assert_eq!(outcome.block_height, Some(9));
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in &snapshots {
+            assert_status_scope(snapshot, "global");
+            assert_eq!(snapshot.url.path(), "/v1/pipeline/transactions/status");
+            assert!(
+                snapshot
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| { key == "hash" && value == expected_hash })
+            );
+        }
+    }
     #[test]
     fn wait_for_transaction_applied_ignores_cached_applied() {
-        let (result, _, snapshots) = wait_status_case(
+        assert_cached_status_waits_for_state(
             0x37,
             &norito::json!({ "kind": "Applied", "block_height": 7 }),
-            "cache",
         );
-        let err = result.expect_err("cached Applied must not confirm finality");
-        assert!(err.to_string().contains("state-resolved Applied"));
-        assert!(snapshots.len() > 1);
-        assert!(snapshots.iter().all(|snapshot| {
-            snapshot
-                .url
-                .query_pairs()
-                .any(|(key, value)| key == "scope" && value == "global")
-        }));
     }
     #[test]
     fn wait_for_transaction_applied_ignores_cached_failures() {
         for (seed, kind) in [(0x3b, "Rejected"), (0x3d, "Expired")] {
-            let (result, _, snapshots) =
-                wait_status_case(seed, &norito::json!({ "kind": kind }), "cache");
-            let error = result.expect_err("cached failure must not terminalize the wait");
-            assert!(error.to_string().contains("state-resolved Applied"));
-            assert!(snapshots.len() > 1);
-            assert!(snapshots.iter().all(|snapshot| {
-                snapshot
-                    .url
-                    .query_pairs()
-                    .any(|(key, value)| key == "scope" && value == "global")
-            }));
+            assert_cached_status_waits_for_state(seed, &norito::json!({ "kind": kind }));
+        }
+    }
+    #[test]
+    fn wait_for_transaction_applied_cache_only_timeout_stays_unresolved() {
+        let hash = transaction_hash(0x37);
+        for kind in ["Applied", "Rejected", "Expired"] {
+            let response = pipeline_response(
+                &hash.to_string(),
+                &norito::json!({ "kind": kind, "block_height": 7 }),
+                "global",
+                "cache",
+            );
+            let (result, snapshots) = capture_requests(response, |transport| {
+                // Spend the remaining budget in the first sleep. The timeout
+                // assertion never depends on fitting two reads into a deadline.
+                let timeout = Duration::from_millis(250);
+                client_with_base_url(base_url())
+                    .with_test_http_transport(transport)
+                    .wait_for_transaction_applied(
+                        hash,
+                        TransactionWaitOptions {
+                            timeout,
+                            poll_interval: timeout,
+                        },
+                    )
+            });
+            let error = result.expect_err("cache alone cannot settle the wait");
+            let report = format!("{error:#}");
+            assert!(
+                report.contains("did not reach state-resolved Applied"),
+                "{report}"
+            );
+            assert!(report.contains(&format!("last_status={kind}")), "{report}");
+            assert_eq!(snapshots.len(), 1);
+            assert_status_scope(&snapshots[0], "global");
         }
     }
     #[test]
@@ -14055,7 +14116,7 @@ pub struct TransactionWaitOutcome {
     pub attempts: u64,
     /// Wall-clock time spent waiting, in milliseconds.
     pub elapsed_ms: u64,
-    /// Block height reported for the terminal status when available.
+    /// Positive block height reported for the state-resolved `Applied` status.
     pub block_height: Option<u64>,
     /// Status read scope used by Torii.
     pub scope: String,
@@ -22344,7 +22405,7 @@ fn validate_pipeline_status_response(
     payload: &PipelineTransactionStatusResponse,
     expected_hash: HashOf<SignedTransaction>,
     expected_scope: &str,
-) -> Result<()> {
+) -> Result<TxConfirmationStatus> {
     let expected_hash = expected_hash.to_string();
     if !is_canonical_signed_transaction_hash_text(&payload.hash) {
         return Err(eyre!(
@@ -22370,27 +22431,27 @@ fn validate_pipeline_status_response(
             payload.resolved_from
         ));
     }
-    tx_confirmation_status_from_pipeline_response(payload).map_or_else(
-        || {
-            Err(eyre!(
-                "unsupported pipeline status kind `{}` for transaction {expected_hash}",
-                payload.status.kind
-            ))
-        },
-        |_| Ok(()),
-    )
+    let status = tx_confirmation_status_from_pipeline_response(payload).ok_or_else(|| {
+        eyre!(
+            "unsupported pipeline status kind `{}` for transaction {expected_hash}",
+            payload.status.kind
+        )
+    })?;
+    if status == TxConfirmationStatus::Applied
+        && payload.resolved_from == "state"
+        && !matches!(payload.status.block_height, Some(1..))
+    {
+        return Err(eyre!(
+            "state-resolved Applied requires a positive block height for transaction {expected_hash}"
+        ));
+    }
+    Ok(status)
 }
 fn validate_global_pipeline_status_response(
     payload: &PipelineTransactionStatusResponse,
     expected_hash: HashOf<SignedTransaction>,
 ) -> Result<TxConfirmationStatus> {
-    validate_pipeline_status_response(payload, expected_hash, "global")?;
-    tx_confirmation_status_from_pipeline_response(payload).ok_or_else(|| {
-        eyre!(
-            "unsupported pipeline status kind `{}` for transaction {expected_hash}",
-            payload.status.kind
-        )
-    })
+    validate_pipeline_status_response(payload, expected_hash, "global")
 }
 fn elapsed_ms_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)

@@ -27,6 +27,28 @@ use iroha_torii_shared::resource_names_state::{
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn retry_cut_transport(error: &reqwest::Error, retried: bool) -> bool {
+    !retried && (error.is_connect() || error.is_timeout())
+}
+
+#[tokio::test]
+async fn cut_transport_retries_a_timeout_once_and_never_retries_a_malformed_request() {
+    // Hold the loopback listener open without serving a response.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let timeout = client
+        .get(format!("http://{}/", listener.local_addr().unwrap()))
+        .timeout(Duration::from_millis(200))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(timeout.is_timeout());
+    assert!(retry_cut_transport(&timeout, false));
+    assert!(!retry_cut_transport(&timeout, true));
+    let malformed = client.get("invalid URL").build().unwrap_err();
+    assert!(!retry_cut_transport(&malformed, false));
+}
+
 // Use the disposable network's existing ledger reader. Only this loopback test
 // sends signed requests over HTTP. Neither payment party needs a ledger grant.
 async fn read_cut(
@@ -35,6 +57,7 @@ async fn read_cut(
     http: &reqwest::Client,
 ) -> Result<NativeResourceNamesStateV1> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
+    let mut retried_transport = false;
     loop {
         let timestamp: u64 = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -60,7 +83,7 @@ async fn read_cut(
             &nonce,
         )?;
         let signature = iroha_crypto::Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let mut response = http
+        let response = http
             .get(url)
             .header("Accept", "application/x-norito")
             .header("X-Iroha-Finality-Challenge", challenge_hex)
@@ -80,7 +103,18 @@ async fn read_cut(
             .header("x-iroha-nonce", nonce)
             .timeout(Duration::from_secs(30))
             .send()
-            .await?;
+            .await;
+        // Stay on this validator inside the caller's original 60-second budget.
+        // Only a read without a response can get one fresh challenge. A bad
+        // signature, a malformed body or a mismatched cut must still fail.
+        let mut response = match response {
+            Err(error) if retry_cut_transport(&error, retried_transport) => {
+                retried_transport = true;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            result => result?,
+        };
         if matches!(
             response.status(),
             reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE

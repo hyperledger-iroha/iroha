@@ -126,6 +126,26 @@ def test_staking_preconditions_bind_real_xor_and_exact_tenure():
             replace(_plan(), valid_until_height=bad)
 
 
+def test_scoped_assets_require_the_rust_data_space_id_layout():
+    # Rust asset_balance_scope_dataspace_encoding_shape.
+    scope = StakingAssetScopeV1(42)
+    assert scope.to_norito() == bytes.fromhex("0100000009082a00000000000000")
+    plan = _plan()
+    for identifier in (0, 42, (1 << 64) - 1):
+        selected = StakingAssetScopeV1(identifier)
+        scoped = replace(
+            plan,
+            source_asset=replace(plan.source_asset, scope=selected),
+            destination_asset=replace(plan.destination_asset, scope=selected),
+        )
+        assert StakingMonetaryPlanV1.from_norito(scoped.to_norito()) == scoped
+    tag = (1).to_bytes(4, "little")
+    raw = (42).to_bytes(8, "little")
+    for malformed in (raw, _record([raw[:-1]]), _record([raw + b"0"]), _record([raw, b""])):
+        with pytest.raises((ValueError, DecodeError)):
+            StakingAssetScopeV1.from_norito(tag + _record([malformed]))
+
+
 def test_staking_fee_claim_is_required_and_has_independent_custody_sequence():
     plan = _claim()
     fee = plan.fee_claim
@@ -148,6 +168,12 @@ def test_staking_fee_claim_is_required_and_has_independent_custody_sequence():
         replace(fee, lifecycle_seal=bytes(32))
     with pytest.raises(ValueError):
         replace(fee, source_asset=replace(fee.source_asset, scope=StakingAssetScopeV1(1)))
+    with pytest.raises(ValueError):
+        replace(
+            fee,
+            source_asset=replace(fee.source_asset, scope=StakingAssetScopeV1(1)),
+            destination_asset=replace(fee.destination_asset, scope=StakingAssetScopeV1(1)),
+        )
 
 
 def test_staking_reward_exact_layout_and_immutable_identity_are_preserved():

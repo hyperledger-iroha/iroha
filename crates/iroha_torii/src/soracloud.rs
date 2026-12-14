@@ -8104,6 +8104,8 @@ pub async fn handle_health_compliance_report(
     }
 }
 #[cfg(test)]
+pub(super) use tests::fixture_service_deploy_audit_event;
+#[cfg(test)]
 mod tests {
     use super::*;
     const TEST_HF_COMMIT_OID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -8569,7 +8571,7 @@ mod tests {
             )
             .collect()
     }
-    fn fixture_service_deploy_audit_event(
+    pub(crate) fn fixture_service_deploy_audit_event(
         bundle: &SoraDeploymentBundleV1,
     ) -> SoraServiceAuditEventV1 {
         SoraServiceAuditEventV1 {

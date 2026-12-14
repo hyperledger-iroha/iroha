@@ -183,15 +183,18 @@ class ExplicitChainContextJavaConsumerTest {
   }
 
   private static String account(int seed, int chain) throws Exception {
+    return AccountAddress.fromAccount(publicKey(seed), "ed25519").toI105(chain);
+  }
+
+  private static byte[] publicKey(int seed) throws Exception {
     // One cached key per fixture alias makes repeated projections use the same identity.
     byte[] spki = ACCOUNTS.generateOrLoad("chain-fixture-" + seed, KeySecurityPreference.SOFTWARE_ONLY).getPublic().getEncoded();
     assertEquals(44, spki.length, "Ed25519 SubjectPublicKeyInfo is 12-byte prefix plus 32-byte key");
-    byte[] publicKey = Arrays.copyOfRange(spki, 12, spki.length);
-    return AccountAddress.fromAccount(publicKey, "ed25519").toI105(chain);
+    return Arrays.copyOfRange(spki, 12, spki.length);
   }
 
-  private static SignedTransaction signed(final byte[] payload, final String schemaName) {
-    final AuthorityWitness witness = AuthorityWitness.single(SigningAlgorithm.ED25519, fill(0x55, 32));
+  private static SignedTransaction signed(final byte[] payload, final String schemaName) throws Exception {
+    final AuthorityWitness witness = AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey(0x46));
     return new SignedTransaction(payload, fill(0x55, 64), witness, schemaName);
   }
 

@@ -55,22 +55,17 @@ class FakeDatabase {
 class FakeTransaction {
   constructor(store) {
     this.store = store;
-    this._completed = false;
-    queueMicrotask(() => {
-      this._completed = true;
-      this._oncomplete?.();
+    this.original = store.entries.slice();
+    // All fake requests finish in microtasks before the transaction commits.
+    this.completion = setImmediate(() => {
+      this.oncomplete?.();
     });
   }
 
-  set oncomplete(handler) {
-    this._oncomplete = handler;
-    if (this._completed && handler) {
-      queueMicrotask(() => handler());
-    }
-  }
-
-  get oncomplete() {
-    return this._oncomplete;
+  abort() {
+    clearImmediate(this.completion);
+    this.store.entries = this.original;
+    this.onabort?.();
   }
 
   objectStore() {
@@ -285,6 +280,25 @@ test("a corrupt IndexedDB entry cannot displace a live entry at capacity", async
   assert.equal(store.entries.length, 0);
 });
 
+test("the session key is available before any storage operation", () => {
+  const factory = new FakeIndexedDbFactory();
+  const journal = new ConnectQueueJournal("AQID", { indexedDbFactory: factory });
+  assert.equal(journal.sessionKey, "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81");
+});
+
+test("a transient IndexedDB open failure only rejects the first operation", async (t) => {
+  const factory = new FakeIndexedDbFactory();
+  t.mock.method(factory, "open", () => {
+    throw new Error("open failed");
+  }, { times: 1 });
+  const journal = new ConnectQueueJournal("AQID", { indexedDbFactory: factory });
+  const direction = ConnectDirection.APP_TO_WALLET;
+  const first = journal.append(direction, 1, [1]);
+  const second = journal.append(direction, 2, [2]);
+  await Promise.all([assert.rejects(first, /open failed/u), second]);
+  assert.deepEqual((await journal.records(direction)).map((record) => record.sequence), [2n]);
+});
+
 test("indexeddb journal continues queued operations after a failed transaction", async () => {
   const factory = new FakeIndexedDbFactory();
   const direction = ConnectDirection.WALLET_TO_APP;
@@ -300,6 +314,31 @@ test("indexeddb journal continues queued operations after a failed transaction",
   const read = journal.records(direction);
   const [, , records] = await Promise.all([assert.rejects(failed, /transaction failed/u), queued, read]);
   assert.deepEqual(records.map((record) => record.sequence), [2n]);
+});
+
+test("indexeddb rolls back earlier writes if cursor setup or a later deletion fails", async (t) => {
+  const factory = new FakeIndexedDbFactory();
+  const options = { indexedDbFactory: factory };
+  const journal = new ConnectQueueJournal("AQIDBA", options);
+  const direction = ConnectDirection.APP_TO_WALLET;
+  await journal.append(direction, 1, [1]);
+  const [db] = factory.databases.values();
+  const store = db.stores.get("records");
+  t.mock.method(store, "index", () => {
+    throw new Error("cursor setup failed");
+  }, { times: 1 });
+  await assert.rejects(journal.append(direction, 2, [2]), /cursor setup failed/u);
+  await journal.append(direction, 3, [3]);
+  const reopened = new ConnectQueueJournal("AQIDBA", options);
+  const sequences = async () => (await reopened.records(direction)).map((record) => record.sequence);
+  assert.deepEqual(await sequences(), [1n, 3n]);
+
+  const remove = t.mock.method(store, "delete");
+  remove.mock.mockImplementationOnce(() => {
+    throw new Error("second deletion failed");
+  }, 1);
+  await assert.rejects(reopened.popOldest(direction, 2), /second deletion failed/u);
+  assert.deepEqual(await sequences(), [1n, 3n]);
 });
 
 test("indexeddb drops inconsistent expiry metadata and concatenated journal entries", async () => {

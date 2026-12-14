@@ -540,6 +540,23 @@ async fn run_key_change() -> Result<()> {
             }
         })
         .await?;
+        let selection = chain
+            .iter()
+            .find(|block| block.height() == SELECTION)
+            .ok_or_else(|| eyre!("missing original SCCP selection"))?;
+        verify_equal_vote_context(selection, &genesis_voters)?;
+        verify_selection_attachment(&chain, selection, &selected.selecting_finality)?;
+        ensure!(
+            selection
+                .commitment()
+                .schedule
+                .boundary
+                .as_ref()
+                .and_then(|boundary| boundary.preparation.as_ref())
+                == Some(&preparation),
+            "SCCP preparation differs from the certified selection"
+        );
+        verify_paid_successor(&chain, selection, &xor, None)?;
         let boundary = chain
             .iter()
             .find(|block| block.height() == CUTOFF)
@@ -548,6 +565,7 @@ async fn run_key_change() -> Result<()> {
             .last()
             .ok_or_else(|| eyre!("missing new-committee successor"))?;
         verify_equal_vote_context(boundary, &genesis_voters)?;
+        verify_paid_successor(&chain, boundary, &xor, None)?;
         let next_voters = prepared.target.iter().cloned().collect::<BTreeSet<_>>();
         verify_equal_vote_context(successor, &next_voters)?;
         let next = &boundary

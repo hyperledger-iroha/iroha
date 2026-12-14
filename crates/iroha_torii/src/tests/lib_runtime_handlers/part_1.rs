@@ -3366,12 +3366,15 @@ async fn torii_ram_lfe_uses_config_runtime() {
     // Retain exclusive directory ownership through configuration and Torii teardown.
     let _data_dir = crate::test_utils::TestDataDirGuard::new();
     let mut cfg = crate::test_utils::mk_minimal_root_cfg();
-    let signer =
-        checked_torii_test_ed25519_keypair(0x9f, "derive Torii RAM-LFE config signer fixture key");
+    let signer = checked_torii_test_keypair_from_seed_byte(
+        0x9f,
+        Algorithm::MlDsa87,
+        "Torii RAM-LFE fixture signer",
+    );
     cfg.torii.ram_lfe = Some(iroha_config::parameters::actual::ToriiRamLfe {
         programs: vec![iroha_config::parameters::actual::ToriiRamLfeProgram {
             program_id: "phone_retail".parse().expect("program id"),
-            secret: iroha_crypto::RamLfeSecret::try_from(vec![0x01, 0x02, 0x03, 0x04])
+            secret: iroha_crypto::RamLfeSecret::try_from(vec![0x32; 32])
                 .expect("valid RAM-LFE test secret"),
             hidden_program: iroha_crypto::default_bfv_programmed_hidden_program(),
             signer_private_key: signer.private_key().clone(),

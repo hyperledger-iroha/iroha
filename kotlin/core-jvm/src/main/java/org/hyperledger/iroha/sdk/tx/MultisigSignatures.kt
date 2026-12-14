@@ -7,7 +7,7 @@ package org.hyperledger.iroha.sdk.tx
  */
 class MultisigSignatures private constructor(signatures: List<MultisigSignature>) {
 
-    private val _signatures: List<MultisigSignature> = signatures.toList()
+    private val _signatures: List<MultisigSignature> = java.util.Collections.unmodifiableList(signatures.toList())
 
     init {
         require(_signatures.isNotEmpty()) { "a multisig signature bundle must not be empty" }

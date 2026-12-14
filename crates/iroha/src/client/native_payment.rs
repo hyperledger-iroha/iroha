@@ -4,10 +4,11 @@ use super::{
     AccountClient, AccountTransactionDraft, AccountWorkflowContext, VerifiedPaymentReceipt,
 };
 use crate::workflow::{
-    BuiltStepPayload, Digest32, DriverIdentityV1, NativePaymentCompletionV1, StepContext,
-    StepDescriptorV1, StepFailure, SystemWorkflowClock, WorkflowAccount, WorkflowDriver,
-    WorkflowEngine, WorkflowError, WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowId,
-    WorkflowKindV1, WorkflowPlanV1, WorkflowProgressV1, WorkflowRunOptions, WorkflowStorage,
+    AttemptEvidenceKindV1, BuiltStepPayload, Digest32, DriverIdentityV1, NativePaymentCompletionV1,
+    StepContext, StepDescriptorV1, StepFailure, SystemWorkflowClock, TransactionIdentityV1,
+    WorkflowAccount, WorkflowDriver, WorkflowEngine, WorkflowError, WorkflowErrorCode,
+    WorkflowFuture, WorkflowHandle, WorkflowId, WorkflowIdentityV1, WorkflowKindV1, WorkflowPlanV1,
+    WorkflowProgressV1, WorkflowRunOptions, WorkflowStage, WorkflowStorage,
     WorkflowStorageDurability, domain_digest,
 };
 use iroha_crypto::{Hash, HashOf};
@@ -84,7 +85,8 @@ impl NativePaymentRequest {
     /// An additional escrow leg makes the intent a composite settlement.
     /// The original request must be retained independently and supplied again on restart.
     /// # Errors
-    /// Invalid intent, unsupported movement scope/fee kind, or canonical encoding refusal.
+    /// Invalid payment or fee intent, unsupported movement scope or fee kind,
+    /// or canonical encoding refusal.
     pub fn new(
         intent: SettleAtomic,
         fee_payment: FeePaymentIntent,
@@ -92,6 +94,13 @@ impl NativePaymentRequest {
         intent
             .validate()
             .map_err(NativePaymentError::InvalidRequest)?;
+        // Refuse malformed authorizations before deriving an identity or opening
+        // custody for an original payment or a linked full or partial return.
+        fee_payment.validate().map_err(|_| {
+            NativePaymentError::InvalidRequest(
+                "native payment requires positive sponsor revisions and canonical positive fee limits",
+            )
+        })?;
         let movements = intent
             .movements
             .resolve()
@@ -125,6 +134,25 @@ impl NativePaymentRequest {
         })
     }
 
+    /// Open the encrypted finality record for these exact payment terms.
+    ///
+    /// Reuse the same private root and independent key after a restart. Requests
+    /// with different terms or fee authorizations have separate directories.
+    /// # Errors
+    /// Returns a custody error for an invalid key or unsafe or inaccessible directory.
+    pub fn open_finality(
+        &self,
+        root: impl AsRef<std::path::Path>,
+        key: &[u8; 32],
+    ) -> Result<Arc<FileNativePaymentFinality>, NativePaymentFinalityStorageError> {
+        FileNativePaymentFinality::open(
+            root.as_ref().join(hex::encode(self.digest)),
+            key,
+            MAX_NATIVE_PAYMENT_FINALITY_BYTES,
+        )
+        .map(Arc::new)
+    }
+
     /// Complete independently selected terms, including network, payer, reference and expiry.
     #[must_use]
     pub const fn intent(&self) -> &SettleAtomic {
@@ -145,7 +173,12 @@ impl NativePaymentRequest {
             instance: hex::encode(domain_digest(b"iroha:native-payment:instance:v1\0", &[&id])),
             driver: driver_identity(),
             request_context_digest: self.digest,
-            steps: vec![StepDescriptorV1::transaction("payment", self.digest)],
+            steps: vec![
+                StepDescriptorV1::transaction("payment", self.digest)
+                    .with_max_transaction_identities(
+                        crate::workflow::contract::MAX_TRANSACTION_IDENTITIES_PER_STEP_V1,
+                    ),
+            ],
         })
     }
 }
@@ -255,6 +288,34 @@ impl core::fmt::Debug for NativePaymentOperation {
 }
 
 impl AccountClient {
+    fn native_payment_context(
+        &self,
+        request: &NativePaymentRequest,
+    ) -> Result<AccountWorkflowContext, NativePaymentError> {
+        if *self.network_id() != request.intent.network_id
+            || self.authority() != request.intent.settlement_id.owner()
+        {
+            return Err(NativePaymentError::InvalidRequest(
+                "account and retained payment network or payer differ",
+            ));
+        }
+        Ok(AccountWorkflowContext::new(self.clone())?)
+    }
+
+    /// Derive the exact payment journal ID from the account, original intent and fees.
+    ///
+    /// This is an offline calculation. It does not sign, contact a node, or open
+    /// journal or finality storage. The ID conveys no evidence of an outcome.
+    /// # Errors
+    /// The account or network differs from the request, or canonical binding fails.
+    pub fn native_payment_workflow_id(
+        &self,
+        request: &NativePaymentRequest,
+    ) -> Result<WorkflowId, NativePaymentError> {
+        let context = self.native_payment_context(request)?;
+        Ok(WorkflowIdentityV1::new(&request.plan()?, &context.binding())?.workflow_id()?)
+    }
+
     /// Prepare a durable direct payment with independently selected genesis trust.
     ///
     /// Recreate this handle with the same request, durable storage and original finality
@@ -300,10 +361,9 @@ impl AccountClient {
         finality: Arc<FileNativePaymentFinality>,
         session: NativePaymentSession,
     ) -> Result<NativePaymentOperation, NativePaymentError> {
+        let context = Arc::new(self.native_payment_context(&request)?);
         let selected = session.verifier()?;
-        if *self.network_id() != request.intent.network_id
-            || self.authority() != request.intent.settlement_id.owner()
-            || selected.initial_epoch().network_id != request.intent.network_id
+        if selected.initial_epoch().network_id != request.intent.network_id
             || selected.root_scope() != SumeragiRootScope::Global
             || selected.chain_id() != self.client().chain.as_ref()
         {
@@ -312,7 +372,6 @@ impl AccountClient {
             ));
         }
         drop(selected);
-        let context = Arc::new(AccountWorkflowContext::new(self.clone())?);
         let driver = Arc::new(NativePaymentDriver {
             account: self.clone(),
             request: request.clone(),
@@ -352,8 +411,7 @@ impl NativePaymentOperation {
         }
         let plan = request.plan()?;
         let account = Arc::new(carrier::NativePaymentAccount::new(account, request.clone()));
-        let workflow =
-            crate::workflow::WorkflowIdentityV1::new(&plan, &account.binding())?.workflow_id()?;
+        let workflow = WorkflowIdentityV1::new(&plan, &account.binding())?.workflow_id()?;
         let bound = finality
             .bind(workflow, request.digest, &*session.verifier()?)
             .map_err(NativePaymentObservationError::FinalityCustody)?;
@@ -463,6 +521,11 @@ impl NativePaymentOperation {
     /// This may create and sign a new carrier when this gateway has no original journal.
     /// An earlier rejected attempt can already have paid a fee. Replacing a known rejected
     /// local carrier additionally requires `retry_rejected_step`; its default remains false.
+    /// One call can sign at most one new carrier. The journal retains at most eight
+    /// identities, including the original. Each replacement requires a fresh explicit
+    /// submit and a verified ledger rejection of the preceding identity.
+    /// If another runner changes the selected attempt before submission, the
+    /// call reports a journal conflict without signing or sending that new attempt.
     /// Existing successful business settlement is independently recovered before any signing.
     /// Use `resume` for unknown-outcome recovery with no new carrier authorization.
     /// # Errors
@@ -490,6 +553,30 @@ impl NativePaymentOperation {
         self.advance(options, false).await
     }
 
+    // A restored journal cannot prove that an earlier carrier failed. Verify
+    // its exact execution again. A replay rejection may itself reveal success.
+    async fn before_replacement(
+        &self,
+        identity: &TransactionIdentityV1,
+        deadline: Instant,
+    ) -> Result<Option<VerifiedPaymentReceipt>, NativePaymentError> {
+        use crate::workflow::CommittedOutcome;
+        let outcome = self
+            .ledger
+            .read_carrier(identity)
+            .await
+            .map_err(|e| self.observation_error(e))?;
+        match outcome {
+            CommittedOutcome::Rejected { .. } => self.existing_receipt(deadline).await,
+            CommittedOutcome::Applied { .. } => {
+                self.ledger.take_receipt()?.map(Some).ok_or_else(|| {
+                    self.observation_error(NativePaymentObservationError::CandidateMismatch)
+                })
+            }
+            _ => Err(self.observation_error(NativePaymentObservationError::CandidateMismatch)),
+        }
+    }
+
     async fn advance(
         &self,
         options: &NativePaymentRunOptions,
@@ -504,30 +591,69 @@ impl NativePaymentOperation {
         if let Some(receipt) = self.existing_receipt(deadline).await? {
             return self.finish_verified(receipt);
         }
-        let result = if authorize_submission {
+        let progress = self.handle.progress()?;
+        let attempts = progress
+            .as_ref()
+            .and_then(|progress| progress.steps.first())
+            .map_or(&[][..], |step| step.identities.as_slice());
+        let original = attempts.last().and_then(|attempt| attempt.identity);
+        let mut policy = options.workflow;
+        // First reconcile the retained identity without granting a replacement.
+        // A freshly signed identity cannot consume another fee authorization here.
+        policy.retry_rejected_step = false;
+        let mut result = if authorize_submission {
+            // A restart may find an unsigned replacement in preparation. Its
+            // predecessor must still be verified, and retry authority is per call.
+            if original.is_none() && attempts.len() > 1 {
+                let previous = &attempts[attempts.len() - 2];
+                let Some(identity) = previous.identity.filter(|_| {
+                    options.workflow.retry_rejected_step
+                        && previous.evidence.as_ref().is_some_and(|evidence| {
+                            evidence.kind == AttemptEvidenceKindV1::LedgerRejected
+                        })
+                }) else {
+                    return Err(NativePaymentError::NewAttemptAuthorizationRequired {
+                        progress: progress.map(Box::new),
+                    });
+                };
+                if let Some(receipt) = self.before_replacement(&identity, deadline).await? {
+                    return self.finish_verified(receipt);
+                }
+            }
             self.handle
-                .run(self.driver.as_ref(), &options.workflow)
+                .run_at_progress(self.driver.as_ref(), &policy, progress.as_ref())
                 .await
         } else {
-            let journal = self.handle.journal_snapshot()?;
-            if journal
-                .as_ref()
-                .and_then(|journal| journal.steps.first())
-                .and_then(|step| step.transaction.as_ref())
-                .and_then(|transaction| transaction.attempts.last())
-                .and_then(|attempt| attempt.identity.as_ref())
-                .is_none()
-            {
+            if original.is_none() {
                 return Err(NativePaymentError::NewAttemptAuthorizationRequired {
-                    progress: journal.as_ref().map(|journal| Box::new(journal.progress())),
+                    progress: progress.map(Box::new),
                 });
             }
-            let mut resume_options = options.workflow;
-            resume_options.retry_rejected_step = false;
             self.resume_handle
-                .run(&self.resume_driver, &resume_options)
+                .run_at_progress(&self.resume_driver, &policy, progress.as_ref())
                 .await
         };
+        if authorize_submission
+            && options.workflow.retry_rejected_step
+            && let Some(identity) = original
+            && let Err(error) = &result
+            && error.code == WorkflowErrorCode::Rejected
+            && error.stage == WorkflowStage::Reconcile
+            && error.transaction.as_deref() == Some(&identity)
+            && error.is_resumable()
+            && let Some(rejected) = error.progress.as_deref()
+        {
+            if let Some(receipt) = self.before_replacement(&identity, deadline).await? {
+                return self.finish_verified(receipt);
+            }
+            // Retransmission authority applied to the original signed bytes.
+            policy.retry_rejected_step = true;
+            policy.retransmit_identical_bytes = false;
+            result = self
+                .handle
+                .run_at_progress(self.driver.as_ref(), &policy, Some(rejected))
+                .await;
+        }
         let original_error = self.ledger.take_error()?;
         if let Some(receipt) = self.ledger.take_receipt()? {
             return self.finish_verified(receipt);
@@ -548,7 +674,9 @@ impl NativePaymentOperation {
         }
     }
 
-    /// Recover without building, signing or dispatching; verify any stored completion again.
+    /// Recover without building, signing or dispatching and verify any stored completion again.
+    /// An authenticated rejection resolves earlier failed reads of that carrier.
+    /// A failed business receipt lookup remains an error.
     /// # Errors
     /// Journal or original typed read/verification failures. No failure authorizes another identity.
     pub async fn recover(

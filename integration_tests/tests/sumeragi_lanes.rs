@@ -120,6 +120,20 @@ fn start(name: &str) -> Result<Option<(SerializedNetwork, Runtime)>> {
     sandbox::start_network_blocking_or_skip(builder(), name)
 }
 
+/// A live process without a ready server has not finished replay. Bound this
+/// wait with the network's startup deadline, without submitting recovery work.
+fn restart_peer(network: &Network, rt: &Runtime, peer: &NetworkPeer) -> Result<()> {
+    let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+    rt.block_on(async {
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            peer.start_checked(layers.iter(), None),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("peer {} timed out during restart", peer.id()))?
+    })
+}
+
 fn running_peer(network: &Network) -> Result<&NetworkPeer> {
     network
         .peers()
@@ -252,8 +266,7 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
             rt.block_on(peer.shutdown());
         }
         for peer in network.peers() {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            rt.block_on(peer.start_checked(layers.iter(), None))?;
+            restart_peer(&network, &rt, peer)?;
         }
         wait_for_committed(&network, height, Duration::from_secs(60))?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;

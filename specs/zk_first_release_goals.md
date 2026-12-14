@@ -1382,10 +1382,10 @@ adapter from the document's strict-DER `signatureValue`, to their P-256
 binding sinks; the compiled profile is now `82e3b93f`, with `a7d5eaa2`,
 `dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
 9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
-The compiled profile then binds every verifier-derived fixed table by digest
-(profile `694620f9`, with `82e3b93f` as a rejection fixture); no constraint or
-proof byte changes. Unconstrained sibling ordinals and forged-proof controls
-remain open.
+Profile `694620f9` bound every verifier-derived fixed table by digest.
+The fixed-width wallet commitment changes only the Projection table digest
+in the [current profile](zk_x509_joint_private_relation.md#verifier-derived-fixed-tables-bound-by-digest)
+(`e8688e55`). Unconstrained sibling ordinals and forged-proof controls remain open.
 
 The public presentation window has one definition, recorded in the
 [interval contract](zk_x509_presentation_interval.md): it starts at or after the
@@ -1402,10 +1402,12 @@ and process diagnostics remain test/evidence-only. Matching ordinary-build,
 full-proof and resource validation of this API remains required.
 
 The [macOS maximum diagnostic](../docs/validation/maximum_x509_macos.md)
-for `694620f9` produced and independently replayed 9,436,144 bytes on a
-loaded M1 Ultra. The retained image passed the RSS and negative controls,
-missed the proving deadline and exceeded the undivided-phase bound. There is
-no current Linux address-space or named-host pass from that run.
+for `e8688e55` produced and independently replayed 9,436,144 bytes on a
+loaded M1 Ultra at four and sixteen workers. Both runs met the 12 GiB RSS
+limit and rejected wrong genesis, all 32 nonce-byte changes and corruption.
+Proving took 2,432.563 and 2,258.690 s respectively. The full children took
+2,485.837 and 2,306.811 s. Both missed the deadline and undivided-phase bound.
+Linux address-space and named-host qualification remain open.
 
 The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
 unchanged 9,437,184-byte cap. Producer self-check, independent replay,

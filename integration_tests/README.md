@@ -350,7 +350,10 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and `RAYON_NUM_THREADS=8`.
   Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_wallet_pool_reuse -- --ignored --exact --nocapture --test-threads=1`.
   On Unix this starts 16 validators and performs five settlements on the same
-  three pools. Eleven `APS_N16_V1` records report reopened wallet positions.
+  three pools. Wallet steps and payment preparation give SDK context reads an
+  absolute deadline capped by the remaining case budget and the 300 s finality
+  timeout. A rate-limited read can honor `Retry-After` within that deadline.
+  Eleven `APS_N16_V1` records report reopened wallet positions.
   Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
   effects. Require the test to pass after the final recipient scans the history.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout

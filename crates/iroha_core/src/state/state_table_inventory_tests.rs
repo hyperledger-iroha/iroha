@@ -5056,8 +5056,8 @@ const CARRIERS: &[Carrier] = &[
             ("DataSpaceId", "dataspace identifier"),
             ("DaProofScheme", "enumeration without a hash payload"),
             (
-                "Evidence",
-                "consensus evidence as admitted: the signed messages of the offence. Proposal input",
+                "NposEvidenceAdmissions",
+                "ordered signed evidence messages supplied as proposal input. Transport and funded custody carry the same sequence and grant no State authority",
             ),
             (
                 "NposParentServiceCommitQc",
@@ -6475,6 +6475,10 @@ const CARRIERS: &[Carrier] = &[
                 "the same original ordered action graph under shared exact custody: walked as Funded",
             ),
             (
+                "Storage.Planned",
+                "the producer's original charged action sequence under shared custody, walked as NposPenaltyAction",
+            ),
+            (
                 "Funded.values",
                 "original canonical actions, including retained peer keys, account controllers and amounts: walked as NposPenaltyAction",
             ),
@@ -6531,6 +6535,10 @@ const CARRIERS: &[Carrier] = &[
             (
                 "ChargedBuffer",
                 "exact typed allocation backing retaining its original pool; canonical children are walked",
+            ),
+            (
+                "RetainedPayload",
+                "retains the producer's exact allocation charges while the canonical action children are walked",
             ),
             (
                 "ActionCustody",
@@ -13689,6 +13697,20 @@ fn telemetry_counter_corruption_fixture_has_exact_test_construction_custody() {
 }
 
 #[test]
+fn evidence_admission_custody_preserves_the_ordered_evidence_leaf() {
+    let text = source("crates/iroha_data_model/src/consensus/evidence_admissions.rs");
+    assert!(text.contains("pub struct NposEvidenceAdmissions(Storage);"));
+    assert!(text.contains("type Frames = RetainedPayload<Vec<Evidence>>;"));
+    assert_eq!(
+        declared_fields(&text, "enum Storage {"),
+        [
+            ("Untrusted".to_owned(), "Vec<Evidence>".to_owned()),
+            ("Funded".to_owned(), "ChargedShared<Frames>".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_hashes() {
     let actions = CARRIERS
         .iter()
@@ -13696,6 +13718,12 @@ fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_has
         .expect("npos_penalty_actions is a listed carrier");
     let mut types = carrier_types(actions);
     assert!(unclassified_value_fields(&types, actions.hashes, actions.opaque).is_empty());
+    assert!(
+        declared_fields(&source(PENALTY_ACTION_MODEL), "enum Storage {").contains(&(
+            "Planned".to_owned(),
+            "ChargedShared<RetainedPayload<Vec<NposPenaltyAction>>>".to_owned(),
+        ))
+    );
     assert_eq!(
         declared_fields(&source(PENALTY_ACTION_MODEL), "struct Funded {"),
         [

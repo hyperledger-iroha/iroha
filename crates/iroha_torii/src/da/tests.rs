@@ -2534,8 +2534,13 @@ fn owner_refusal_releases_the_original_frame_and_rechecks_a_replacement() {
     assert!(load(&|_| true).unwrap().is_none());
     assert!(!path.exists());
     fs::write(&path, &fixed).unwrap();
+    let verified = load(&|_| false)
+        .expect("load replacement frame")
+        .expect("both witness sets verify");
+    assert_eq!(verified.intent(), &intent);
+    assert_eq!(verified.commitment_digest(), &FIXTURE_COMMITMENT_DIGEST);
     assert!(
-        keep_stored_pin_intent(spool.path(), intent, |_| true)
+        keep_stored_pin_intent(spool.path(), verified, |_| true)
             .unwrap()
             .is_none()
     );

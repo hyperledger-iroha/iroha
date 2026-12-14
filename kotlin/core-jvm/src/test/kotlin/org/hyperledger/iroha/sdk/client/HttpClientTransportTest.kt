@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
-import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
@@ -18,6 +17,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import kotlin.test.Test
 import kotlin.test.assertNotEquals
@@ -31,11 +31,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
+import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.alias.*
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
 import org.hyperledger.iroha.sdk.core.model.FeeChargeLimit
@@ -242,7 +245,12 @@ class HttpClientTransportTest {
         for (input in listOf("", "x".repeat(513), "\uD800")) {
             assertFailsWith<IllegalArgumentException> { RamLfeExecuteRequest.ownerInput(input, "12".repeat(32)) }
         }
-        assertEquals("prepare", sampleHkdfOwnerPolicy().prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val policy = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertEquals("prepare", policy.prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        assertFailsWith<IllegalArgumentException> {
+            sampleIdentifierVerifierPolicy(classicalKey).prepareRequest("private@example.org", "12".repeat(32))
+        }
         assertFailsWith<IllegalArgumentException> { sampleBfvPolicy(sampleBfvParameters()).prepareRequest("private@example.org", "12".repeat(32)) }
         assertFailsWith<IllegalArgumentException> { IdentifierResolveRequest.claim("phone#retail", "+819012345678", "12".repeat(32), sampleOpening()) }
     }
@@ -250,6 +258,12 @@ class HttpClientTransportTest {
     @Test
     fun identifierReceiptVerifierRejectsAdversarialReceipts() {
         val payload = sampleIdentifierResolutionPayload()
+        // Rust RamLfeAttestationPayload with a full-sized synthetic inner opening.
+        // Compare the encoding digest independently of the pure ML-DSA signature.
+        assertEquals(
+            "EAE5D13734A49BE29B90550E65522F7FDF8937C4BF2C885E6645B9F017948C7A",
+            sha256Hex(IdentifierReceiptVerifier.resolutionMessage(payload)),
+        )
         val fixture = signedIdentifierReceiptFixture(payload)
         val policy = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey)
         val receipt = IdentifierResolutionReceipt(
@@ -263,6 +277,32 @@ class HttpClientTransportTest {
             IdentifierReceiptAttestation("signed", fixture.signatureHex.uppercase(), null, null),
         ).verifyResolverAttestation(policy, verifyingKeyNetworkId))
         assertFailsWith<IllegalArgumentException> { receipt.verifyResolverAttestation(policy, otherNetworkId) }
+        val inactive = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, active = false)
+        assertFalse(receipt.verifyResolverAttestation(inactive, verifyingKeyNetworkId))
+        val wrongResolver = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertNotEquals(fixture.resolverPublicKey, wrongResolver.resolverPublicKey)
+        assertFalse(receipt.verifyResolverAttestation(wrongResolver, verifyingKeyNetworkId))
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        val weakOpener = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, openingKey = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(weakOpener, verifyingKeyNetworkId))
+        val extraneousPhoneKey = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, phoneAttestor = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(extraneousPhoneKey, verifyingKeyNetworkId))
+        val bare = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        for (message in listOf(
+            bare,
+            IrohaHash.prehash(bare),
+            "iroha.ram_lfe.execution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) + bare,
+        )) {
+            val otherSignature = signedIdentifierReceiptFixture(payload, message = message)
+            val other = IdentifierResolutionReceipt(payload, IdentifierReceiptAttestation("signed", otherSignature.signatureHex, null, null))
+            assertFalse(other.verifyResolverAttestation(policy, verifyingKeyNetworkId))
+        }
+        val mlDsa65 = signedIdentifierReceiptFixture(payload, algorithm = SigningAlgorithm.ML_DSA)
+        val weakResolver = sampleIdentifierVerifierPolicy(mlDsa65.resolverPublicKey)
+        assertFalse(IdentifierResolutionReceipt(
+            payload,
+            IdentifierReceiptAttestation("signed", mlDsa65.signatureHex, null, null),
+        ).verifyResolverAttestation(weakResolver, verifyingKeyNetworkId))
 
         val tamperedReceipt = IdentifierResolutionReceipt(
             sampleIdentifierResolutionPayload(outputCiphertextHash = "67".repeat(32)),
@@ -645,7 +685,14 @@ class HttpClientTransportTest {
             string(fixture, "canonical_payload_sha256"),
             sha256Hex(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)),
         )
-        assertTrue(receipt.verifyResolverAttestation(policy, intendedNetworkId))
+        // The diagnostic BFV vector still tests exact wire bytes and raw Ed25519 signing.
+        val prehash = IrohaHash.prehash(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload))
+        val key = requireNotNull(decodePublicKeyLiteral(policy.resolverPublicKey))
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(key.keyBytes, 0))
+        verifier.update(prehash, 0, prehash.size)
+        assertTrue(verifier.verifySignature(hexToBytes(requireNotNull(receipt.attestation.signature))))
+        assertFalse(receipt.verifyResolverAttestation(policy, intendedNetworkId))
 
         for (policyId in listOf(" phone#retail", "phone#retail ", "phone #retail", "phone# retail")) {
             val mutatedReceipt = identifierReceiptFromFixture(
@@ -5360,7 +5407,7 @@ class HttpClientTransportTest {
         return SignedTransaction(
             encoded,
             signature,
-            TestEd25519Keys.witness(seed + 2),
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }
@@ -5507,24 +5554,22 @@ class HttpClientTransportTest {
         val signatureHex: String,
     )
 
-    private fun signedIdentifierReceiptFixture(payload: IdentifierResolutionPayload): IdentifierReceiptFixture {
-        val generator = KeyPairGenerator.getInstance("Ed25519")
-        val keyPair = generator.generateKeyPair()
-        val rawPublicKey = rawEd25519PublicKey(keyPair)
-        val payloadBytes = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        val message = IrohaHash.prehash(payloadBytes)
-        val signer = Signature.getInstance("Ed25519")
-        signer.initSign(keyPair.private)
-        signer.update(message)
-        return IdentifierReceiptFixture(
-            resolverPublicKey = "ed25519:" + encodePublicKeyMultihash(0x01, rawPublicKey),
-            signatureHex = hex(signer.sign()).lowercase(),
-        )
-    }
-
-    private fun rawEd25519PublicKey(keyPair: KeyPair): ByteArray {
-        val encoded = keyPair.public.encoded
-        return encoded.copyOfRange(encoded.size - 32, encoded.size)
+    private fun signedIdentifierReceiptFixture(
+        payload: IdentifierResolutionPayload,
+        message: ByteArray = "iroha.identifier.resolution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) +
+            IdentifierReceiptCanonicalEncoder.encodePayload(payload),
+        algorithm: SigningAlgorithm = SigningAlgorithm.ML_DSA_87,
+    ): IdentifierReceiptFixture {
+        val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 0x42 })
+        try {
+            val curve = if (algorithm == SigningAlgorithm.ML_DSA_87) 0x10 else 0x02
+            return IdentifierReceiptFixture(
+                resolverPublicKey = encodePublicKeyMultihash(curve, publicKey),
+                signatureHex = hex(NativeSignerBridge.signDetached(algorithm, privateKey, message)).lowercase(),
+            )
+        } finally {
+            privateKey.fill(0)
+        }
     }
 
     private fun sampleIdentifierResolutionPayload(
@@ -5547,7 +5592,7 @@ class HttpClientTransportTest {
                 executedAtMs = 42L,
                 expiresAtMs = 142L,
             ),
-            opening = sampleOpening(),
+            opening = RamLfeOutputOpening(sampleOpening().payload, "aa".repeat(SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH)),
             opaqueId = "opaque:" + "11".repeat(32),
             receiptHash = "22".repeat(31) + "23",
             uaid = "uaid:" + "33".repeat(31) + "35",
@@ -5557,20 +5602,24 @@ class HttpClientTransportTest {
     private fun sampleIdentifierVerifierPolicy(
         resolverPublicKey: String,
         policyId: String = "email#retail",
+        active: Boolean = true,
+        openingKey: String = resolverPublicKey,
+        phoneAttestor: String? = null,
     ): IdentifierPolicySummary =
         IdentifierPolicySummary(
             policyId = policyId,
-            programId = policyId,
+            programId = "identifier_lookup_retail",
             owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.PHONE_E164,
+            active = active,
+            normalization = IdentifierNormalization.EMAIL_ADDRESS,
             resolverPublicKey = resolverPublicKey,
             backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = "bfv-v1",
+            inputEncryption = null,
             inputEncryptionPublicParameters = null,
             inputEncryptionPublicParametersDecoded = null,
             note = null,
-            outputOpeningPublicKey = resolverPublicKey,
+            outputOpeningPublicKey = openingKey,
+            phoneRetailAttestorPublicKey = phoneAttestor,
         )
 
     private fun hex(bytes: ByteArray): String =
@@ -6230,21 +6279,6 @@ class HttpClientTransportTest {
             inputEncryption = "bfv-v1",
             inputEncryptionPublicParameters = null,
             inputEncryptionPublicParametersDecoded = parameters,
-            note = null,
-            outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-        )
-    private fun sampleHkdfOwnerPolicy(): IdentifierPolicySummary =
-        IdentifierPolicySummary(
-            policyId = "string#retail",
-            programId = "string-retail-fixture",
-            owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.EXACT,
-            resolverPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-            backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = null,
-            inputEncryptionPublicParameters = null,
-            inputEncryptionPublicParametersDecoded = null,
             note = null,
             outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
         )

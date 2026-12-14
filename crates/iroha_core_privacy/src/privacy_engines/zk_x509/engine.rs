@@ -105,9 +105,11 @@ const SHA_DISCLOSURE_SHAPE_COUNT_V1: usize = 5;
 // a7d5eaa2 lacked; it also reaches this pin only through field 9. So are the
 // digests of every other verifier-derived fixed table in fields 29 to 35,
 // which 82e3b93f lacked; 82e3b93f is exactly this manifest's first 29 fields.
+// Fixed-width account commitments change only field 33 of 694620f9. The
+// Projection rows bind both the statement digest and the encoded wallet.
 const ZK_X509_COMPILED_PROFILE_DIGEST_V1: Option<[u8; 32]> = Some([
-    0x69, 0x46, 0x20, 0xf9, 0xaf, 0x23, 0xd3, 0x40, 0xe0, 0x17, 0xf2, 0x01, 0xac, 0x25, 0xae, 0xbe,
-    0x7b, 0xc1, 0x5d, 0x36, 0xee, 0xf9, 0x0d, 0xdb, 0x16, 0x22, 0x0e, 0x2a, 0x3a, 0x1f, 0xb0, 0x18,
+    0xe8, 0x68, 0x8e, 0x55, 0xba, 0x38, 0xb8, 0xd2, 0xf5, 0xf4, 0x2f, 0x53, 0xea, 0xfc, 0x5d, 0xb0,
+    0xad, 0xd1, 0x65, 0xfe, 0x8d, 0x35, 0x94, 0xd1, 0x10, 0x0a, 0x26, 0xc2, 0x55, 0x0d, 0xb2, 0x25,
 ]);
 /// Exact algebraic-schedule-bearing profile required by MAIN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1008,6 +1010,29 @@ mod tests {
         );
         assert_ne!(old, current);
         assert_eq!(Some(current), ZK_X509_COMPILED_PROFILE_DIGEST_V1);
+        let mut supplied =
+            super::super::stark::construct_zk_x509_main_verifier_profile_v1().unwrap();
+        supplied.compiled_profile_digest = old;
+        assert!(super::super::stark::validate_zk_x509_main_verifier_profile_v1(supplied).is_err());
+    }
+    #[test]
+    fn compiled_profile_rejects_the_pre_commitment_wallet_projection() {
+        let (sha, p256, binding) = compiled_profile_schedule_digests_v1().unwrap();
+        let mut fields = compiled_profile_fields_v1(&sha, &p256, &binding);
+        // Replacing just the five-shape Projection digest must reconstruct the
+        // entire previous manifest. All other schedule commitments are unchanged.
+        let previous = hex::decode(concat!(
+            "f60b479c5fda8b4b6768b50f82d1170dd0a0ec38e88b6204",
+            "6ed73ce608231e8992be87d0ac5439d2b484803266ee6690",
+        ))
+        .unwrap();
+        assert_ne!(fields[33], previous.as_slice());
+        fields[33] = &previous;
+        let old = independent_compiled_profile_digest_v1(&fields);
+        assert_eq!(
+            hex::encode(old),
+            "694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018"
+        );
         let mut supplied =
             super::super::stark::construct_zk_x509_main_verifier_profile_v1().unwrap();
         supplied.compiled_profile_digest = old;

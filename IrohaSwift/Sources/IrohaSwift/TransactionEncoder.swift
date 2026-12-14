@@ -548,10 +548,21 @@ enum SingleInstructionSwiftNoritoEncoder {
         signature: Data,
         authorityWitness: AuthorityWitness
     ) throws -> SignedTransactionEnvelope {
-        let signed = try encodeCompactSignedTransaction(
-            signature: signature,
+        try signedEnvelope(transactionPayload: transactionPayload, authorityWitness: authorityWitness) { signature }
+    }
+
+    /// Request the signature only after binding the witness to the payload's authority
+    /// (`specs/account_id_commitment.md` section 5.1).
+    static func signedEnvelope(
+        transactionPayload: Data,
+        authorityWitness: AuthorityWitness,
+        makeSignature: () throws -> Data
+    ) throws -> SignedTransactionEnvelope {
+        let signed = try signedTransaction(
             transactionPayload: transactionPayload,
-            authorityWitness: authorityWitness
+            authorityWitness: authorityWitness,
+            layout: .compact,
+            makeSignature: makeSignature
         )
         return SignedTransactionEnvelope(
             norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed, payload: nil,
@@ -572,17 +583,54 @@ enum SingleInstructionSwiftNoritoEncoder {
         authorityWitness: AuthorityWitness,
         layout: NoritoWireLayout
     ) throws -> Data {
-        try encodeSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload,
-            authorityWitness: authorityWitness,
+        try signedTransaction(
+            transactionPayload: transactionPayload, authorityWitness: authorityWitness, layout: layout
+        ) { signature }
+    }
+
+    private static func signedTransaction(
+        transactionPayload: Data,
+        authorityWitness: AuthorityWitness,
+        layout: NoritoWireLayout,
+        makeSignature: () throws -> Data
+    ) throws -> Data {
+        // This encoder writes an absent multisig bundle, so only a single key can authorize it.
+        guard case .single = authorityWitness else {
+            throw SwiftTransactionEncoderError.invalidInput("a single signature requires a single-key witness")
+        }
+        // The witness must build the authority (`AccountId::new(witness) == authority`).
+        guard AccountIdCodec.binds(
+            authorityWitness,
+            authorityPayload: try payloadAuthority(transactionPayload, layout: layout),
             layout: layout
-        )
+        ) else {
+            throw SwiftTransactionEncoderError.invalidInput("the signing key does not build the transaction authority")
+        }
+        let signature = try makeSignature()
+        // `SignedTransaction.signature` contains the `TransactionSignature`
+        // tuple-newtype. Its sole field wraps the transparent
+        // `SignatureOf<TransactionPayload>`/`Signature` byte-vector payload.
+        var transactionSignature = NoritoLayoutWriter(layout: layout)
+        transactionSignature.writeField(NoritoLayoutCodec.encodeConstVec(signature, layout: layout))
+
+        var signedTransaction = NoritoLayoutWriter(layout: layout)
+        signedTransaction.writeField(transactionSignature.data)
+        signedTransaction.writeField(transactionPayload)
+        signedTransaction.writeField(encodeNoneOption())
+        signedTransaction.writeField(authorityWitness.encode(layout: layout))
+        return signedTransaction.data
     }
 
     /// The single-key witness of `signingKey`.
     static func authorityWitness(of signingKey: SigningKey) throws -> AuthorityWitness {
         .single(algorithm: signingKey.algorithm, publicKey: try signingKey.canonicalPublicKeyPayload())
+    }
+
+    /// Sign the exact compact payload and carry the same key as its authority witness.
+    static func signedEnvelope(transactionPayload: Data, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
+        try signedEnvelope(transactionPayload: transactionPayload, authorityWitness: authorityWitness(of: signingKey)) {
+            try signingKey.sign(IrohaHash.hash(transactionPayload))
+        }
     }
 
     static func encodeExecutableBatch(
@@ -601,18 +649,7 @@ enum SingleInstructionSwiftNoritoEncoder {
             ttlMs: ttlMs, nonce: nonce, entries: entries, feePayment: feePayment,
             metadata: metadata
         )
-        let signature = try signingKey.sign(IrohaHash.hash(payload))
-        let signed = try encodeCompactSignedTransaction(
-            signature: signature,
-            transactionPayload: payload,
-            authorityWitness: try authorityWitness(of: signingKey)
-        )
-        return SignedTransactionEnvelope(
-            norito: encodeVersionedSignedTransaction(signed),
-            signedTransaction: signed,
-            payload: nil,
-            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(payload))
-        )
+        return try signedEnvelope(transactionPayload: payload, signingKey: signingKey)
     }
 
     static func encodeCommitContractDeployment(
@@ -639,17 +676,7 @@ enum SingleInstructionSwiftNoritoEncoder {
             networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
             ttlMs: ttlMs, feePayment: feePayment, instructionPayload: wire.data
         )
-        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signed = try encodeCompactSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload,
-            authorityWitness: try authorityWitness(of: signingKey)
-        )
-        return SignedTransactionEnvelope(
-            norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed,
-            payload: nil,
-            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
-        )
+        return try signedEnvelope(transactionPayload: transactionPayload, signingKey: signingKey)
     }
 
     static func encodeAliasSetupPlan(
@@ -693,18 +720,7 @@ enum SingleInstructionSwiftNoritoEncoder {
             feePayment: feePayment,
             instructionPayloads: instructionPayloads
         )
-        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signedTransaction = try encodeCompactSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload,
-            authorityWitness: try authorityWitness(of: signingKey)
-        )
-        return SignedTransactionEnvelope(
-            norito: encodeVersionedSignedTransaction(signedTransaction),
-            signedTransaction: signedTransaction,
-            payload: nil,
-            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
-        )
+        return try signedEnvelope(transactionPayload: transactionPayload, signingKey: signingKey)
     }
 
     static func encodeAliasLifecyclePlan(
@@ -746,18 +762,7 @@ enum SingleInstructionSwiftNoritoEncoder {
             feePayment: feePayment,
             instructionPayload: wire.data
         )
-        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signedTransaction = try encodeCompactSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload,
-            authorityWitness: try authorityWitness(of: signingKey)
-        )
-        return SignedTransactionEnvelope(
-            norito: encodeVersionedSignedTransaction(signedTransaction),
-            signedTransaction: signedTransaction,
-            payload: nil,
-            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
-        )
+        return try signedEnvelope(transactionPayload: transactionPayload, signingKey: signingKey)
     }
 
     private static func encodeNetworkTransactionPayload(
@@ -838,52 +843,11 @@ enum SingleInstructionSwiftNoritoEncoder {
         return TransactionExecutableWire.encodeBatch(itemPayloads: itemPayloads, layout: .compact)
     }
 
-    private static func encodeCompactSignedTransaction(
-        signature: Data,
-        transactionPayload: Data,
-        authorityWitness: AuthorityWitness
-    ) throws -> Data {
-        try encodeSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload,
-            authorityWitness: authorityWitness,
-            layout: .compact
-        )
-    }
-
     /// The authority field of an encoded transaction payload (its second field).
     static func payloadAuthority(_ transactionPayload: Data, layout: NoritoWireLayout) throws -> Data {
         var reader = CanonicalNoritoReader(data: Data(transactionPayload))
         _ = try reader.readField(layout: layout)
         return try reader.readField(layout: layout)
-    }
-
-    private static func encodeSignedTransaction(
-        signature: Data,
-        transactionPayload: Data,
-        authorityWitness: AuthorityWitness,
-        layout: NoritoWireLayout
-    ) throws -> Data {
-        // The witness must build the authority (`AccountId::new(witness) == authority`).
-        guard AccountIdCodec.binds(
-            authorityWitness,
-            authorityPayload: try payloadAuthority(transactionPayload, layout: layout),
-            layout: layout
-        ) else {
-            throw SwiftTransactionEncoderError.invalidInput("the signing key does not build the transaction authority")
-        }
-        // `SignedTransaction.signature` contains the `TransactionSignature`
-        // tuple-newtype. Its sole field wraps the transparent
-        // `SignatureOf<TransactionPayload>`/`Signature` byte-vector payload.
-        var transactionSignature = NoritoLayoutWriter(layout: layout)
-        transactionSignature.writeField(NoritoLayoutCodec.encodeConstVec(signature, layout: layout))
-
-        var signedTransaction = NoritoLayoutWriter(layout: layout)
-        signedTransaction.writeField(transactionSignature.data)
-        signedTransaction.writeField(transactionPayload)
-        signedTransaction.writeField(encodeNoneOption())
-        signedTransaction.writeField(authorityWitness.encode(layout: layout))
-        return signedTransaction.data
     }
 
     // The entrypoint hash is defined for the compact layout only.
@@ -950,12 +914,7 @@ struct SwiftTransactionEncoder {
                                creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
         _ = try privateKeyBytes(from: signingKey)
         let payload = try transferPayload(transfer: transfer, creationTimeMs: creationTimeMs)
-        let signature = try signingKey.sign(IrohaHash.hash(payload))
-        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-            transactionPayload: payload,
-            signature: signature,
-            authorityWitness: try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey)
-        )
+        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signingKey: signingKey)
     }
 
     /// One canonical native transfer instruction, with the exact caller memo in signed metadata.

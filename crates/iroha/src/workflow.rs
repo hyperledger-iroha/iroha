@@ -28,6 +28,8 @@
 //! Capability logic comes from a [`WorkflowDriver`]; this module contains no
 //! key-generation or threshold cryptography.
 
+mod bytes;
+pub use bytes::{WorkflowBytes, WorkflowBytesError};
 pub mod contract;
 mod engine;
 mod error;

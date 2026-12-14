@@ -567,12 +567,13 @@ fn journal_effect_digest(journal: &WorkflowJournalV1) -> Result<Hash> {
 }
 
 fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
-    configured_client(
+    Ok(configured_client(
         &input.pins,
         &input.intent,
         input.account_chain_discriminant,
         &input.endpoint,
-    )
+    )?
+    .account_client()?)
 }
 
 pub(super) fn configured_client(
@@ -580,7 +581,7 @@ pub(super) fn configured_client(
     intent: &PrivateSettlementProofIntentV1,
     account_chain_discriminant: u16,
     endpoint: &str,
-) -> Result<iroha::client::AccountClient> {
+) -> Result<SdkClient> {
     use iroha_config_base::{
         read::ConfigReader,
         toml::{TomlSource, Writer as TomlWriter},
@@ -612,7 +613,7 @@ pub(super) fn configured_client(
         .map_err(|error| eyre!("cold SDK client configuration: {error:?}"))?
         .parse()
         .map_err(|error| eyre!("cold SDK client configuration values: {error:?}"))?;
-    Ok(SdkClient::builder(config).build()?.account_client()?)
+    Ok(SdkClient::builder(config).build()?)
 }
 pub(super) fn verifier(input: &ChildInput) -> Result<SumeragiFinalityVerifier> {
     pinned_verifier(&input.pins, &input.intent, &input.original_genesis)
