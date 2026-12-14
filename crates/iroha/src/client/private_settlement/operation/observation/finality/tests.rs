@@ -253,7 +253,7 @@ async fn found(
 }
 
 #[tokio::test]
-async fn prefetch_charges_each_missing_height_and_warm_recovery_reads_nothing() {
+async fn pipeline_reads_each_missing_height_in_order_and_warm_recovery_reads_nothing() {
     let _files = FILE_TESTS.acquire().await.unwrap();
     for gap in [1_u64, 4, 16] {
         let target = 2 + gap;
@@ -280,9 +280,10 @@ async fn prefetch_charges_each_missing_height_and_warm_recovery_reads_nothing() 
         let warm = started.elapsed();
         assert_eq!(saved.height(), target);
         assert!(execution.result().is_ok());
-        let mut reads = fixture.reads.lock().unwrap().clone();
-        reads.sort_unstable();
-        assert_eq!(reads, (3..=target).collect::<Vec<_>>());
+        assert_eq!(
+            *fixture.reads.lock().unwrap(),
+            (3..=target).collect::<Vec<_>>()
+        );
         eprintln!(
             "finality_gap={gap} cold_ns={} warm_ns={}",
             cold.as_nanos(),

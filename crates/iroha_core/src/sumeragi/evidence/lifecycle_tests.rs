@@ -54,10 +54,18 @@ fn replace_record(
     key: Hash,
     record: crate::state::RetainedEvidenceRecord,
 ) {
-    let mut records = state.world.consensus_evidence.block();
-    records.remove(original_key);
-    records.insert(key, record);
-    records.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_remove_admitted(original_key)
+                .map_err(|(_, error)| error)?;
+            records
+                .try_insert_admitted(key, record)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
 }
 fn assert_refusal_preserves_original_tip(
     state: &State,

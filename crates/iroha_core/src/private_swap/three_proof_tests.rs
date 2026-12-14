@@ -5,7 +5,7 @@
 //! Governed auditors open the capsules and sign the two final manifest legs.
 use std::{fs, path::Path};
 
-use iroha_crypto::{Algorithm, Hash, KeyPair};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     asset::AssetDefinitionId,
     nexus::{
@@ -17,7 +17,7 @@ use iroha_data_model::{
         private_settlement_sidecar_material_digest_v1,
     },
 };
-use iroha_model_base::domain::DomainId;
+use iroha_model_base::{domain::DomainId, peer::PeerId};
 use rand::{SeedableRng as _, rngs::StdRng};
 
 use super::{
@@ -85,13 +85,53 @@ pub(crate) enum ExchangeProofsV1 {
     CustodyOnly,
 }
 
-/// Fix the governed currency and audit policy of each side before deriving the order.
-fn market() -> (PricedCoreFixtureV1, [ApsSidecarMaterialFixtureV1; 2]) {
+/// Use only the second fixture auditor for the quote payment. Rebuild its
+/// policy before governance, the capsule and both proofs bind that policy.
+fn separate_quote_auditor() -> ApsSidecarMaterialFixtureV1 {
+    let mut leg = aps::aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(2, 1);
+    let quote = leg.additional_auditors.pop().expect("second auditor");
+    let mut body = leg.sidecar.policy.body.clone();
+    body.auditors
+        .retain(|entry| entry.auditor_id == quote.auditor);
+    assert_eq!(body.auditors.len(), 1);
+    body.min_approvals = 1;
+    leg.sidecar.policy = PrivateSettlementAuditPolicyV1::new(body).expect("quote policy");
+    leg.auditor = quote.auditor;
+    leg.signing = quote.signing;
+    leg.hybrid = quote.hybrid;
+    leg
+}
+
+/// Fix the governed currency, ordered validators and audit policy of each
+/// side before deriving the order. Ordinary fixture keys remain untouched.
+fn market(
+    quote_keys: Option<&[KeyPair; 4]>,
+) -> (PricedCoreFixtureV1, [ApsSidecarMaterialFixtureV1; 2]) {
     let mut fixture = priced_fixture_with_market(true, shape_apx1_market_v1);
+    if let Some(keys) = quote_keys {
+        let mut authority = fixture.authority(&fixture.market, 1);
+        assert!(fixture.ledger.authorities.remove(&authority));
+        authority.validators = keys
+            .iter()
+            .map(|key| PeerId::from(key.public_key().clone()))
+            .collect();
+        authority.validator_set_hash = HashOf::new(&authority.validators);
+        authority.validator_pops = keys
+            .iter()
+            .map(|key| {
+                iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("quote validator PoP")
+            })
+            .collect();
+        assert!(fixture.ledger.authorities.insert(authority));
+    }
     let legs = [0_u8, 1].map(|ordinal| {
         let index = usize::from(ordinal);
         let side = &mut fixture.market.sides[index];
-        let mut leg = aps::aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(1, ordinal);
+        let mut leg = if index == 1 && quote_keys.is_some() {
+            separate_quote_auditor()
+        } else {
+            aps::aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(1, ordinal)
+        };
         let text = &mut leg.plaintext;
         text.pool_id = side.pool_id;
         assert_eq!(text.route, side.route);
@@ -316,7 +356,14 @@ fn prove_leg(
 pub(crate) fn exchange_with_proofs(
     proofs: ExchangeProofsV1,
 ) -> (PricedCoreFixtureV1, PricedEvidenceV1, [AuditLegV1; 2]) {
-    let (mut fixture, [base, quote]) = market();
+    exchange_for_committees(proofs, None)
+}
+
+fn exchange_for_committees(
+    proofs: ExchangeProofsV1,
+    quote_keys: Option<&[KeyPair; 4]>,
+) -> (PricedCoreFixtureV1, PricedEvidenceV1, [AuditLegV1; 2]) {
+    let (mut fixture, [base, quote]) = market(quote_keys);
     let mut swap = Apx1SwapV1::honest(&fixture.market, EXPIRY_HEIGHT);
     // Start with the intent and the full public terms. Replace each draft
     // transition with the plan over the two actual input commitments.
@@ -383,8 +430,10 @@ pub(crate) fn exchange_with_proofs(
 }
 
 /// Exchange base and quote in the State relayer test using three genuine proofs.
-pub(crate) fn proven_exchange() -> (PricedCoreFixtureV1, PricedEvidenceV1, [AuditLegV1; 2]) {
-    let (fixture, evidence, audits) = exchange_with_proofs(ExchangeProofsV1::All);
+pub(crate) fn proven_exchange(
+    quote_keys: Option<&[KeyPair; 4]>,
+) -> (PricedCoreFixtureV1, PricedEvidenceV1, [AuditLegV1; 2]) {
+    let (fixture, evidence, audits) = exchange_for_committees(ExchangeProofsV1::All, quote_keys);
     let proofs = Apz1PricedLegProofSystemV1 {
         canonical_genesis_hash: genesis(),
     };
@@ -573,6 +622,7 @@ fn certify_leg(
     state: &State,
     stores: &[tempfile::TempDir],
     height: u64,
+    keys: [&[KeyPair]; 2],
 ) -> PricedAvailabilityCertificateV1 {
     let ordinal = request.leg_ordinal;
     let index = usize::from(ordinal);
@@ -582,7 +632,15 @@ fn certify_leg(
     let shares = [0_usize, 1, 2].map(|member| {
         let root = stores[index * 3 + member].path();
         let store = open_store(root);
-        let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[member].clone()).unwrap();
+        let signer = PrivateSettlementPhaseSignerV1::new(keys[index][member].clone()).unwrap();
+        if member == 0 && authority.validator_set_hash != other.validator_set_hash {
+            let outsider = PrivateSettlementPhaseSignerV1::new(keys[1 - index][0].clone()).unwrap();
+            assert_eq!(
+                outsider.priced_availability_share(state, &store, &upload, height),
+                Err(Rejected)
+            );
+            assert_custody_files(root, &[]);
+        }
         if index == 0 && member == 0 {
             check_upload_refusals(upload, state, &store, &signer, root, height);
         }
@@ -624,6 +682,14 @@ fn certify_leg(
     let mut mixed = shares.clone();
     mixed[1].body.shared_bytes -= 1;
     assert_eq!(aggregate(&mixed), Err(Rejected));
+    if authority.validator_set_hash != other.validator_set_hash {
+        // Keep the exact body and three valid signatures, changing only membership.
+        let mut foreign = shares.clone();
+        foreign[1] = expected_body
+            .sign_after_custody(&keys[1 - index][1])
+            .unwrap();
+        assert_eq!(aggregate(&foreign), Err(Rejected));
+    }
     assert_eq!(
         PricedAvailabilityCertificateV1::aggregate(&other, &shares),
         Err(Rejected)
@@ -658,16 +724,80 @@ fn certify_leg(
     certificate
 }
 
+fn check_foreign_auditor_refusals(
+    fixture: &PricedCoreFixtureV1,
+    request: &PricedPrepareRequestV1,
+    audit: &AuditLegV1,
+    other: &AuditLegV1,
+    height: u64,
+) {
+    let index = usize::from(request.leg_ordinal);
+    let authority = fixture.authority(&fixture.market, index);
+    let pool = fixture.market.sides[index].key();
+    let governance = &fixture.ledger.notes.governance[&pool];
+    let own = &audit.credentials;
+    let foreign = &other.credentials;
+    assert_ne!(own.auditor, foreign.auditor);
+    assert_ne!(own.signing.public_key(), foreign.signing.public_key());
+    assert_ne!(
+        audit.policy.body.auditors[0].encryption_key,
+        other.policy.body.auditors[0].encryption_key
+    );
+    // Vary just one credential at a time against a valid local payment.
+    // The business evaluator must never receive a foreign auditor's view.
+    for (id, signing, hybrid, expected) in [
+        (
+            &foreign.auditor,
+            &own.signing,
+            &own.hybrid,
+            AuditError::UnauthorizedAuditor,
+        ),
+        (
+            &own.auditor,
+            &foreign.signing,
+            &own.hybrid,
+            AuditError::SigningKeyMismatch,
+        ),
+        (
+            &own.auditor,
+            &own.signing,
+            &foreign.hybrid,
+            AuditError::CapsuleAuthenticationFailed,
+        ),
+    ] {
+        let provider = SoftwarePrivateSettlementAuditorCredentialsV1::new(hybrid.secret(), signing);
+        assert_eq!(
+            approve_priced_leg_v1(
+                &request.manifest,
+                &request.local,
+                &audit.capsule,
+                &audit.policy,
+                governance,
+                &authority,
+                id,
+                &provider,
+                |_| panic!("unauthorized auditor reached policy evaluation"),
+                height,
+            ),
+            Err(expected)
+        );
+    }
+}
+
 fn audit_leg(
     fixture: &PricedCoreFixtureV1,
     request: &PricedPrepareRequestV1,
     audit: &AuditLegV1,
+    other: Option<&AuditLegV1>,
     height: u64,
 ) -> PrivateSettlementAuditApprovalV1 {
     let index = usize::from(request.leg_ordinal);
     let authority = fixture.authority(&fixture.market, index);
     let pool = fixture.market.sides[index].key();
     let governance = &fixture.ledger.notes.governance[&pool];
+    if let Some(other) = other {
+        check_foreign_auditor_refusals(fixture, request, audit, other, height);
+    }
     let provider = SoftwarePrivateSettlementAuditorCredentialsV1::new(
         audit.credentials.hybrid.secret(),
         &audit.credentials.signing,
@@ -740,6 +870,7 @@ pub(crate) fn certify_payments(
     state: &State,
     stores: &[tempfile::TempDir],
     height: u64,
+    keys: [&[KeyPair]; 2],
 ) -> [PricedPrepareEvidenceV1; 2] {
     let certificates = [0, 1].map(|i| {
         certify_leg(
@@ -749,6 +880,7 @@ pub(crate) fn certify_payments(
             state,
             stores,
             height,
+            keys,
         )
     });
     for (leg, certificate) in evidence.manifest.legs.iter_mut().zip(&certificates) {
@@ -760,7 +892,13 @@ pub(crate) fn certify_payments(
     [0, 1].map(|i| PricedPrepareEvidenceV1 {
         policy: audits[i].policy.clone(),
         capsule: audits[i].capsule.clone(),
-        approvals: vec![audit_leg(fixture, &evidence.request(i), &audits[i], height)],
+        approvals: vec![audit_leg(
+            fixture,
+            &evidence.request(i),
+            &audits[i],
+            (evidence.authorities.rosters.len() == 2).then_some(&audits[1 - i]),
+            height,
+        )],
         availability: certificates[i].clone(),
     })
 }

@@ -175,12 +175,28 @@ pub enum AccountIdBytesError {
     /// The canonical hex form is not `0x` followed by lowercase hex pairs.
     #[error("invalid canonical hex account ID")]
     InvalidHexAddress,
-    /// The input exceeds the decoder's bound or an allocation failed.
+    /// The payload exceeds the protocol's symbol bound.
     #[error("account ID decode resource limit exceeded")]
     DecodeResourceLimit,
+    /// The allocator refused scratch for a bounded I105 conversion.
+    #[error("account ID decode allocation of {bytes} bytes failed")]
+    AllocationFailed {
+        /// Requested byte length of the original scratch layout.
+        bytes: u64,
+    },
 }
 
 impl AccountIdBytesError {
+    fn i105_allocation_failure(bytes: usize) -> Self {
+        // SPEC: §13.4 DM60 loses the allocator cause at the original request.
+        if cfg!(all(test, sumeragi_model_mutation = "DM60")) {
+            return Self::DecodeResourceLimit;
+        }
+        Self::AllocationFailed {
+            bytes: u64::try_from(bytes).expect("I105 scratch is bounded by the symbol limit"),
+        }
+    }
+
     /// Stable error code (`specs/account_id_commitment.md` sections 2.3 and 2.4).
     pub const fn code(self) -> &'static str {
         match self {
@@ -197,7 +213,9 @@ impl AccountIdBytesError {
             Self::InvalidI105Char(_) => "ERR_INVALID_I105_CHAR",
             Self::UnsupportedAddressFormat => "ERR_UNSUPPORTED_ADDRESS_FORMAT",
             Self::InvalidHexAddress => "ERR_INVALID_HEX_ADDRESS",
-            Self::DecodeResourceLimit => "ERR_DECODE_RESOURCE_LIMIT",
+            Self::DecodeResourceLimit | Self::AllocationFailed { .. } => {
+                "ERR_DECODE_RESOURCE_LIMIT"
+            }
         }
     }
 }
@@ -841,17 +859,20 @@ fn base105_digits(bytes: &[u8; ACCOUNT_ID_LEN]) -> ([u8; MAX_ID_DIGITS], usize) 
 /// Bytes of base-105 `digits` (each below 105), with one zero byte per leading
 /// zero digit.
 fn base105_to_bytes(digits: &[u8]) -> Result<Vec<u8>, AccountIdBytesError> {
-    #[cfg(test)]
-    if tests::record_conversion(digits.len()) {
-        return Err(AccountIdBytesError::DecodeResourceLimit);
-    }
     let zeros = digits.iter().take_while(|digit| **digit == 0).count();
     let significant = &digits[zeros..];
     // Little-endian 32-bit limbs; each digit adds at most 6.72 bits.
+    let limb_count = significant.len() / 4 + 1;
+    let limb_failure =
+        || AccountIdBytesError::i105_allocation_failure(limb_count * size_of::<u32>());
+    #[cfg(test)]
+    if tests::record_conversion(digits.len()) {
+        return Err(limb_failure());
+    }
     let mut limbs: Vec<u32> = Vec::new();
     limbs
-        .try_reserve_exact(significant.len() / 4 + 1)
-        .map_err(|_| AccountIdBytesError::DecodeResourceLimit)?;
+        .try_reserve_exact(limb_count)
+        .map_err(|_| limb_failure())?;
     for &digit in significant {
         let mut carry = u64::from(digit);
         for limb in &mut limbs {
@@ -867,9 +888,10 @@ fn base105_to_bytes(digits: &[u8]) -> Result<Vec<u8>, AccountIdBytesError> {
         }
     }
     let mut bytes = Vec::new();
+    let capacity = zeros + core::mem::size_of_val(limbs.as_slice());
     bytes
-        .try_reserve_exact(zeros + 4 * limbs.len())
-        .map_err(|_| AccountIdBytesError::DecodeResourceLimit)?;
+        .try_reserve_exact(capacity)
+        .map_err(|_| AccountIdBytesError::i105_allocation_failure(capacity))?;
     bytes.resize(zeros, 0);
     let mut leading = true;
     for limb in limbs.iter().rev() {
@@ -911,7 +933,7 @@ fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountIdBytesError> {
     let mut digits = Vec::new();
     digits
         .try_reserve_exact(symbols)
-        .map_err(|_| AccountIdBytesError::DecodeResourceLimit)?;
+        .map_err(|_| AccountIdBytesError::i105_allocation_failure(symbols))?;
     digits.extend(payload.chars().filter_map(lookup_i105_digit));
     let (body, checksum) = digits.split_at(symbols - I105_CHECKSUM_LEN);
     let bytes = base105_to_bytes(body)?;
@@ -985,7 +1007,8 @@ enum ReadingFault {
 /// longer ones only one is: the reading under `expected` when there is one,
 /// otherwise the first that passes the alphabet and length checks. A reading
 /// over the bound, or an allocator refusal while converting one, ends the
-/// parse with `DecodeResourceLimit` before any later conversion.
+/// parse before any later conversion. Only an allocation failure carries a
+/// refused layout.
 fn decode_numeric_i105(
     rest: &str,
     expected: Option<u16>,
@@ -1029,10 +1052,10 @@ fn decode_numeric_i105(
                 // reading is converted, and no other reading's ID or error
                 // replaces it. SPEC: §13.4 DM58 records it as an undecodable
                 // reading instead.
-                Err(AccountIdBytesError::DecodeResourceLimit)
+                Err(error @ AccountIdBytesError::AllocationFailed { .. })
                     if !cfg!(all(test, sumeragi_model_mutation = "DM58")) =>
                 {
-                    return Err(AccountIdBytesError::DecodeResourceLimit);
+                    return Err(error);
                 }
                 Err(error) => Err(ReadingFault::Undecodable(error)),
                 Ok(bytes) => AccountIdBytes::parse(&bytes).map_err(ReadingFault::Refused),
@@ -1708,6 +1731,39 @@ mod tests {
     }
 
     #[test]
+    fn i105_allocation_failure_preserves_the_refused_layout_and_exact_retry() {
+        use crate::account::address::{AccountAddress, AccountAddressError};
+        use norito::core::DecodeResourceError;
+
+        let original = id(V1_ID);
+        let literal = original.to_i105(SORA);
+        let read = || AccountAddress::from_i105_for_discriminant(&literal, Some(SORA));
+        assert_eq!(read().unwrap().id_bytes(), &original);
+        REFUSED_CONVERSION.set(Some(0));
+        let (result, conversions) = converting(read);
+        REFUSED_CONVERSION.set(None);
+        // Vector 1 has 59 digits without leading zeros and needs 15 u32 limbs.
+        assert_eq!(conversions, [59]);
+        let error = result.unwrap_err();
+        assert_eq!(error.code_str(), "ERR_DECODE_RESOURCE_LIMIT");
+        assert!(
+            matches!(
+                error,
+                AccountAddressError::DecodeResource(DecodeResourceError::AllocationFailed {
+                    bytes: 60
+                })
+            ),
+            "I105 allocation failure must preserve the original limb layout"
+        );
+        assert_eq!(read().unwrap().id_bytes(), &original);
+        let over = format!("sora{}", "2".repeat(MAX_I105_PAYLOAD_SYMBOLS + 1));
+        assert!(matches!(
+            AccountAddress::from_i105_for_discriminant(&over, Some(SORA)),
+            Err(AccountAddressError::DecodeResourceLimit)
+        ));
+    }
+
+    #[test]
     fn numeric_conversion_refusal_ends_the_parse_before_a_later_reading() {
         let single = id(V1_ID);
         // `n4` reads one symbol more than `n42` and converts first.
@@ -1725,8 +1781,12 @@ mod tests {
             REFUSED_CONVERSION.set(None);
             // The allocator's refusal of one reading decides the parse: no
             // later reading is converted, and its ID is not returned.
-            assert_eq!(result, Err(AccountIdBytesError::DecodeResourceLimit));
+            assert!(matches!(
+                result,
+                Err(AccountIdBytesError::AllocationFailed { .. })
+            ));
             assert_eq!(conversions.len(), 1);
+            assert_eq!(AccountIdBytes::from_i105(&literal), Ok((42, single)));
         }
     }
 
@@ -1961,6 +2021,12 @@ mod tests {
 
     #[test]
     fn every_error_has_a_distinct_code() {
+        // Both resource causes expose the same code. Core needs the typed
+        // distinction to defer only an unfinished conversion.
+        assert_eq!(
+            AccountIdBytesError::AllocationFailed { bytes: 60 }.code(),
+            AccountIdBytesError::DecodeResourceLimit.code()
+        );
         let errors = [
             AccountIdBytesError::InvalidLength,
             AccountIdBytesError::UnexpectedExtensionFlag,

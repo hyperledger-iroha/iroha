@@ -11,11 +11,37 @@ execution relation and opening proofs are not implemented. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
 remain unfinished.
-Encrypted policy registration, activation, restored-state validation and
-receipts still reject in both signed and proof modes, and no Core, Torii or SDK
-path consumes the canonical V1 types yet. This is an implementation contract
-for the remaining [ZK03 work](zk_first_release_goals.md) under the
-[delivery plan](zk_delivery_plan.md), not a new proof format.
+The [Taira evaluation](#taira-affine-evaluation) runs the canonical affine
+evaluator on public input. Encrypted policy registration, activation,
+restored-state validation and receipts still reject in both signed and proof
+modes. This contract tracks the remaining [ZK03 work](zk_first_release_goals.md)
+under the [delivery plan](zk_delivery_plan.md).
+
+## Taira affine evaluation
+
+`POST /v1/ram-lfe/taira/affine` accepts a canonical account signature over a
+Norito JSON [request](../crates/iroha_torii_shared/src/ram_lfe.rs) of at most
+256 bytes. The [handler](../crates/iroha_torii/src/ram_lfe_taira.rs) checks the
+Taira chain UUID, I105 discriminant 369 and the exact genesis identity in
+`network_id`. The `challenge` is **public** and contains 32 synthetic bytes as
+64 lowercase hex digits. Use the [CLI command](../crates/iroha_cli/README.md)
+with a registered account. A node admits one evaluation at a time, including
+work still running after a disconnect.
+
+For each call the [evaluator](../crates/iroha_crypto/src/ram_lfe/taira.rs)
+generates fresh local keys, encrypts the packed input under the N32768 q6
+RNS-BGV review profile, checks a ciphertext square with relinearization and
+evaluates a one-query, 256-instruction affine tape on the original encryption.
+It verifies the memory commitment, opened output and padding. For zero-based
+index `i` in 0..31 the public result is
+`((i + 1) * challenge[i] + 32 + i) mod 257`. The
+[client](../crates/iroha/src/client/taira_affine.rs) checks all 32 scalars,
+the challenge, network, profile identity, output level and Galois count.
+
+The node handles encryption and opening itself. A matching response can also
+be computed in clear and supplies no remote execution proof. The result has
+`production_qualified = false`. This path creates no policy, claim, SoraCloud
+job, or settlement receipt and accepts no application keys or ciphertexts.
 
 ## Current implementation and trust boundary
 

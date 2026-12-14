@@ -179,7 +179,12 @@ row grants historical storage authority only; it supplies no monetary authority.
 
 The production lane observer prunes committed frames and refuses to requeue the same canonical
 report. Distinct signed proofs for the same offence still meet the signer replay fence at
-admission, including after restart. Proposer selection and follower
+admission, including after restart. After verifying a single-signer lane proof
+against a committed signer fence, the proposer releases the matching local
+frame on the same State generation. Its bytes and original incarnation must
+match. Same-batch overlaps, root and multi-signer reports, source failures and
+unfinished reads cannot authorize this removal. The committed fence and its
+penalty remain unchanged. Proposer selection and follower
 admission use the same retained original-cut reader: authenticate the global creation and
 admission-parent carriers, restore the signed native branch backwards from the globally merged
 frontier, and keep the original payload and demotion-header owners until verification finishes.

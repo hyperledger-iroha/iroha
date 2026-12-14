@@ -74,6 +74,7 @@ def hermetic_wrapper_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         "check_cargo_target_owner.py",
         "cargo_zigbuild_linux.sh",
         "zig_linux_gnu.py",
+        "rustc_incremental.sh",
         "rustc_parallel_frontend.sh",
     ):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
@@ -929,7 +930,7 @@ def test_incremental_never_dispatches_sccache(tmp_path: Path, inherited: bool) -
     )
     assert result.returncode == 0, result.stderr
     assert environment["CARGO_INCREMENTAL"] == "1"
-    assert environment["RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
     assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert arguments == ["check", "-p", "iroha_core"]
 
@@ -959,13 +960,79 @@ def test_incremental_suppresses_configured_sccache_fallback(tmp_path: Path, sele
     before = config.read_bytes()
     result, environment, arguments = _run_wrapper(
         tmp_path, *(("--incremental",) if selection != "inherited" else ()), "--", "check",
-        extra_env=extra, binaries={"sccache": "#!/bin/sh\nexit 99\n"},
+        extra_env=extra, binaries={"sccache": "#!/bin/sh\nexit 99\n", "rustc": "#!/bin/sh\nexit 0\n"},
     )
     assert result.returncode == 0, result.stderr
-    assert environment["RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
     assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert arguments == ["check"]
     assert config.read_bytes() == before
+
+
+def test_incremental_forwards_the_complete_workspace_compiler_command(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace wrapper"
+    _write_executable(workspace, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 29\n')
+    args = ["compiler with spaces", "--crate-name", "probe", "", "--cfg=flag"]
+    result = subprocess.run([SCRIPT.with_name("rustc_incremental.sh"), workspace, *args],
+                            capture_output=True, text=True)
+    assert result.returncode == 29
+    assert result.stdout.splitlines() == args
+
+
+@pytest.mark.skipif(not shutil.which("cargo") or not shutil.which("rustup"),
+                    reason="real Cargo and Rustup required")
+def test_incremental_reuses_real_cargo_discovery_without_configured_sccache(tmp_path: Path) -> None:
+    shutil.copy2(Path(__file__).resolve().parents[2] / "rust-toolchain.toml", REPO_ROOT)
+    (REPO_ROOT / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname="warm_check"\nversion="0.1.0"\nedition="2024"\n'
+        '[lib]\npath="lib.rs"\n'
+    )
+    (REPO_ROOT / "lib.rs").write_text("//! Offline incremental build fixture.\n")
+    compiler = tmp_path / "compiler"
+    _write_executable(compiler, '#!/bin/sh\nprintf . >> "$0.calls"\nexec rustc "$@"\n')
+    cache = tmp_path / "sccache"
+    _write_executable(cache, '#!/bin/sh\ntouch "$0.called"\nexit 84\n')
+    env = {key: value for key, value in os.environ.items() if key not in CONTROLLED_ENV_VARS}
+    for key in ("RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
+        env.pop(key, None)
+    env.update(CARGO_HOME=str(tmp_path / "cargo-home"), CARGO_CACHE_RUSTC_INFO="1",
+               CARGO_NET_OFFLINE="true", RUSTC=str(compiler))
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=REPO_ROOT, env=env, check=True)
+    config = REPO_ROOT / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text(f"[build]\nrustc-wrapper = {json.dumps(str(cache))}\n")
+    command = [SCRIPT, "--stable-local-metadata", "--incremental", "--",
+               "check", "--lib", "--locked", "--offline", "--message-format=json"]
+    calls = tmp_path / "compiler.calls"
+    for warm in (False, True):
+        before = calls.read_bytes() if calls.exists() else b""
+        result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        messages = (json.loads(line) for line in result.stdout.splitlines() if line.startswith("{"))
+        artifact, = [msg for msg in messages if msg["reason"] == "compiler-artifact"]
+        assert artifact["fresh"] is warm
+        assert not (tmp_path / "sccache.called").exists()
+        # Fresh artifacts alone do not rule out repeated rustc discovery.
+        assert (calls.read_bytes() == before) is warm
+
+    if sys.platform == "darwin":
+        # Cargo strips debug info from the optimized build script. A shell
+        # wrapper that lost the toolchain's library path breaks rust-objcopy
+        # but still returns a successful build.
+        (REPO_ROOT / "build.rs").write_text("fn main() {}\n")
+        del env["RUSTC"]
+        build = [SCRIPT, "--stable-local-metadata", "--incremental", "--",
+                 "build", "--lib", "--locked", "--offline", "--release"]
+        result = subprocess.run(build, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        assert "rust-objcopy" not in result.stderr
+        # A configured workspace wrapper precedes the compiler in Cargo's
+        # argument list. Use a native interpreter to avoid a second /bin/sh.
+        workspace = tmp_path / "workspace-wrapper"
+        _write_executable(workspace, f"#!{sys.executable}\nimport os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
+        env["RUSTC_WORKSPACE_WRAPPER"] = str(workspace)
+        result = subprocess.run(build, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        assert "Compiling warm_check" in result.stderr
+        assert "rust-objcopy" not in result.stderr
+        assert not (tmp_path / "sccache.called").exists()
 
 
 @pytest.mark.parametrize("variable", ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"))
@@ -1164,7 +1231,8 @@ def test_gnu_documented_build_checks_routine_owner_and_dispatches_exact_driver(t
     assert environment["CARGO_TARGET_DIR"] == str(target)
     assert environment["CARGO_BUILD_JOBS"] == "6"
     assert environment["CARGO_INCREMENTAL"] == "1"
-    assert environment["RUSTC_WRAPPER"] == environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
+    assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert environment["CARGO_PROFILE_DEV_DEBUG"] == environment["CARGO_PROFILE_TEST_DEBUG"] == "0"
     assert environment["VERGEN_GIT_SHA"] == "local-fast-build"
     assert environment["IROHA_ZIG_BINARY"] == str(tmp_path / "bin/zig")

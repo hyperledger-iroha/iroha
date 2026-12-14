@@ -8,6 +8,7 @@ mod identifier_owner_routes {
         route_catalog::application_api::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
         route_catalog::application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
         route_catalog::application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
+        route_catalog::application_api::RAM_LFE_TAIRA_AFFINE_POST,
         route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
         route_catalog::application_api::IDENTIFIERS_RESOLVE_POST,
     ];

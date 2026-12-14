@@ -1834,12 +1834,11 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     };
     let bytes = norito::encode_canonical(&transfer).unwrap();
     let source = (bytes.as_ptr(), bytes.len());
-    let first_layout = first.public_key().retained_allocation_layout();
     let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts();
     let control_bytes = controls.iter().map(std::alloc::Layout::size).sum::<usize>();
-    let destination_layout = second.public_key().retained_allocation_layout();
-    let amount_layout = transfer.amount.admission_clone_layout().unwrap();
-    let exact_retained = first_layout.size() + destination_layout.size() + amount_layout.size();
+    // Both AccountIds are inline commitments. Only the quantity's digits
+    // remain charged after the decoder releases its workspace.
+    let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();
     let budget = AllocationBudget::new(control_bytes);
     let blocker = iroha_allocation::ChargedBuffer::<u8>::new(control_bytes, &budget).unwrap();
     let expected = budget.try_reserve_layouts(controls).unwrap_err();
@@ -1863,7 +1862,7 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     assert_eq!(actual, expected, "includes the original release generation");
     assert_eq!(
         allocations, 0,
-        "no key, alignment, quantity or graph copy may precede original pool refusal"
+        "no alignment, quantity or graph copy may precede original pool refusal"
     );
     assert_eq!(budget.reserved_bytes(), control_bytes);
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
@@ -1871,10 +1870,12 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     assert_eq!(budget.reserved_bytes(), 0);
     budget.set_limit_bytes(exact_retained + control_bytes);
     let retry = decode_leg(&bytes, &budget).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(retry.canonical(), &transfer);
+    assert_eq!(retry.allocation_bytes(), Some(exact_retained));
     assert_eq!(
         budget.reserved_bytes(),
         exact_retained,
-        "both real compact keys and native digits stay physically funded"
+        "the native digits remain funded by the original pool"
     );
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     budget.set_limit_bytes(0);

@@ -277,16 +277,22 @@ async fn normal_snapshot_restore_rejects_overdue_pending_consensus_evidence() {
         .expect("original authenticated history and lifecycle");
     let original_tip = *state.view().native_execution_tip.get();
     {
-        let mut records = state.world.consensus_evidence.block();
-        let mut record = records.get(&evidence_key).unwrap().clone();
-        assert_eq!(record.recorded_at_height, 3);
-        assert_eq!(
-            record.penalty_status,
-            EvidencePenaltyStatus::Applied { height: 5 }
-        );
-        record.penalty_status = EvidencePenaltyStatus::Pending;
-        records.insert(evidence_key, record);
-        records.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|records| {
+                let mut record = records.get(&evidence_key).unwrap().clone();
+                assert_eq!(record.recorded_at_height, 3);
+                assert_eq!(
+                    record.penalty_status,
+                    EvidencePenaltyStatus::Applied { height: 5 }
+                );
+                record.penalty_status = EvidencePenaltyStatus::Pending;
+                records
+                    .try_insert_admitted(evidence_key, record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
     }
     assert_eq!(
         *state.view().native_execution_tip.get(),

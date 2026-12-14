@@ -435,63 +435,60 @@ impl<'a> SnapshotJsonField<'a> {
     fn decode_evidence(
         self,
         budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Storage<iroha_crypto::Hash, RetainedEvidenceRecord>, StateRestoreError> {
-        let decoded: Result<
-            Storage<iroha_crypto::Hash, RetainedEvidenceRecord>,
-            StateRestoreError,
-        > = (|| {
-            let (raw, has_original_bytes) = match &self {
-                Self::Borrowed { raw } => (std::borrow::Cow::Borrowed(*raw), true),
-                #[cfg(test)]
-                Self::Owned(value) => (std::borrow::Cow::Owned(json::to_json(value)?), false),
-            };
-            let value = crate::sumeragi::evidence::record::restore_storage(&raw, budget).map_err(
-                |error| match error {
-                    crate::sumeragi::evidence::record::EvidenceRecordRestoreError::Json(error) => {
-                        StateRestoreError::Serialization(error)
-                    }
-                    local => StateRestoreError::Evidence(local),
-                },
-            )?;
-            // Production borrows the original bytes and requires their exact canonical
-            // representation. The test-only DOM adapter has already discarded field
-            // order, just like decode_canonical's owned path above. Neither path grants
-            // authority to restored claims.
-            let canonical = if has_original_bytes {
-                snapshot_json_matches(&value, &raw).map_err(|error| {
-                    use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
-                    use json::BoundedJsonError;
-                    let original = match error {
-                        error @ (BoundedJsonError::DecodeResource(_)
-                        | BoundedJsonError::ScopedDecodeResource(_)) => {
-                            EvidenceRecordRestoreError::Logical(json::Error::from_decode_resource(
-                                error.into_core_error(),
-                            ))
-                        }
-                        BoundedJsonError::AllocationFailed => {
-                            EvidenceRecordRestoreError::Preparation(
-                                EvidencePreparationError::Allocator { requested_bytes: 0 },
-                            )
-                        }
-                        _ => EvidenceRecordRestoreError::Preparation(
-                            EvidencePreparationError::Invariant,
-                        ),
-                    };
-                    StateRestoreError::Evidence(original)
-                })?
-            } else {
-                true
-            };
-            if !canonical {
-                return Err(StateRestoreError::Serialization(json::Error::WithPos {
-                    msg: "consensus_evidence snapshot field is not canonically encoded",
-                    byte: 0,
-                    line: 1,
-                    col: 1,
-                }));
-            }
-            Ok(value)
-        })();
+    ) -> Result<crate::sumeragi::evidence::record::EvidenceStorage, StateRestoreError> {
+        let decoded: Result<crate::sumeragi::evidence::record::EvidenceStorage, StateRestoreError> =
+            (|| {
+                let (raw, has_original_bytes) = match &self {
+                    Self::Borrowed { raw } => (std::borrow::Cow::Borrowed(*raw), true),
+                    #[cfg(test)]
+                    Self::Owned(value) => (std::borrow::Cow::Owned(json::to_json(value)?), false),
+                };
+                let value = crate::sumeragi::evidence::record::restore_storage(&raw, budget)
+                    .map_err(|error| match error {
+                        crate::sumeragi::evidence::record::EvidenceRecordRestoreError::Json(
+                            error,
+                        ) => StateRestoreError::Serialization(error),
+                        local => StateRestoreError::Evidence(local),
+                    })?;
+                // Production borrows the original bytes and requires their exact canonical
+                // representation. The test-only DOM adapter has already discarded field
+                // order, just like decode_canonical's owned path above. Neither path grants
+                // authority to restored claims.
+                let canonical = if has_original_bytes {
+                    snapshot_json_matches(&value, &raw).map_err(|error| {
+                        use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
+                        use json::BoundedJsonError;
+                        let original = match error {
+                            error @ (BoundedJsonError::DecodeResource(_)
+                            | BoundedJsonError::ScopedDecodeResource(_)) => {
+                                EvidenceRecordRestoreError::Logical(
+                                    json::Error::from_decode_resource(error.into_core_error()),
+                                )
+                            }
+                            BoundedJsonError::AllocationFailed => {
+                                EvidenceRecordRestoreError::Preparation(
+                                    EvidencePreparationError::Allocator { requested_bytes: 0 },
+                                )
+                            }
+                            _ => EvidenceRecordRestoreError::Preparation(
+                                EvidencePreparationError::Invariant,
+                            ),
+                        };
+                        StateRestoreError::Evidence(original)
+                    })?
+                } else {
+                    true
+                };
+                if !canonical {
+                    return Err(StateRestoreError::Serialization(json::Error::WithPos {
+                        msg: "consensus_evidence snapshot field is not canonically encoded",
+                        byte: 0,
+                        line: 1,
+                        col: 1,
+                    }));
+                }
+                Ok(value)
+            })();
         decoded
     }
     fn into_object(
@@ -3806,7 +3803,7 @@ mod evidence_record_restore_adapter_tests {
     use super::*;
     use crate::snapshot::TryReadError;
     use crate::state::EvidencePreparationError;
-    use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
+    use crate::sumeragi::evidence::record::{EvidenceRecordRestoreError, EvidenceStorage};
     use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
     #[test]
@@ -3854,7 +3851,8 @@ mod evidence_record_restore_adapter_tests {
 
     #[test]
     fn evidence_snapshot_requires_canonical_borrowed_bytes_but_restores_owned_projection() {
-        let storage = Storage::<iroha_crypto::Hash, RetainedEvidenceRecord>::default();
+        let source = AllocationBudget::new(1 << 20);
+        let storage = EvidenceStorage::try_new_admitted(source).unwrap();
         let canonical = json::to_json(&storage).unwrap();
         let projection = json::to_value(&storage).unwrap();
         let reordered = json::to_json(&projection).unwrap();
@@ -3862,11 +3860,14 @@ mod evidence_record_restore_adapter_tests {
             canonical, reordered,
             "the DOM has discarded declaration order"
         );
-        let budget = AllocationBudget::new(1024);
+        let budget = AllocationBudget::new(1 << 20);
         let restored = SnapshotJsonField::Borrowed { raw: &canonical }
             .decode_evidence(&budget)
             .expect("canonical native snapshot bytes restore");
         assert_eq!(json::to_json(&restored).unwrap(), canonical);
+        assert!(restored.allocation_budget().same_pool(&budget));
+        drop(restored);
+        assert_eq!(budget.reserved_bytes(), 0);
         let rejected = SnapshotJsonField::Borrowed { raw: &reordered }
             .decode_evidence(&budget)
             .err()
@@ -3904,31 +3905,72 @@ mod evidence_record_restore_adapter_tests {
             json::to_json(&iroha_crypto::Hash::new(b"original partial restore claim")).unwrap();
         // The original discriminator control is admitted before inspecting record keys.
         // This malformed record needs no fabricated certificate or retired proof envelope;
-        // its short unknown key fits the unchanged 64-byte pool after control admission.
+        // its short unknown key fits the 64 bytes left after admitting both map writers.
         format!("{{\"revert\":{{}},\"blocks\":{{{key}:{{\"late\":null}}}}}}")
+    }
+
+    fn evidence_table_backing() -> usize {
+        EvidenceStorage::initial_allocation_demand()
+            .unwrap()
+            .bytes()
+            + EvidenceStorage::writer_start_allocation_demand()
+                .unwrap()
+                .bytes()
     }
 
     #[test]
     fn borrowed_evidence_restore_adapter_preserves_original_capacity_before_late_syntax() {
         let source = partial_original_record();
-        let budget = AllocationBudget::new(64);
+        let budget = AllocationBudget::new(evidence_table_backing() + 64);
         let occupied = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
-        let layout = norito::core::DecodeBudgetContext::allocation_layout();
-        let expected = budget.try_reserve(layout).unwrap_err();
+        let expected = budget
+            .try_reserve_bytes(
+                EvidenceStorage::initial_allocation_demand()
+                    .unwrap()
+                    .bytes(),
+            )
+            .unwrap_err();
         assert!(matches!(&expected, AllocationRefusal::Capacity { .. }));
         let Err(error) = SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)
         else {
             panic!("the actual snapshot adapter must preserve original physical refusal");
         };
-        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Preparation(
-            EvidencePreparationError::Admission(actual),
-        )) = TryReadError::from(error)
+        let error = TryReadError::from(error);
+        assert!(error.halts_restore());
+        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Storage(
+            mv::storage::AdmittedStorageError::Allocation(actual),
+        )) = error
         else {
             panic!("actual adapter must not erase original Capacity into snapshot syntax");
         };
         assert_eq!(actual, expected);
         assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
         drop(occupied);
+
+        // Admit both trees and their original writer shells but no record decoder.
+        let held = budget.try_reserve_bytes(64).unwrap();
+        let refused = SnapshotJsonField::Borrowed { raw: &source }
+            .decode_evidence(&budget)
+            .err()
+            .expect("the record needs capacity in the same pool");
+        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Preparation(
+            EvidencePreparationError::Admission(AllocationRefusal::Capacity {
+                requested_bytes,
+                limit_bytes,
+                reserved_bytes,
+                ..
+            }),
+        )) = TryReadError::from(refused)
+        else {
+            panic!("the decoder refusal must survive unwinding the original maps");
+        };
+        assert_eq!(
+            requested_bytes,
+            norito::core::DecodeBudgetContext::allocation_layout().size()
+        );
+        assert_eq!(reserved_bytes, limit_bytes);
+        assert_eq!(budget.reserved_bytes(), 64);
+        drop(held);
         let Err(error) = SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)
         else {
             panic!("after original credit returns the later canonical syntax error is reached");
@@ -3948,7 +3990,7 @@ mod evidence_record_restore_adapter_tests {
     #[test]
     fn borrowed_evidence_restore_adapter_preserves_actual_active_logical_refusal() {
         let source = partial_original_record();
-        let budget = AllocationBudget::new(64);
+        let budget = AllocationBudget::new(evidence_table_backing() + 64);
         let limits = norito::core::DecodeLimits::new(1024, 1024, 1024, 0, 32);
         let Err(error) = norito::core::with_decode_limits_scope(limits, || {
             SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)

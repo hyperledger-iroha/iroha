@@ -67,6 +67,13 @@ creates sealed artifact metadata. It rejects an inherited sealed marker before
 starting a build, so contradictory metadata cannot waste a build and fail only at
 startup. PK2 test fixtures supply explicit identities.
 
+Incremental builds suppress configured `sccache` with a small
+[forwarding script](../scripts/rustc_incremental.sh). Cargo can fingerprint
+this executable and reuse compiler discovery results. An empty outer wrapper
+path prevents that reuse on the pinned toolchain. The script forwards the
+compiler arguments unchanged, including any workspace wrapper. Explicit
+non-sccache instrumentation still takes precedence.
+
 Direct Cargo and the wrapper rely on Cargo freshness for ordinary builds.
 PLONK admission uses the explicit proof ABI and artifact identities. The
 [local profiler](profile_build.md) checks the selected source tree and toolchain

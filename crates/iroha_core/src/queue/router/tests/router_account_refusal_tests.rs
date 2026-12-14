@@ -158,6 +158,17 @@ fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
     // this same literal reserves decode scratch against the active quota.
     let parsed = without_decode_allocation(|| AccountAddress::parse_encoded(&encoded, None));
     assert_eq!(parsed.unwrap().to_account_id().unwrap(), owner);
+    let matches = || account_matches_literal_or_encoded(&encoded, &owner);
+    let (refused, observed) = crate::test_allocations::refuse_one_layout_during(
+        std::alloc::Layout::array::<u8>(65).unwrap(),
+        matches,
+    );
+    assert!(observed, "single-key I105 digit allocation");
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::AllocationUnavailable
+    );
+    assert!(matches().unwrap());
     let literal = norito::json::Value::String(encoded.clone());
     let refused = without_decode_allocation(|| {
         let resource = AccountId::json_from_value(&literal)

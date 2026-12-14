@@ -198,30 +198,77 @@ async fn committee_observation_rejects_expired_dispatch_and_late_ready_response(
     Ok(())
 }
 
-/// Retry only an explicitly refused public read; submitted transactions are never replayed.
+/// Retry only a rate-limited read. An in-time API refusal is observable data,
+/// while a missed deadline must never count as an expected refusal.
+async fn committee_read_until<T>(
+    deadline: Instant,
+    mut read: impl AsyncFnMut() -> iroha::Result<T>,
+) -> Result<iroha::Result<T>> {
+    loop {
+        let result = committee_observation_until(deadline, read()).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = &result
+            && let Some(delay) = committee_read_retry_delay(error, remaining)
+        {
+            sleep(delay).await;
+            continue;
+        }
+        return Ok(result);
+    }
+}
+
 async fn read_validator_committee(
     client: &Client,
     target_epoch: u64,
 ) -> Result<iroha::data_model::nexus::ValidatorCommitteeStatusV1> {
     let deadline = Instant::now() + WAIT;
     let bounded = client.client().with_request_deadline(deadline);
-    loop {
-        let result = committee_observation_until(
-            deadline,
-            bounded.nexus().validator_committee(Some(target_epoch)),
-        )
-        .await?;
-        match result {
-            Ok(status) => return Ok(status),
-            Err(error) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let Some(delay) = committee_read_retry_delay(&error, remaining) else {
-                    return Err(error.into());
-                };
-                sleep(delay).await;
-            }
-        }
-    }
+    Ok(committee_read_until(deadline, async || {
+        bounded
+            .nexus()
+            .validator_committee(Some(target_epoch))
+            .await
+    })
+    .await??)
+}
+
+#[tokio::test]
+async fn staking_read_distinguishes_timely_refusal_from_expired_observation() -> Result<()> {
+    let refusal = |status| iroha::Error::Api {
+        operation: "nexus.staking.prepare",
+        error: Box::new(iroha::ApiError::new(
+            status,
+            iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE,
+            "no funded reward entitlement is available to claim",
+        )),
+    };
+    let mut polls = 0;
+    let timely = committee_read_until(Instant::now() + WAIT, async || {
+        polls += 1;
+        Err::<(), _>(refusal(if polls == 1 { 429 } else { 409 }))
+    })
+    .await?;
+    assert_eq!(polls, 2);
+    assert_eq!(timely.unwrap_err().http_status(), Some(409));
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let late = committee_read_until(deadline, async || {
+        polls += 1;
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Err::<(), _>(refusal(409))
+    })
+    .await;
+    assert_eq!(polls, 3);
+    assert!(late.is_err());
+    assert!(
+        committee_read_until(deadline, async || {
+            polls += 1;
+            Ok(())
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(polls, 3);
+    Ok(())
 }
 
 #[test]
@@ -544,6 +591,7 @@ async fn prove_retained_successor_after_restart(
     })
     .await
     .wrap_err("restarted retained-generation finality worker failed")?;
+    verify_committee_observation(&chain, &restarted, cancelled, CUTOFF)?;
     let successor = chain
         .last()
         .ok_or_else(|| eyre!("retained generation did not certify its successor"))?;
@@ -567,6 +615,7 @@ async fn prove_retained_successor_after_restart(
         Some(&transaction),
     )?;
     let fresh = read_validator_committee(admin, 3).await?;
+    verify_committee_observation(&chain, &fresh, replacement, TARGET_FIRST)?;
     ensure!(
         fresh.selected.as_ref().is_some_and(|row| {
             row.transition.preparation == *replacement && row.transition.outcome.is_none()
@@ -682,6 +731,45 @@ fn verify_selection_attachment(
         "committee status must retain the exact local selecting certificate"
     );
     Ok(())
+}
+
+/// The status can predate the end of a retrieved prefix. Match both local
+/// artifacts at their own heights, including observations made before a paid successor.
+fn verify_committee_observation(
+    chain: &[CertifiedBlock],
+    status: &iroha::data_model::nexus::ValidatorCommitteeStatusV1,
+    frozen: &ValidatorCommitteePreparationV1,
+    observed: u64,
+) -> Result<()> {
+    let at = |height| {
+        chain
+            .iter()
+            .find(|block| block.height() == height)
+            .ok_or_else(|| eyre!("missing certified observation height {height}"))
+    };
+    let selecting = at(frozen.selection_height)?;
+    let latest = at(observed)?;
+    let selected = status
+        .selected
+        .as_ref()
+        .ok_or_else(|| eyre!("missing selected committee"))?;
+    ensure!(
+        status.network_id == frozen.network_id
+            && status.target_epoch == frozen.target_epoch
+            && selected.transition.preparation == *frozen
+            && NativeFinalityArtifact::from_block(latest.block(), finality_limits())
+                .map_err(|error| eyre!(error))?
+                == status.latest_finality,
+        "committee observation differs from its certified tip or frozen target"
+    );
+    verify_selection_attachment(chain, selecting, &selected.selecting_finality)?;
+    iroha_core::validator_committee_evidence::validate_validator_committee_selection_binding_v1(
+        &selected.transition,
+        selecting,
+        latest,
+        frozen.target_epoch,
+    )
+    .map_err(|error| eyre!(error))
 }
 
 fn ranked_target(
@@ -919,9 +1007,17 @@ async fn advance_to_height_with_workload(
     target: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
 ) -> Result<()> {
-    advance_progress_window(network, voters, target, target, 0, workload)
-        .await
-        .map(|_| ())
+    advance_progress_window(
+        network,
+        voters,
+        target,
+        target,
+        0,
+        workload,
+        Instant::now() + WAIT,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Wait for every voter at the checkpoint while preserving the signed progress sequence.
@@ -932,9 +1028,9 @@ async fn advance_progress_window(
     target: u64,
     mut tick: u64,
     workload: Option<&rotation_payments::CustomerWorkload>,
+    deadline: Instant,
 ) -> Result<u64> {
     let peers = exact_process_roster(network, voters)?;
-    let deadline = Instant::now() + WAIT;
     let clients = peers
         .iter()
         .map(|peer| peer.client().client().clone())
@@ -1643,6 +1739,37 @@ struct PreparedRotation {
     dkg: DisposableRotationDkgOutput,
 }
 
+/// Bind a certified activation to the actual successful offline ceremony.
+#[cfg(unix)]
+fn verify_activation(
+    next: &iroha::data_model::sumeragi::epoch::ValidatorEpochContextV1,
+    frozen: &ValidatorCommitteePreparationV1,
+    prepared: &PreparedRotation,
+) -> Result<()> {
+    use iroha::data_model::sumeragi::epoch::BeaconEpochBindingV1;
+    let session = prepared.dkg.public_session.record();
+    let auth = &next.authorization;
+    ensure!(
+        auth.decision == ValidatorEpochDecisionV1::Activate
+            && auth.transition_id == frozen.transition_id().map_err(|error| eyre!(error))?
+            && auth.authority_generation == frozen.authority_generation
+            && auth.epoch == frozen.target_epoch
+            && auth.first_height == frozen.first_height
+            && auth.last_height == frozen.last_height
+            && next.committee == frozen.committee
+            && next
+                .committee
+                .iter()
+                .map(|seat| &seat.validator)
+                .eq(&prepared.target)
+            && matches!(&auth.beacon, BeaconEpochBindingV1::Installed(binding)
+                if binding.session_id == session.session_id
+                    && binding.transcript_hash == session.transcript_hash),
+        "certified activation differs from the frozen committee or its provisioned beacon"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 fn genesis_current_custody(
     dkg: &DisposableGenesisDkgOutput,
@@ -1895,12 +2022,7 @@ async fn execute_rotation_preparation_with_workload(
     let latest = certified_chain
         .last()
         .ok_or_else(|| eyre!("missing observed native tip"))?;
-    ensure!(
-        NativeFinalityArtifact::from_block(latest.block(), finality_limits())
-            .map_err(|error| eyre!(error))?
-            == status.latest_finality,
-        "status source differs from authenticated native tip"
-    );
+    verify_committee_observation(&certified_chain, &status, preparation, observed)?;
     let current_roster = latest
         .commitment()
         .schedule
@@ -2490,7 +2612,7 @@ async fn run_custody_or_activation_scenario(
         .selected
         .as_ref()
         .ok_or_else(|| eyre!("missing first transition"))?;
-    verify_selection_attachment(&cutoff_chain, selection, &selected.selecting_finality)?;
+    verify_committee_observation(&cutoff_chain, &selection_status, first_preparation, CUTOFF)?;
     let cutoff = cutoff_chain
         .last()
         .ok_or_else(|| eyre!("first cutoff lacks authenticated finality"))?;
@@ -2633,6 +2755,7 @@ async fn run_custody_or_activation_scenario(
         }
         for (epoch, frozen) in [(2, first_preparation), (3, next)] {
             let status = read_validator_committee(admin, epoch).await?;
+            verify_committee_observation(&renewed, &status, frozen, TARGET_FIRST + 2)?;
             ensure!(
                 status.selected.as_ref().is_some_and(|row| {
                     row.transition.preparation == *frozen
@@ -2655,6 +2778,7 @@ async fn run_custody_or_activation_scenario(
                 == first.target,
         "complete seven-seat custody must activate as one certified boundary effect"
     );
+    verify_activation(&snapshot.next, first_preparation, &first)?;
     advance_to_height(network, &first.target, TARGET_FIRST).await?;
     // Progress waits for the current voters. The original admin ingress
     // may now be an observer. Read through a voter on both paid rosters.
@@ -2848,6 +2972,7 @@ async fn run_custody_or_activation_scenario(
                 == second.target,
         "seven-seat exact quorum did not certify the independently prepared four-seat return"
     );
+    verify_activation(&return_snapshot.next, &return_preparation, &second)?;
     let four_first = second_cutoff + 1;
     advance_to_height(network, &second.target, four_first).await?;
     let (_, four_chain) = read_on_dedicated_thread({
@@ -2872,6 +2997,7 @@ async fn run_custody_or_activation_scenario(
         .as_ref()
         .ok_or_else(|| eyre!("missing return transition"))?;
     verify_selection_attachment(&four_chain, cutoff, &selected.selecting_finality)?;
+    verify_committee_observation(&four_chain, &terminal, &return_preparation, four_first)?;
     selected
         .transition
         .validate()

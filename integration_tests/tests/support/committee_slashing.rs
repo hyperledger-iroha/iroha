@@ -95,53 +95,43 @@ pub async fn custody(
         }),
     };
     let deadline = Instant::now() + WAIT;
-    let prepare = || async {
-        loop {
-            let result = tokio::time::timeout_at(
-                deadline.into(),
-                admin.client().nexus().prepare_public_lane_plan(&request),
-            )
-            .await
-            .wrap_err("slash custody preparation exceeded its read deadline")?;
-            match result {
-                Ok(prepared) => return Ok::<_, eyre::Report>(prepared),
-                Err(error) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let Some(delay) = committee_read_retry_delay(&error, remaining) else {
-                        return Err(error.into());
-                    };
-                    sleep(delay).await;
-                }
-            }
-        }
+    let bounded = admin.client().with_request_deadline(deadline);
+    let prepare = async || {
+        committee_read_until(deadline, async || {
+            bounded.nexus().prepare_public_lane_plan(&request).await
+        })
+        .await
     };
     loop {
         ensure!(
             Instant::now() < deadline,
             "slash custody observation deadline elapsed"
         );
-        let before = prepare().await?;
-        let (sink_balance, supply) = read_on_dedicated_thread({
-            let admin = admin.clone();
-            let sink = sink.clone();
-            let definition = policy.stake_asset_id.clone();
-            move || -> Result<(Quantity, Quantity)> {
-                let client = admin.client().with_request_deadline(deadline);
-                Ok((
-                    client
-                        .query_single(FindAssetById::new(sink))?
-                        .value()
-                        .clone(),
-                    client
-                        .query_single(FindAssetDefinitionById::new(definition))?
-                        .total_quantity()
-                        .clone(),
-                ))
-            }
-        })
-        .await
+        let before = prepare().await??;
+        let (sink_balance, supply) = committee_observation_until(
+            deadline,
+            read_on_dedicated_thread({
+                let admin = admin.clone();
+                let sink = sink.clone();
+                let definition = policy.stake_asset_id.clone();
+                move || -> Result<(Quantity, Quantity)> {
+                    let client = admin.client().with_request_deadline(deadline);
+                    Ok((
+                        client
+                            .query_single(FindAssetById::new(sink))?
+                            .value()
+                            .clone(),
+                        client
+                            .query_single(FindAssetDefinitionById::new(definition))?
+                            .total_quantity()
+                            .clone(),
+                    ))
+                }
+            }),
+        )
+        .await?
         .wrap_err("slash sink and supply worker failed")?;
-        let after = prepare().await?;
+        let after = prepare().await??;
         if before.observed_height != after.observed_height
             || before.observed_block_hash != after.observed_block_hash
         {
@@ -180,11 +170,16 @@ pub async fn custody(
 /// month boundary, and only a closed earning month converts. Service, stake, a slash or a
 /// withdrawal must therefore never produce a claim plan here.
 pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId) -> Result<()> {
-    let parameters = read_on_dedicated_thread({
-        let admin = admin.clone();
-        move || Ok(admin.client().query_single(FindParameters)?)
-    })
-    .await
+    let deadline = Instant::now() + WAIT;
+    let bounded = admin.client().with_request_deadline(deadline);
+    let parameters = committee_observation_until(
+        deadline,
+        read_on_dedicated_thread({
+            let client = bounded.clone();
+            move || Ok(client.query_single(FindParameters)?)
+        }),
+    )
+    .await?
     .wrap_err("validation-fee registry worker failed")?;
     ensure!(
         !parameters
@@ -199,46 +194,32 @@ pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId)
             recipient: recipient.clone(),
         }),
     };
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let result = tokio::time::timeout_at(
-            deadline.into(),
-            admin.client().nexus().prepare_public_lane_plan(&request),
-        )
-        .await
-        .wrap_err("reward claim preparation exceeded its read deadline")?;
-        match result {
-            Ok(_) => {
-                return Err(eyre!(
-                    "a network without funded fee conversion prepared a staking reward claim"
-                ));
-            }
-            Err(error) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if let Some(delay) = committee_read_retry_delay(&error, remaining) {
-                    sleep(delay).await;
-                    continue;
-                }
-                // The node answers a refused preparation with its typed conflict, which the
-                // client keeps: the stable refusal code and the deterministic reason
-                // execution would reject with. A node fault carries neither and never
-                // qualifies as a refusal.
-                const REASON: &str = "no funded reward entitlement is available to claim";
-                let Some(refusal) = error.api_error() else {
-                    return Err(eyre!(
-                        "reward claim preparation failed without a node refusal: {error:#}"
-                    ));
-                };
-                ensure!(
-                    refusal.status() == 409
-                        && refusal.code() == iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE
-                        && refusal.message().ends_with(REASON),
-                    "reward claim preparation was refused for a different reason: {error:#}"
-                );
-                return Ok(());
-            }
-        }
-    }
+    let result = committee_read_until(deadline, async || {
+        bounded.nexus().prepare_public_lane_plan(&request).await
+    })
+    .await?;
+    let Err(error) = result else {
+        return Err(eyre!(
+            "a network without funded fee conversion prepared a staking reward claim"
+        ));
+    };
+    // The node answers a refused preparation with its typed conflict, which the
+    // client keeps: the stable refusal code and the deterministic reason
+    // execution would reject with. A node fault carries neither and never
+    // qualifies as a refusal.
+    const REASON: &str = "no funded reward entitlement is available to claim";
+    let Some(refusal) = error.api_error() else {
+        return Err(eyre!(
+            "reward claim preparation failed without a node refusal: {error:#}"
+        ));
+    };
+    ensure!(
+        refusal.status() == 409
+            && refusal.code() == iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE
+            && refusal.message().ends_with(REASON),
+        "reward claim preparation was refused for a different reason: {error:#}"
+    );
+    Ok(())
 }
 
 /// Recompute one authority-paid burn against the original signed intent and fee limit.

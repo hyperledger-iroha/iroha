@@ -444,9 +444,102 @@ fn f22_idle_chain() {
     sweep("F22", scenarios::f22, assert_idle_chain);
 }
 scenario_test!(f23_non_3f1_committees, "F23", scenarios::f23);
+
+#[test]
+fn f24_two_deleted_records_reanchor_with_only_five_responders() {
+    use super::scenario::Fault;
+
+    // MS31c/d: neither restarting key can answer the other's probe. The
+    // remaining five keys are exactly the quorum, even across a delay spike.
+    let scenario = scenarios::f24(1);
+    assert_eq!(scenario.n, 7);
+    let deletions: Vec<_> = scenario
+        .script
+        .iter()
+        .filter_map(|(at, fault)| match fault {
+            Fault::DeleteRecord(id, 0) => Some((*at, *id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletions.len(), 2);
+    assert_eq!(deletions[0].0, deletions[1].0);
+    assert_ne!(deletions[0].1, deletions[1].1);
+    for (deleted, id) in deletions {
+        let restart = scenario
+            .script
+            .iter()
+            .find_map(|(at, fault)| matches!(fault, Fault::Restart(m) if *m == id).then_some(*at))
+            .unwrap();
+        assert!(deleted < restart);
+        assert!(
+            scenario.net.spikes.iter().any(|spike| {
+                spike.from < deleted && restart < spike.until && spike.factor == 10
+            })
+        );
+    }
+    let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+    assert_eq!(world.stats.crashes, 2);
+    for replica in world.honest() {
+        let core = world.replicas[replica].host.core().unwrap();
+        assert!(core.status().halted.is_none() && !core.abstaining());
+    }
+}
+
+// Progress alone cannot distinguish a legitimately recovered signer from one
+// that wrote a fresh initial record after its installation log rolled back.
+fn assert_f24_restored_keys(world: &World) {
+    use super::records::LogEntry;
+
+    for (id, machine) in world.machines.iter().enumerate() {
+        let Some(snapshot) = &machine.snapshot else {
+            continue;
+        };
+        if machine.crashes == 0 {
+            continue;
+        }
+        assert!(machine.up && !machine.keys.is_empty());
+        let restored = machine
+            .keystore
+            .log
+            .strip_prefix(snapshot.log.as_slice())
+            .expect("F24 must retain the exact backed-up installation prefix");
+        for key in &machine.keys {
+            assert!(snapshot.generated(key));
+            let imported = restored.iter()
+                .take_while(|entry| matches!(entry, LogEntry::Key { .. }))
+                .any(|entry| matches!(entry, LogEntry::Key { key: installed, generated: false, .. } if installed == key));
+            assert!(
+                imported && !machine.keystore.generated(key),
+                "seed {}: machine {id} must mark every restored key imported before starting an instance",
+                world.seed
+            );
+        }
+    }
+}
+
+#[test]
+fn f24_restored_keys_lose_local_provenance_before_instance_installation() {
+    use super::scenario::Fault;
+
+    // The default debug sweep can end before the first key-store rollback.
+    for (seed, empty_store) in [(5, false), (12, true)] {
+        let scenario = scenarios::f24(seed);
+        assert!(scenario.keystore_snapshot);
+        assert!(scenario.script.iter().any(|(_, fault)| match fault {
+            Fault::DeleteRecord(_, 1) => !empty_store,
+            Fault::ReplaceRecordStore(_) => empty_store,
+            _ => false,
+        }));
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        assert_eq!(world.machines.iter().filter(|m| m.crashes > 0).count(), 1);
+        assert_f24_restored_keys(&world);
+    }
+}
+
 #[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {
+        assert_f24_restored_keys(world);
         // R2 works under every variant (forged, replayed and relayed echoes, rolled-back key
         // stores, reinstalled keys): every honest node that lost a record anchors again.
         for r in world.honest() {

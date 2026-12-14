@@ -356,41 +356,45 @@ fn pending_original_evidence_delays_reclamation_without_native_height_arithmetic
     // Predicate-only retained-table fixture. Empty bytes grant no evidence authority and
     // are never submitted to admission; this test exercises lifetime dispatch only.
     let key = Hash::new(b"original pending custody fixture");
-    world.consensus_evidence.insert(
-        key,
-        crate::state::RetainedEvidenceRecord::from_fixture(
-            EvidenceRecord {
-                evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
-                    Evidence { native: vec![] },
-                ),
-                attribution: EvidenceAttribution {
-                    scope: iroha_data_model::block::consensus::EvidenceScope::Root,
-                    instance: row.instance,
-                    height: u64::MAX,
-                    epoch: 0,
-                    context_id: [3; 32],
-                    authority_generation: [3; 32],
-                    offenders: vec![],
-                    safety_violation: false,
+    world
+        .consensus_evidence
+        .try_insert_admitted(
+            key,
+            crate::state::RetainedEvidenceRecord::from_fixture(
+                EvidenceRecord {
+                    evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                        Evidence { native: vec![] },
+                    ),
+                    attribution: EvidenceAttribution {
+                        scope: iroha_data_model::block::consensus::EvidenceScope::Root,
+                        instance: row.instance,
+                        height: u64::MAX,
+                        epoch: 0,
+                        context_id: [3; 32],
+                        authority_generation: [3; 32],
+                        offenders: vec![],
+                        safety_violation: false,
+                    },
+                    recorded_at_height: 27,
+                    recorded_at_view: 0,
+                    recorded_at_ms: 0,
+                    penalty_status: EvidencePenaltyStatus::Pending,
                 },
-                recorded_at_height: 27,
-                recorded_at_view: 0,
-                recorded_at_ms: 0,
-                penalty_status: EvidencePenaltyStatus::Pending,
-            },
-            &iroha_allocation::AllocationBudget::new(1 << 20),
+                &iroha_allocation::AllocationBudget::new(1 << 20),
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+        .unwrap();
     world.sumeragi_lanes.get_mut().custody = state.custody.clone();
     assert!(retains_registration(&world, &original, 30).unwrap());
     prepare_retirement(&mut state, &world, 30).unwrap();
     assert_eq!(state.custody.len(), 1);
+    let mut terminal = world.consensus_evidence.get(&key).unwrap().clone();
+    terminal.penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
     world
         .consensus_evidence
-        .get_mut(&key)
-        .unwrap()
-        .penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
+        .try_insert_admitted(key, terminal)
+        .unwrap();
     prepare_retirement(&mut state, &world, 30).unwrap();
     assert_eq!(
         state.custody.len(),
@@ -401,7 +405,7 @@ fn pending_original_evidence_delays_reclamation_without_native_height_arithmetic
         !retains_registration(&world, &original, 30).unwrap(),
         "completed penalty permits release"
     );
-    world.consensus_evidence.remove(key);
+    world.consensus_evidence.try_remove_admitted(key).unwrap();
     prepare_retirement(&mut state, &world, 31).unwrap();
     assert!(state.custody.is_empty());
 }

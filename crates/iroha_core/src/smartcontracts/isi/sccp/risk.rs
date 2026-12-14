@@ -513,13 +513,22 @@ mod tests {
     #[test]
     fn heartbeat_coverage_requires_each_original_tenure_and_the_weakest_live_generation() {
         use crate::smartcontracts::isi::sccp::test_support::{
-            ONE_XOR, authority, blank_state, header, install_exposure_fixture, install_generation,
-            install_value_route, sample_generation_at,
+            ONE_XOR, authority, blank_state, header, initialize_route_escrows,
+            install_exposure_fixture, install_generation, install_value_route,
+            sample_generation_at,
         };
         let state = blank_state();
+        initialize_route_escrows(&state);
         let mut block = state.block(header(4));
         let mut stx = block.transaction();
         let network = SccpNetworkV1::EthereumMainnet;
+        let route = store::routes::get(&*stx.world, &network).expect("genesis route");
+        assert!(route.revisions.is_empty());
+        assert_eq!(
+            route.escrow,
+            escrow::escrow_account(&state.network_id, network).unwrap()
+        );
+        assert!(stx.world.account(&route.escrow).is_ok());
         install_value_route(
             &mut stx,
             network,
@@ -589,13 +598,15 @@ mod tests {
     #[test]
     fn rotation_above_a_pending_slash_prices_only_uncontested_self_bond() {
         use crate::smartcontracts::isi::sccp::test_support::{
-            ONE_XOR, authority, blank_state, header, install_exposure_with_bond,
-            install_generation, install_value_route, sample_generation_at,
+            ONE_XOR, authority, blank_state, header, initialize_route_escrows,
+            install_exposure_with_bond, install_generation, install_value_route,
+            sample_generation_at,
         };
         use iroha_data_model::block::consensus::EvidencePenaltyStatus;
         use iroha_primitives::numeric::Quantity;
 
         let mut state = blank_state();
+        initialize_route_escrows(&state);
         let (id, prior) = liability::tests::first_generation_claim(&mut state.world);
         let mut block = state.block(header(4));
         let mut stx = block.transaction();
@@ -636,7 +647,11 @@ mod tests {
         // the actual surviving lot, without reserving its old prefix again.
         let mut evidence = stx.world.consensus_evidence.get(&id).unwrap().clone();
         evidence.penalty_status = EvidencePenaltyStatus::Applied { height: 4 };
-        stx.world.consensus_evidence.insert(id, evidence);
+        stx.world
+            .consensus_evidence
+            .try_insert_admitted(id, evidence)
+            .expect("admit the applied penalty")
+            .expect("the pending penalty exists");
         let share = stx.world.public_lane_stake_shares.get_mut(&key).unwrap();
         share.lots = [(1, half.clone())].into();
         share.bonded = half.clone();
@@ -648,7 +663,11 @@ mod tests {
         record.self_stake = half.clone();
         record.total_stake = half;
         check_collateral(&*stx.world, candidate).expect("only remaining custody is priced");
-        stx.world.consensus_evidence.remove(id);
+        stx.world
+            .consensus_evidence
+            .try_remove_admitted(id)
+            .expect("admit removal of the penalty record")
+            .expect("the applied penalty exists");
         check_collateral(&*stx.world, candidate).expect_err("missing prior penalty disposition");
     }
 

@@ -28,15 +28,21 @@ REGRESSIONS = {
     "sim::tests::f01_seed7_finishes_eight_post_crash_heights_within_original_deadline",
     "sim::byz::tests::f06_filters_only_the_selected_phases_of_the_senders_own_votes",
     "sim::tests::f06_large_committee_exercises_one_and_all_faulty_withholders",
+    "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
     "sim::tests::amx_final_payment::amx_final_payment_due_job_rebuilds_after_relayer_restart_without_background_work",
     "sim::tests::amx_final_payment::amx_final_payment_recovers_lost_relayer_jobs_without_unrelated_work",
 }
 SIGNER_CONTROLS = {
     SIGNING + name for name in (
+        "det_signing_refusal_proposal_preserves_reservation_without_publication",
+        "det_signing_refusal_prepare_preserves_reservation_without_pooling",
+        "det_signing_refusal_commit_preserves_lock_without_pooling",
+        "det_signing_refusal_timeout_preserves_original_high_qc_on_retry",
         "det_ct3_unsigned_proposal_restart_recovers_original_admission_before_signing",
         "det_ct3_proposal_signing_rechecks_original_clock_after_backend_refusal",
         "det_ct3_genuine_matching_pqc_reproposes_without_fresh_clock_owner",
         "det_ct5_unsigned_prepare_reservation_restart_never_synthesizes_first_signature",
+        "det_ct5_cached_execution_waits_for_stage_and_checks_actual_first_signing_time",
         "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
     )
 }

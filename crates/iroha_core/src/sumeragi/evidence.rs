@@ -684,7 +684,7 @@ fn validate_persisted_records_inner(
 }
 
 /// A local lane observation names an original incarnation, never a global offence height.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct LocalLane {
     lane: iroha_model_base::topology::LaneId,
     incarnation: [u8; 32],
@@ -727,6 +727,29 @@ pub struct NativeEvidencePool {
     bytes: usize,
 }
 impl NativeEvidencePool {
+    /// Transfer only the exact authenticated replay out of the sorted pending
+    /// buffer. The caller releases its original frame after unlocking the pool.
+    fn take_lane_replay(
+        &mut self,
+        key: Hash,
+        lane: LocalLane,
+        proof: &Evidence,
+    ) -> Option<LocalEvidence> {
+        let entries = self.entries.as_mut()?;
+        let index = entries
+            .as_slice()
+            .binary_search_by_key(&key, |entry| entry.key)
+            .ok()?;
+        let entry = &entries.as_slice()[index];
+        if entry.lane != Some(lane) || entry.frame.as_slice() != proof.native_frame() {
+            return None;
+        }
+        entries.as_mut_slice()[index..].rotate_left(1);
+        let removed = entries.pop().expect("the matching report is still present");
+        self.bytes -= removed.frame.as_slice().len();
+        Some(removed)
+    }
+
     fn retain(
         &mut self,
         committed: &impl WorldReadOnly,
@@ -988,9 +1011,36 @@ pub fn pending_evidence_admissions(
         let (native, charge) = unsafe { frame.into_allocation_parts() };
         charges.push_reserved(charge);
         selected.push_reserved(Evidence { native });
-        match admission::prepare_admissions(state, generation, height, selected.as_slice()) {
+        let mut replay = None;
+        match admission::prepare_admissions_observing_replay(
+            state,
+            generation,
+            height,
+            selected.as_slice(),
+            &mut replay,
+        ) {
             Ok(_) => {}
             Err(error) => {
+                if let Some((key, lane)) = replay
+                    && !cfg!(all(test, sumeragi_core_mutation = "HC991"))
+                {
+                    let removed = {
+                        let mut pending = state.native_pending_evidence.lock();
+                        if crate::state::is_stable_state_view_generation(
+                            generation,
+                            state.state_view_generation(),
+                        ) {
+                            pending.take_lane_replay(
+                                key,
+                                lane,
+                                selected.as_slice().last().expect("appended report"),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    drop(removed);
+                }
                 drop(selected.pop());
                 drop(charges.pop());
                 if admission::retryable(&error) {

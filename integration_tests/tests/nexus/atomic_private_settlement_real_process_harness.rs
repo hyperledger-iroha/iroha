@@ -10068,6 +10068,36 @@ fn collect_signed_rs16_finality(
     observation: FinalityObservationV1,
     evidence: Option<(&Path, &str)>,
 ) -> Result<(SignedRs16FinalityObservationsV1, Vec<SmokeEvidenceFileV1>)> {
+    collect_signed_rs16_finality_using(
+        network,
+        runtime,
+        finalized_height,
+        observation,
+        evidence,
+        |_, _, _, client| {
+            authenticated_native_history(network, client)?
+                .into_iter()
+                .find(|block| block.committed().height() == finalized_height)
+                .ok_or_else(|| eyre!("peer omitted the requested certified native height"))
+        },
+    )
+}
+
+#[cfg(unix)]
+fn collect_signed_rs16_finality_using(
+    network: &Network,
+    runtime: &tokio::runtime::Runtime,
+    finalized_height: u64,
+    observation: FinalityObservationV1,
+    evidence: Option<(&Path, &str)>,
+    certified_at: impl Fn(
+        usize,
+        PeerId,
+        u32,
+        &Client,
+    ) -> Result<iroha_core::sumeragi::certified_chain::CertifiedBlock>
+    + Sync,
+) -> Result<(SignedRs16FinalityObservationsV1, Vec<SmokeEvidenceFileV1>)> {
     let height = NonZeroU64::new(finalized_height)
         .ok_or_else(|| eyre!("finalized receipt height is zero"))?;
     let expected_roster = network.validators().iter().map(|peer| peer.id()).collect();
@@ -10085,7 +10115,8 @@ fn collect_signed_rs16_finality(
                 .ok_or_else(|| eyre!("finality peer lacks a live PID"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let responses = collect_bounded_observations(peers.clone(), TEST_STACK_BYTES, |peer| {
+    let jobs = peers.iter().cloned().enumerate().collect();
+    let responses = collect_bounded_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
         let client = peer.client();
         let response = (|| -> Result<_> {
             let root_scope =
@@ -10095,10 +10126,7 @@ fn collect_signed_rs16_finality(
             let proof = client
                 .client()
                 .get_sumeragi_finality_proof(height, root_scope)?;
-            let certified = authenticated_native_history(network, &client)?
-                .into_iter()
-                .find(|block| block.committed().height() == finalized_height)
-                .ok_or_else(|| eyre!("peer omitted the requested certified native height"))?;
+            let certified = certified_at(index, peer.id(), pids[index], &client)?;
             Ok((proof, certified))
         })();
         (peer.id(), response)
@@ -13180,7 +13208,41 @@ fn wait_for_transparent_control_balances(
 struct CertifiedSettlement {
     block_header: BlockHeader,
     block_wire: Vec<u8>,
+    context_id: HeightContextId,
+    executed_wire: (u64, Hash),
     entrypoint_hash: HashOf<TransactionEntrypoint>,
+}
+
+impl CertifiedSettlement {
+    fn from_verified(
+        certified: &iroha_core::sumeragi::certified_chain::CertifiedBlock,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+    ) -> Result<Self> {
+        ensure!(
+            certified
+                .commit_qc()
+                .is_some_and(|qc| qc.signers.count_ones() == 3),
+            "settlement lacks exact three-of-four native quorum"
+        );
+        let committed = certified.committed();
+        Ok(Self {
+            block_header: committed.block().header(),
+            block_wire: committed.block().encode_wire()?,
+            context_id: committed.id(),
+            executed_wire: committed.block().executed_block_wire_identity()?,
+            entrypoint_hash,
+        })
+    }
+
+    // Each history already authenticated its own exact quorum. Different
+    // signer subsets can certify one decision. Keep the full first peer's
+    // frame for transaction checks, byte accounting and same-peer replay.
+    fn same_decision(&self, other: &Self) -> bool {
+        self.context_id == other.context_id
+            && self.executed_wire == other.executed_wire
+            && self.block_header == other.block_header
+            && self.entrypoint_hash == other.entrypoint_hash
+    }
 }
 
 // The public interval route returns the same complete proof at each height. Keep one
@@ -13433,12 +13495,67 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                 };
             let certified = verify(3, &proofs).expect("all original proof carriers authenticate");
             assert_eq!(certified.len(), 2);
+            let entrypoint = certified[1]
+                .committed()
+                .block()
+                .network_input_hashes()
+                .next()
+                .unwrap();
+            assert_eq!(
+                canonical_carrier_in_history(&certified, entrypoint)
+                    .unwrap()
+                    .unwrap()
+                    .hash(),
+                certified[1].committed().block_hash()
+            );
+            assert!(
+                canonical_carrier_in_history(&certified[..1], entrypoint)
+                    .unwrap()
+                    .is_none()
+            );
+            let duplicate = [certified[1].clone(), certified[1].clone()];
+            assert!(canonical_carrier_in_history(&duplicate, entrypoint).is_err());
             for (ordinal, block) in certified.iter().enumerate() {
                 assert_eq!(block.committed().height(), ordinal as u64 + 2);
                 assert_eq!(
                     block.committed().block().encode_wire().unwrap(),
                     proofs[ordinal + 1].block_wire
                 );
+            }
+            // A different exact quorum may witness the same execution.
+            // The independent prefix verifier must still refuse wrong-sized QCs.
+            use iroha_core::sumeragi::test_chain::Signers;
+            let original = CertifiedSettlement::from_verified(&certified[1], entrypoint).unwrap();
+            let qc = certified[1].commit_qc().unwrap();
+            let with_signers = |signers| {
+                let mut variant = proofs.clone();
+                let mut block =
+                    iroha_data_model::block::decode_framed_signed_block(&variant[2].block_wire)
+                        .unwrap();
+                let cert = block.commit_certificate().unwrap();
+                let alternate =
+                    chain.commit_qc_at_view(3, qc.view, qc.block_hash, qc.result, signers);
+                let replacement = iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+                    cert.consensus_header().to_vec(),
+                    norito::encode_canonical(&alternate).unwrap(),
+                    cert.result_preimage().to_vec(),
+                    cert.availability().to_vec(),
+                );
+                block.set_commit_certificate(Some(replacement));
+                variant[2].block_wire = block.encode_wire().unwrap();
+                variant
+            };
+            let alternate = verify(3, &with_signers(Signers::LastThree)).unwrap();
+            let mut other = CertifiedSettlement::from_verified(&alternate[1], entrypoint).unwrap();
+            assert_ne!(original.block_wire, other.block_wire);
+            assert!(original.same_decision(&other));
+            other.executed_wire.0 += 1;
+            assert!(!original.same_decision(&other));
+            other.executed_wire = original.executed_wire;
+            other.context_id = certified[0].committed().id();
+            assert!(!original.same_decision(&other));
+            for invalid in [Signers::BelowQuorum, Signers::All] {
+                assert!(verify(3, &with_signers(invalid)).is_err());
             }
             assert!(verify(0, &proofs).is_err());
             assert!(verify(4_097, &proofs).is_err());
@@ -13517,17 +13634,10 @@ fn certified_settlement(
                 "certified settlement was rejected: {:?}",
                 output.result
             );
-            ensure!(
-                certified
-                    .commit_qc()
-                    .is_some_and(|qc| qc.signers.count_ones() == 3),
-                "settlement lacks exact three-of-four native quorum"
-            );
-            receipt = Some(CertifiedSettlement {
-                block_header: committed.block().header(),
-                block_wire: committed.block().encode_wire()?,
-                entrypoint_hash: transaction.hash_as_entrypoint(),
-            });
+            receipt = Some(CertifiedSettlement::from_verified(
+                &certified,
+                transaction.hash_as_entrypoint(),
+            )?);
         }
     }
     Ok(receipt)
@@ -13542,8 +13652,13 @@ fn wait_for_identical_settlement_finality(
     while started.elapsed() <= FINALITY_TIMEOUT {
         let mut receipts = Vec::new();
         last_observed.clear();
-        for (peer_index, peer) in network.all_peers().enumerate() {
-            match certified_settlement(network, &peer.client(), source_id) {
+        let observations = collect_bounded_observations(
+            network.all_peers().cloned().collect(),
+            TEST_STACK_BYTES,
+            |peer| certified_settlement(network, &peer.client(), source_id),
+        );
+        for (peer_index, observation) in observations.into_iter().enumerate() {
+            match observation {
                 Ok(Some(receipt)) => receipts.push(receipt),
                 Ok(None) => last_observed.push(format!("peer#{peer_index}:pending")),
                 Err(error) => last_observed.push(format!("peer#{peer_index}:error={error}")),
@@ -13552,8 +13667,10 @@ fn wait_for_identical_settlement_finality(
         if receipts.len() == network.all_peers().count() {
             let expected = receipts.remove(0);
             ensure!(
-                receipts.iter().all(|receipt| *receipt == expected),
-                "validators differ on certified settlement carrier"
+                receipts
+                    .iter()
+                    .all(|receipt| receipt.same_decision(&expected)),
+                "validators differ on certified settlement decision"
             );
             return Ok(expected);
         }
@@ -13569,27 +13686,26 @@ fn wait_for_identical_settlement_finality(
     )))
 }
 
-fn canonical_carrier_header(
-    client: &Client,
+/// Locate exactly one occurrence in an independently authenticated prefix.
+/// An iterable block query cannot fan out across the benchmark's data spaces.
+fn canonical_carrier_in_history(
+    history: &[iroha_core::sumeragi::certified_chain::CertifiedBlock],
     entrypoint_hash: HashOf<TransactionEntrypoint>,
-) -> Result<Option<BlockHeader>> {
-    let matching = client
-        .client()
-        .query(FindBlocks)
-        .execute_all()?
-        .into_iter()
-        .filter(|block| {
-            block
-                .network_input_hashes()
-                .any(|observed| observed == entrypoint_hash)
-        })
-        .map(|block| block.header())
-        .collect::<Vec<_>>();
-    ensure!(
-        matching.len() <= 1,
-        "one transaction entrypoint occurs in multiple canonical blocks"
-    );
-    Ok(matching.into_iter().next())
+) -> Result<Option<&iroha::data_model::block::SignedBlock>> {
+    let mut carrier = None;
+    for certified in history {
+        let block = certified.committed().block();
+        for observed in block.network_input_hashes() {
+            if observed == entrypoint_hash {
+                ensure!(
+                    carrier.is_none(),
+                    "transaction entrypoint occurs repeatedly in certified history"
+                );
+                carrier = Some(block.as_ref());
+            }
+        }
+    }
+    Ok(carrier)
 }
 
 fn wait_for_identical_canonical_carrier(
@@ -13602,9 +13718,25 @@ fn wait_for_identical_canonical_carrier(
         let process_count = network.all_peers().count();
         let mut headers = Vec::with_capacity(process_count);
         last_observed.clear();
-        for (peer_index, peer) in network.all_peers().enumerate() {
-            match canonical_carrier_header(&peer.client(), entrypoint_hash) {
-                Ok(Some(header)) => {
+        // Drop each verified prefix in its worker. Keep only the carrier
+        // header and distinguish a pending read from a duplicate entrypoint.
+        let observations = collect_bounded_observations(
+            network.all_peers().cloned().collect(),
+            TEST_STACK_BYTES,
+            |peer| {
+                authenticated_native_history(network, &peer.client()).map(|history| {
+                    canonical_carrier_in_history(&history, entrypoint_hash)
+                        .map(|carrier| carrier.map(|block| block.header()))
+                })
+            },
+        );
+        for (peer_index, observation) in observations.into_iter().enumerate() {
+            match observation {
+                Ok(carrier) => {
+                    let Some(header) = carrier? else {
+                        last_observed.push(format!("peer#{peer_index}:pending"));
+                        continue;
+                    };
                     last_observed.push(format!(
                         "peer#{peer_index}:h{}:{}",
                         header.height().get(),
@@ -13612,7 +13744,6 @@ fn wait_for_identical_canonical_carrier(
                     ));
                     headers.push(header);
                 }
-                Ok(None) => last_observed.push(format!("peer#{peer_index}:pending")),
                 Err(error) => last_observed.push(format!("peer#{peer_index}:error={error}")),
             }
         }
@@ -13679,6 +13810,22 @@ fn grant_transparent_control_consents(
     workload: &MatchedBenchmarkWorkloadV1,
     settlement: &SettleAtomic,
 ) -> Result<()> {
+    let sources = workload
+        .payments
+        .iter()
+        .map(|payment| payment.source.clone())
+        .collect::<Vec<_>>();
+    grant_control_debits(network, workload, settlement, &sources)
+}
+
+fn grant_control_debits(
+    network: &Network,
+    workload: &MatchedBenchmarkWorkloadV1,
+    settlement: &SettleAtomic,
+    sources: &[AssetId],
+) -> Result<()> {
+    workload.validate()?;
+    ensure!(sources.len() == workload.payments.len());
     let permissions = transparent_control_permissions(settlement)?;
     ensure!(
         permissions.len() == workload.payments.len(),
@@ -13687,10 +13834,14 @@ fn grant_transparent_control_consents(
     for (ordinal, payment) in workload.payments.iter().enumerate() {
         let payer_key = workload.payer_key(ordinal)?;
         let payer = payment.source.account();
+        ensure!(
+            sources[ordinal].account() == payer,
+            "control source owner differs"
+        );
         let client = network.validators()[0].client_for(payer, payer_key.private_key().clone());
         let permission = permissions
             .iter()
-            .find(|permission| permission.debited_asset == payment.source)
+            .find(|permission| permission.debited_asset == sources[ordinal])
             .ok_or_else(|| eyre!("missing exact owner-issued consent"))?
             .clone();
         let account = client.account_client();
@@ -13712,6 +13863,44 @@ fn grant_transparent_control_consents(
     Ok(())
 }
 
+fn transparent_consent_gap(
+    peer_index: usize,
+    expected: &[Permission],
+    observed: Result<BTreeSet<Permission>>,
+) -> Option<String> {
+    match observed {
+        Ok(permissions) => {
+            let missing = expected
+                .iter()
+                .filter(|p| !permissions.contains(*p))
+                .count();
+            (missing != 0)
+                .then(|| format!("peer#{peer_index}:missing={missing}/{}", expected.len()))
+        }
+        Err(error) => Some(format!(
+            "peer#{peer_index}:effective permission query failed: {error}"
+        )),
+    }
+}
+
+#[test]
+fn transparent_consent_gap_distinguishes_incomplete_permissions_from_query_failure() {
+    let expected = [
+        Permission::new("ExampleConsent".to_owned(), 1_u64),
+        Permission::new("ExampleConsent".to_owned(), 2_u64),
+    ];
+    let complete = BTreeSet::from(expected.clone());
+    assert!(transparent_consent_gap(3, &expected, Ok(complete)).is_none());
+    assert_eq!(
+        transparent_consent_gap(3, &expected, Ok(BTreeSet::from([expected[0].clone()]))).as_deref(),
+        Some("peer#3:missing=1/2")
+    );
+    assert_eq!(
+        transparent_consent_gap(4, &expected, Err(eyre!("HTTP 503"))).as_deref(),
+        Some("peer#4:effective permission query failed: HTTP 503")
+    );
+}
+
 fn wait_for_transparent_control_consents(
     network: &Network,
     settlement: &SettleAtomic,
@@ -13721,27 +13910,29 @@ fn wait_for_transparent_control_consents(
         .map(Permission::from)
         .collect::<Vec<_>>();
     let started = Instant::now();
+    let deadline = started + FINALITY_TIMEOUT;
+    let mut first_sweep = true;
+    let mut gaps = Vec::new();
     while started.elapsed() <= FINALITY_TIMEOUT {
-        let mut complete = 0;
-        for peer in network.all_peers() {
-            // Consents were granted TO the independent carrier sponsor. Query
-            // that exact grantee on every validator, not each granting payer.
-            if let Ok(permissions) = peer
+        gaps.clear();
+        for (peer_index, peer) in network.all_peers().enumerate() {
+            // The signed effective-v1 collection traverses all pages and supports
+            // cross-data-space reads. The generic iterable query does not.
+            let permissions = peer
                 .client()
                 .client()
-                .query(FindPermissionsByAccountId::new(ALICE_ID.clone()))
-                .execute_all()
-            {
-                if expected
-                    .iter()
-                    .all(|permission| permissions.contains(permission))
-                {
-                    complete += 1;
-                }
+                .with_request_deadline(deadline)
+                .read_effective_permissions(&ALICE_ID);
+            if let Some(gap) = transparent_consent_gap(peer_index, &expected, permissions) {
+                gaps.push(gap);
             }
         }
-        if complete == network.all_peers().count() {
+        if gaps.is_empty() {
             return Ok(());
+        }
+        if first_sweep {
+            eprintln!("matched sponsor consents first sweep: {gaps:?}");
+            first_sweep = false;
         }
         thread::sleep(POLL_INTERVAL);
     }
@@ -13750,7 +13941,9 @@ fn wait_for_transparent_control_consents(
         FINALITY_TIMEOUT,
         started.elapsed(),
     )
-    .wrap_err("matched complete-intent consents did not converge on the sponsor"))
+    .wrap_err(format!(
+        "matched complete-intent consents did not converge on the sponsor: {gaps:?}"
+    )))
 }
 
 fn build_transparent_control_carrier(

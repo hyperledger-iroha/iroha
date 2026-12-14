@@ -2466,6 +2466,12 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   them. Torii's `anonymous_ballot_http_reads_open_records_and_admits_the_genuine_envelope`
   reads both complete records and submits that envelope twice to the socket,
   requiring the same empty 202 and one queue resident.
+  When signed genesis changes, use the payload digest reported by Core's
+  `torii_opening_fixture_matches_the_candidate_reducer_and_pinned_stamp` with
+  the `mine_fixture_stamp` example at 28 bits. Record the resulting offset in
+  `stamp-offset.txt`, run the ignored `regenerate_torii_opening_fixture` test,
+  then repeat the parity and HTTP tests. Rebuild CLI and SDK tests that embed
+  these public records at compile time.
 - **Open.**
   - Native credential generation, registration and ballot-preparation bindings
     for Kotlin, Swift, JavaScript and Python.

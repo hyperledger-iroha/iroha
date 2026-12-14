@@ -11,6 +11,7 @@ use iroha_data_model::nexus::{
 /// Read-only access to the original storage views exposed by [`WorldReadOnly`].
 pub use mv::storage::StorageReadOnly;
 
+use crate::sumeragi::evidence::record::{EvidenceMode, EvidenceStorage};
 /// Immutable original-pool evidence value used by World current/undo generations.
 pub use crate::sumeragi::evidence::record::{
     EvidenceRecordBodyFields, EvidenceRecordRestoreError, RetainedEvidenceRecord,
@@ -1648,13 +1649,16 @@ pub(crate) mod sccp_forgery_custody;
 #[cfg(test)]
 use scalar_cell_custody::ScalarCellFixtureBlock;
 
-// Execution-pool cells reserve their original capacity; other fields start empty.
+// Execution-pool cells and prepaid tables reserve their original capacity.
 macro_rules! initial_world_field {
     (runtime_generic_artifacts, $execution:ident) => {
         ArtifactStorage::try_new_admitted($execution.clone())?
     };
     (runtime_generic_values, $execution:ident) => {
         CarrierStorage::try_new_admitted($execution.clone())?
+    };
+    (consensus_evidence, $execution:ident) => {
+        EvidenceStorage::try_new_admitted($execution.clone())?
     };
     (parameters, $execution:ident) => {{
         let controls =
@@ -1750,12 +1754,15 @@ impl Default for WorldData {
     }
 }
 
-// Quantity storages wrap their child checkpoints; other fields open ordinary ones.
+// Prepaid tables admit their checkpoints and quantity storages wrap theirs.
 macro_rules! world_field_transaction {
     ($field:expr, runtime_generic_artifacts) => {
         $field.try_transaction_admitted()?
     };
     ($field:expr, runtime_generic_values) => {
+        $field.try_transaction_admitted()?
+    };
+    ($field:expr, consensus_evidence) => {
         $field.try_transaction_admitted()?
     };
     ($field:expr, runtime_selection) => {
@@ -1866,17 +1873,6 @@ macro_rules! build_world_transaction {
 }
 macro_rules! build_world_view_from_fields {
     (
-        $state:expr, $releases:expr;
-        [$($prefix:ident,)*]
-        [$($_privacy:ident,)*]
-        [$($suffix:ident,)*]
-    ) => {
-        build_world_view_from_fields! {
-            $state, $releases, iroha_data_model::nexus::DataSpaceCatalog::default();
-            [$($prefix,)*] [$($_privacy,)*] [$($suffix,)*]
-        }
-    };
-    (
         $state:expr, $releases:expr, $catalog:expr;
         [$($prefix:ident,)*]
         [$($_privacy:ident,)*]
@@ -1888,11 +1884,6 @@ macro_rules! build_world_view_from_fields {
             privacy_commitments: view_acquisition::StateFieldReader::try_read_field(&$state.privacy_commitments, &mut $releases.privacy_commitments)?,
             $($suffix: view_acquisition::StateFieldReader::try_read_field(&$state.$suffix, &mut $releases.$suffix)?,)*
         })
-    };
-}
-macro_rules! build_world_view {
-    ($state:expr, $releases:expr) => {
-        with_world_overlay_fields!(build_world_view_from_fields, $state, $releases)
     };
 }
 /// Shared immutable generations of the canonical block-hash journal.
@@ -4149,6 +4140,8 @@ impl From<String> for WorldConstructionError {
 #[derive(Default)]
 pub struct World(Box<WorldData>);
 
+#[cfg(test)]
+mod evidence_table_tests;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod parameter_fixture;
 #[cfg(test)]
@@ -4745,8 +4738,8 @@ pub struct WorldData {
     pub(crate) merge_hint_roots: Cell<Vec<Hash>>,
     /// Retained canonical reduced merge-root value; not the World state root.
     pub(crate) merge_global_state_root: Cell<Option<Hash>>,
-    /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: Storage<Hash, RetainedEvidenceRecord>,
+    /// Consensus evidence in the original execution pool, keyed by deterministic digest.
+    pub(crate) consensus_evidence: EvidenceStorage,
     /// Registry of contract manifests by exact dataspace artifact identity (on-chain).
     pub(crate) contract_manifests:
         Storage<ContractArtifactId, iroha_data_model::smart_contract::manifest::ContractManifest>,
@@ -5903,7 +5896,7 @@ pub struct WorldBlockFields<'world> {
     #[norito(skip)]
     pub(crate) proofs_by_tag: StorageField<'world, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
     /// Consensus-owned evidence keyed by deterministic digest; staged serialization must retain it.
-    pub(crate) consensus_evidence: StorageField<'world, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence: StorageField<'world, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: StorageField<
         'world,
@@ -7868,7 +7861,8 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) proofs_by_tag:
         StorageTransaction<'block, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
     /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: StorageTransaction<'block, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence:
+        StorageTransaction<'block, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: StorageTransaction<
         'block,
@@ -10444,7 +10438,7 @@ pub struct WorldView<'world> {
         iroha_data_model::sccp::light_client::SccpLcProfileActivationV1,
     >,
     /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: StorageView<'world, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence: StorageView<'world, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: StorageView<
         'world,
@@ -24408,8 +24402,8 @@ impl<'world> WorldBlock<'world> {
     /// Create struct to apply transaction's changes
     ///
     /// # Errors
-    /// Returns the original storage admission refusal if the SCCP offence, committee
-    /// generation, or anchor checkpoint cannot be acquired.
+    /// Returns the original storage admission refusal if a prepaid table
+    /// checkpoint cannot be acquired.
     pub fn try_transaction(
         &mut self,
         #[cfg(feature = "telemetry")] telemetry: Option<&'world StateTelemetry>,
@@ -33709,7 +33703,9 @@ impl State {
             let native_execution_tip_predecessor = self.native_execution_tip.predecessor_view();
             let nexus_wait = nexus_start.elapsed();
             let world_start = Instant::now();
-            let mut world = self.world.try_view_retaining(&mut releases.world)?;
+            let mut world = self
+                .world
+                .try_view_retaining(&mut releases.world, DataSpaceCatalog::default())?;
             let baseline = releases.manifests.try_read_or_wait()?.clone();
             let projection = Self::project_canonical_runtime_from_inputs(
                 canonical_runtime.get(),

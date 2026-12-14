@@ -11,7 +11,6 @@ use iroha::data_model::{
     },
     query::settlement::FindSettlementReceiptById,
 };
-use iroha_executor_data_model::permission::query::CanReadAllLedgerData;
 
 #[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::JsonSerialize)]
 pub(super) struct BenchmarkPaymentV1 {
@@ -356,9 +355,12 @@ impl MatchedBenchmarkWorkloadV1 {
 
     pub(super) fn genesis(&self) -> Result<Vec<Vec<InstructionBox>>> {
         self.validate()?;
-        let mut transactions = vec![vec![
-            Grant::account_permission(CanReadAllLedgerData, self.sponsor.clone()).into(),
-        ]];
+        // Account registration and XOR funding have a universal route.
+        // Only genesis can register the domains. Each is handed to the sponsor
+        // so it can issue the assets on their actual routes after activation.
+        // The test network already grants Alice the complete ledger read permission.
+        let mut universal = Vec::new();
+        let mut routes = Vec::with_capacity(self.payments.len());
         for (ordinal, payment) in self.payments.iter().enumerate() {
             let domain = Self::domain(
                 usize::from(self.participants),
@@ -367,46 +369,197 @@ impl MatchedBenchmarkWorkloadV1 {
                 self.warmup,
                 ordinal,
             )?;
-            transactions.push(vec![
-                Register::domain(Domain::new(domain.clone())).into(),
-                Register::asset_definition(AssetDefinition::numeric(
-                    payment.source.definition().clone(),
-                    format!("Matched CBDC {}", ordinal + 1),
-                    AssetBalancePolicy::DataspaceRestricted,
-                    Some(domain),
-                ))
+            universal
+                .push(Register::account(Account::new(payment.source.account().clone())).into());
+            universal.push(Register::account(Account::new(payment.recipient.clone())).into());
+            universal.push(
+                Mint::asset_quantity(
+                    NEXUS_FEE_SEED_BALANCE,
+                    AssetId::new(
+                        nexus_fee_asset_definition_id(),
+                        payment.source.account().clone(),
+                    ),
+                )
                 .into(),
-                Register::account(Account::new(payment.source.account().clone())).into(),
-                Register::account(Account::new(payment.recipient.clone())).into(),
+            );
+            routes.push(vec![
+                Register::domain(Domain::new(domain.clone())).into(),
+                Transfer::domain(
+                    SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+                    domain,
+                    self.sponsor.clone(),
+                )
+                .into(),
             ]);
-            // Both profiles have this exact public genesis. Private value is
-            // separately bootstrapped into a disjoint pool by the existing owner.
-            // This is synthetic prefunding, not a claim of a public-to-private deposit.
-            transactions.push(vec![
+        }
+        Ok(std::iter::once(universal).chain(routes).collect())
+    }
+}
+
+/// Pay for registration and synthetic prefunding on the asset's own data
+/// space. Genesis execution is global. Commit the definition before admitting
+/// the mint so the router resolves the actual registered balance scope.
+pub(super) fn prepare_matched_assets(
+    network: &Network,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<()> {
+    let sponsor = network.client();
+    let client = sponsor.account_client();
+    for workload in workloads {
+        workload.validate()?;
+        for (ordinal, payment) in workload.payments.iter().enumerate() {
+            let domain = MatchedBenchmarkWorkloadV1::domain(
+                usize::from(workload.participants),
+                workload.seed,
+                workload.session_attempt_index,
+                workload.warmup,
+                ordinal,
+            )?;
+            let definition = AssetDefinition::numeric(
+                payment.source.definition().clone(),
+                format!("Matched CBDC {}", ordinal + 1),
+                AssetBalancePolicy::DataspaceRestricted,
+                Some(domain),
+            );
+            let instructions: [InstructionBox; 2] = [
+                Register::asset_definition(definition).into(),
                 Mint::asset_quantity(
                     payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
                     payment.source.clone(),
                 )
                 .into(),
-            ]);
+            ];
+            for instruction in instructions {
+                let transaction = client
+                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                        [instruction],
+                        bounded_nexus_fee(),
+                        Metadata::default(),
+                    ))
+                    .and_then(|payload| client.sign_transaction(payload))
+                    .wrap_err("build matched data space funding")?;
+                sponsor
+                    .submit_transaction_and_wait(&transaction)
+                    .wrap_err_with(|| {
+                        format!("commit matched data space funding for leg {ordinal}")
+                    })?;
+            }
         }
-        transactions.push(
-            self.payments
-                .iter()
-                .map(|payment| {
-                    Mint::asset_quantity(
-                        NEXUS_FEE_SEED_BALANCE,
-                        AssetId::new(
-                            nexus_fee_asset_definition_id(),
-                            payment.source.account().clone(),
-                        ),
-                    )
-                    .into()
-                })
-                .collect(),
-        );
-        Ok(transactions)
     }
+    Ok(())
+}
+
+fn matched_genesis_batches(
+    shape: TopologyShape,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<Vec<Vec<InstructionBox>>> {
+    ensure!(!workloads.is_empty(), "session workload set is empty");
+    let mut universal = Vec::new();
+    let mut routes = vec![Vec::new(); shape.participants];
+    for workload in workloads {
+        let mut entries = workload.genesis()?.into_iter();
+        let accounts = entries
+            .next()
+            .ok_or_else(|| eyre!("absent account setup"))?;
+        ensure!(
+            entries.len() == routes.len(),
+            "wrong matched data space count"
+        );
+        universal.extend(accounts);
+        for (data_space, entry) in routes.iter_mut().zip(entries) {
+            data_space.push(entry);
+        }
+    }
+    let mut batches = vec![universal];
+    for entries in routes {
+        batches.push(entries.into_iter().flatten().collect());
+    }
+    Ok(batches)
+}
+
+#[test]
+fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<()> {
+    for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (3, 8)] {
+        let shape = TopologyShape::new(participants);
+        let entries = (0..shape.process_count())
+            .map(|i| {
+                let key = KeyPair::try_from_seed(
+                    vec![u8::try_from(i + 1).unwrap(); 32],
+                    Algorithm::BlsNormal,
+                )
+                .unwrap();
+                let pop = iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap();
+                GenesisTopologyEntry::new(PeerId::new(key.public_key().clone()), pop)
+            })
+            .collect::<Vec<_>>();
+        let peers = entries.iter().map(|e| e.peer.clone()).collect::<Vec<_>>();
+        let mut original = genesis_post_topology(
+            shape,
+            &peers,
+            &entries[shape.global_validator_count()..],
+            REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
+        );
+        let workloads = (0..count)
+            .map(|i| MatchedBenchmarkWorkloadV1::new(participants, 7, i, false))
+            .collect::<Result<Vec<_>>>()?;
+        let mut routes = matched_genesis_batches(shape, &workloads)?;
+        assert_eq!(routes.len(), participants + 1);
+        original.push(routes.remove(0));
+        let batches = pack_single_route_genesis(original.clone());
+        assert!(batches.iter().flatten().eq(original.iter().flatten()));
+        if participants <= 3 && count == 1 {
+            assert!(
+                batches.len() + routes.len() + 5
+                    <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
+            );
+        }
+        for (ordinal, batch) in routes.iter().enumerate() {
+            let expected = workloads
+                .iter()
+                .flat_map(|w| w.genesis().unwrap().remove(ordinal + 1))
+                .collect::<Vec<_>>();
+            assert_eq!(batch, &expected);
+        }
+        let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
+        let cap = intrinsic.max_deltas.min(intrinsic.max_transcripts) as usize;
+        let mut total = 0;
+        for batch in batches {
+            let count = batch
+                .iter()
+                .filter(|i| {
+                    i.as_any().is::<RegisterPublicLaneValidator>()
+                        || i.as_any().is::<iroha::data_model::isi::MintBox>()
+                })
+                .count();
+            assert!((1..=cap).contains(&count));
+            total += count;
+        }
+        assert_eq!(
+            total,
+            1 + 2 * shape.process_count() + participants * usize::try_from(count)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn matched_builder_retains_signed_carrier_fee_policy() -> Result<()> {
+    // A replacement genesis factory silently discards prior parameter instructions.
+    let workloads = [MatchedBenchmarkWorkloadV1::new(3, 7, 0, false)?];
+    let shape = TopologyShape {
+        participants: 3,
+        public_only: true,
+    };
+    let network = matched_benchmark_builder(shape, &workloads, "paid-control")?.build();
+    let fees = iroha_genesis::signed_genesis_root_fee_policy(&network.genesis().0)?;
+    assert_eq!(fees.fee_asset_id, nexus_fee_asset_definition_id());
+    assert_eq!(
+        fees.per_instruction_fee,
+        NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap()
+    );
+    assert_eq!(fees.base_fee, Quantity::zero());
+    assert_eq!(fees.per_byte_fee, Quantity::zero());
+    Ok(())
 }
 
 pub(super) fn matched_benchmark_builder(
@@ -414,34 +567,15 @@ pub(super) fn matched_benchmark_builder(
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    ensure!(!workloads.is_empty(), "session workload set is empty");
-    let mut post = Vec::new();
-    for (index, workload) in workloads.iter().enumerate() {
-        let mut genesis = workload.genesis()?;
-        if index != 0 {
-            genesis.remove(0);
-        } // The shared AllLedger grant occurs once.
-        post.extend(genesis);
-    }
+    let mut post = matched_genesis_batches(shape, workloads)?;
+    let accounts = post.remove(0);
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
-    Ok(localnet_builder_with_cadence(shape, cadence)
-        .with_base_seed(network_seed.to_owned())
-        .with_genesis_block_and_committee_validator_entries(move |topology, entries, committee| {
-            let mut processes = topology.iter().cloned().collect::<Vec<_>>();
-            processes.extend(committee.iter().map(|entry| entry.peer.clone()));
-            let mut transactions = genesis_post_topology(shape, &processes, &committee, cadence);
-            transactions.extend(post.clone());
-            unexecuted_genesis_factory_with_post_topology(
-                Vec::new(),
-                transactions,
-                topology,
-                entries,
-                genesis_staking_policy(),
-            )
-        })
-        .with_genesis_instruction(npos_override_instruction(VALIDATORS_PER_LANE))
-        .with_private_settlement_route_control())
+    Ok(
+        localnet_builder_with_funding(shape, cadence, accounts, post)
+            .with_base_seed(network_seed.to_owned())
+            .with_private_settlement_route_control(),
+    )
 }
 
 pub(super) fn matched_workload_record(
@@ -509,7 +643,14 @@ pub(super) fn transparent_control_balance_expectations(
     initial: &[TransparentControlBalanceExpectation],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
     workload.validate()?;
-    let movements = workload.movements()?;
+    control_balance_expectations(&workload.movements()?, initial)
+}
+
+pub(super) fn control_balance_expectations(
+    movements: &AtomicSettlementMovements,
+    initial: &[TransparentControlBalanceExpectation],
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    movements.validate().map_err(|e| eyre!(e))?;
     let expected_ids = movements
         .as_slice()
         .iter()
@@ -550,29 +691,102 @@ pub(super) fn transparent_control_balance_expectations(
         .collect())
 }
 
+/// Only the signed query's typed absence for this exact scoped holding can
+/// denote zero. Its owner must already exist in the same committed state.
+fn exact_control_balance(
+    id: &AssetId,
+    holding: Result<iroha::data_model::asset::Asset, iroha::query::QueryError>,
+    registered_owner: impl FnOnce() -> Result<AccountId>,
+) -> Result<Quantity> {
+    use iroha::data_model::{
+        ValidationFail,
+        query::error::{FindError, QueryExecutionFail},
+    };
+    use iroha::query::QueryError;
+    match holding {
+        Ok(asset) => {
+            ensure!(
+                &asset.id == id,
+                "transparent control returned a different balance bucket"
+            );
+            Ok(asset.value)
+        }
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == id => {
+            ensure!(
+                &registered_owner()? == id.account(),
+                "absent holding has a different owner"
+            );
+            Ok(Quantity::zero())
+        }
+        Err(error) => {
+            Err(eyre::Report::new(error).wrap_err("read exact transparent control balance"))
+        }
+    }
+}
+
+fn stable_control_balances(
+    ids: &[AssetId],
+    mut height: impl FnMut() -> Result<u64>,
+    mut read: impl FnMut(&AssetId) -> Result<Quantity>,
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    ensure!(
+        !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "transparent control requires a nonempty canonical bucket inventory"
+    );
+    let started = Instant::now();
+    loop {
+        let before = height()?;
+        ensure!(before > 0, "transparent control has no committed genesis");
+        let sample = ids
+            .iter()
+            .map(|id| {
+                Ok(TransparentControlBalanceExpectation {
+                    asset_id: id.clone(),
+                    amount: read(id)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>();
+        let after = height()?;
+        ensure!(after >= before, "transparent control tip regressed");
+        if before == after {
+            return sample;
+        }
+        // Discard the entire observation if a commit raced the point reads,
+        // including any route disagreement observed while the tip advanced.
+        ensure!(
+            started.elapsed() < FINALITY_TIMEOUT,
+            "transparent control tip did not stabilize"
+        );
+    }
+}
+
 pub(super) fn coherent_control_balances(
     client: &Client,
     ids: &[AssetId],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    let assets = client.client().query(FindAssets::new()).execute_all()?;
-    let mut values = BTreeMap::new();
-    for asset in assets {
-        ensure!(
-            values
-                .insert(asset.id.clone(), asset.value().clone())
-                .is_none(),
-            "duplicate coherent asset row"
-        );
-    }
-    // FindAssets is a complete coherent WSV snapshot. Absent exact buckets have
-    // zero quantity; we do not interpret a failed point query as a zero balance.
-    Ok(ids
-        .iter()
-        .map(|id| TransparentControlBalanceExpectation {
-            asset_id: id.clone(),
-            amount: values.get(id).cloned().unwrap_or_else(Quantity::zero),
-        })
-        .collect())
+    use iroha::data_model::query::account::prelude::FindAccountById;
+    // Torii supports singular signed reads across data spaces. The capability
+    // manifest checks the genesis network and reports this peer's committed tip.
+    let client = client
+        .client()
+        .with_request_deadline(Instant::now() + FINALITY_TIMEOUT);
+    stable_control_balances(
+        ids,
+        || Ok(client.get_privacy_capabilities()?.committed_height),
+        |id| {
+            exact_control_balance(
+                id,
+                client.query_single(FindAssetById::new(id.clone())),
+                || {
+                    Ok(client
+                        .query_single(FindAccountById::new(id.account().clone()))?
+                        .id)
+                },
+            )
+        },
+    )
 }
 
 pub(super) fn read_matched_control_prestate(
@@ -580,8 +794,16 @@ pub(super) fn read_matched_control_prestate(
     shape: TopologyShape,
     workload: &MatchedBenchmarkWorkloadV1,
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    let ids = workload
-        .movements()?
+    workload.validate()?;
+    read_control_prestate(network, shape, &workload.movements()?)
+}
+
+pub(super) fn read_control_prestate(
+    network: &Network,
+    shape: TopologyShape,
+    movements: &AtomicSettlementMovements,
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    let ids = movements
         .as_slice()
         .iter()
         .flat_map(|m| [m.source.clone(), m.destination()])
@@ -600,7 +822,7 @@ pub(super) fn read_matched_control_prestate(
             "validators disagree on authenticated exact prestate"
         );
     }
-    transparent_control_balance_expectations(workload, &first)?;
+    control_balance_expectations(movements, &first)?;
     Ok(first)
 }
 
@@ -739,20 +961,14 @@ pub(super) fn wait_for_matched_replay_rejection(
                 }
             };
             validate_matched_replay_details(&details, replay, settlement)?;
-            let blocks = client.client().query(FindBlocks::new()).execute_all()?;
-            let matching = blocks
-                .iter()
-                .filter(|block| &block.hash() == details.transaction.block_hash())
-                .collect::<Vec<_>>();
-            ensure!(
-                matching.len() <= 1,
-                "replay containing block was duplicated"
-            );
-            let Some(block) = matching.first() else {
+            let history = authenticated_native_history(network, &client)?;
+            let Some(block) = canonical_carrier_in_history(&history, replay.hash_as_entrypoint())?
+            else {
                 continue;
             };
             ensure!(
-                details.transaction.verify_inclusion_in_block(block),
+                &block.hash() == details.transaction.block_hash()
+                    && details.transaction.verify_inclusion_in_block(block),
                 "replay failure lacks exact entrypoint/result inclusion in canonical block"
             );
             retained.push(norito::encode_canonical(&details.transaction)?);
@@ -929,6 +1145,101 @@ mod tests {
                     .all(|p| (&p[0].source, &p[0].recipient) < (&p[1].source, &p[1].recipient))
             );
         }
+    }
+
+    #[test]
+    fn matched_balance_accepts_only_exact_registered_bucket_or_typed_absence() {
+        use iroha::data_model::{
+            ValidationFail,
+            asset::Asset,
+            query::error::{FindError, QueryExecutionFail},
+        };
+        use iroha::query::QueryError;
+        let workload = MatchedBenchmarkWorkloadV1::new(3, 8, 9, false).unwrap();
+        let id = &workload.payments[0].source;
+        let other_scope = AssetId::new(id.definition().clone(), id.account().clone());
+        let absent = |asset: &AssetId| {
+            Err(QueryError::Validation(ValidationFail::QueryFailed(
+                QueryExecutionFail::Find(FindError::Asset(Box::new(asset.clone()))),
+            )))
+        };
+        let owner = || Ok(id.account().clone());
+        assert_eq!(
+            exact_control_balance(id, Ok(Asset::new(id.clone(), 7_u64)), || panic!("present"))
+                .unwrap(),
+            Quantity::from(7_u64)
+        );
+        assert_eq!(
+            exact_control_balance(id, absent(id), owner).unwrap(),
+            Quantity::zero()
+        );
+        assert!(exact_control_balance(id, absent(id), || Err(eyre!("unregistered"))).is_err());
+        assert!(exact_control_balance(id, absent(id), || Ok(ALICE_ID.clone())).is_err());
+        assert!(exact_control_balance(id, absent(&other_scope), owner).is_err());
+        assert!(exact_control_balance(id, Ok(Asset::new(other_scope, 7_u64)), owner).is_err());
+        for failure in [
+            QueryExecutionFail::NotFound,
+            QueryExecutionFail::CapacityLimit,
+        ] {
+            assert!(
+                exact_control_balance(
+                    id,
+                    Err(QueryError::Validation(ValidationFail::QueryFailed(failure))),
+                    owner
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn matched_balance_retries_whole_vector_on_tip_change_and_fails_closed() {
+        let workload = MatchedBenchmarkWorkloadV1::new(3, 8, 9, false).unwrap();
+        let ids = prestate(&workload, 1000)
+            .into_iter()
+            .map(|row| row.asset_id)
+            .collect::<Vec<_>>();
+        let mut heights = [13, 14, 14, 14].into_iter();
+        let mut reads = 0;
+        let sample = stable_control_balances(
+            &ids,
+            || Ok(heights.next().unwrap()),
+            |_| {
+                reads += 1;
+                Ok(Quantity::from(if reads <= ids.len() {
+                    1_u64
+                } else {
+                    2_u64
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 2 * ids.len());
+        assert_eq!(sample.len(), ids.len());
+        assert!(
+            sample
+                .iter()
+                .zip(&ids)
+                .all(|(row, id)| &row.asset_id == id && row.amount == Quantity::from(2_u64))
+        );
+        let mut heights = [14, 13].into_iter();
+        assert!(
+            stable_control_balances(
+                &ids,
+                || Ok(heights.next().unwrap()),
+                |_| Ok(Quantity::zero())
+            )
+            .is_err()
+        );
+        assert!(stable_control_balances(&ids, || Ok(14), |_| Err(eyre!("read refused"))).is_err());
+        assert!(
+            stable_control_balances(
+                &[ids[0].clone(), ids[0].clone()],
+                || Ok(14),
+                |_| Ok(Quantity::zero())
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -300,7 +300,7 @@ pub fn queued_payment() -> QueuedPayment {
         ExecDone::Built(Ok(Some(built))) => built,
         other => panic!("funded queued build: {other:?}"),
     };
-    let config = chain.availability.height_config(2).unwrap().unwrap();
+    let config = chain.scheduled_height_config(2);
     let header = BlockHeader {
         control_witness: ControlWitness::default(),
         instance: chain.instance,

@@ -133,6 +133,7 @@ application.proofs_query_post	POST	/v1/proofs/query	public	canonical_signed_body
 application.ram_lfe_program_policies_get	GET	/v1/ram-lfe/program-policies	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 application.ram_lfe_programs_by_program_id_execute_post	POST	/v1/ram-lfe/programs/{program_id}/execute	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 application.ram_lfe_receipts_verify_post	POST	/v1/ram-lfe/receipts/verify	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
+application.ram_lfe_taira_affine_post	POST	/v1/ram-lfe/taira/affine	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 application.repo_agreements_get	GET	/v1/repo/agreements	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 application.repo_agreements_query_post	POST	/v1/repo/agreements/query	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 application.roles_get	GET	/v1/roles	public	optional_canonical_account_signature	dataspace_visible	read	http	feature(app_api)	true	true	false	true

@@ -376,16 +376,90 @@ fn retained_record_body_rejects_equivalent_foreign_graph_pool_before_shell_alloc
 }
 
 #[test]
+fn evidence_storage_restore_requires_original_pool_before_either_map() {
+    let source = r#"{"revert":{},"blocks":{}}"#;
+    let pool = AllocationBudget::new(1 << 20);
+    let initial = EvidenceStorage::initial_allocation_demand()
+        .unwrap()
+        .bytes();
+    let occupied = pool.try_reserve_bytes(pool.limit_bytes()).unwrap();
+    let expected = pool.try_reserve_bytes(initial).unwrap_err();
+    assert!(
+        matches!(
+            restore_storage(source, &pool),
+            Err(EvidenceRecordRestoreError::Storage(
+                AdmittedStorageError::Allocation(actual)
+            )) if actual == expected
+        ),
+        "HC992 evidence maps must refuse before using a foreign storage pool"
+    );
+    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+    drop(occupied);
+    let storage = restore_storage(source, &pool).unwrap();
+    assert!(storage.allocation_budget().same_pool(&pool));
+    assert!(
+        !storage
+            .allocation_budget()
+            .same_pool(&AllocationBudget::new(pool.limit_bytes()))
+    );
+    assert_eq!(pool.reserved_bytes(), initial);
+    assert_eq!(json::to_json(&storage).unwrap(), source);
+    drop(storage);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn evidence_storage_refuses_private_undo_insertion_and_retries_same_source() {
+    let key = Hash::new(b"retained tombstone");
+    let source = format!(
+        r#"{{"revert":{{{}:null}},"blocks":{{}}}}"#,
+        json::to_json(&key).unwrap()
+    );
+    let initial = EvidenceStorage::initial_allocation_demand()
+        .unwrap()
+        .bytes();
+    let writers = EvidenceStorage::writer_start_allocation_demand()
+        .unwrap()
+        .bytes();
+    let pool = AllocationBudget::new(1 << 20);
+    // Both original writers can open. The first COW insertion has no credit.
+    let held = pool
+        .try_reserve_bytes(pool.limit_bytes() - initial - writers)
+        .unwrap();
+    assert!(matches!(
+        restore_storage(&source, &pool),
+        Err(EvidenceRecordRestoreError::Storage(
+            AdmittedStorageError::Allocation(iroha_allocation::AllocationRefusal::Capacity {
+                reserved_bytes, limit_bytes, ..
+            })
+        )) if reserved_bytes == limit_bytes
+    ));
+    assert_eq!(
+        pool.reserved_bytes(),
+        pool.limit_bytes() - initial - writers
+    );
+    drop(held);
+    let storage = restore_storage(&source, &pool).unwrap();
+    assert!(storage.view().get(&key).is_none());
+    assert_eq!(storage.snapshot().revert_map().get(&key), Some(&None));
+    drop(storage);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn retained_record_storage_restores_complete_current_undo_claims_without_budgetless_decode() {
     let pending = claim();
     let mut applied = pending.clone();
     applied.penalty_status = EvidencePenaltyStatus::Applied { height: 5 };
     let key = super::super::evidence_key(native_claim(&pending));
     let absent = iroha_crypto::Hash::new(b"original predecessor absence");
-    let ordinary = mv::storage::Storage::from_snapshot_parts(
-        std::collections::BTreeMap::from([(key, applied)]),
-        std::collections::BTreeMap::from([(key, Some(pending)), (absent, None)]),
-    );
+    // Use the ordinary DTO writer as the independent schema oracle.
+    let mut ordinary = mv::storage::Storage::new();
+    ordinary.insert(key, pending);
+    let mut block = ordinary.block();
+    block.insert(key, applied);
+    block.remove(absent);
+    block.commit();
     let source = json::to_json(&ordinary).unwrap();
     let pool = AllocationBudget::new(1 << 20);
     let retained = restore_storage(&source, &pool).unwrap();
@@ -401,10 +475,162 @@ fn retained_record_storage_restores_complete_current_undo_claims_without_budgetl
     assert!(current.proof_belongs_to(&pool) && undo.proof_belongs_to(&pool));
     assert_eq!(snapshot.revert_map().get(&absent), Some(&None));
     assert_eq!(json::to_json(&retained).unwrap(), source);
+    let current_bytes = current.allocation_bytes_in(&pool).unwrap();
+    let undo_bytes = undo.allocation_bytes_in(&pool).unwrap();
+    assert_eq!(
+        pool.reserved_bytes(),
+        EvidenceStorage::initial_allocation_demand()
+            .unwrap()
+            .bytes()
+            + current_bytes
+            + undo_bytes
+    );
+    let original = undo.clone();
+    assert!(original.shares_body(undo));
     drop(snapshot);
-    // The enclosing original MV publication/EBR owners retain these bodies until
-    // their physical readers and cursors retire; no early scratch refund is asserted.
+    retained
+        .try_with_admitted_replacement(|_| Ok::<_, AdmittedStorageError>(()))
+        .unwrap();
+    assert!(retained.view().get(&key).unwrap().shares_body(&original));
+    assert_eq!(
+        retained.view().get(&key).unwrap().penalty_status,
+        EvidencePenaltyStatus::Pending
+    );
+    assert!(retained.view().get(&absent).is_none());
+    assert_eq!(retained.snapshot().revert_map().iter().count(), 0);
     drop(retained);
+    assert_eq!(pool.reserved_bytes(), undo_bytes);
+    drop(original);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn evidence_storage_publication_preserves_body_and_first_preimage_across_pools() {
+    let execution = AllocationBudget::new(1 << 20);
+    let proof = AllocationBudget::new(1 << 20);
+    let record = claim();
+    let key = super::super::evidence_key(native_claim(&record));
+    let pending =
+        RetainedEvidenceRecord::from_fixture_in_pools(record, &execution, &proof).unwrap();
+    let body_bytes = execution.reserved_bytes();
+    let frame_bytes = proof.reserved_bytes();
+    let storage = EvidenceStorage::try_new_admitted(execution.clone()).unwrap();
+    storage
+        .try_with_admitted_block(|block| {
+            block
+                .try_insert_admitted(key, pending.clone())
+                .map_err(|(_, e)| e)
+        })
+        .unwrap();
+    let reader = storage.view();
+    let mut applied = pending.clone();
+    applied.penalty_status = EvidencePenaltyStatus::Applied { height: 5 };
+    storage
+        .try_with_admitted_block(|block| {
+            let previous = block
+                .try_insert_admitted(key, applied)
+                .map_err(|(_, e)| e)?;
+            assert!(previous.unwrap().shares_body(&pending));
+            Ok::<_, AdmittedStorageError>(())
+        })
+        .unwrap();
+    let snapshot = storage.snapshot();
+    let current = snapshot.current().get(&key).unwrap();
+    let preimage = snapshot.revert_map().get(&key).unwrap().as_ref().unwrap();
+    assert_eq!(reader.get(&key).unwrap(), &pending);
+    assert_eq!(preimage, &pending);
+    assert_eq!(
+        current.penalty_status,
+        EvidencePenaltyStatus::Applied { height: 5 }
+    );
+    assert!(current.shares_body(&pending) && preimage.shares_body(&pending));
+    assert!(current.body_belongs_to(&execution) && current.proof_belongs_to(&proof));
+    assert_eq!(proof.reserved_bytes(), frame_bytes);
+    drop(snapshot);
+    drop(reader);
+    drop(storage);
+    assert_eq!(execution.reserved_bytes(), body_bytes);
+    assert_eq!(proof.reserved_bytes(), frame_bytes);
+    drop(pending);
+    assert_eq!(execution.reserved_bytes(), 0);
+    assert_eq!(proof.reserved_bytes(), 0);
+}
+
+#[test]
+fn evidence_storage_copy_retains_both_original_sccp_claim_owners() {
+    // Closed SCCP shape exercises the other body owner, without asserting a signature.
+    let claim = json::to_json(&sccp_storage_claim_for_testing()).unwrap();
+    let pool = AllocationBudget::new(1 << 20);
+    let key = Hash::prehashed(parse(&claim, &pool).unwrap().sccp_evidence_id().unwrap());
+    let literal = json::to_json(&key).unwrap();
+    let source =
+        format!(r#"{{"revert":{{{literal}:{{"value":{claim}}}}},"blocks":{{{literal}:{claim}}}}}"#);
+    let storage = restore_storage(&source, &pool).unwrap();
+    let original = storage.snapshot();
+    let bytes = pool.reserved_bytes();
+    let copy = EvidenceStorage::try_from_snapshot_admitted(&original, pool.clone()).unwrap();
+    let copied = copy.snapshot();
+    let current = original.current().get(&key).unwrap();
+    let undo = original.revert_map().get(&key).unwrap().as_ref().unwrap();
+    assert!(current.body_belongs_to(&pool) && undo.body_belongs_to(&pool));
+    assert!(current.shares_body(copied.current().get(&key).unwrap()));
+    assert!(undo.shares_body(copied.revert_map().get(&key).unwrap().as_ref().unwrap()));
+    assert_eq!(
+        pool.reserved_bytes(),
+        bytes
+            + EvidenceStorage::initial_allocation_demand()
+                .unwrap()
+                .bytes()
+    );
+    drop(copied);
+    drop(original);
+    drop(storage);
+    assert_eq!(pool.reserved_bytes(), bytes);
+    assert_eq!(json::to_json(&copy).unwrap(), source);
+    drop(copy);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn evidence_storage_rejects_partial_unsorted_duplicate_and_unwrapped_rows() {
+    let record = json::to_json(&claim()).unwrap();
+    let mut keys = [Hash::new(b"first"), Hash::new(b"second")];
+    keys.sort_unstable();
+    let [a, b] = keys.map(|key| json::to_json(&key).unwrap());
+    let pool = AllocationBudget::new(1 << 20);
+    for source in [
+        format!(r#"{{"revert":{{{a}:null}},"blocks":{{{a}:{record},{a}:{record}}}}}"#),
+        format!(r#"{{"revert":{{}},"blocks":{{{b}:{record},{a}:{record}}}}}"#),
+        format!(r#"{{"blocks":{{{a}:{record}}},"revert":{{{a}:null,{a}:null}}}}"#),
+        format!(r#"{{"blocks":{{{a}:{record}}},"revert":{{{b}:null,{a}:null}}}}"#),
+        format!(r#"{{"blocks":{{}},"revert":{{{a}:{record}}}}}"#),
+        format!(r#"{{"blocks":{{}},"revert":{{{a}:{{}}}}}}"#),
+        format!(r#"{{"blocks":{{}},"revert":{{{a}:{{"value":{record},"value":{record}}}}}}}"#),
+        format!(r#"{{"revert":{{}},"blocks":{{{a}:{record}}},"blocks":{{}}}}"#),
+        format!(r#"{{"blocks":{{{a}:{record}}},"revert":{{}},"revert":{{}}}}"#),
+        format!(r#"{{"revert":{{}},"blocks":{{{a}:{record}}},"extra":null}}"#),
+        format!(r#"{{"blocks":{{{a}:{record}}}}}"#),
+        format!(r#"{{"revert":{{}},"blocks":{{{a}:{record}}}}} null"#),
+    ] {
+        assert!(matches!(
+            restore_storage(&source, &pool),
+            Err(EvidenceRecordRestoreError::Json(_))
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    let source = format!(
+        r#"{{"bloc\u006bs":{{{a}:{record}}},"revert":{{{a}:{{"val\u0075e":{record}}},{b}:null}}}}"#
+    );
+    let storage = restore_storage(&source, &pool).unwrap();
+    let snapshot = storage.snapshot();
+    assert_eq!(
+        snapshot.current().get(&keys[0]),
+        snapshot.revert_map().get(&keys[0]).unwrap().as_ref()
+    );
+    assert_eq!(snapshot.revert_map().get(&keys[1]), Some(&None));
+    drop(snapshot);
+    drop(storage);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]

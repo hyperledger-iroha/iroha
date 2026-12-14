@@ -961,13 +961,27 @@ fn native_lane_admission_and_restore_keep_original_carrier_clock_through_penalty
         &chain.state().ivm_execution_budget(),
     )
     .unwrap();
-    let mut records = chain.state().world.consensus_evidence.block();
-    records.insert(key, forged);
-    records.commit();
+    chain
+        .state()
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_insert_admitted(key, forged)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     assert!(evidence::validate_persisted_records(chain.state()).is_err());
-    let mut records = chain.state().world.consensus_evidence.block();
-    records.insert(key, current);
-    records.commit();
+    chain
+        .state()
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_insert_admitted(key, current)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     evidence::validate_persisted_records(chain.state()).unwrap();
 }
 
@@ -1024,7 +1038,32 @@ fn lane_replay_fences_cover_alternate_signed_proofs_of_the_same_vote_slot() {
         prepare_admissions(&state, state.state_view_generation(), carrier, &batch),
         Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer")
     ));
-    assert!(evidence::observe_lane(&state, scope.lane, scope.incarnation, &native).unwrap());
+    for candidate in &batch {
+        assert!(
+            evidence::observe_lane(
+                &state,
+                scope.lane,
+                scope.incarnation,
+                &candidate.decode_native().unwrap(),
+            )
+            .unwrap()
+        );
+    }
+    let budget = state.evidence_preparation_budget();
+    let both = budget.reserved_bytes();
+    let selection =
+        evidence::pending_evidence_admissions(&state, carrier, state.state_view_generation())
+            .unwrap();
+    assert_eq!(selection.as_slice(), &batch[..1]);
+    drop(selection);
+    assert_eq!(
+        budget.reserved_bytes(),
+        both,
+        "a same-batch conflict is not committed"
+    );
+    let [first, alternate] = batch;
+    let key = evidence::evidence_key(&first);
+    let native = first.decode_native().unwrap();
     chain.commit(Vec::new());
     for expected in [
         EvidencePenaltyStatus::Pending,
@@ -1055,6 +1094,44 @@ fn lane_replay_fences_cover_alternate_signed_proofs_of_the_same_vote_slot() {
             ),
             Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer")
         ));
+        // The pending alternate survived a competing proposal. After application
+        // it can also arrive anew, and must be checked against the terminal fence.
+        assert_eq!(
+            evidence::observe_lane(
+                &state,
+                scope.lane,
+                scope.incarnation,
+                &alternate.decode_native().unwrap(),
+            )
+            .unwrap(),
+            expected.is_terminal()
+        );
+        let queued = budget.reserved_bytes();
+        // Publication now also retains the committed proof. Only the pending
+        // alternate's bytes may be released by proposal selection.
+        let base = queued.checked_sub(alternate.native_frame().len()).unwrap();
+        let generation = state.state_view_generation();
+        assert!(
+            evidence::pending_evidence_admissions(
+                &state,
+                chain.height() + 1,
+                generation.wrapping_add(2),
+            )
+            .is_err()
+        );
+        assert_eq!(budget.reserved_bytes(), queued);
+        for _ in 0..2 {
+            let selection =
+                evidence::pending_evidence_admissions(&state, chain.height() + 1, generation)
+                    .unwrap();
+            assert!(selection.as_slice().is_empty());
+            drop(selection);
+            assert_eq!(
+                budget.reserved_bytes(),
+                base,
+                "HC991 a committed lane signer replay must release the original pending frame"
+            );
+        }
     }
     // Local observation only deduplicates exact canonical frames. A report from a
     // different slot must still reach the independent history and signer checks.

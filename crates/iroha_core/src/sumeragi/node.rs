@@ -1771,7 +1771,7 @@ mod tests {
     };
     use iroha_data_model::{
         isi::Log,
-        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionEntrypoint},
+        transaction::{FeePaymentIntent, TransactionEntrypoint},
     };
     use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry};
     use iroha_model_base::{chain::ChainId, peer::PeerId};
@@ -2482,13 +2482,14 @@ mod tests {
         submit_as(chain, validators, &ALICE_KEYPAIR, message)
     }
 
-    /// [`submit`] signed by `key`'s account.
-    fn submit_as(
+    /// Quote before signing, including the controller write on the first use
+    /// of a single-key account. This helper does not enqueue or wake the node.
+    fn accepted_log_as(
         chain: &NodeTestChain,
-        validators: &[Validator],
+        state: &State,
         key: &KeyPair,
         message: &str,
-    ) -> HashOf<TransactionEntrypoint> {
+    ) -> AcceptedTransaction<'static> {
         let network_id = NetworkId::from_genesis_hash(chain.genesis.hash());
         let builder = TransactionBuilder::new(
             network_id,
@@ -2499,11 +2500,7 @@ mod tests {
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());
-        let view = validators
-            .first()
-            .expect("a running validator")
-            .state
-            .view();
+        let view = state.view();
         let horizon = draft.creation_time().saturating_add(
             draft
                 .time_to_live()
@@ -2536,7 +2533,7 @@ mod tests {
         let signed = builder
             .with_fee_payment_intent(quote.recommended_intent)
             .sign(key.private_key());
-        let accepted = AcceptedTransaction::accept(
+        AcceptedTransaction::accept(
             signed,
             &network_id,
             Duration::from_secs(10),
@@ -2547,7 +2544,18 @@ mod tests {
             ])
             .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
         )
-        .expect("accepted");
+        .expect("accepted")
+    }
+
+    /// [`submit`] signed by `key`'s account.
+    fn submit_as(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        message: &str,
+    ) -> HashOf<TransactionEntrypoint> {
+        let state = &validators.first().expect("a running validator").state;
+        let accepted = accepted_log_as(chain, state, key, message);
         let hash = accepted.hash_as_entrypoint();
         for validator in validators {
             validator

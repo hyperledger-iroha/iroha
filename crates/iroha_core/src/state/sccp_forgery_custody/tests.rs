@@ -1,5 +1,6 @@
 //! Storage controls; synthetic keys/ids do not authenticate a forgery or instruction.
 use super::*;
+use crate::smartcontracts::isi::sccp::test_support::publish_fixture_evidence;
 use mv::storage::StorageReadOnly as _;
 use norito::codec::Encode as _;
 
@@ -178,11 +179,7 @@ fn snapshot_claim() -> (String, String, [u8; 32]) {
         id.to_vec(),
         "snapshot value is canonical Norito, not raw bytes"
     );
-    {
-        let mut block = world.consensus_evidence.block();
-        block.insert(iroha_crypto::Hash::prehashed(id), record);
-        block.commit();
-    }
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
     world
         .sccp_forgery_offences
         .try_with_admitted_block(|b| b.try_insert_admitted(key, id).map_err(|(_, e)| e))
@@ -200,11 +197,7 @@ fn with_evidence(text: &str, id: [u8; 32]) -> crate::state::World {
         world.sccp_forgery_offences.allocation_budget(),
     )
     .unwrap();
-    {
-        let mut block = world.consensus_evidence.block();
-        block.insert(iroha_crypto::Hash::prehashed(id), record);
-        block.commit();
-    }
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
     world
 }
 #[test]
@@ -272,11 +265,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         let original = world.sccp_forgery_offences.allocation_budget().clone();
         let record = parse_record(&mut norito::json::Parser::new(&text), &original).unwrap();
         let id = record.sccp_evidence_id().unwrap();
-        {
-            let mut block = world.consensus_evidence.block();
-            block.insert(iroha_crypto::Hash::prehashed(id), record);
-            block.commit();
-        }
+        publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
         world.sccp_forgery_max_generation =
             initialize_max(maximum, MaxGenerationPredecessor::Value(None), &original).unwrap();
         let mut encoded = String::new();
@@ -320,7 +309,10 @@ fn snapshot_rejects_each_mixed_predecessor_cut_and_keeps_original_world() {
         let mut world = with_evidence(&text, id);
         if mismatch {
             // Evidence existed before this cut, while offence claims it is new.
-            world.consensus_evidence.block().commit();
+            world
+                .consensus_evidence
+                .try_with_admitted_block(|_| Ok::<_, mv::storage::AdmittedStorageError>(()))
+                .expect("advance the evidence preimage without changing its current value");
         } else {
             // Offence claims it existed, while evidence was inserted in this cut.
             input
@@ -383,9 +375,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     let native =
         RetainedEvidenceRecord::from_fixture(data, world.sccp_forgery_offences.allocation_budget())
             .unwrap();
-    world
-        .consensus_evidence
-        .insert(iroha_crypto::Hash::prehashed(id), native);
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), native);
     let error = norito::json::from_json::<SnapshotSccpState>(&encoded)
         .unwrap()
         .restore(&mut world, &budget)

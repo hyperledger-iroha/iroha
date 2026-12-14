@@ -14,6 +14,7 @@ mod owner_prf_mounted_tests {
                 routes::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
                 routes::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
                 routes::RAM_LFE_RECEIPTS_VERIFY_POST,
+                routes::RAM_LFE_TAIRA_AFFINE_POST,
                 routes::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
                 routes::IDENTIFIERS_RESOLVE_POST,
             ]),
@@ -56,6 +57,100 @@ mod owner_prf_mounted_tests {
             .to_bytes()
             .to_vec();
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn taira_affine_requires_an_authenticated_bounded_request_on_taira() {
+        use crate::tests_runtime_handlers::{mk_native_app_state_for_chain, world_with_account};
+        use iroha_torii_shared::ram_lfe::TairaAffineRequest;
+
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+        let key = checked_torii_test_ed25519_keypair(0x62, "Taira affine route request");
+        let owner = iroha_data_model::account::AccountId::new(key.public_key().clone());
+        let app = mk_native_app_state_for_chain(world_with_account(&owner), "other".into());
+        let router = mounted_router(app.clone(), 16_384);
+        let uri = "/v1/ram-lfe/taira/affine".parse().unwrap();
+        let body = norito::json::to_vec(&TairaAffineRequest {
+            network_id: *app.state.network_id_ref(),
+            challenge: "ab".repeat(32),
+        })
+        .unwrap();
+        assert!(body.len() <= crate::ram_lfe_taira::MAX_BODY_BYTES);
+        let (status, _) = send(&router, Method::POST, &uri, HeaderMap::new(), body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let signed = |bytes: &[u8]| {
+            signed_network_app_headers(
+                app.state.network_id_ref(),
+                &owner,
+                &key,
+                &Method::POST,
+                &uri,
+                bytes,
+            )
+        };
+        let oversized = vec![b' '; crate::ram_lfe_taira::MAX_BODY_BYTES + 1];
+        let (status, _) = send(&router, Method::POST, &uri, signed(&oversized), oversized).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, error) = send(&router, Method::POST, &uri, signed(&body), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&error).contains("ram_lfe_taira_only"));
+    }
+
+    #[tokio::test]
+    #[ignore = "full-size N32768 q6 evaluation through the signed Torii route"]
+    async fn taira_affine_signed_route_checks_opening_and_rejects_replay() {
+        use crate::tests_runtime_handlers::{mk_native_app_state_for_chain, world_with_account};
+        use iroha_data_model::account::address::ChainDiscriminantGuard;
+        use iroha_torii_shared::{
+            TAIRA_CHAIN_DISCRIMINANT, TAIRA_CHAIN_ID,
+            ram_lfe::{TairaAffineRequest, TairaAffineResponse},
+        };
+
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+        let key = checked_torii_test_ed25519_keypair(0x63, "Taira affine signed evaluation");
+        let owner = iroha_data_model::account::AccountId::new(key.public_key().clone());
+        let app = mk_native_app_state_for_chain(world_with_account(&owner), TAIRA_CHAIN_ID.into());
+        let router = mounted_router(app.clone(), 16_384);
+        // Build the shared test configuration before scoping the Taira
+        // address prefix to signing and serving the HTTP requests.
+        let _prefix = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+        let uri = "/v1/ram-lfe/taira/affine".parse().unwrap();
+        let challenge = [0x42; 32];
+        let request = TairaAffineRequest {
+            network_id: *app.state.network_id_ref(),
+            challenge: hex::encode(challenge),
+        };
+        let body = norito::json::to_vec(&request).unwrap();
+        let headers = signed_network_app_headers(
+            &request.network_id,
+            &owner,
+            &key,
+            &Method::POST,
+            &uri,
+            &body,
+        );
+        let (status, response) =
+            send(&router, Method::POST, &uri, headers.clone(), body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        let result: TairaAffineResponse = norito::json::from_slice(&response).unwrap();
+        let expected = iroha_crypto::ram_lfe::expected_taira_affine(&challenge);
+        assert_eq!(result.network_id, request.network_id);
+        assert_eq!(result.challenge, request.challenge);
+        assert_eq!(
+            result.profile_identity,
+            hex::encode(expected.profile_identity)
+        );
+        assert_eq!(result.output, expected.output);
+        assert_eq!(result.output_level, expected.output_level);
+        assert_eq!(result.galois_applications, expected.galois_applications);
+        assert!(!result.production_qualified);
+        let (status, _) = send(&router, Method::POST, &uri, headers, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

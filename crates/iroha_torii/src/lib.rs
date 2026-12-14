@@ -62,6 +62,8 @@ pub mod query_load_profiles;
 #[cfg(test)]
 mod query_memory_reclamation_tests;
 #[cfg(feature = "app_api")]
+mod ram_lfe_taira;
+#[cfg(feature = "app_api")]
 mod reserve_account_proof;
 #[cfg(feature = "app_api")]
 mod reserve_policy_proof;

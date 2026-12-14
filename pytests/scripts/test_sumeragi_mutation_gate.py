@@ -140,6 +140,29 @@ def test_every_registered_mutation_has_a_current_source_switch_and_named_test():
             assert test.rsplit("::", 1)[-1] in functions, (mutation.id, test)
 
 
+@pytest.mark.parametrize(
+    "mid,required",
+    [
+        ("MS31d", {"f24", "f10"}),
+        ("MS32a", {"f24", "f26"}),
+        ("ML15", {"f13", "f11"}),
+    ],
+)
+def test_recovery_mutations_select_both_fault_scenarios(mid, required):
+    assert required <= set(gate.BY_ID[mid].scenarios)
+
+
+def test_ms54_requires_both_refused_vote_paths():
+    rule = gate.BY_ID["MS54"]
+    assert rule.tests == (
+        "machine::tests::signing::det_signing_refusal_prepare_preserves_reservation_without_pooling",
+        "machine::tests::signing::det_signing_refusal_commit_preserves_lock_without_pooling",
+    )
+    # A failure at one switch alone must never qualify the other.
+    assert len(rule.causes) == len(rule.tests)
+    assert len({expected.cause for expected in rule.causes}) == 2
+
+
 def test_superset_mutation_keeps_named_control_and_genuine_attack():
     rule = gate.BY_ID["MS39"]
     assert rule.tests == ("det_s39_qc_exact_signer_count",)
@@ -640,6 +663,9 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC924": {"smartcontracts/isi/staking.rs"},
         "HC925": {"sumeragi/evidence/record.rs"},
         "HC990": {"sumeragi/evidence.rs"},
+        "HC991": {"sumeragi/evidence.rs"},
+        "HC992": {"sumeragi/evidence/record.rs"},
+        "HC993": {"sumeragi/penalties.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -3137,6 +3163,7 @@ MODEL_NAMES = {
     "DM57": "account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion",
     "DM58": "account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading",
     "DM59": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
+    "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3421,6 +3448,7 @@ def model_build_script(tmp_path_factory):
     (True, "DM57", "", True, True), (False, "DM57", "", True, False),
     (True, "DM58", "", True, True), (False, "DM58", "", True, False),
     (True, "DM59", "", True, True), (False, "DM59", "", True, False),
+    (True, "DM60", "", True, True), (False, "DM60", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),
@@ -3471,10 +3499,13 @@ def test_native_amx_leg_mutation_keeps_original_pool_rule_and_actual_allocator_c
     assert 'AllocationBudget::new(budget.limit_bytes())' in implementation
     assert 'PendingAmxTransferLegDecodeV1::new(bytes, budget).try_decode(bytes)' in implementation
     control = (ROOT / "crates/iroha_core/src/sumeragi/amx/native/tests.rs").read_text()
-    assert 'fn ' + name.rsplit('::', 1)[-1] + '(' in control
+    control = control.split('fn ' + name.rsplit('::', 1)[-1] + '(', 1)[1].split('\n}', 1)[0]
     assert 'crate::test_allocations::allocations_during' in control
     assert 'budget.try_reserve_layouts(controls)' in control
-    assert 'no key, alignment, quantity or graph copy may precede original pool refusal' in control
+    assert 'no alignment, quantity or graph copy may precede original pool refusal' in control
+    assert 'let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();' in control
+    assert 'assert_eq!(retry.canonical(), &transfer)' in control
+    assert 'assert_eq!(retry.allocation_bytes(), Some(exact_retained))' in control
     assert 'budget.set_limit_bytes(0)' in control
 
 
@@ -4458,7 +4489,7 @@ def test_funded_offender_graph_moves_original_backing_into_admission_without_wor
     assert record.index("ManuallyDrop::drop(&mut self.fields)") < record.index("ManuallyDrop::drop(&mut self.proof_charge)")
     # Both canonical comparison frames now use the original proof pool. The
     # decoded descendants still have a separate custody obligation.
-    assert "native proof descendants" in record
+    assert "native proof descendants" in " ".join(record.replace("//!", "").split())
     native = named_rust_function(record, "parse_native_record")
     assert "EvidenceFrameError::Admission(refusal)" in native
     assert "EvidencePreparationError::Admission(refusal)" in native
@@ -4501,7 +4532,11 @@ def test_world_evidence_shared_body_mutation_has_exact_original_cow_control():
     assert 'all(test, sumeragi_core_mutation = "HC181")' in owner
     assert "Self::from_fixture(self.canonical_projection(), self.body.budget())" in owner
     assert "body: self.body.clone()" in owner
-    assert "AllocationBudget::new" not in owner
+    # Only the registered, test-only negative control may create a foreign pool.
+    foreign = ('#[cfg(all(test, sumeragi_core_mutation = "HC992"))]\n'
+               '    let storage_budget = AllocationBudget::new(budget.limit_bytes());')
+    assert owner.count(foreign) == 1
+    assert "AllocationBudget::new" not in owner.replace(foreign, "")
     body = (source / "lifecycle_tests.rs").read_text().split("fn " + name + "(", 1)[1]
     for obligation in ["let copied = pending.clone()", "World COW must share the original paid proof allocation",
                        "offenders_pointer", "compact_pointer", "source.current().get(&key)",
@@ -4522,7 +4557,20 @@ def test_world_evidence_restore_uses_explicit_original_pool_and_canonical_owner_
     native = named_rust_function(owner, "parse_native_record")
     assert "Evidence::decode_native_frame_in(bytes.as_slice(), preparation)" in native
     assert "Evidence::decode_native_frame(" not in native
-    assert "restore_storage" in owner and "Storage::from_snapshot_parts(current, undo)" in owner
+    restore = named_rust_function(owner, "restore_storage")
+    assert ('#[cfg(not(all(test, sumeragi_core_mutation = "HC992")))]\n'
+            '    let storage_budget = budget.clone();') in restore
+    assert "EvidenceStorage::try_restore_admitted(storage_budget, |current, undo|" in restore
+    assert "parse_rows(parser, budget, parse_preimage, undo)" in restore
+    assert "parse_rows(parser, budget, parse_record, current)" in restore
+    assert "Storage::from_snapshot_parts" not in owner and "BTreeMap" not in owner
+    rows = named_rust_function(owner, "parse_rows")
+    assert rows.index("previous == Some(hash)") < rows.index("insert(hash, value)?")
+    assert rows.index("prior > hash") < rows.index("insert(hash, value)?")
+    assert "next_key_with_buffer" in rows and "KeyBuffer::new(length, budget)" in rows
+    world = (root / "iroha_core/src/state.rs").read_text()
+    assert "consensus_evidence: EvidenceStorage" in world
+    assert "EvidenceStorage::try_new_admitted($execution.clone())?" in world
     core = (root / "iroha_core/src/state/deserialize_world.rs").read_text()
     assert "decode_evidence(execution_budget)" in core
     crypto = (root / "iroha_crypto/src/lib.rs").read_text()
@@ -4531,9 +4579,38 @@ def test_world_evidence_restore_uses_explicit_original_pool_and_canonical_owner_
     for name in ["retained_record_restore_and_borrowed_encoding_preserve_exact_canonical_schema",
                  "native_restore_funds_both_comparison_frames_from_the_original_proof_pool",
                  "retained_record_storage_restores_complete_current_undo_claims_without_budgetless_decode",
+                 "evidence_storage_restore_requires_original_pool_before_either_map",
+                 "evidence_storage_refuses_private_undo_insertion_and_retries_same_source",
+                 "evidence_storage_rejects_partial_unsorted_duplicate_and_unwrapped_rows",
                  "retained_record_body_rejects_equivalent_foreign_graph_pool_before_shell_allocation",
                  "retained_record_reordered_fields_preserve_canonical_values_and_first_invalid_field"]:
         assert "fn " + name + "(" in helpers
+
+
+def test_world_evidence_edits_preserve_the_original_storage_refusal():
+    source = ROOT / "crates/iroha_core/src"
+    rules = gate.index_mutations(gate.CORE_MUTATIONS)
+    rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
+    for identifier, name in (
+        ("HC992", "sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map"),
+        ("HC993", "sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once"),
+    ):
+        assert rules[identifier].tests == (name,)
+        assert not rules[identifier].scenarios and gate.has_switch(identifier, core=True)
+        assert sum(line.startswith(f"| {identifier} |") and name in line for line in rows) == 1
+    penalties = (source / "sumeragi/penalties.rs").read_text()
+    apply = named_rust_function(penalties, "apply_npos_consensus_effects_to_transaction_inner")
+    assert apply.count("try_insert_admitted(") == 2
+    assert apply.count("try_remove_admitted(") == 1
+    assert apply.count("retain_evidence_storage_refusal(tx, error)") == 3
+    refusal = named_rust_function(penalties, "retain_evidence_storage_refusal")
+    assert "StateStorageAdmissionError::World(error)" in refusal
+    assert "tx.arm_local_storage_refusal(refusal.clone())" in refusal
+    forgery = (source / "smartcontracts/isi/sccp/forgery/execution.rs").read_text()
+    publish = named_rust_function(forgery, "publish")
+    insert = publish.index("try_insert_admitted(Hash::prehashed(evidence_id), record)")
+    armed = publish.index("stx.arm_local_storage_refusal(", insert)
+    assert insert < armed < publish.index("emit_sccp_forgery_events(")
 
 
 def test_administrative_amx_registration_mutation_preserves_permission_and_exact_carrier_authority():
@@ -6140,8 +6217,12 @@ ACCOUNT_RESOURCE_CONTROLS = {
                                        "assert!(conversions.is_empty())", "from_i105_for_discriminant(&over, 42)",
                                        "MAX_I105_PAYLOAD_SYMBOLS - I105_CHECKSUM_LEN")),
     "DM58": ("account/commitment.rs", ("converting(||", "REFUSED_CONVERSION.set(Some(0))", "Ok((42, single))",
-                                       "Err(AccountIdBytesError::DecodeResourceLimit)",
+                                       "Err(AccountIdBytesError::AllocationFailed { .. })",
                                        "assert_eq!(conversions.len(), 1)")),
+    "DM60": ("account/commitment.rs", ("REFUSED_CONVERSION.set(Some(0))", "converting(read)",
+                                       "DecodeResourceError::AllocationFailed { bytes: 60 }",
+                                       "AccountAddressError::DecodeResourceLimit", "ERR_DECODE_RESOURCE_LIMIT",
+                                       "assert_eq!(read().unwrap().id_bytes(), &original)")),
 }
 
 
@@ -6150,6 +6231,7 @@ ACCOUNT_RESOURCE_CONTROLS = {
     ("DM56", "account.rs", "fn reserve_account_literal_json_decode", "norito::json::Error::from_decode_resource(error)"),
     ("DM57", "account/commitment.rs", "fn decode_numeric_i105", "check_i105_payload(payload)"),
     ("DM58", "account/commitment.rs", "fn decode_numeric_i105", "decode_i105_payload(payload)"),
+    ("DM60", "account/commitment.rs", "fn i105_allocation_failure", "Self::AllocationFailed"),
 ])
 def test_account_resource_mutations_have_one_owning_omission_and_unchanged_genuine_controls(mid, path, function, required):
     """Account resource causes may be erased only by the owning test-only omission."""
@@ -6194,7 +6276,7 @@ def test_account_resource_mutation_gate_requires_declared_native_results(monkeyp
 
 
 def test_account_parser_carries_its_refusal_without_a_mutation_hook():
-    """The ID parser charges no decode allocation, so it has no resource cause to erase (DM22 retired)."""
+    """The ID parser propagates scratch allocation failures. The JSON reader owns the quota charge."""
     source = (ROOT / "crates/iroha_data_model/src/account.rs").read_text()
     assert 'sumeragi_model_mutation = "DM22"' not in source
     assert "fn from_address_error(" not in source

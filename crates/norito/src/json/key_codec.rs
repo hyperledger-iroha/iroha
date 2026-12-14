@@ -17,34 +17,6 @@ pub trait JsonKeyCodec: Sized {
     /// Parse a key from a JSON string representation.
     fn decode_json_key(encoded: &str) -> Result<Self, json::Error>;
 }
-fn decode_hex_nibble(byte: u8) -> Result<u8, json::Error> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(json::Error::Message(format!(
-            "invalid hex digit `{}`",
-            byte as char
-        ))),
-    }
-}
-fn decode_hex_array<const N: usize>(encoded: &str) -> Result<[u8; N], json::Error> {
-    if encoded.len() != N * 2 {
-        return Err(json::Error::Message(format!(
-            "expected {len} hex digits, got {}",
-            encoded.len(),
-            len = N * 2
-        )));
-    }
-    let mut out = [0u8; N];
-    let bytes = encoded.as_bytes();
-    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hi = decode_hex_nibble(chunk[0])?;
-        let lo = decode_hex_nibble(chunk[1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
 impl JsonKeyCodec for String {
     fn encode_json_key(&self, out: &mut String) {
         json::write_json_string(self, out);
@@ -77,7 +49,16 @@ impl<const N: usize> JsonKeyCodec for [u8; N] {
         json::write_upper_hex_json_string_to(self, out)
     }
     fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
-        decode_hex_array(encoded)
+        json::decode_hex_array(encoded).map_err(|error| {
+            json::Error::Message(match error {
+                json::HexError::Length => {
+                    format!("expected {} hex digits, got {}", N * 2, encoded.len())
+                }
+                json::HexError::Digit { byte, .. } => {
+                    format!("invalid hex digit `{}`", char::from(byte))
+                }
+            })
+        })
     }
 }
 /// Delimiter for tuple keys (chosen outside the ASCII printable range to avoid collisions).

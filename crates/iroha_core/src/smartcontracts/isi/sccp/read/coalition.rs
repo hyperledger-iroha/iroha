@@ -629,11 +629,19 @@ mod tests {
         assert_eq!(value(&stx), Quantity::from(27_u32));
         let mut evidence = stx.world.consensus_evidence.get(&id).unwrap().clone();
         evidence.penalty_status = EvidencePenaltyStatus::Applied { height: 3 };
-        stx.world.consensus_evidence.insert(id, evidence);
+        stx.world
+            .consensus_evidence
+            .try_insert_admitted(id, evidence)
+            .expect("admit the applied penalty")
+            .expect("the pending penalty exists");
         // An applied older offence does not consume the current generation's
         // one-shot claim on whatever custody remains in this captured view.
         assert_eq!(value(&stx), Quantity::from(48_u32));
-        stx.world.consensus_evidence.remove(id);
+        stx.world
+            .consensus_evidence
+            .try_remove_admitted(id)
+            .expect("admit removal of the penalty record")
+            .expect("the applied penalty exists");
         assert!(matches!(
             floor(&stx, control(&AtomicBool::new(false))),
             Err(SccpNativeReadError::Unavailable(_))

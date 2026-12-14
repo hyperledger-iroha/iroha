@@ -21389,6 +21389,16 @@
         ]
       },
       {
+        "path": "crates/fastpq_prover/src/keccak_batch.rs",
+        "reason": "The import scan also finds this homonym of Torii's RAM-LFE request limit. It sizes a single internal SHA3 continuation job and its device staging allocation. It sets no transaction, proof or request size.",
+        "symbols": [
+          "MAX_BODY_BYTES"
+        ],
+        "exprs": {
+          "MAX_BODY_BYTES": "8192"
+        }
+      },
+      {
         "path": "crates/iroha_data_model/src/arena.rs",
         "reason": "ArenaTermsV1, GamePayoutAllocationV1 and ArenaResultV1 use this byte limit for canonical application payload decoding. It governs no proof, verifier input or ZK transaction envelope.",
         "symbols": [
@@ -22637,6 +22647,15 @@
             "exprs": {
               "OWNER_EXECUTE_MAX_BODY_BYTES": "16 * 1024",
               "IDENTIFIER_OWNER_MAX_BODY_BYTES": "24 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/ram_lfe_taira.rs",
+            "symbols": [
+              "MAX_BODY_BYTES"
+            ],
+            "exprs": {
+              "MAX_BODY_BYTES": "256"
             }
           },
           {

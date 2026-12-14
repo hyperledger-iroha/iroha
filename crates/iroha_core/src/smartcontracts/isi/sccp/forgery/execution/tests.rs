@@ -611,6 +611,39 @@ fn prepared_record_cannot_change_execution_clock_between_verification_and_conver
 }
 
 #[test]
+fn evidence_map_refusal_after_all_offence_keys_discards_the_entire_publication() {
+    let _pin = crossbeam_epoch::pin();
+    let (chain, keys) = active_member_chain();
+    let evidence = future(&chain, &keys);
+    let mut block = chain.state().block(next_header(&chain));
+    let mut stx = block.transaction_for_callback_testing();
+    let mut prepared = prepare_execution(&evidence, &stx).unwrap();
+    let id = prepared.evidence_id;
+    for key in prepared.keys.iter_mut().filter_map(Option::take) {
+        assert!(store::forgery_offences::insert_new(&mut stx, key, id).unwrap());
+    }
+    assert!(!stx.world.sccp_forgery_offences.is_empty());
+    let pool = stx.world.consensus_evidence.allocation_budget().clone();
+    let held = pool
+        .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+        .unwrap();
+    let Err(ForgeryExecutionError::Storage(error)) = publish(prepared, &mut stx) else {
+        panic!("the original evidence map must refuse before publishing events");
+    };
+    let refusal = StateStorageAdmissionError::SccpForgery(error);
+    assert!(refusal.release_wait().is_some());
+    assert_eq!(stx.require_storage_admission(), Err(refusal.clone()));
+    assert!(stx.world.consensus_evidence.is_empty());
+    assert!(sccp_events(&mut stx).is_empty());
+    drop(held);
+    drop(stx);
+    assert_eq!(block.require_storage_admission(), Err(refusal));
+    assert!(block.world.sccp_forgery_offences.is_empty());
+    assert!(block.world.consensus_evidence.is_empty());
+    assert_eq!(store::forgery_max_generation(&block.world), None);
+}
+
+#[test]
 fn genuine_prepared_publication_late_map_refusal_discards_first_offence_and_max() {
     // Keep retired fixture State generations from reopening this original pool.
     // Only the tested admission and synchronous owner refunds may change capacity.

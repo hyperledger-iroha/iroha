@@ -59820,6 +59820,78 @@
         ],
         "type": "object"
       },
+      "TairaAffineRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": {
+            "description": "Public 32-byte test vector in lowercase hexadecimal. The node receives this value in cleartext.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          }
+        },
+        "required": [
+          "challenge",
+          "network_id"
+        ],
+        "type": "object"
+      },
+      "TairaAffineResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": {
+            "description": "Public 32-byte test vector in lowercase hexadecimal. The node receives this value in cleartext.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "galois_applications": {
+            "const": 22,
+            "description": "Galois applications in the padded routing schedule.",
+            "type": "integer"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          },
+          "output": {
+            "description": "Opened residues in emission order. Entry i equals ((i + 1) * challenge_byte[i] + 32 + i) mod 257, starting at i = 0.",
+            "items": {
+              "maximum": 256,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 32,
+            "type": "array"
+          },
+          "output_level": {
+            "const": 0,
+            "description": "Ciphertext level at opening.",
+            "type": "integer"
+          },
+          "production_qualified": {
+            "const": false,
+            "description": "This diagnostic never qualifies a profile for production.",
+            "type": "boolean"
+          },
+          "profile_identity": {
+            "const": "7ac15e5ec2f612b7cf5002c27a5c5aa64dc3001ffd9d304ceae02dc309a9022e",
+            "description": "Lowercase hexadecimal identity of the N32768/q6 F257 BGV review profile.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge",
+          "network_id",
+          "profile_identity",
+          "output",
+          "galois_applications",
+          "output_level",
+          "production_qualified"
+        ],
+        "type": "object"
+      },
       "TimeHealth": {
         "additionalProperties": false,
         "properties": {
@@ -104639,6 +104711,157 @@
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.ram_lfe_receipts_verify_post"
+        },
+        "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/ram-lfe/taira/affine": {
+      "post": {
+        "description": "Submit a public challenge. The node encrypts it with fresh local BGV keys, checks a relinearized square and compares the decrypted affine output with the RAM-LFE reference. The response reveals the challenge and provides no proof, receipt or ledger update. The signed JSON body is limited to 256 bytes.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TairaAffineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TairaAffineResponse"
+                }
+              }
+            },
+            "description": "The opened result matches the public challenge.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid challenge or malformed request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing account authentication.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The network is outside Taira or access was denied.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The signed network identity differs from the serving network.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the size limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "An evaluation is already running or a request limit was reached.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node could not complete or verify the evaluation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Test encrypted RAM-LFE affine evaluation on Taira.",
+        "tags": [
+          "RamLfe"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "application.ram_lfe_taira_affine_post"
         },
         "x-iroha-tool-effect": "write"
       }

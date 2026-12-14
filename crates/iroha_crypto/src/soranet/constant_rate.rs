@@ -1709,16 +1709,17 @@ mod tests {
         let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
         assert!(pacing.admit(Duration::ZERO));
         assert!(pacing.admit(tick * 7));
-        let arrived = tick * 14 - Duration::from_nanos(1);
+        let arrived = (tick * 14).checked_sub(Duration::from_nanos(1)).unwrap();
         for _ in 0..10 {
             assert!(pacing.admit(arrived));
         }
         let exhausted = pacing;
         assert!(!pacing.admit(tick * 14));
-        assert!(!pacing.admit(arrived + tick - Duration::from_nanos(1)));
+        let refill = arrived + tick;
+        assert!(!pacing.admit(refill.checked_sub(Duration::from_nanos(1)).unwrap()));
         assert_eq!(pacing, exhausted);
-        assert!(pacing.admit(arrived + tick));
-        assert!(!pacing.admit(arrived + tick));
+        assert!(pacing.admit(refill));
+        assert!(!pacing.admit(refill));
     }
 
     #[test]

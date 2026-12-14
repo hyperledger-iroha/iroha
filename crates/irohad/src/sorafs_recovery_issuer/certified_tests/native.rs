@@ -71,6 +71,7 @@ pub(super) fn install_admissions(config: &mut TestChainConfig, expiring: Option<
             .into(),
         );
     }
+    // Establishing each admitted provider's owner also grants its scoped repair permission.
     config.genesis_instructions.extend([
         InitializeSorafsProviderAdmissionV1 {
             council: InitialProviderAdmissionCouncilV1 {
@@ -81,16 +82,27 @@ pub(super) fn install_admissions(config: &mut TestChainConfig, expiring: Option<
             providers,
         }
         .into(),
-        Grant::account_permission(
-            Permission::from(CanOperateSorafsRepair {
-                provider_id: provider(2),
-            }),
-            account(2),
-        )
-        .into(),
         Grant::account_permission(Permission::from(CanIssueSorafsReplicationOrder), account(5))
             .into(),
     ]);
+}
+
+#[test]
+fn admitted_owners_can_only_operate_repairs_for_their_own_provider() {
+    let fixture = certified_failure();
+    let view = fixture.chain.state().view();
+    for seed in [2, 3, 4] {
+        let permission = Permission::from(CanOperateSorafsRepair {
+            provider_id: provider(seed),
+        });
+        for owner in [2, 3, 4] {
+            assert_eq!(
+                view.world()
+                    .account_contains_inherent_permission(&account(owner), &permission),
+                owner == seed
+            );
+        }
+    }
 }
 
 pub(super) fn complete_replacement(

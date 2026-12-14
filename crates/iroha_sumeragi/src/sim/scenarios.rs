@@ -946,6 +946,24 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     let victims = distinct(&mut rng, n, 2);
     let (a, b) = (victims[0], victims[1]);
     let t1 = rng.range(6_000, 15_000);
+    if n == 7 && seed % 7 == 1 {
+        // MS31c/d: both records disappear before either key can probe.
+        // Keep the other n - f members online throughout the F10 delay spike.
+        for victim in victims {
+            sc.script.push((t1, Fault::Crash(victim)));
+            sc.script.push((t1 + 400, Fault::DeleteRecord(victim, 0)));
+            sc.script.push((t1 + 800, Fault::Restart(victim)));
+        }
+        sc.heal_at = t1 + 1_500;
+        sc.net.spikes.push(Spike {
+            from: t1 - 500,
+            until: sc.heal_at,
+            factor: 10,
+        });
+        sc.duration = sc.heal_at + 45_000;
+        sc.checks.progress = 5;
+        return sc;
+    }
     let corrupt = both || seed.is_multiple_of(2);
     let delete = both || seed % 2 == 1;
     let mut last = if corrupt {

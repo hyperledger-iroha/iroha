@@ -15,6 +15,15 @@ refusal, toolchain identity, and actual compiler evidence. Current-source
 qualification must use these owners; the preflight timings below describe the
 recorded earlier baseline.
 
+Core's [World reader](../../crates/iroha_core/src/state/view_acquisition.rs)
+expands the field inventory and partial cleanup paths once. Ordinary views
+start with the universal entry. Authorization reads pass an empty catalog and
+borrow the independently validated data space catalog. Exercise both paths
+with the `world_views_keep_the_callers_catalog_on_the_default_stack` test and
+the `state::authorization_read::tests` and `state::view_acquisition::tests`
+groups in `cargo test -p iroha_core --lib`. Check actual test counts and
+compare the Core compiler unit separately from whole-command wall time.
+
 ## Accepted baseline
 
 The 24 October 2026 baseline used Rust 1.93.1 on macOS arm64, the existing

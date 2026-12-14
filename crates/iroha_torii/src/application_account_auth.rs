@@ -170,6 +170,14 @@ fn add_authenticated_application_compute_routes(
             .authenticated_canonical_account_body(app_state.clone(), max_body_bytes),
     );
     builder.route(
+        &route_catalog::application_api::RAM_LFE_TAIRA_AFFINE_POST,
+        catalog_post(ram_lfe_taira::handler_ram_lfe_taira_affine)
+            .authenticated_canonical_account_body(
+                app_state.clone(),
+                max_body_bytes.min(ram_lfe_taira::MAX_BODY_BYTES),
+            ),
+    );
+    builder.route(
         &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
         identifier_owner_query!(
             handler_identifier_claim_receipt,
@@ -255,6 +263,7 @@ mod application_account_auth_tests {
                     SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
                     RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
                     RAM_LFE_RECEIPTS_VERIFY_POST,
+                    RAM_LFE_TAIRA_AFFINE_POST,
                     ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
                     IDENTIFIERS_RESOLVE_POST,
                 ]),

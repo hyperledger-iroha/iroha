@@ -13,11 +13,13 @@ finally:
     sys.path.pop(0)
 
 
-def transcript(signing=False):
+def transcript(signing=False, *, omit=None):
     """Use all registered sweeps plus a fixed control with a separate seed count."""
     sim = set(receipt.SWEEPS.values()) | receipt.IGNORED | receipt.REGRESSIONS
     sim.add("sim::tests::f35_sparse_local_work_regression_seeds")
+    sim.discard(omit)
     signers = receipt.SIGNER_CONTROLS | {"machine::tests::signing::another_control"}
+    signers.discard(omit)
     inventory = "".join(f"{name}: test\n" for name in sorted(sim | signers))
     selected = signers if signing else sim
     ignored = selected & receipt.IGNORED
@@ -38,6 +40,13 @@ def transcript(signing=False):
         f"0 measured; {len(sim | signers) - len(selected)} filtered out; finished in 0.76s"
     )
     return lines, inventory
+
+
+def test_discovery_cannot_omit_the_dual_record_loss_regression():
+    name = "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders"
+    lines, inventory = transcript(omit=name)
+    with pytest.raises(SystemExit, match=name):
+        receipt.check_receipt("\n".join(lines), inventory)
 
 
 @pytest.mark.parametrize("signing", [False, True])
@@ -148,15 +157,24 @@ def test_nightly_seed_receipt(fault):
         receipt.check_receipt("\n".join(lines), inventory)
 
 
-@pytest.mark.parametrize("hide_discovery", [False, True])
-def test_partial_signer_run_cannot_pass(hide_discovery):
+@pytest.mark.parametrize("control", [
+    "det_signing_refusal_proposal_preserves_reservation_without_publication",
+    "det_signing_refusal_prepare_preserves_reservation_without_pooling",
+    "det_signing_refusal_commit_preserves_lock_without_pooling",
+    "det_signing_refusal_timeout_preserves_original_high_qc_on_retry",
+    "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
+    "det_ct5_cached_execution_waits_for_stage_and_checks_actual_first_signing_time",
+])
+def test_partial_signer_run_cannot_pass(control):
+    # Omit the case from discovery, terminals, successes and totals together.
+    name = receipt.SIGNING + control
+    lines, inventory = transcript(signing=True, omit=name)
+    with pytest.raises(SystemExit, match=name):
+        receipt.check_receipt("\n".join(lines), inventory, signing=True)
+
+
+def test_discovered_signer_must_actually_run():
     lines, inventory = transcript(signing=True)
-    omitted = next(line for line in lines if "det_ct5_signer_resource_retry" in line)
-    lines.remove(omitted)
-    if hide_discovery:
-        inventory = "".join(line for line in inventory.splitlines(True)
-                            if "det_ct5_signer_resource_retry" not in line)
-        lines[0] = "running 5 tests"
-        lines[-1] = lines[-1].replace("6 passed", "5 passed")
+    lines.remove("test machine::tests::signing::another_control ... ok")
     with pytest.raises(SystemExit, match="incomplete"):
         receipt.check_receipt("\n".join(lines), inventory, signing=True)

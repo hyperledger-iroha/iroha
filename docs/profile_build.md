@@ -51,7 +51,18 @@ per-child `wait4` instrumentation at a stable path within the target and records
 compiler-unit time and peak RSS; use that same option for both comparison arms.
 The initial instrumented run may need warming. Cached units receive no invented
 compiler measurements. Custom compiler/wrapper overrides must be unset so the
-reported Cargo and rustc binaries are the ones executed. Local reports have the separate
+reported Cargo and rustc binaries are the ones executed. Both local modes use
+a private outer wrapper that runs only the selected compiler or measurement
+launcher. The wrapper refuses a nested workspace wrapper, whose path Cargo
+uses in artifact hashes and whose flags may change the output. Remove any
+`build.rustc-workspace-wrapper` setting for a pinned local run.
+The private wrapper's content hash appears
+in `compiler_wrapper_sha256`. Cargo can reuse its own rustc discovery cache
+across unchanged commands. Discovery probes and compiled artifacts are counted
+separately. Keep `CARGO_CACHE_RUSTC_INFO` and Cargo configuration identical
+across comparisons.
+
+Local reports have the separate
 `iroha-local-build-diagnostic-v1` schema and do not establish release resource or
 authenticated artifact qualification. The wrapper's `CARGO_FAST_TIMINGS=1`
 diagnostic switch uses Bash's timer with millisecond resolution. Cargo inherits

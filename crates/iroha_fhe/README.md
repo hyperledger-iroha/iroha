@@ -22,8 +22,10 @@ or type hides call sites from the ownership inventory, and its tests reject one.
 
 The crate also owns `bgv`, the exact modular RNS-BGV scheme that RAM-LFE and
 SoraCloud are to share (see [RNS-BGV](#rns-bgv)). The unqualified RAM-LFE
-affine and complete generic bounded evaluators use it; production application
-admission remains unavailable.
+affine and complete generic bounded evaluators use it. The
+[Taira exercise](../../specs/ram_lfe_execution_proof.md#taira-affine-evaluation)
+runs ciphertext multiplication and the affine evaluator on public test inputs.
+Production application admission remains unavailable.
 
 Production dependencies are `zeroize`, `thiserror`, `blake3` (coin expansion and
 profile identities) and `getrandom` (operating-system entropy); a test fails

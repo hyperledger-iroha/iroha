@@ -82,8 +82,13 @@ fn admission_owner_retains_exact_key_and_original_signer_replay_fences() {
         matches!(AdmissionRead::capture(state, &state.view(), generation, 4, &[proof]), Err(EvidenceAdmissionError::Invalid(reason)) if reason == "evidence is already committed")
     );
     let mut read = AdmissionRead::capture(state, &state.view(), generation, 4, &[other]).unwrap();
+    let mut replay = None;
     assert!(
-        matches!(read.complete(), Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer"))
+        matches!(read.complete_observing_replay(&mut replay), Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer"))
+    );
+    assert!(
+        replay.is_none(),
+        "a root replay cannot retire a pending lane frame"
     );
 }
 
@@ -477,9 +482,14 @@ fn genuine_closed_sccp_record_coexists_with_native_batch_and_original_replay_fen
     ] {
         let mut record = original.clone();
         record.penalty_status = status;
-        let mut rows = state.world.consensus_evidence.block();
-        rows.insert(key, record);
-        rows.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                rows.try_insert_admitted(key, record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         let before = state.evidence_preparation_budget().reserved_bytes();
         let generation = state.state_view_generation();
         let mut read = AdmissionRead::capture(
@@ -521,9 +531,14 @@ fn genuine_closed_sccp_record_coexists_with_native_batch_and_original_replay_fen
     read.complete().unwrap();
     let admitted = read.finish().unwrap();
     let native = admitted.as_slice()[0].record(&proof, 3, 0, 3_000).unwrap();
-    let mut rows = state.world.consensus_evidence.block();
-    rows.insert(evidence_key(&proof), native);
-    rows.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|rows| {
+            rows.try_insert_admitted(evidence_key(&proof), native)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     drop(admitted);
     assert!(
         matches!(AdmissionRead::capture(state, &state.view(), state.state_view_generation(), 3,

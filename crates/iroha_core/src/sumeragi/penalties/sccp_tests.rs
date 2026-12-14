@@ -39,9 +39,15 @@ fn sccp_penalty_fixture(start_height: u64) -> (State, Hash, AccountId) {
     )
     .unwrap();
     let key = Hash::prehashed(owner.sccp_evidence_id().unwrap());
-    let mut records = state.world.consensus_evidence.block();
-    records.insert(key, owner);
-    records.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_insert_admitted(key, owner)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     (state, key, validator)
 }
 
@@ -531,9 +537,14 @@ fn sccp_penalty_multiple_generations_share_remaining_exposure_without_double_sla
     .unwrap();
     let second_key = Hash::prehashed(second.sccp_evidence_id().unwrap());
     assert_ne!(first, second_key);
-    let mut rows = state.world.consensus_evidence.block();
-    rows.insert(second_key, second);
-    rows.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|rows| {
+            rows.try_insert_admitted(second_key, second)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     let (actions, _) = PenaltyApplier::new(&state, None)
         .derive_npos_penalty_actions(&penalty_header(2))
         .unwrap();

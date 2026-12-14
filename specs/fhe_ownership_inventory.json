@@ -3893,6 +3893,16 @@
    "symbols": []
   },
   {
+   "id": "ram_lfe.taira_affine",
+   "scheme": "ram_lfe",
+   "component": "Taira public challenge for RAM-LFE affine evaluation over BGV",
+   "tasks": ["R.3", "R.7", "C.3"],
+   "executes": ["key_generation", "encryption", "evaluation", "decryption"],
+   "note": "The diagnostic uses fresh local keys to encrypt a public challenge on the N32768/q6 F257 review profile. It checks a relinearized square, evaluates a fixed affine function and compares the locally decrypted slots to the cleartext results. It issues no execution proof or receipt and grants no production authorization.",
+   "path": "crates/iroha_crypto/src/ram_lfe/taira.rs",
+   "symbols": []
+  },
+  {
    "id": "rns_bgv.local_threshold_opening",
    "scheme": "rns_bgv",
    "component": "Local trusted-owner opening of an exact consumed subset of weighted BGV shares",
@@ -6646,6 +6656,11 @@
     ]
    },
    "test_gated": {"ram_lfe.clearing_observers": ["RamLfeReferenceInputV1::from_field_slots"]}
+  },
+  {
+   "path": "crates/iroha_crypto/src/ram_lfe/taira.rs",
+   "production": {"ram_lfe.taira_affine": ["checked_output", "evaluate_taira_affine", "expected_taira_affine", "tape"]},
+   "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
   },
   {
    "path": "crates/iroha_crypto/src/ram_lfe/trace.rs",
@@ -13680,6 +13695,7 @@
      "cfg": ["test"],
      "test_only": true
     },
+    {"path": "crates/iroha_crypto/src/ram_lfe/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/trace.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/trace_tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true}
    ]
@@ -15698,7 +15714,7 @@
    "component": "iroha_torii",
    "role": "consumer",
    "tasks": ["R.6", "R.5"],
-   "summary": "Torii identifier resolution, RAM-LFE execution and receipt routes, signer configuration use and their tests.",
+   "summary": "Torii identifier resolution, RAM-LFE execution and receipt routes, the Taira affine diagnostic and its wire types, signer configuration use and their tests.",
    "files": [
     {"path": "crates/iroha_torii/src/application_account_auth.rs", "patterns": ["ram_lfe"]},
     {
@@ -15712,6 +15728,7 @@
      "cfg": ["feature = \"app_api\""]
     },
     {"path": "crates/iroha_torii/src/lib.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_torii/src/ram_lfe_taira.rs", "patterns": ["ram_lfe"], "cfg": ["feature = \"app_api\""]},
     {"path": "crates/iroha_torii/src/routing.rs", "patterns": ["bfv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_torii/src/test_utils.rs", "patterns": ["ram_lfe"], "cfg": ["any(test, feature = \"test-fixtures\")"]},
     {"path": "crates/iroha_torii/src/tests/lib_runtime_handlers/part_1.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
@@ -15741,6 +15758,8 @@
      "cfg": ["all(test, feature = \"app_api\")"],
      "test_only": true
     },
+    {"path": "crates/iroha_torii_shared/src/lib.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_torii_shared/src/ram_lfe.rs", "patterns": ["bgv", "ram_lfe", "rns"]},
     {"path": "crates/iroha_torii_shared/src/route_catalog.rs", "patterns": ["fhe", "ram_lfe"]},
     {
      "path": "crates/iroha_torii_shared/src/route_catalog/authentication_routes_test.rs",
@@ -15780,6 +15799,18 @@
    ]
   },
   {
+   "id": "sdk.taira_affine",
+   "component": "iroha and iroha_cli",
+   "role": "consumer",
+   "tasks": ["R.3", "R.7", "C.3"],
+   "summary": "Rust client and Taira CLI for the public affine challenge. The client checks the profile, output and schedule against a public test vector. The CLI also names SoraCloud FHE event types.",
+   "files": [
+    {"path": "crates/iroha/src/client.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha/src/client/taira_affine.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]}
+   ]
+  },
+  {
    "id": "node.soracloud_runtime",
    "component": "irohad",
    "role": "consumer",
@@ -15789,7 +15820,6 @@
     {"path": "crates/connect_norito_bridge/src/bin/soracloud_request_signer.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud/tests/part_05.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
-    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime/response_bounds_tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime/tests/part_01.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
@@ -15838,9 +15868,9 @@
    "tasks": ["R.6", "C.9"],
    "summary": "Generated Torii OpenAPI documents and the package-local mirror that carry the RAM-LFE, identifier and SoraCloud FHE schemas.",
    "files": [
-    {"path": "artifacts/openapi/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "artifacts/openapi/versions/current/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "crates/iroha_torii/assets/openapi/torii.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]}
+    {"path": "artifacts/openapi/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "artifacts/openapi/versions/current/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "crates/iroha_torii/assets/openapi/torii.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe"]}
    ]
   },
   {
@@ -16240,7 +16270,7 @@
     {"path": "specs/first_release_history_cutover.json", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {"path": "specs/state_table_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "specs/zk_economic_invariants.json", "patterns": ["fhe", "ram_lfe"]},
-    {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
+    {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {
      "path": "specs/zk_primitive_workloads.json",
      "patterns": ["basis_conversion", "bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]

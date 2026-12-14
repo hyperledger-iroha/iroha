@@ -2310,6 +2310,20 @@ pub fn mk_native_app_state_for_tests_with_world(world: World) -> SharedAppState 
     )
 }
 
+/// Create a signed genesis for the requested chain label, with its own exact network ID.
+pub(crate) fn mk_native_app_state_for_chain(world: World, chain_id: ChainId) -> SharedAppState {
+    mk_app_state_for_tests_with_native_scope(
+        AppFixtureWorld::PreGenesis(world),
+        None,
+        None,
+        None,
+        None,
+        (chain_id, crate::signed_query_test_network_id()),
+        None,
+        Some(iroha_data_model::block::consensus::SumeragiRootScope::Global),
+    )
+}
+
 pub fn mk_native_app_state_for_tests_with_world_and_nexus(
     world: World,
     nexus: iroha_config::parameters::actual::Nexus,

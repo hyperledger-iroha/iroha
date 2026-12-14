@@ -646,7 +646,10 @@ pub mod telemetry {
 /// - Number parsing is conservative and aims for correctness over breadth for
 ///   benchmarking scenarios.
 pub mod json {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    };
     use url::Url;
     #[cfg(test)]
     mod decode_depth_tests;
@@ -2088,13 +2091,9 @@ pub mod json {
     }
     /// Convenience: parse a JSON `Value` from `&str` using Norito's parser.
     pub fn parse_value(s: &str) -> Result<Value, Error> {
-        let mut parser = super::json::Parser::new(s);
+        let mut parser = Parser::new(s);
         let mut value = IterativeValueDropGuard::new(parse_value_internal(&mut parser, 1)?);
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
+        parser.finish_document()?;
         Ok(value.take())
     }
     /// Validate one complete JSON document without constructing an owned recursive [`Value`] tree.
@@ -2119,12 +2118,7 @@ pub mod json {
         }
         let mut parser = Parser::new(s);
         parser.skip_value_at_depth(root_depth)?;
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(())
+        parser.finish_document()
     }
     fn ensure_json_value_depth(depth: usize) -> Result<(), Error> {
         if depth > MAX_JSON_VALUE_NESTING_DEPTH {
@@ -3264,43 +3258,6 @@ pub mod json {
             Ok(())
         }
     }
-    fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Error> {
-        if s.len() != N * 2 {
-            return Err(Error::Message(format!(
-                "expected {N} byte hex string, got length {}",
-                s.len()
-            )));
-        }
-        let mut out = [0u8; N];
-        let bytes = s.as_bytes();
-        for i in 0..N {
-            let hi = decode_nibble(bytes[2 * i]).ok_or_else(|| {
-                Error::Message(format!(
-                    "invalid hex digit `{}` at position {}",
-                    bytes[2 * i] as char,
-                    2 * i
-                ))
-            })?;
-            let lo = decode_nibble(bytes[2 * i + 1]).ok_or_else(|| {
-                Error::Message(format!(
-                    "invalid hex digit `{}` at position {}",
-                    bytes[2 * i + 1] as char,
-                    2 * i + 1
-                ))
-            })?;
-            out[i] = (hi << 4) | lo;
-        }
-        Ok(out)
-    }
-    #[inline]
-    const fn decode_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
     const U128_DECIMAL_DIGITS: usize = 39;
 
     /// Write digit pairs backwards, using one wide division per pair.
@@ -3947,10 +3904,7 @@ pub mod json {
                 .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
             let entries = profile.root_container_entries();
-            crate::core::enforce_decode_sequence_length(
-                u64::try_from(entries).map_err(|_| Error::DecodeResourceLimit)?,
-            )
-            .map_err(Error::from_decode_resource)?;
+            charge_json_entries(entries)?;
             Ok(entries)
         }
         /// Count and charge the entries in the next object without allocating.
@@ -4419,14 +4373,19 @@ pub mod json {
             .map_err(|error| Error::from_decode_resource(error.into_core_error()))?;
         let mut parser = Parser::new(&json);
         let result = T::json_deserialize(&mut parser)?;
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            result.json_drop_after_error();
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(result)
+        finish_decoded(result, parser.finish_document())
     }
+
+    // A typed value can own a recursive tree. Use its cleanup hook if the
+    // document is rejected after the value has been built.
+    fn finish_decoded<T: JsonDeserialize>(value: T, end: Result<(), Error>) -> Result<T, Error> {
+        if let Err(error) = end {
+            value.json_drop_after_error();
+            return Err(error);
+        }
+        Ok(value)
+    }
+
     impl JsonDeserialize for bool {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
             p.parse_bool()
@@ -4444,265 +4403,6 @@ pub mod json {
                 "false" => Ok(false),
                 _ => Err(Error::Message("expected bool".into())),
             }
-        }
-    }
-    impl JsonDeserialize for u128 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            number::unsigned_wide(p, number::Source::Parser)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Value::Number(number) = value
-                && let Some(u) = number.as_u128()
-            {
-                return Ok(u);
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u128 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u128>()
-                .map_err(|_| Error::Message("expected u128".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU128 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = u128::json_deserialize(p)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u128::json_from_value(value)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU128 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u128 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-    }
-    impl JsonDeserialize for u64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.parse_u64()
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return Ok(n);
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u64>()
-                .map_err(|_| Error::Message("expected u64".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = p.parse_u64()?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u64::json_from_value(value)?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u64 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = p.parse_u64()?;
-            let value = u32::try_from(value).map_err(|_| Error::Message("u32 overflow".into()))?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u32::json_from_value(value)?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u32 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-    }
-    impl JsonDeserialize for u32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u32::try_from(n).map_err(|_| Error::Message("u32 overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return u32::try_from(n).map_err(|_| Error::Message("u32 overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u32>()
-                .map_err(|_| Error::Message("u32 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for u16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u16::try_from(n).map_err(|_| Error::Message("u16 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for u16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u16>()
-                .map_err(|_| Error::Message("u16 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            let value = u16::try_from(n).map_err(|_| Error::Message("u16 overflow".into()))?;
-            core::num::NonZeroU16::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u16".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u16 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU16::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u16".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroUsize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            let value = usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()))?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = usize::json_from_value(value)?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroUsize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <usize as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-    }
-    impl JsonDeserialize for u8 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u8::try_from(n).map_err(|_| Error::Message("u8 overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return u8::try_from(n).map_err(|_| Error::Message("u8 overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u8 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u8>()
-                .map_err(|_| Error::Message("u8 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for usize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for usize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<usize>()
-                .map_err(|_| Error::Message("usize overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            number::signed(p, number::Source::Parser)
-        }
-    }
-    impl JsonObjectKeyOwned for i64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i64>()
-                .map_err(|_| Error::Message("i64 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = i64::json_deserialize(p)?;
-            i32::try_from(v).map_err(|_| Error::Message("i32 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i32>()
-                .map_err(|_| Error::Message("i32 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = i64::json_deserialize(p)?;
-            i16::try_from(v).map_err(|_| Error::Message("i16 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i16>()
-                .map_err(|_| Error::Message("i16 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i8 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = i64::json_deserialize(p)?;
-            i8::try_from(v).map_err(|_| Error::Message("i8 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i8 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i8>()
-                .map_err(|_| Error::Message("i8 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for isize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = i64::json_deserialize(p)?;
-            isize::try_from(v).map_err(|_| Error::Message("isize overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for isize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<isize>()
-                .map_err(|_| Error::Message("isize overflow".into()))
-        }
-    }
-    impl JsonDeserialize for f64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            number::float(p, number::Source::Parser)
         }
     }
     impl JsonDeserialize for String {
@@ -4814,82 +4514,212 @@ pub mod json {
             }
         }
     }
+
+    fn charge_json_entries(entries: usize) -> Result<(), Error> {
+        let length = u64::try_from(entries).map_err(|_| Error::DecodeResourceLimit)?;
+        crate::core::enforce_decode_sequence_length(length).map_err(Error::from_decode_resource)
+    }
+
     impl<T: JsonDeserialize> JsonDeserialize for Vec<T> {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.parse_array::<T>()
+            p.parse_array()
         }
+
         fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
             value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                let mut out = try_decode_vec_with_capacity(items.len())?;
-                for item in items {
-                    out.push(T::json_from_value(item)?);
-                }
-                Ok(out)
-            } else {
-                json_from_value_via_string(value)
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
+                charge_json_entries(items.len())?;
+            }
+            let mut out = try_decode_vec_with_capacity(items.len())?;
+            for item in items {
+                out.push(T::json_from_value(item)?);
+            }
+            Ok(out)
+        }
+    }
+
+    // The caller admits the set's storage and consumes '['. A duplicate
+    // stops the parser at the end of the element, before its delimiter.
+    fn parse_set_items<T: JsonDeserialize>(
+        parser: &mut Parser<'_>,
+        mut insert: impl FnMut(T) -> bool,
+    ) -> Result<(), Error> {
+        if parser.try_consume_char(b']')? {
+            return Ok(());
+        }
+        loop {
+            if !insert(T::json_deserialize(parser)?) {
+                return Err(Error::Message("duplicate element in set".into()));
+            }
+            if !parser.try_consume_char(b',')? {
+                return parser.expect(b']');
             }
         }
     }
-    impl<T> JsonDeserialize for std::collections::BTreeSet<T>
-    where
-        T: JsonDeserialize + Ord,
-    {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let entries = p.preflight_container_entries(b'[')?;
+
+    fn convert_set_items<T: JsonDeserialize>(
+        items: &[Value],
+        mut insert: impl FnMut(T) -> bool,
+    ) -> Result<(), Error> {
+        for item in items {
+            if !insert(T::json_from_value(item)?) {
+                return Err(Error::Message("duplicate element in set".into()));
+            }
+        }
+        Ok(())
+    }
+
+    impl<T: JsonDeserialize + Ord> JsonDeserialize for BTreeSet<T> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let entries = parser.preflight_array_entries()?;
             crate::core::reserve_decode_btree_allocation::<T, ()>(entries)
                 .map_err(Error::from_decode_resource)?;
-            let mut set = std::collections::BTreeSet::new();
-            p.skip_ws();
-            p.expect(b'[')?;
-            p.skip_ws();
-            if p.try_consume_char(b']')? {
-                return Ok(set);
-            }
-            loop {
-                let value = T::json_deserialize(p)?;
-                if !set.insert(value) {
-                    return Err(Error::Message("duplicate element in set".into()));
-                }
-                p.skip_ws();
-                if p.try_consume_char(b',')? {
-                    continue;
-                }
-                p.expect(b']')?;
-                break;
-            }
+            parser.expect(b'[')?;
+            let mut set = Self::new();
+            parse_set_items(parser, |value| set.insert(value))?;
             Ok(set)
         }
+
         fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
             value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC10")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_btree_allocation::<T, ()>(items.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut set = std::collections::BTreeSet::new();
-                for item in items {
-                    let v = T::json_from_value(item)?;
-                    if !set.insert(v) {
-                        return Err(Error::Message("duplicate element in set".into()));
-                    }
-                }
-                Ok(set)
-            } else {
-                json_from_value_via_string(value)
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC10")) {
+                charge_json_entries(items.len())?;
             }
+            crate::core::reserve_decode_btree_allocation::<T, ()>(items.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut set = Self::new();
+            convert_set_items(items, |value| set.insert(value))?;
+            Ok(set)
         }
     }
+
+    impl<T: JsonDeserialize + Eq + core::hash::Hash> JsonDeserialize for HashSet<T> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let entries = parser.preflight_array_entries()?;
+            crate::core::reserve_decode_hash_table_allocation::<T>(entries)
+                .map_err(Error::from_decode_resource)?;
+            parser.expect(b'[')?;
+            let mut set = Self::new();
+            set.try_reserve(entries)
+                .map_err(|_| Error::AllocationFailed)?;
+            parse_set_items(parser, |value| set.insert(value))?;
+            Ok(set)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC11")) {
+                charge_json_entries(items.len())?;
+            }
+            crate::core::reserve_decode_hash_table_allocation::<T>(items.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut set = Self::new();
+            set.try_reserve(items.len())
+                .map_err(|_| Error::AllocationFailed)?;
+            convert_set_items(items, |value| set.insert(value))?;
+            Ok(set)
+        }
+    }
+
+    // Convert the key before decoding the value, but detect duplicates only
+    // after both succeed. Report the second key's decoded spelling.
+    fn parse_map_entries<K: JsonObjectKeyOwned, V: JsonDeserialize>(
+        mut visitor: MapVisitor<'_, '_>,
+        mut insert: impl FnMut(K, V) -> Option<V>,
+    ) -> Result<(), Error> {
+        while let Some(key) = visitor.next_key()? {
+            let parsed = K::from_json_key_text(key.as_str())?;
+            if insert(parsed, visitor.parse_value()?).is_some() {
+                return Err(Error::duplicate_field(key.as_str()));
+            }
+        }
+        visitor.finish()
+    }
+
+    fn convert_map_entries<K: JsonObjectKeyOwned, V: JsonDeserialize>(
+        object: &Map,
+        mut insert: impl FnMut(K, V) -> Option<V>,
+    ) -> Result<(), Error> {
+        for (key, value) in object {
+            check_json_string_length(key.len())?;
+            let parsed = K::from_json_key_text(key)?;
+            if insert(parsed, V::json_from_value(value)?).is_some() {
+                return Err(Error::duplicate_field(key));
+            }
+        }
+        Ok(())
+    }
+
+    impl<K: JsonObjectKeyOwned + Ord, V: JsonDeserialize> JsonDeserialize for BTreeMap<K, V> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let visitor = MapVisitor::new(parser)?;
+            crate::core::reserve_decode_btree_allocation::<K, V>(visitor.total_entries())
+                .map_err(Error::from_decode_resource)?;
+            let mut map = Self::new();
+            parse_map_entries(visitor, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Object(object) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
+                charge_json_entries(object.len())?;
+            }
+            crate::core::reserve_decode_btree_allocation::<K, V>(object.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut map = Self::new();
+            convert_map_entries(object, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+    }
+
+    fn try_decode_hash_map<K: Eq + core::hash::Hash, V>(
+        entries: usize,
+    ) -> Result<HashMap<K, V>, Error> {
+        crate::core::reserve_decode_hash_table_allocation::<(K, V)>(entries)
+            .map_err(Error::from_decode_resource)?;
+        let mut map = HashMap::new();
+        map.try_reserve(entries)
+            .map_err(|_| Error::AllocationFailed)?;
+        Ok(map)
+    }
+
+    impl<K: JsonObjectKeyOwned + Eq + core::hash::Hash, V: JsonDeserialize> JsonDeserialize
+        for HashMap<K, V>
+    {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let visitor = MapVisitor::new(parser)?;
+            let mut map = try_decode_hash_map(visitor.total_entries())?;
+            parse_map_entries(visitor, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Object(object) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC13")) {
+                charge_json_entries(object.len())?;
+            }
+            let mut map = try_decode_hash_map(object.len())?;
+            convert_map_entries(object, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+    }
+
     impl JsonDeserialize for Value {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
             parse_value_internal(p, 1)
@@ -5265,12 +5095,8 @@ pub mod json {
         let mut p = Parser::new(s);
         p.preflight_document()?;
         p.skip_ws();
-        let v = T::json_deserialize(&mut p)?;
-        if let Err(error) = p.finish_document() {
-            v.json_drop_after_error();
-            return Err(error);
-        }
-        Ok(v)
+        let value = T::json_deserialize(&mut p)?;
+        finish_decoded(value, p.finish_document())
     }
     /// Deserialize `T` using a `FastFromJson` implementation plus the structural tape.
     pub fn from_json_fast<'a, T>(s: &'a str) -> Result<T, Error>
@@ -5287,11 +5113,8 @@ pub mod json {
         w.ensure_document_depth()?;
         let mut arena = Arena::new();
         let value = T::parse(&mut w, &mut arena).map_err(|e| Error::Message(e.to_string()))?;
-        if let Err(error) = w.parser_at_raw().and_then(|mut p| p.finish_document()) {
-            value.json_drop_after_error();
-            return Err(error);
-        }
-        Ok(value)
+        let end = w.parser_at_raw().and_then(|mut p| p.finish_document());
+        finish_decoded(value, end)
     }
     /// Smart fast path: skip the tape for tiny inputs using the generic typed parser.
     /// Falls back to the tape-based path for larger inputs.
@@ -5342,15 +5165,54 @@ pub mod json {
     pub trait FastFromJson<'a>: Sized {
         fn parse<'b>(w: &mut TapeWalker<'a>, arena: &'b mut Arena) -> Result<Self, FastPathError>;
     }
+
+    // JSON values and persisted keys accept the same digits but report
+    // malformed input differently. Keep the first invalid byte and its offset.
+    enum HexError {
+        Length,
+        Digit { byte: u8, offset: usize },
+    }
+
+    fn decode_hex_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+        if text.len() != N * 2 {
+            return Err(HexError::Length);
+        }
+        let digit = |offset: usize| match text.as_bytes()[offset] {
+            b @ b'0'..=b'9' => Ok(b - b'0'),
+            b @ b'a'..=b'f' => Ok(b - b'a' + 10),
+            b @ b'A'..=b'F' => Ok(b - b'A' + 10),
+            byte => Err(HexError::Digit { byte, offset }),
+        };
+        let mut out = [0; N];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (digit(2 * i)? << 4) | digit(2 * i + 1)?;
+        }
+        Ok(out)
+    }
+
+    fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
+        decode_hex_array(text).map_err(|error| {
+            Error::Message(match error {
+                HexError::Length => {
+                    format!("expected {N} byte hex string, got length {}", text.len())
+                }
+                HexError::Digit { byte, offset } => format!(
+                    "invalid hex digit `{}` at position {offset}",
+                    char::from(byte)
+                ),
+            })
+        })
+    }
+
     impl<const N: usize> JsonDeserialize for [u8; N] {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let raw = parser.parse_string()?;
-            decode_hex::<N>(&raw)
+            decode_hex(&raw)
         }
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
                 check_json_string_length(s.len())?;
-                decode_hex::<N>(s)
+                decode_hex(s)
             } else {
                 json_from_value_via_string(value)
             }
@@ -5358,7 +5220,7 @@ pub mod json {
     }
     impl<const N: usize> JsonObjectKeyOwned for [u8; N] {
         fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            decode_hex::<N>(key)
+            decode_hex(key)
         }
     }
     impl<const N: usize> FastJsonWrite for [u8; N] {
@@ -5379,167 +5241,6 @@ pub mod json {
                 visitor(std::str::from_utf8(&chunk).expect("hex digits are ASCII"))?;
             }
             Ok(())
-        }
-    }
-    impl<K, V> JsonDeserialize for std::collections::HashMap<K, V>
-    where
-        K: JsonObjectKeyOwned + Eq + core::hash::Hash,
-        V: JsonDeserialize,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let mut visitor = MapVisitor::new(parser)?;
-            let entries = visitor.total_entries();
-            crate::core::reserve_decode_hash_table_allocation::<(K, V)>(entries)
-                .map_err(Error::from_decode_resource)?;
-            let mut map = std::collections::HashMap::new();
-            map.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed)?;
-            while let Some(key) = visitor.next_key()? {
-                let key_ref = match &key {
-                    KeyRef::Borrowed(s) => *s,
-                    KeyRef::Owned(s) => s.as_str(),
-                };
-                let parsed_key = K::from_json_key_text(key_ref)?;
-                let value = visitor.parse_value::<V>()?;
-                if map.insert(parsed_key, value).is_some() {
-                    return Err(MapVisitor::duplicate_field(key_ref));
-                }
-            }
-            visitor.finish()?;
-            Ok(map)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Object(obj) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC13")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(obj.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_hash_table_allocation::<(K, V)>(obj.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut map = std::collections::HashMap::new();
-                map.try_reserve(obj.len())
-                    .map_err(|_| Error::AllocationFailed)?;
-                for (k, v) in obj.iter() {
-                    check_json_string_length(k.len())?;
-                    let parsed_key = K::from_json_key_text(k)?;
-                    if map.insert(parsed_key, V::json_from_value(v)?).is_some() {
-                        return Err(Error::duplicate_field(k));
-                    }
-                }
-                Ok(map)
-            } else {
-                json_from_value_via_string(value)
-            }
-        }
-    }
-    impl<K, V> JsonDeserialize for std::collections::BTreeMap<K, V>
-    where
-        K: JsonObjectKeyOwned + Ord,
-        V: JsonDeserialize,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let mut visitor = MapVisitor::new(parser)?;
-            let entries = visitor.total_entries();
-            crate::core::reserve_decode_btree_allocation::<K, V>(entries)
-                .map_err(Error::from_decode_resource)?;
-            let mut map = std::collections::BTreeMap::new();
-            while let Some(key) = visitor.next_key()? {
-                let key_ref = match &key {
-                    KeyRef::Borrowed(s) => *s,
-                    KeyRef::Owned(s) => s.as_str(),
-                };
-                let parsed_key = K::from_json_key_text(key_ref)?;
-                let value = visitor.parse_value::<V>()?;
-                if map.insert(parsed_key, value).is_some() {
-                    return Err(MapVisitor::duplicate_field(key_ref));
-                }
-            }
-            visitor.finish()?;
-            Ok(map)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Object(obj) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(obj.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_btree_allocation::<K, V>(obj.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut map = std::collections::BTreeMap::new();
-                for (k, v) in obj.iter() {
-                    check_json_string_length(k.len())?;
-                    let parsed_key = K::from_json_key_text(k)?;
-                    if map.insert(parsed_key, V::json_from_value(v)?).is_some() {
-                        return Err(Error::duplicate_field(k));
-                    }
-                }
-                Ok(map)
-            } else {
-                json_from_value_via_string(value)
-            }
-        }
-    }
-    impl<T> JsonDeserialize for std::collections::HashSet<T>
-    where
-        T: JsonDeserialize + Eq + core::hash::Hash,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let entries = parser.preflight_array_entries()?;
-            crate::core::reserve_decode_hash_table_allocation::<T>(entries)
-                .map_err(Error::from_decode_resource)?;
-            parser.skip_ws();
-            parser.expect(b'[')?;
-            let mut set = std::collections::HashSet::new();
-            set.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed)?;
-            parser.skip_ws();
-            if parser.try_consume_char(b']')? {
-                return Ok(set);
-            }
-            loop {
-                let value = T::json_deserialize(parser)?;
-                if !set.insert(value) {
-                    return Err(Error::Message("duplicate element in set".into()));
-                }
-                parser.skip_ws();
-                if parser.try_consume_char(b',')? {
-                    continue;
-                }
-                parser.expect(b']')?;
-                break;
-            }
-            Ok(set)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC11")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_hash_table_allocation::<T>(items.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut set = std::collections::HashSet::new();
-                set.try_reserve(items.len())
-                    .map_err(|_| Error::AllocationFailed)?;
-                for item in items {
-                    let v = T::json_from_value(item)?;
-                    if !set.insert(v) {
-                        return Err(Error::Message("duplicate element in set".into()));
-                    }
-                }
-                Ok(set)
-            } else {
-                json_from_value_via_string(value)
-            }
         }
     }
     impl FastJsonWrite for Url {

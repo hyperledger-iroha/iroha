@@ -170,7 +170,10 @@ pub fn insert_evidence_record_for_test(state: &mut crate::state::State, record: 
     let record =
         crate::state::RetainedEvidenceRecord::from_fixture(record, &state.ivm_execution_budget())
             .expect("query fixture graph is funded by the original execution pool");
-    stx.world.consensus_evidence.insert(key, record);
+    stx.world
+        .consensus_evidence
+        .try_insert_admitted(key, record)
+        .unwrap();
     stx.apply();
     block
         .commit_world_overlay_for_testing()

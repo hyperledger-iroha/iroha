@@ -438,6 +438,12 @@ impl AdmissionRead {
                 })
     }
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), EvidenceAdmissionError> {
+        self.complete_observing_replay(&mut None)
+    }
+    fn complete_observing_replay(
+        &mut self,
+        replay: &mut Option<(Hash, LocalLane)>,
+    ) -> Result<(), EvidenceAdmissionError> {
         for index in 0..self.candidates.as_slice().len() {
             if self.candidates.as_slice()[index].verified.is_none() {
                 let candidate = &mut self.candidates.as_mut_slice()[index];
@@ -461,6 +467,25 @@ impl AdmissionRead {
                 .attribution();
             for fence in self.fences.as_slice() {
                 if fence.shares(current, self.signers.as_slice())? {
+                    // Only a committed fence proves the newly appended report redundant.
+                    // Lane fences last through the incarnation's entire admission interval.
+                    // A root fence may expire earlier, and a multi-signer proof may still
+                    // name an unaccounted signer. Neither authorizes local removal.
+                    if index + 1 == self.candidates.as_slice().len()
+                        && current.offenders.len() == 1
+                        && let iroha_data_model::block::consensus::EvidenceScope::Lane(scope) =
+                            &current.scope
+                    {
+                        *replay = Some((
+                            self.candidates.as_slice()[index].key,
+                            LocalLane {
+                                lane: scope.lane,
+                                incarnation: scope.incarnation,
+                                instance: current.instance,
+                                created_at: scope.created_at,
+                            },
+                        ));
+                    }
                     return Err(invalid(
                         "a retained report already accounts for an original signer in this epoch",
                     ));
@@ -598,6 +623,19 @@ pub(in crate::sumeragi) fn prepare_admissions(
     carrier: u64,
     proofs: &[Evidence],
 ) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    prepare_admissions_observing_replay(state, generation, carrier, proofs, &mut None)
+}
+
+/// Only the matching request may report a committed lane replay to the local
+/// proposer. Completing an unrelated cached acquisition grants no such authority.
+pub(super) fn prepare_admissions_observing_replay(
+    state: &State,
+    generation: u64,
+    carrier: u64,
+    proofs: &[Evidence],
+    replay: &mut Option<(Hash, LocalLane)>,
+) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    *replay = None;
     if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation()) {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     }
@@ -637,7 +675,7 @@ pub(in crate::sumeragi) fn prepare_admissions(
         .pending
         .as_mut()
         .expect("original pending admission")
-        .complete();
+        .complete_observing_replay(replay);
     if let Err(error) = result {
         if !retryable(&error) {
             cache.pending = None;

@@ -21,8 +21,8 @@ use crate::{
         indexed_slashable_validator_exposure, validator_tenure_contains_height,
     },
     state::{
-        EvidencePreparationError, State, StateTransaction, StateView, WorldReadOnly,
-        public_lane_validator_record_matches_key,
+        EvidencePreparationError, State, StateStorageAdmissionError, StateTransaction, StateView,
+        WorldReadOnly, public_lane_validator_record_matches_key,
     },
 };
 use eyre::{Result, WrapErr, eyre};
@@ -1017,7 +1017,10 @@ fn apply_npos_consensus_effects_to_transaction_inner(
         }
     }
     for key in evidence_prune_keys {
-        tx.world.consensus_evidence.remove(*key);
+        tx.world
+            .consensus_evidence
+            .try_remove_admitted(*key)
+            .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
     }
     if tx
         .world
@@ -1088,10 +1091,13 @@ fn apply_npos_consensus_effects_to_transaction_inner(
                 "native Sumeragi evidence was already admitted by a committed block"
             ));
         }
-        tx.world.consensus_evidence.insert(
-            key,
-            admitted.record(evidence, current_height, current_view, now_ms)?,
-        );
+        tx.world
+            .consensus_evidence
+            .try_insert_admitted(
+                key,
+                admitted.record(evidence, current_height, current_view, now_ms)?,
+            )
+            .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
     }
     for action in &effects.penalty_actions {
         match action {
@@ -1176,13 +1182,28 @@ fn apply_npos_consensus_effects_to_transaction_inner(
                 };
                 tx.world
                     .consensus_evidence
-                    .insert(action.evidence_key, record);
+                    .try_insert_admitted(action.evidence_key, record)
+                    .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
                 outcome.applied = outcome.applied.saturating_add(1);
             }
         }
     }
     Ok(outcome)
 }
+
+/// The original World refusal must survive dropping the effects transaction,
+/// including a failed terminal marker after earlier monetary writes.
+fn retain_evidence_storage_refusal(
+    tx: &mut StateTransaction<'_, '_>,
+    error: mv::storage::AdmittedStorageError,
+) -> StateStorageAdmissionError {
+    let refusal = StateStorageAdmissionError::World(error);
+    if !cfg!(all(test, sumeragi_core_mutation = "HC993")) {
+        tx.arm_local_storage_refusal(refusal.clone());
+    }
+    refusal
+}
+
 fn ensure_evidence_penalty_is_unresolved(
     tx: &StateTransaction<'_, '_>,
     evidence_key: &Hash,
@@ -1794,14 +1815,20 @@ mod tests {
             recorded_at_ms: recorded_at_height.saturating_mul(1_000),
             penalty_status: EvidencePenaltyStatus::Pending,
         };
-        let mut block = state.world.consensus_evidence.block();
-        let record = crate::state::RetainedEvidenceRecord::from_fixture(
-            record,
-            &state.ivm_execution_budget(),
-        )
-        .unwrap();
-        block.insert(key, record);
-        block.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|block| {
+                let record = crate::state::RetainedEvidenceRecord::from_fixture(
+                    record,
+                    &state.ivm_execution_budget(),
+                )
+                .unwrap();
+                block
+                    .try_insert_admitted(key, record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         key
     }
 
@@ -2525,11 +2552,17 @@ mod tests {
         let due = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);
         let terminal = insert_evidence(&state, fixture_vote_evidence(2, 1), 1);
         let future = insert_evidence(&state, fixture_vote_evidence(0, 2), 2);
-        let mut rows = state.world.consensus_evidence.block();
-        let mut terminal_record = rows.get(&terminal).cloned().expect("terminal row exists");
-        terminal_record.penalty_status = EvidencePenaltyStatus::Applied { height: 1 };
-        rows.insert(terminal, terminal_record);
-        rows.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                let mut terminal_record =
+                    rows.get(&terminal).cloned().expect("terminal row exists");
+                terminal_record.penalty_status = EvidencePenaltyStatus::Applied { height: 1 };
+                rows.try_insert_admitted(terminal, terminal_record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
 
         let view = state.view();
         let snapshot = PenaltyApplier::parent_snapshot(
@@ -3812,7 +3845,8 @@ mod tests {
             transaction
                 .world
                 .consensus_evidence
-                .insert(evidence_key, record);
+                .try_insert_admitted(evidence_key, record)
+                .unwrap();
             transaction.apply();
         }
 
@@ -4028,16 +4062,23 @@ mod tests {
         ))
         .unwrap();
         let key = insert_evidence(&state, proof, 21);
-        let mut rows = state.world.consensus_evidence.block();
-        let mut row = rows.get(&key).unwrap().canonical_projection();
-        row.attribution.scope = EvidenceScope::Lane(scope);
-        row.attribution.height = 1_000; // Native lane clock, intentionally above global carrier.
-        row.attribution.offenders[0].lane_stake = bound.then_some(binding);
-        let row =
-            crate::state::RetainedEvidenceRecord::from_fixture(row, &state.ivm_execution_budget())
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                let mut row = rows.get(&key).unwrap().canonical_projection();
+                row.attribution.scope = EvidenceScope::Lane(scope);
+                row.attribution.height = 1_000; // Native lane clock, intentionally above global carrier.
+                row.attribution.offenders[0].lane_stake = bound.then_some(binding);
+                let row = crate::state::RetainedEvidenceRecord::from_fixture(
+                    row,
+                    &state.ivm_execution_budget(),
+                )
                 .unwrap();
-        rows.insert(key, row);
-        rows.commit();
+                rows.try_insert_admitted(key, row)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         (state, key, validator)
     }
 
@@ -4230,6 +4271,92 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn evidence_marker_storage_refusal_survives_child_discard_and_retries_once() {
+        // With no registration the only edit is the terminal marker. Saturate
+        // the original World pool after acquiring the transaction checkpoints.
+        let _pin = crossbeam_epoch::pin();
+        let (state, key, _) = lane_penalty_fixture(false);
+        let (actions, _index) = PenaltyApplier::new(&state, None)
+            .derive_npos_penalty_actions(&penalty_header(22))
+            .unwrap();
+        let effects = NposConsensusEffects {
+            parent_service_commit_qc: None,
+            evidence_admissions: Default::default(),
+            penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
+                actions.as_slice().to_vec(),
+            ),
+        };
+        check_marker_attempt(&state, key, &effects, true);
+        check_marker_attempt(&state, key, &effects, false);
+    }
+
+    // Each probe owns a full StateBlock and transaction. Retire them before
+    // acquiring the next probe and keep both frames out of signed genesis.
+    #[inline(never)]
+    fn check_marker_attempt(
+        state: &State,
+        key: Hash,
+        effects: &NposConsensusEffects,
+        refuse: bool,
+    ) {
+        let apply = |tx: &mut StateTransaction<'_, '_>| {
+            apply_npos_consensus_effects_to_transaction(tx, effects, None, &[], &[], 22, 0, 22_000)
+        };
+        let mut block = state
+            .consensus_effects_probe_block(penalty_header(22))
+            .unwrap();
+        let mut tx = block.consensus_effects_transaction().unwrap();
+        if refuse {
+            let budget = tx.world.consensus_evidence.allocation_budget().clone();
+            let occupied = budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+                .unwrap();
+            let error = apply(&mut tx)
+                .err()
+                .expect("terminal marker needs a funded undo edit");
+            let original = error.downcast::<StateStorageAdmissionError>().unwrap();
+            assert!(matches!(
+                &original,
+                StateStorageAdmissionError::World(mv::storage::AdmittedStorageError::Allocation(
+                    AllocationRefusal::Capacity { .. }
+                ))
+            ));
+            assert!(original.release_wait().is_some());
+            assert_eq!(
+                tx.require_storage_admission(),
+                Err(original.clone()),
+                "HC993 a refused evidence edit must keep the original World refusal"
+            );
+            drop(occupied);
+            drop(tx);
+            assert_eq!(block.require_storage_admission(), Err(original));
+            assert_eq!(
+                block
+                    .world
+                    .consensus_evidence
+                    .get(&key)
+                    .unwrap()
+                    .penalty_status,
+                EvidencePenaltyStatus::Pending
+            );
+            return;
+        }
+        let outcome = apply(&mut tx).unwrap();
+        assert_eq!((outcome.applied, outcome.slashed), (1, 0));
+        tx.apply_consensus_effects();
+        assert_eq!(
+            block
+                .world
+                .consensus_evidence
+                .get(&key)
+                .unwrap()
+                .penalty_status,
+            EvidencePenaltyStatus::Applied { height: 22 }
+        );
+        assert_eq!(block.require_storage_admission(), Ok(()));
     }
 
     #[test]
@@ -4536,24 +4663,30 @@ mod tests {
         let key = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);
         // Attribute every roster signer to the one retained record: four pending rows.
         {
-            let mut block = state.world.consensus_evidence.block();
-            let mut record = block.get(&key).unwrap().canonical_projection();
-            record.attribution.offenders = roster()
-                .into_iter()
-                .zip(0_u32..)
-                .map(|(peer_id, signer)| EvidenceOffender {
-                    lane_stake: None,
-                    signer,
-                    peer_id,
+            state
+                .world
+                .consensus_evidence
+                .try_with_admitted_block(|block| {
+                    let mut record = block.get(&key).unwrap().canonical_projection();
+                    record.attribution.offenders = roster()
+                        .into_iter()
+                        .zip(0_u32..)
+                        .map(|(peer_id, signer)| EvidenceOffender {
+                            lane_stake: None,
+                            signer,
+                            peer_id,
+                        })
+                        .collect();
+                    let record = crate::state::RetainedEvidenceRecord::from_fixture(
+                        record,
+                        &state.ivm_execution_budget(),
+                    )
+                    .unwrap();
+                    block
+                        .try_insert_admitted(key, record)
+                        .map_err(|(_, error)| error)
                 })
-                .collect();
-            let record = crate::state::RetainedEvidenceRecord::from_fixture(
-                record,
-                &state.ivm_execution_budget(),
-            )
-            .unwrap();
-            block.insert(key, record);
-            block.commit();
+                .unwrap();
         }
         let view = state.view();
         let snapshot = PenaltyApplier::parent_snapshot(

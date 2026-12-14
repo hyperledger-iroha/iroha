@@ -18,6 +18,9 @@ mod atomic_private_settlement_onecall;
 #[cfg(feature = "atomic-private-settlement-smoke")]
 #[path = "atomic_private_settlement_padding_class_cases.rs"]
 mod atomic_private_settlement_padding_class_cases;
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[path = "atomic_private_settlement_latency.rs"]
+mod latency;
 #[path = "atomic_private_settlement_observation.rs"]
 mod peer_observation;
 #[cfg(feature = "atomic-private-settlement-smoke")]
@@ -79,7 +82,7 @@ use iroha::{
         },
         parameter::{FastpqSourcePolicyV1, Parameter, system::SumeragiParameters},
         permission::Permission,
-        prelude::{FindAssetById, FindAssets, FindPermissionsByAccountId},
+        prelude::FindAssetById,
         privacy::{
             IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
             IvmPrivateNoteLimitsV1, PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1,
@@ -89,7 +92,6 @@ use iroha::{
             PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
             PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
         },
-        query::block::prelude::FindBlocks,
         sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy},
         transaction::{
             FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction,
@@ -124,7 +126,6 @@ use iroha_core_privacy::{
     privacy_profiles::compiled_privacy_profile_v1,
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, SignatureOf};
-use iroha_data_model::prelude::QueryBuilderExt;
 use iroha_executor_data_model::permission::{
     governance::CanEnactGovernance, settlement::CanExecuteSettlement,
 };
@@ -200,11 +201,15 @@ fn private_settlement_genesis_policy() -> PrivateSettlementPolicyV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TopologyShape {
     participants: usize,
+    public_only: bool,
 }
 
 impl TopologyShape {
     const fn new(participants: usize) -> Self {
-        Self { participants }
+        Self {
+            participants,
+            public_only: false,
+        }
     }
 
     const fn lane_count(self) -> usize {
@@ -234,7 +239,7 @@ impl TopologyShape {
             ordinal < self.participants,
             "participant ordinal is in range"
         );
-        if ordinal == PRIMARY_PUBLIC_PARTICIPANT_ORDINAL {
+        if self.public_only || ordinal == PRIMARY_PUBLIC_PARTICIPANT_ORDINAL {
             LaneVisibility::Public
         } else {
             LaneVisibility::Restricted
@@ -640,7 +645,43 @@ fn genesis_post_topology(
             .chunks(monetary_per_entry * 2)
             .map(<[_]>::to_vec),
     );
+    // Five network inputs already precede the custom topology suffix. Only
+    // repack the universal operations if the original boundaries cannot fit.
+    if transactions.len() + 5 > FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize {
+        return pack_single_route_genesis(transactions);
+    }
     transactions
+}
+
+/// Author entries for one common route before the FASTPQ bootstrap
+/// check. Keep every instruction in order, including registration before mint
+/// and each validator's registration before activation. A stake registration
+/// consumes one monetary slot even though it is not a Mint instruction.
+fn pack_single_route_genesis(transactions: Vec<Vec<InstructionBox>>) -> Vec<Vec<InstructionBox>> {
+    let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
+    let capacity = intrinsic.max_deltas.min(intrinsic.max_transcripts);
+    let mut result = Vec::new();
+    let mut entry = Vec::new();
+    let mut used = 0;
+    for instruction in transactions.into_iter().flatten() {
+        let monetary = instruction.as_any().is::<RegisterPublicLaneValidator>()
+            || matches!(
+                instruction
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::MintBox>(),
+                Some(iroha::data_model::isi::MintBox::Asset(_))
+            );
+        if monetary && used == capacity {
+            result.push(std::mem::take(&mut entry));
+            used = 0;
+        }
+        used += u32::from(monetary);
+        entry.push(instruction);
+    }
+    if !entry.is_empty() {
+        result.push(entry);
+    }
+    result
 }
 
 /// Network for the correctness profiles, on their four-second signed cadence.
@@ -656,6 +697,17 @@ fn localnet_builder_with_cadence(shape: TopologyShape, block_cadence: Duration) 
 fn localnet_builder_with_genesis(
     shape: TopologyShape,
     block_cadence: Duration,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
+    localnet_builder_with_funding(shape, block_cadence, Vec::new(), extra_genesis)
+}
+
+// Install a single custom factory. Installing another one after the genesis
+// instructions resets the signed overrides, including the carrier fee policy.
+fn localnet_builder_with_funding(
+    shape: TopologyShape,
+    block_cadence: Duration,
+    accounts: Vec<InstructionBox>,
     extra_genesis: Vec<Vec<InstructionBox>>,
 ) -> NetworkBuilder {
     let validator_worker_threads = i64::try_from(REAL_PROCESS_VALIDATOR_WORKER_THREADS)
@@ -689,6 +741,10 @@ fn localnet_builder_with_genesis(
                     &committee_validator_entries,
                     block_cadence,
                 );
+                if !accounts.is_empty() {
+                    genesis.push(accounts.clone());
+                    genesis = pack_single_route_genesis(genesis);
+                }
                 genesis.extend(extra_genesis.iter().cloned());
                 unexecuted_genesis_factory_with_post_topology(
                     Vec::new(),
@@ -891,10 +947,20 @@ fn n3_smoke_builder_with_genesis(
     // sixteen independent validators has enough time to validate and relay the
     // mandatory DA payload before the view deadline. Native protocol defaults
     // require no registration; pool-policy notice remains independent.
+    n3_experiment_builder(shape, REAL_PROCESS_BLOCK_CADENCE, extra_genesis)
+}
+
+/// Change only the cadence signed at genesis. Keep the same mixed visibility,
+/// instrumentation, proof requirements, fees and exact process inventory.
+fn n3_experiment_builder(
+    shape: TopologyShape,
+    cadence: Duration,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
     // The authenticated test controller exposes the same financial-state
     // observation route used by the release fault campaign. No fault rule is
     // installed by the positive smoke test.
-    localnet_builder_with_genesis(shape, REAL_PROCESS_BLOCK_CADENCE, extra_genesis)
+    localnet_builder_with_genesis(shape, cadence, extra_genesis)
         .with_private_settlement_route_control()
         .with_config_layer(|layer| {
             // This diagnostic-only smoke retains the shared admission filter.
@@ -1986,12 +2052,14 @@ fn proof_manifest(
     Ok(manifest)
 }
 
-/// The three bounded client phases that own one job per participant leg.
+/// Bounded client and auditor phases that own one job per participant leg.
 #[derive(Clone, Copy, Debug)]
 enum SmokeLegJobPhaseV1 {
     Proof,
     AvailabilityCertification,
     RestrictedUpload,
+    AuditRead,
+    AuditApproval,
 }
 
 impl SmokeLegJobPhaseV1 {
@@ -2000,13 +2068,15 @@ impl SmokeLegJobPhaseV1 {
             Self::Proof => "proof",
             Self::AvailabilityCertification => "availability certification",
             Self::RestrictedUpload => "restricted upload",
+            Self::AuditRead => "auditor read",
+            Self::AuditApproval => "auditor approval",
         }
     }
 }
 
 /// Spawn all three phase jobs, then join all owners before ordinal reduction.
 ///
-/// Proof jobs share the process-wide eight-worker Rayon pool. Network jobs use
+/// Proof jobs share the process-wide Rayon pool at the requested width. Network jobs use
 /// the same immutable SDK client and retain sequential requests within each leg.
 /// The caller owns the phase span and must join this phase before starting the next.
 fn collect_three_smoke_phase_jobs_v1<T, R, F>(
@@ -3053,6 +3123,8 @@ fn smoke_three_leg_jobs_overlap_and_reduce_reverse_completion_in_ordinal_order()
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::collections::BTreeSet;
         use std::sync::{Mutex, mpsc};
@@ -3105,6 +3177,8 @@ fn smoke_three_leg_jobs_join_all_before_returning_first_ordinal_proof_error() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let finished = AtomicUsize::new(0);
@@ -3128,6 +3202,8 @@ fn smoke_three_leg_jobs_join_every_owner_after_worker_panic() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Finished<'a>(&'a AtomicUsize, usize);
@@ -3156,6 +3232,8 @@ fn smoke_three_leg_jobs_attempt_all_launches_and_join_after_launch_failure() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let attempted = AtomicUsize::new(0);
@@ -3623,6 +3701,7 @@ fn smoke_diagnostic_partial_and_interrupted_sinks_preserve_complete_record() {
 #[cfg(unix)]
 enum N3SettlementExperimentV1 {
     HappyDay,
+    BenchmarkCadence,
     RestartRecovery,
     ColdRestartRecovery,
     ReadOnlyRestart,
@@ -3632,7 +3711,7 @@ enum N3SettlementExperimentV1 {
 impl N3SettlementExperimentV1 {
     fn bind_kind(self, requested: &str) -> Result<&'static str> {
         let expected = match self {
-            Self::HappyDay => "happy_day",
+            Self::HappyDay | Self::BenchmarkCadence => "happy_day",
             Self::RestartRecovery => "smoke",
             Self::ColdRestartRecovery => "cold_one_call",
             Self::ReadOnlyRestart => READ_ONLY_RESTART_KIND,
@@ -3653,9 +3732,10 @@ impl N3SettlementExperimentV1 {
     ) -> Result<(&'static str, T)> {
         match self {
             Self::ReadOnlyRestart => Ok(("state-read-only.json", read()?)),
-            Self::HappyDay | Self::RestartRecovery | Self::ColdRestartRecovery => {
-                Ok(("state-replay.json", retry()?))
-            }
+            Self::HappyDay
+            | Self::BenchmarkCadence
+            | Self::RestartRecovery
+            | Self::ColdRestartRecovery => Ok(("state-replay.json", retry()?)),
         }
     }
 }
@@ -3664,7 +3744,7 @@ impl N3SettlementExperimentV1 {
 #[test]
 fn read_only_restart_never_submits_even_when_observation_fails() -> Result<()> {
     use N3SettlementExperimentV1::{
-        ColdRestartRecovery, HappyDay, ReadOnlyRestart, RestartRecovery,
+        BenchmarkCadence, ColdRestartRecovery, HappyDay, ReadOnlyRestart, RestartRecovery,
     };
     assert_eq!(
         ReadOnlyRestart.bind_kind("read_only_restart")?,
@@ -3685,6 +3765,7 @@ fn read_only_restart_never_submits_even_when_observation_fails() -> Result<()> {
     assert_eq!(failure.unwrap_err().to_string(), "read failed");
     for (experiment, kind) in [
         (HappyDay, "happy_day"),
+        (BenchmarkCadence, "happy_day"),
         (RestartRecovery, "smoke"),
         (ColdRestartRecovery, "cold_one_call"),
     ] {
@@ -3736,7 +3817,16 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
     } else {
         "atomic_private_settlement_n3_real_process_smoke"
     };
-    let builder = n3_smoke_builder(shape).with_base_seed(format!(
+    let builder = if experiment == N3SettlementExperimentV1::BenchmarkCadence {
+        n3_experiment_builder(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, Vec::new())
+    } else {
+        n3_smoke_builder(shape)
+    };
+    let cadence = builder
+        .configured_block_cadence()
+        .ok_or_else(|| eyre!("missing signed cadence"))?;
+    eprintln!("APS_N3_CADENCE_MS {}", cadence.as_millis());
+    let builder = builder.with_base_seed(format!(
         "aps-smoke:{}:{}:{}",
         smoke_request.seed, smoke_request.run, smoke_request.invocation_nonce
     ));
@@ -3886,32 +3976,45 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
 
         let audit_timing =
             SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::AuditorApproval, None);
-        for (ordinal, (leg, committee)) in auditor_legs.iter().zip(&committees).enumerate() {
-            let auditor_transport_signer =
-                BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
-            let capsule_request = PrivateSettlementAuditorCapsuleRequestV1 {
-                audit_policy: leg.policy.clone(),
-            };
-            let fetched = sponsor
-                .client()
-                .private_settlement_auditor_capsule_quorum_for_authority_v1(
-                    &committee.endpoints,
-                    &committee.authority,
-                    final_manifest.legs[ordinal].payload_digest,
-                    &capsule_request,
-                    &auditor_transport_signer,
-                )?;
-            ensure!(
-                fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting,
-                "unexpected audit lifecycle"
-            );
-            ensure!(
-                fetched.manifest == final_manifest
-                    && fetched.audit_policy == leg.policy
-                    && fetched.committee_authority == committee.authority
-                    && fetched.availability == certificates[ordinal],
-                "authenticated auditor view replaced original prepared material or availability certificate"
-            );
+        // Authenticate every response against its durable wallet record before
+        // permitting any auditor to issue an approval. Each wave joins all owners.
+        ensure!(certificates.len() == 3 && final_manifest.legs.len() == 3);
+        let reads = collect_three_smoke_phase_jobs_v1(
+            SmokeLegJobPhaseV1::AuditRead,
+            [(); 3],
+            |ordinal, ()| {
+                let leg = &auditor_legs[ordinal];
+                let committee = &committees[ordinal];
+                let auditor_transport_signer =
+                    BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
+                let capsule_request = PrivateSettlementAuditorCapsuleRequestV1 {
+                    audit_policy: leg.policy.clone(),
+                };
+                let fetched = sponsor
+                    .client()
+                    .private_settlement_auditor_capsule_quorum_for_authority_v1(
+                        &committee.endpoints,
+                        &committee.authority,
+                        final_manifest.legs[ordinal].payload_digest,
+                        &capsule_request,
+                        &auditor_transport_signer,
+                    )?;
+                ensure!(
+                    fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting,
+                    "unexpected audit lifecycle"
+                );
+                ensure!(
+                    fetched.manifest == final_manifest
+                        && fetched.audit_policy == leg.policy
+                        && fetched.committee_authority == committee.authority
+                        && fetched.availability == certificates[ordinal],
+                    "authenticated auditor view replaced original prepared material or availability certificate"
+                );
+                Ok(fetched)
+            },
+        )?;
+        let mut views = Vec::with_capacity(3);
+        for (ordinal, fetched) in reads.into_iter().enumerate() {
             operation.require_original_sidecar(
                 ordinal,
                 &fetched.audit_policy,
@@ -3931,33 +4034,48 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 availability: fetched.availability,
                 lifecycle: PrivateSettlementSidecarLifecycleV1::Collecting,
             };
-            let auditor_id = AccountId::new(leg.auditor_signing.public_key().clone());
-            let approval = approve_private_settlement_leg_v1(
-                &view,
-                &leg.governance,
-                authoritative_height,
-                &auditor_id,
-                leg.auditor_encryption.secret(),
-                &leg.auditor_signing,
-                &approve_all_audit_material,
-            )?;
-            let response = sponsor
-                .client()
-                .submit_private_settlement_audit_approval_quorum_for_authority_v1(
-                    &committee.endpoints,
-                    &committee.authority,
-                    final_manifest.legs[ordinal].payload_digest,
-                    &auditor_transport_signer,
-                    &PrivateSettlementAuditApprovalRequestV1 {
-                        audit_policy: capsule_request.audit_policy,
-                        approval,
-                    },
-                )?;
-            ensure!(
-                response.lifecycle == PrivateSettlementLifecycleDtoV1::Audited,
-                "approval quorum was not durable"
-            );
+            views.push((authoritative_height, view));
         }
+        let views: [_; 3] = views
+            .try_into()
+            .map_err(|_| eyre!("incomplete auditor views"))?;
+        collect_three_smoke_phase_jobs_v1(
+            SmokeLegJobPhaseV1::AuditApproval,
+            views,
+            |ordinal, (authoritative_height, view)| {
+                let leg = &auditor_legs[ordinal];
+                let committee = &committees[ordinal];
+                let auditor_transport_signer =
+                    BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
+                let auditor_id = AccountId::new(leg.auditor_signing.public_key().clone());
+                let approval = approve_private_settlement_leg_v1(
+                    &view,
+                    &leg.governance,
+                    authoritative_height,
+                    &auditor_id,
+                    leg.auditor_encryption.secret(),
+                    &leg.auditor_signing,
+                    &approve_all_audit_material,
+                )?;
+                let response = sponsor
+                    .client()
+                    .submit_private_settlement_audit_approval_quorum_for_authority_v1(
+                        &committee.endpoints,
+                        &committee.authority,
+                        final_manifest.legs[ordinal].payload_digest,
+                        &auditor_transport_signer,
+                        &PrivateSettlementAuditApprovalRequestV1 {
+                            audit_policy: view.policy,
+                            approval,
+                        },
+                    )?;
+                ensure!(
+                    response.lifecycle == PrivateSettlementLifecycleDtoV1::Audited,
+                    "approval quorum was not durable"
+                );
+                Ok(())
+            },
+        )?;
         audit_timing.complete();
         assert_no_partial_visibility(&network, final_manifest.bundle_id, "audited")?;
         let state = capture_fault_state_snapshot(&network, "smoke-audited")?;
@@ -4193,7 +4311,10 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             )?);
         }
         observation_timing.complete();
-        if experiment == N3SettlementExperimentV1::HappyDay {
+        if matches!(
+            experiment,
+            N3SettlementExperimentV1::HappyDay | N3SettlementExperimentV1::BenchmarkCadence
+        ) {
             let final_inventory = smoke_process_inventory(
                 &network,
                 &runtime,
@@ -4218,7 +4339,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             write_real_process_result(&RealProcessSmokeResultV1 {
                 version: 1,
                 protocol: "AtomicPrivateSettlementV1".to_owned(),
-                kind: "happy_day".to_owned(),
+                kind: expected_kind.to_owned(),
                 request: smoke_request,
                 request_sha256: request_sha,
                 network_id: norito::json::to_value(&network.network_id())?,
@@ -4234,7 +4355,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 artifacts: evidence_files,
             })?;
             println!(
-                "APS happy_day completed: participants={} processes={} finalized_height={}",
+                "APS {expected_kind} completed: participants={} processes={} finalized_height={}",
                 shape.participants,
                 shape.process_count(),
                 receipt.finalized_height
@@ -4453,6 +4574,21 @@ fn atomic_private_settlement_n3_happy_day() -> Result<()> {
         .stack_size(TEST_STACK_BYTES)
         .spawn(|| run_n3_real_process_experiment(N3SettlementExperimentV1::HappyDay))
         .expect("spawn happy-day settlement thread");
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(feature = "atomic-private-settlement-smoke")]
+#[test]
+#[ignore = "exploratory: full N=3 payment with the signed protocol-default cadence"]
+#[cfg(unix)]
+fn atomic_private_settlement_n3_benchmark_cadence() -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("atomic-private-settlement-n3-benchmark".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| run_n3_real_process_experiment(N3SettlementExperimentV1::BenchmarkCadence))?;
     match handle.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -5832,15 +5968,18 @@ fn participant_assets_execute_paid_setup_after_signed_genesis_domain_transfer() 
                 )
                 .into(),
             ]);
-            let mut nexus = iroha_config::parameters::actual::Nexus::default();
-            nexus.fees.fee_asset_id = nexus_fee_asset_definition_id().clone();
-            nexus.fees.fee_sink_account_id = BOB_ID.clone();
-            nexus.fees.base_fee = Quantity::zero();
-            nexus.fees.per_byte_fee = Quantity::zero();
-            nexus.fees.per_instruction_fee =
-                NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
-            nexus.fees.per_gas_unit_fee = Quantity::zero();
-            config.nexus = Some(nexus);
+            // TestChainConfig defaults to a signed zero-fee genesis. Author the
+            // actual rates here so registration exercises the production fee path.
+            let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+            fees.fee_asset_id = nexus_fee_asset_definition_id();
+            fees.fee_sink_account_id = BOB_ID.clone();
+            fees.base_fee = Quantity::zero();
+            fees.per_byte_fee = Quantity::zero();
+            fees.per_instruction_fee = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
+            fees.per_gas_unit_fee = Quantity::zero();
+            config.genesis_parameters.push(Parameter::Custom(
+                fees.into_custom_parameter().expect("signed setup fees"),
+            ));
             let mut chain = CertifiedTestChain::start(config)
                 .expect("the actual signed genesis registers and transfers the bootstrap domain");
             assert_eq!(chain.genesis_account(), &SAMPLE_GENESIS_ACCOUNT_ID.clone());
@@ -6973,6 +7112,11 @@ fn benchmark_network_and_lane_policy_sign_the_protocol_default_cadence() {
     let default_cadence =
         Duration::from_millis(SumeragiParameters::default().block_cadence_ms.get());
     assert_eq!(REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, default_cadence);
+    assert_eq!(
+        n3_experiment_builder(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, Vec::new())
+            .configured_block_cadence(),
+        Some(default_cadence)
+    );
     assert_eq!(
         localnet_builder_with_cadence(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE)
             .configured_block_cadence(),

@@ -58,7 +58,7 @@ pub mod owned_task;
 pub const FINALITY_READ_BOUND: Duration = Duration::from_secs(60);
 
 // Fixed principal terms shared by the successful intent and its independent bank audits.
-const LEG_AMOUNTS: [u32; 2] = [125, 250];
+pub(crate) const LEG_AMOUNTS: [u32; 2] = [125, 250];
 
 /// Read one finality proof, backing off on the node's bounded query-capacity refusals.
 pub async fn finality_proof(

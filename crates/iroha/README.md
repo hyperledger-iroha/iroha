@@ -24,6 +24,12 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+`Client::post_taira_ram_lfe_affine([u8; 32])` signs a public test challenge
+with the configured Taira account. The client checks the genesis, challenge,
+RNS-BGV profile, all 32 affine outputs, ciphertext level and Galois count.
+Use synthetic inputs only. The response provides no proof of execution,
+security qualification or settlement receipt.
+
 `Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
 alias only when its current controller is the pinned account or a native rekey
 descendant. Ordinary alias reassignment breaks continuity. The signed request

@@ -151,7 +151,11 @@ The parser's errors are therefore `ERR_INVALID_LENGTH`,
 `ERR_MISSING_I105_SENTINEL`, `ERR_I105_TOO_SHORT`, `ERR_INVALID_I105_CHAR`,
 `ERR_INVALID_HEX_ADDRESS` and `ERR_DECODE_RESOURCE_LIMIT` as today (an I105
 payload longer than 16,384 symbols is refused with `ERR_DECODE_RESOURCE_LIMIT`
-before base conversion). A numeric sentinel is read with each canonical
+before base conversion). A refused scratch allocation has the same public
+code. The parser preserves its requested byte count so Core can defer the
+unfinished read and retry the same literal. Exceeding the symbol bound is a
+completed refusal, including inside a live decode scope.
+A numeric sentinel is read with each canonical
 sentinel of one to five digits, and the bound applies to every reading before
 any is converted. Every reading whose payload has at most 66 symbols (the
 longest ID literal payload, section 2.4) is converted; of the longer readings,

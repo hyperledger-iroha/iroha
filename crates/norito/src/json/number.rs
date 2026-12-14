@@ -1,7 +1,10 @@
 //! Shared JSON number grammar and conversion. A lexical token borrows its
 //! source so the reader can report numbers outside the native numeric range.
 
-use super::{Error, Number, Parser, TapeWalker, pos_from_offset};
+use super::{
+    Error, JsonDeserialize, JsonObjectKeyOwned, Number, Parser, TapeWalker, Value,
+    json_from_value_via_string, pos_from_offset,
+};
 
 fn end_of_digits(bytes: &[u8], mut i: usize) -> usize {
     while bytes.get(i).is_some_and(u8::is_ascii_digit) {
@@ -241,9 +244,125 @@ pub(super) fn signed(p: &mut Parser<'_>, source: Source) -> Result<i64, Error> {
     Ok(value)
 }
 
+impl JsonDeserialize for u128 {
+    fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+        unsigned_wide(p, Source::Parser)
+    }
+
+    fn json_from_value(value: &Value) -> Result<Self, Error> {
+        value
+            .as_u128()
+            .map_or_else(|| json_from_value_via_string(value), Ok)
+    }
+}
+
+impl JsonDeserialize for u64 {
+    fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+        p.parse_u64()
+    }
+
+    fn json_from_value(value: &Value) -> Result<Self, Error> {
+        value
+            .as_u64()
+            .map_or_else(|| json_from_value_via_string(value), Ok)
+    }
+}
+
+impl JsonDeserialize for i64 {
+    fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+        signed(p, Source::Parser)
+    }
+}
+
+impl JsonDeserialize for f64 {
+    fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+        float(p, Source::Parser)
+    }
+}
+
+// A quoted key uses the target integer's FromStr grammar. It can have a plus
+// sign or leading zeros, unlike an unquoted JSON number.
+macro_rules! integer_key {
+    ($ty:ty, $message:expr) => {
+        impl JsonObjectKeyOwned for $ty {
+            fn from_json_key_text(key: &str) -> Result<Self, Error> {
+                key.parse().map_err(|_| Error::Message($message.into()))
+            }
+        }
+    };
+}
+
+integer_key!(u128, "expected u128");
+integer_key!(u64, "expected u64");
+integer_key!(i64, "i64 overflow");
+
+// Only the listed native accessors bypass the default, allocation-charged
+// conversion from Value. Narrowing occurs before checking for trailing input.
+macro_rules! narrow_integer {
+    ($ty:ty, $source:ty $(, $accessor:ident)?) => {
+        impl JsonDeserialize for $ty {
+            fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+                Self::try_from(<$source>::json_deserialize(p)?)
+                    .map_err(|_| Error::Message(concat!(stringify!($ty), " overflow").into()))
+            }
+            $(
+                fn json_from_value(value: &Value) -> Result<Self, Error> {
+                    let Some(n) = value.$accessor() else {
+                        return json_from_value_via_string(value);
+                    };
+                    Self::try_from(n)
+                        .map_err(|_| Error::Message(concat!(stringify!($ty), " overflow").into()))
+                }
+            )?
+        }
+
+        integer_key!($ty, concat!(stringify!($ty), " overflow"));
+    };
+}
+
+narrow_integer!(u8, u64, as_u64);
+narrow_integer!(u16, u64);
+narrow_integer!(u32, u64, as_u64);
+narrow_integer!(usize, u64, as_u64);
+narrow_integer!(i8, i64);
+narrow_integer!(i16, i64);
+narrow_integer!(i32, i64);
+narrow_integer!(isize, i64);
+
+macro_rules! nonzero_integer {
+    ($ty:ty $(, $from_value:ident)?) => {
+        impl JsonDeserialize for core::num::NonZero<$ty> {
+            fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
+                Self::new(<$ty>::json_deserialize(p)?)
+                    .ok_or_else(|| Error::Message(concat!("expected non-zero ", stringify!($ty)).into()))
+            }
+            $(
+                fn json_from_value(value: &Value) -> Result<Self, Error> {
+                    Self::new(<$ty>::$from_value(value)?)
+                        .ok_or_else(|| Error::Message(concat!("expected non-zero ", stringify!($ty)).into()))
+                }
+            )?
+        }
+
+        impl JsonObjectKeyOwned for core::num::NonZero<$ty> {
+            fn from_json_key_text(key: &str) -> Result<Self, Error> {
+                Self::new(<$ty>::from_json_key_text(key)?)
+                    .ok_or_else(|| Error::Message(concat!("expected non-zero ", stringify!($ty)).into()))
+            }
+        }
+    };
+}
+
+// NonZeroU16 checks zero while parsing the original decimal prefix, before
+// a possible trailing-character error. Keep its default Value conversion.
+nonzero_integer!(u16);
+nonzero_integer!(u32, json_from_value);
+nonzero_integer!(u64, json_from_value);
+nonzero_integer!(u128, json_from_value);
+nonzero_integer!(usize, json_from_value);
+
 #[cfg(test)]
 mod tests {
-    use super::super::JsonDeserialize;
     use super::*;
 
     #[test]

@@ -51,8 +51,8 @@ mod onboarding;
 pub mod parliament_seating;
 use iroha_wallet::faucet_pow::{solve_account_faucet_claim, validate_puzzle_identity};
 const DEFAULT_PUBLIC_ROOT: &str = "https://taira.sora.org";
-const DEFAULT_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const DEFAULT_CHAIN_DISCRIMINANT: u16 = 369;
+const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
+const DEFAULT_CHAIN_DISCRIMINANT: u16 = iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
 /// Canonical first-release Taira fee/faucet asset definition.
 pub const DEFAULT_GAS_ASSET_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 const CANARY_ALIAS_PREFIX: &str = "tairarolloutcanary";
@@ -179,6 +179,8 @@ pub enum Command {
     Account(onboarding::AccountCommand),
     /// Check Taira read-side health and MCP route posture.
     Doctor(Doctor),
+    /// Run a public RAM-LFE affine test on Taira and check its result locally.
+    RamLfeAffine(RamLfeAffine),
     /// Seat the SORA Parliament in a freshly generated Kagami Taira network: genesis citizens
     /// and the recommended `[gov]` profile (`specs/sccp.md` §4.14.5).
     SeatParliament(parliament_seating::SeatParliament),
@@ -215,6 +217,7 @@ impl Run for Command {
         match self {
             Self::Account(cmd) => cmd.run(context),
             Self::Doctor(cmd) => cmd.run(context),
+            Self::RamLfeAffine(cmd) => cmd.run(context),
             Self::SeatParliament(cmd) => cmd.run(context),
             #[cfg(unix)]
             Self::PublicReset(_) => eyre::bail!(
@@ -248,6 +251,40 @@ impl Run for Command {
         }
     }
 }
+/// Test a public challenge using the configured Taira account and pinned genesis.
+#[derive(clap::Args, Debug)]
+pub struct RamLfeAffine {
+    /// Public test input as exactly 64 lowercase hexadecimal characters. Never send secrets.
+    #[arg(long, value_name = "HEX", value_parser = parse_affine_challenge)]
+    challenge: [u8; 32],
+    /// Emit the checked response as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_affine_challenge(value: &str) -> Result<[u8; 32], String> {
+    let hex = validate_lower_hex_argument(value, "challenge", 64)?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hex, &mut bytes).map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
+impl Run for RamLfeAffine {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let result = context
+            .client_from_config()?
+            .post_taira_ram_lfe_affine(self.challenge)?;
+        if self.json || context.output_format() == CliOutputFormat::Json {
+            return context.print_data(&result);
+        }
+        context.println_data(format!(
+            "Taira RAM-LFE public test passed on {}\nChallenge {}\nBGV profile {}\nOutput {:?}\nOutput level {} with {} Galois applications\nThis profile has no production qualification.",
+            result.network_id, result.challenge, result.profile_identity, result.output,
+            result.output_level, result.galois_applications,
+        ))
+    }
+}
+
 /// Read-only Taira public endpoint diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DoctorScope {
@@ -8313,6 +8350,64 @@ mod tests {
     struct TestTairaCli {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn taira_affine_requires_a_canonical_public_challenge() {
+        let args = ["taira-test", "ram-lfe-affine", "--challenge"];
+        assert!(TestTairaCli::try_parse_from(args).is_err());
+        for input in [
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "AB".repeat(32),
+            "zz".repeat(32),
+        ] {
+            assert!(
+                TestTairaCli::try_parse_from(args.into_iter().chain([input.as_str()])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn taira_affine_prints_only_locally_checked_results_in_text_and_json() {
+        let _chain = ChainDiscriminantGuard::enter(DEFAULT_CHAIN_DISCRIMINANT);
+        let challenge = "ab".repeat(32);
+        let expected = iroha_crypto::ram_lfe::expected_taira_affine(&[0xab; 32]);
+        let response = iroha::client::TairaAffineResponse {
+            network_id: crate::fallback_config().network_id,
+            challenge: challenge.clone(),
+            profile_identity: hex::encode(expected.profile_identity),
+            output: expected.output.to_vec(),
+            output_level: expected.output_level,
+            galois_applications: expected.galois_applications,
+            production_qualified: false,
+        };
+        let body = json::to_value(&response).unwrap();
+        let server = spawn_mock_http(2, move |_| MockResponse::json(200, &body));
+        for as_json in [false, true] {
+            let mut args = vec!["taira-test", "ram-lfe-affine", "--challenge", &challenge];
+            if as_json {
+                args.push("--json");
+            }
+            let command = TestTairaCli::try_parse_from(args).unwrap().command;
+            let mut context = crate::tests::test_context(CliOutputFormat::Text);
+            context.config.chain = DEFAULT_CHAIN_ID.into();
+            context.config.account_chain_discriminant = DEFAULT_CHAIN_DISCRIMINANT;
+            context.config.torii_api_url = Url::parse(&server.base_url).unwrap();
+            command.run(&mut context).unwrap();
+            if as_json {
+                assert_eq!(
+                    json::from_slice::<iroha::client::TairaAffineResponse>(&context.write).unwrap(),
+                    response,
+                );
+            } else {
+                let text = String::from_utf8(context.write).unwrap();
+                assert!(text.contains("Taira RAM-LFE public test passed"));
+                assert!(text.contains(&response.profile_identity));
+                assert!(text.contains("no production qualification"));
+            }
+        }
+        assert_eq!(finish_mock(server).len(), 2);
     }
 
     #[test]

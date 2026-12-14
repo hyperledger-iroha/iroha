@@ -8789,6 +8789,29 @@
     }
    },
    {
+    "id": "application.ram_lfe_taira_affine_post",
+    "method": "POST",
+    "path": "/v1/ram-lfe/taira/affine",
+    "surface": "public",
+    "effect": "compute",
+    "sdk": "true",
+    "product": "ram_lfe",
+    "does": "Evaluate a public Taira challenge with fresh local BGV keys and compare the decrypted affine result to the RAM-LFE reference without issuing a receipt or modifying state.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/ram_lfe_taira.rs", "symbol": "fn handler_ram_lfe_taira_affine("},
+    "sdk_literal": "/v1/ram-lfe/taira/affine",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/taira_affine.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "application.soracloud_ciphertext_query_post",
     "method": "POST",
     "path": "/v1/soracloud/ciphertext/query",
@@ -13888,6 +13911,7 @@
     "product": "atomic_settlement",
     "symbols": ["get_private_settlement_context_async"]
    },
+   {"family": "rust", "path": "crates/iroha/src/client/taira_affine.rs", "product": "ram_lfe", "symbols": ["post_taira_ram_lfe_affine"]},
    {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",

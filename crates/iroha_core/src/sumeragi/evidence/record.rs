@@ -3,16 +3,24 @@
 //! Canonical snapshot input is a claim, never authentication. Restore constructs every
 //! retained graph allocation from the caller's original pool before copying it; the existing
 //! native-history restoration verifier still supplies authority. Current/undo/COW clones share
-//! only the immutable body. TODO(S8): enclosing MV/JSON source maps, diagnostic projections,
-//! native proof descendants and general retry-resume remain separate owners.
+//! only the immutable body. The current and undo maps use prepaid nodes, including
+//! during streamed snapshot restore. TODO(S8): diagnostic projections, native proof
+//! descendants and general retry-resume remain separate owners.
 
-use std::{fmt, mem::ManuallyDrop, ops::Deref};
+use std::{alloc::Layout, fmt, mem::ManuallyDrop, ops::Deref};
 
-use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedShared};
+use concread::bptree::{
+    AllocationDemand, ClonePlanning, NodeCloning, NodeFunding, PlanningError, Prepaid,
+};
+use iroha_allocation::{
+    AllocationBudget, AllocationCharge, AllocationReservation, ChargedBuffer, ChargedShared,
+};
+use iroha_crypto::Hash;
 use iroha_data_model::block::consensus::{
     Evidence, EvidenceAttribution, EvidenceFrameError, EvidencePenaltyStatus, EvidenceRecord,
     RecordedEvidenceV1,
 };
+use mv::storage::{AdmittedBlockError, AdmittedStorageError, AdmittedStoragePolicy};
 use norito::{
     core::{Encoder, SerializePayload},
     json::{self, JsonDeserialize, JsonSerialize, MapVisitor, Parser, SeqVisitor},
@@ -746,114 +754,168 @@ fn parse_record_in_pools(
     }
 }
 
-fn parse_values(
-    parser: &mut Parser<'_>,
-    budget: &AllocationBudget,
-) -> Result<
-    std::collections::BTreeMap<iroha_crypto::Hash, RetainedEvidenceRecord>,
-    EvidenceRecordRestoreError,
-> {
-    use norito::json::JsonKeyCodec;
-    let mut map = MapVisitor::new(parser)?;
-    let mut rows = std::collections::BTreeMap::new();
-    while let Some(key) = map.next_key()? {
-        let parsed = iroha_crypto::Hash::decode_json_key(key.as_str())?;
-        let value = map.parse_value_with_parser_typed(|parser| parse_record(parser, budget))?;
-        if rows.insert(parsed, value).is_some() {
-            return Err(duplicate(key.as_str()));
-        }
+/// Owner of each admitted evidence map edit. Keys and lifecycle fields are inline.
+/// Cloning a record retains its immutable charged body, including the original
+/// proof and attribution pools, without acquiring any new payload allocations.
+pub struct EvidencePolicy(AllocationReservation);
+
+impl NodeFunding for EvidencePolicy {
+    type Charge = AllocationCharge;
+
+    fn take_node_charge(&mut self, layout: Layout) -> Self::Charge {
+        self.0
+            .try_split(layout)
+            .expect("complete original evidence node plan")
     }
-    map.finish()?;
-    Ok(rows)
-}
-fn parse_undo(
-    parser: &mut Parser<'_>,
-    budget: &AllocationBudget,
-) -> Result<
-    std::collections::BTreeMap<iroha_crypto::Hash, Option<RetainedEvidenceRecord>>,
-    EvidenceRecordRestoreError,
-> {
-    use norito::json::JsonKeyCodec;
-    let mut map = MapVisitor::new(parser)?;
-    let mut rows = std::collections::BTreeMap::new();
-    while let Some(key) = map.next_key()? {
-        let parsed = iroha_crypto::Hash::decode_json_key(key.as_str())?;
-        let value = map.parse_value_with_parser_typed(|parser| {
-            if parser.try_consume_null()? {
-                return Ok(None);
-            }
-            let mut present = MapVisitor::new(parser)?;
-            let mut value = None;
-            while let Some(key) = present.next_key()? {
-                if key.as_str() != "value" {
-                    return Err(invalid("unknown evidence JSON field"));
-                }
-                if value.is_some() {
-                    return Err(duplicate("value"));
-                }
-                value = Some(
-                    present.parse_value_with_parser_typed(|parser| parse_record(parser, budget))?,
-                );
-            }
-            present.finish()?;
-            Ok::<_, EvidenceRecordRestoreError>(Some(required(value, "value")?))
-        })?;
-        if rows.insert(parsed, value).is_some() {
-            return Err(duplicate(key.as_str()));
-        }
-    }
-    map.finish()?;
-    Ok(rows)
 }
 
-/// Restore both explicit graph generations before installing either original map.
-/// TODO(S8): activate admitted input/table custody with the coordinated field/caller
-/// cutover; canonical JSON comparison now streams without scratch allocation.
+impl AdmittedStoragePolicy for EvidencePolicy {
+    fn from_admission(reservation: AllocationReservation) -> Self {
+        Self(reservation)
+    }
+
+    fn admission(&self) -> &AllocationReservation {
+        &self.0
+    }
+}
+
+// Only these two closed value shapes can use a zero nested-copy demand.
+macro_rules! evidence_policy {
+    ($value:ty) => {
+        impl NodeCloning<Hash, $value> for EvidencePolicy {
+            fn clone_key(&mut self, key: &Hash) -> Hash {
+                *key
+            }
+
+            fn clone_value(&mut self, value: &$value) -> $value {
+                value.clone()
+            }
+        }
+
+        impl ClonePlanning<Hash, $value> for EvidencePolicy {
+            fn plan_key(_: &Hash, _: &mut AllocationDemand) -> Result<(), PlanningError> {
+                Ok(())
+            }
+
+            fn plan_value(_: &$value, _: &mut AllocationDemand) -> Result<(), PlanningError> {
+                Ok(())
+            }
+        }
+    };
+}
+evidence_policy!(RetainedEvidenceRecord);
+evidence_policy!(Option<RetainedEvidenceRecord>);
+
+/// Prepaid node storage shared by the evidence map and its exact undo preimages.
+pub type EvidenceMode = Prepaid<EvidencePolicy>;
+/// The World evidence table. Holding a stored claim grants no history authority.
+pub type EvidenceStorage = mv::storage::Storage<Hash, RetainedEvidenceRecord, EvidenceMode>;
+
+fn parse_preimage(
+    parser: &mut Parser<'_>,
+    budget: &AllocationBudget,
+) -> Result<Option<RetainedEvidenceRecord>, EvidenceRecordRestoreError> {
+    if parser.try_consume_null()? {
+        return Ok(None);
+    }
+    let mut present = MapVisitor::new(parser)?;
+    let mut value = None;
+    while let Some(key) = present.next_key_with_buffer(|length| KeyBuffer::new(length, budget))? {
+        if key_str(&key) != "value" {
+            return Err(invalid("unknown evidence JSON field"));
+        }
+        if value.is_some() {
+            return Err(duplicate("value"));
+        }
+        value = Some(present.parse_value_with_parser_typed(|parser| parse_record(parser, budget))?);
+    }
+    present.finish()?;
+    Ok(Some(required(value, "value")?))
+}
+
+// Each map has its own strictly increasing hash order. A key may occur once in
+// both maps, even when the two lifecycle values differ or the preimage is absent.
+fn parse_rows<V>(
+    parser: &mut Parser<'_>,
+    budget: &AllocationBudget,
+    decode: fn(&mut Parser<'_>, &AllocationBudget) -> Result<V, EvidenceRecordRestoreError>,
+    insert: &mut dyn FnMut(Hash, V) -> Result<(), AdmittedStorageError>,
+) -> Result<(), EvidenceRecordRestoreError> {
+    use norito::json::JsonKeyCodec;
+    let mut rows = MapVisitor::new(parser)?;
+    let mut previous = None;
+    while let Some(key) = rows.next_key_with_buffer(|length| KeyBuffer::new(length, budget))? {
+        let hash = Hash::decode_json_key(key_str(&key))?;
+        if previous == Some(hash) {
+            return Err(duplicate(key_str(&key)));
+        }
+        if previous.is_some_and(|prior| prior > hash) {
+            return Err(invalid("evidence keys are not strictly ordered"));
+        }
+        previous = Some(hash);
+        let value = rows.parse_value_with_parser_typed(|parser| decode(parser, budget))?;
+        insert(hash, value)?;
+    }
+    rows.finish()?;
+    Ok(())
+}
+
+/// Stream both original generations into private prepaid writers. Publish the
+/// pair only after the complete envelope, both maps and end of input validate.
+///
+/// # Errors
+/// Returns the original map, record or decode refusal, or a malformed snapshot
+/// error. No partial generation escapes on any of these paths.
 pub fn restore_storage(
     raw: &str,
     budget: &AllocationBudget,
-) -> Result<
-    mv::storage::Storage<iroha_crypto::Hash, RetainedEvidenceRecord>,
-    EvidenceRecordRestoreError,
-> {
-    let mut parser = Parser::new(raw);
-    let mut map = MapVisitor::new(&mut parser)?;
-    let mut current = None;
-    let mut undo = None;
-    while let Some(key) = map.next_key()? {
-        match key.as_str() {
-            "revert" => {
-                if undo.is_some() {
-                    return Err(duplicate("revert"));
+) -> Result<EvidenceStorage, EvidenceRecordRestoreError> {
+    #[cfg(all(test, sumeragi_core_mutation = "HC992"))]
+    let storage_budget = AllocationBudget::new(budget.limit_bytes());
+    #[cfg(not(all(test, sumeragi_core_mutation = "HC992")))]
+    let storage_budget = budget.clone();
+    EvidenceStorage::try_restore_admitted(storage_budget, |current, undo| {
+        let mut parser = Parser::new(raw);
+        let mut map = MapVisitor::new(&mut parser)?;
+        let mut blocks = None;
+        let mut revert = None;
+        while let Some(key) = map.next_key_with_buffer(|length| KeyBuffer::new(length, budget))? {
+            match key_str(&key) {
+                "revert" => {
+                    if revert.is_some() {
+                        return Err(duplicate("revert"));
+                    }
+                    revert = Some(map.parse_value_with_parser_typed(|parser| {
+                        parse_rows(parser, budget, parse_preimage, undo)
+                    })?);
                 }
-                undo =
-                    Some(map.parse_value_with_parser_typed(|parser| parse_undo(parser, budget))?);
-            }
-            "blocks" => {
-                if current.is_some() {
-                    return Err(duplicate("blocks"));
+                "blocks" => {
+                    if blocks.is_some() {
+                        return Err(duplicate("blocks"));
+                    }
+                    blocks = Some(map.parse_value_with_parser_typed(|parser| {
+                        parse_rows(parser, budget, parse_record, current)
+                    })?);
                 }
-                current =
-                    Some(map.parse_value_with_parser_typed(|parser| parse_values(parser, budget))?);
+                _ => return Err(invalid("unknown evidence JSON field")),
             }
-            _ => return Err(invalid("unknown evidence JSON field")),
         }
-    }
-    map.finish()?;
-    parser.skip_ws();
-    if !parser.eof() {
-        return Err(invalid("trailing evidence JSON characters"));
-    }
-    let undo = required(undo, "revert")?;
-    let current = required(current, "blocks")?;
-    Ok(mv::storage::Storage::from_snapshot_parts(current, undo))
+        map.finish()?;
+        parser.skip_ws();
+        if !parser.eof() {
+            return Err(invalid("trailing evidence JSON characters"));
+        }
+        required(revert, "revert")?;
+        required(blocks, "blocks")
+    })
+    .map_err(|error| match error {
+        AdmittedBlockError::Admission(error) => error.into(),
+        AdmittedBlockError::Callback(error) => error,
+    })
 }
 
 #[cfg(test)]
 mod tests;
-
-// TODO(S8/H3): restore the consensus_evidence table into original-pool prepaid storage
-// together with its World field and caller cutover (deferred to the Sumeragi H3 owner).
 
 /// Structurally valid SCCP DATA for ownership tests; its all-zero signature is invalid.
 #[cfg(test)]

@@ -4,7 +4,9 @@ use super::*;
 use crate::smartcontracts::isi::sccp::committee_storage::CommitteeFixtureStorage as _;
 use crate::state::scalar_cell_custody::ScalarCellFixtureBlock as _;
 use crate::{
-    smartcontracts::isi::sccp::test_support::{authority, sample_generation_at},
+    smartcontracts::isi::sccp::test_support::{
+        authority, publish_fixture_evidence, remove_fixture_evidence, sample_generation_at,
+    },
     state::World,
 };
 use iroha_data_model::sccp::generation::{
@@ -145,7 +147,7 @@ fn insert_pending_claim(
         })
         .unwrap();
     let id = Hash::prehashed(id);
-    world.consensus_evidence.insert(id, record);
+    publish_fixture_evidence(world, id, record);
     id
 }
 
@@ -200,7 +202,11 @@ fn pending_cut_tracks_latest_overlapping_claim_and_original_activation() {
     assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 2]);
     let mut record = stx.world.consensus_evidence.get(&id).unwrap().clone();
     record.penalty_status = EvidencePenaltyStatus::Applied { height: 4 };
-    stx.world.consensus_evidence.insert(id, record);
+    stx.world
+        .consensus_evidence
+        .try_insert_admitted(id, record)
+        .expect("admit the applied penalty")
+        .expect("the pending penalty exists");
     assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 1]);
     members[3].as_mut().unwrap().activation_height = 3;
     assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 0]);
@@ -298,7 +304,18 @@ fn pending_exact_offence_survives_liability_expiry_and_only_applied_releases_it(
     );
     let mut record = current.consensus_evidence.view().get(&id).unwrap().clone();
     record.penalty_status = EvidencePenaltyStatus::Applied { height: 20 };
-    current.consensus_evidence.insert(id, record);
+    publish_fixture_evidence(&current, id, record);
+    {
+        let cut = current.consensus_evidence.snapshot();
+        let applied = cut.current().get(&id).unwrap();
+        let pending = cut.revert_map().get(&id).unwrap().as_ref().unwrap();
+        assert_eq!(pending.penalty_status, EvidencePenaltyStatus::Pending);
+        assert_eq!(
+            applied.penalty_status,
+            EvidencePenaltyStatus::Applied { height: 20 }
+        );
+        assert!(pending.shares_body(applied));
+    }
     assert_eq!(check(&parent, &current, &v, None).unwrap(), None);
     assert_eq!(pool.reserved_bytes(), retained);
 }
@@ -383,18 +400,14 @@ fn missing_record_and_exhausted_original_query_pool_never_release() {
     let id = insert_pending_claim(&mut current, &v, &g);
     let original = current.consensus_evidence.view().get(&id).unwrap().clone();
     {
-        let mut records = current.consensus_evidence.block();
-        let removed = records
-            .remove(id)
-            .expect("the original retained fixture record exists");
+        let removed = remove_fixture_evidence(&current, id);
         assert!(removed.shares_body(&original));
-        records.commit();
     }
     assert_eq!(
         check(&parent, &current, &v, None),
         Err(ForgeryStorageError::Invalid)
     );
-    current.consensus_evidence.insert(id, original);
+    publish_fixture_evidence(&current, id, original);
     let pool = current.sccp_forgery_offences.allocation_budget().clone();
     let retained = pool.reserved_bytes();
     let limit = pool.limit_bytes();
@@ -422,7 +435,7 @@ fn offence_record_with_a_foreign_generation_root_never_releases() {
     let id = insert_pending_claim(&mut current, &v, &foreign);
     let mut record = current.consensus_evidence.view().get(&id).unwrap().clone();
     record.penalty_status = EvidencePenaltyStatus::Applied { height: 20 };
-    current.consensus_evidence.insert(id, record);
+    publish_fixture_evidence(&current, id, record);
     assert_eq!(
         check(&parent, &current, &v, None),
         Err(ForgeryStorageError::Invalid)
@@ -439,7 +452,7 @@ fn stored_offender_must_name_the_exact_captured_signer_slot() {
     let id = insert_pending_claim(&mut current, &v, &g);
     let mut record = current.consensus_evidence.view().get(&id).unwrap().clone();
     record.penalty_status = EvidencePenaltyStatus::Applied { height: 20 };
-    current.consensus_evidence.insert(id, record);
+    publish_fixture_evidence(&current, id, record);
     assert_eq!(
         check(&parent, &current, &v, None),
         Err(ForgeryStorageError::Invalid)

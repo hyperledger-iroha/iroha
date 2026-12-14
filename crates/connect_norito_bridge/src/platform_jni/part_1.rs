@@ -1659,8 +1659,7 @@ fn java_account_read_permission_args(
 pub(super) fn java_native_account_read_permission_multisig_payload_hash(
     env: &mut jni::Env<'_>,
     network_id: jni::objects::JByteArray<'_>,
-    authority: jni::objects::JByteArray<'_>,
-    authority_policy: jni::objects::JByteArray<'_>,
+    (authority, authority_policy): (jni::objects::JByteArray<'_>, jni::objects::JByteArray<'_>),
     reporting_account: jni::objects::JByteArray<'_>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,

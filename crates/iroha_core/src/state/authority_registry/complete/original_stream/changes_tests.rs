@@ -6,8 +6,8 @@ type CapturedChange = (&'static str, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 fn storage_rows_encode_each_present_value_twice_across_capture_modes() {
     // Only these three one-byte values belong to the encoder census. State
     // startup also installs the mandatory SNS policies in this same table.
-    let world = World::new();
     let budget = iroha_allocation::AllocationBudget::new(16 * 1024 * 1024);
+    let world = World::try_with_execution_budget([], [], [], &budget).unwrap();
     let untouched = path("rows/untouched");
     let removed = path("rows/removed");
     let added = path("rows/added");

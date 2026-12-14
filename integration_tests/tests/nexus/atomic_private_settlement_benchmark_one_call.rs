@@ -327,6 +327,26 @@ impl Case {
         committees: &[CommitteeEndpoints],
         started: Instant,
     ) -> Result<PrivateBenchmarkExecution> {
+        let balance = self.starting_balance.clone();
+        let execution = self.measure_member(network, sponsor, governed, committees, started)?;
+        ensure_exact_private_settlement_carrier_fee(
+            &balance,
+            &execution.fee_before_finalization,
+            "one-call Prepare registration",
+        )?;
+        Ok(execution)
+    }
+
+    // A single payer may fund several wallets at once. The caller owns the
+    // sponsor balance check, which must include all concurrent carriers.
+    pub(super) fn measure_member(
+        self,
+        network: &Network,
+        sponsor: &Client,
+        governed: &[GovernedLeg],
+        committees: &[CommitteeEndpoints],
+        started: Instant,
+    ) -> Result<PrivateBenchmarkExecution> {
         let options = measured_run_options();
         let operation = &self.operation;
         let runtime = &self.runtime;
@@ -437,11 +457,6 @@ impl Case {
                 "one-call benchmark omitted a durable settlement stage"
             ));
         };
-        ensure_exact_private_settlement_carrier_fee(
-            &self.starting_balance,
-            &fee_before_finalization,
-            "one-call Prepare registration",
-        )?;
         let promoted = audits
             .iter()
             .map(|leg| leg.promoted)

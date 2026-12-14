@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     query::store::LiveQueryStore,
-    smartcontracts::isi::sccp::forgery::tests::{active_member_chain_with_penalty_delay, future},
+    smartcontracts::isi::sccp::{
+        forgery::tests::{active_member_chain_with_penalty_delay, future},
+        test_support::{publish_fixture_evidence, remove_fixture_evidence},
+    },
     sumeragi::{
         evidence::{record::parse_record, validate_persisted_records},
         test_chain::CertifiedTestChain,
@@ -61,9 +64,7 @@ fn funded(state: &State, claim: &EvidenceRecord) -> RetainedEvidenceRecord {
 }
 fn replace(state: &State, id: Hash, claim: &EvidenceRecord) {
     let owner = funded(state, claim);
-    let mut block = state.world.consensus_evidence.block();
-    block.insert(id, owner);
-    block.commit();
+    publish_fixture_evidence(&state.world, id, owner);
 }
 fn replay_restore(
     chain: &CertifiedTestChain,
@@ -174,9 +175,7 @@ fn original_carrier_time_rule_g6_and_peer_substitutions_are_not_snapshot_authori
             state.evidence_preparation_budget(),
         ) {
             Ok(owner) => {
-                let mut block = state.world.consensus_evidence.block();
-                block.insert(id, owner);
-                block.commit();
+                publish_fixture_evidence(&state.world, id, owner);
                 assert!(
                     validate_persisted_records(state).is_err(),
                     "history mutation {mutation}"
@@ -202,9 +201,7 @@ fn complete_original_offence_set_detects_total_record_omission_extra_id_and_wron
         let state = restored_chain.state();
         match mutation {
             0 => {
-                let mut block = state.world.consensus_evidence.block();
-                assert!(block.remove(id).is_some());
-                block.commit();
+                remove_fixture_evidence(&state.world, id);
             }
             1 | 2 => {
                 let key = state
@@ -247,9 +244,11 @@ fn complete_original_offence_set_detects_total_record_omission_extra_id_and_wron
             }
             6 => {
                 let owner = funded(state, &claim(state, id));
-                let mut block = state.world.consensus_evidence.block();
-                block.insert(Hash::new(b"foreign restored record key"), owner);
-                block.commit();
+                publish_fixture_evidence(
+                    &state.world,
+                    Hash::new(b"foreign restored record key"),
+                    owner,
+                );
             }
             _ => {
                 let keys: Vec<_> = state
@@ -631,12 +630,8 @@ fn nonglobal_current_empty_cannot_hide_a_predecessor_sccp_record() {
             assert!(state.world.consensus_evidence.view().is_empty());
             validate_persisted_records(state).unwrap();
             let owner = funded(state, &original);
-            let mut insert = state.world.consensus_evidence.block();
-            insert.insert(id, owner);
-            insert.commit();
-            let mut remove = state.world.consensus_evidence.block();
-            assert!(remove.remove(id).is_some());
-            remove.commit();
+            publish_fixture_evidence(&state.world, id, owner);
+            remove_fixture_evidence(&state.world, id);
             assert!(state.world.consensus_evidence.view().is_empty());
             assert!(
                 state

@@ -65,6 +65,7 @@ mod phone_control;
 mod reference;
 #[cfg(test)]
 mod specification_tests;
+mod taira;
 mod trace;
 pub use bgv_affine::{
     RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
@@ -124,6 +125,9 @@ pub use reference::{
     RamLfeReferenceExecutionV1, RamLfeReferenceInputV1, RamLfeReferenceTraceV1,
     ram_lfe_reference_evaluate_v1, ram_lfe_reference_execute_v1,
 };
+#[cfg(feature = "rand")]
+pub use taira::{TairaAffineError, evaluate_taira_affine};
+pub use taira::{TairaAffineEvaluation, expected_taira_affine};
 pub use trace::RamLfeProgramExecutionTrace;
 use trace::{OwnedCiphertext, OwnedCiphertexts};
 mod policy_secret;

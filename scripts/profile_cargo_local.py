@@ -127,6 +127,16 @@ def pinned_file(path, payload, mode):
             stream.write(payload)
 
 
+def compiler_library_setup(compiler):
+    """Restore rust-objcopy's toolchain search path after macOS launches /bin/sh."""
+    lib = compiler.parent.parent / "lib"
+    if sys.platform != "darwin" or compiler.parent.name != "bin" or not (lib / "libLLVM.dylib").is_file():
+        return ""
+    return ('if [ -z "${DYLD_FALLBACK_LIBRARY_PATH:-}" ]; then\n'
+            f'    export DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(str(lib))}\n'
+            'fi\n')
+
+
 def compiler_launcher(state, compiler, api, environment):
     """Use the maintained per-child RSS helper at a persistent hashed path."""
     helper = api._HELPER_PATH.read_bytes()
@@ -135,16 +145,43 @@ def compiler_launcher(state, compiler, api, environment):
                 "compiler_bytes": api.RUSTC_PROFILE.stable_file_identity(compiler),
                 "python_bytes": api.RUSTC_PROFILE.stable_file_identity(Path(python)),
                 "helper_sha256": hashlib.sha256(helper).hexdigest()}
+    setup = compiler_library_setup(compiler)
+    if setup:
+        identity["library_setup_sha256"] = hashlib.sha256(setup.encode()).hexdigest()
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     directory = private_directory(state / key)
     records = private_directory(directory / "records")
     pinned_file(directory / "profile_rustc.py", helper, 0o400)
     command = [python, "-I", "-S", str(directory / "profile_rustc.py"),
                "--record-dir", str(records), "--expected-compiler", str(compiler), str(compiler)]
-    pinned_file(directory / "rustc", ("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n').encode(), 0o500)
+    pinned_file(directory / "rustc", ("#!/bin/sh\n" + setup + "exec " + shlex.join(command) + ' "$@"\n').encode(), 0o500)
     environment.update(RUSTC=str(directory / "rustc"), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     environment["PATH"] = str(directory) + os.pathsep + environment.get("PATH", "")
     return records, identity
+
+
+def pin_cargo_wrapper(state, environment):
+    """Allow only the selected compiler, keeping Cargo's discovery cache usable."""
+    # Cargo prepends a configured workspace wrapper and includes its path in
+    # artifact hashes. Stripping it here would share artifacts with a different
+    # compiler command. Empty wrapper paths disable rustc discovery caching.
+    launcher = (
+        "#!/bin/sh\n"
+        f"compiler={shlex.quote(environment['RUSTC'])}\n"
+        'if [ "${1-}" != "$compiler" ]; then\n'
+        '    echo "pinned local profile requires the selected compiler without a workspace wrapper" >&2\n'
+        '    exit 125\n'
+        'fi\n'
+        f"{compiler_library_setup(Path(environment['RUSTC']))}"
+        'exec "$@"\n'
+    ).encode()
+    digest = hashlib.sha256(launcher).hexdigest()
+    path = state / f"wrapper-{digest}"
+    pinned_file(path, launcher, 0o500)
+    environment["RUSTC_WRAPPER"] = str(path)
+    environment.pop("RUSTC_WORKSPACE_WRAPPER", None)
+    environment.pop("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", None)
+    return digest
 
 
 def host_load():
@@ -329,10 +366,12 @@ def run(argv, api):
                     record_dir = None
                     if args.measure_compiler:
                         record_dir, report["instrumentation"] = compiler_launcher(state, compiler, api, environment)
+                    report["compiler_wrapper_sha256"] = pin_cargo_wrapper(state, environment)
                     report["command_environment"] = {key: value for key, value in sorted(environment.items())
                         if key in {"PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_INCREMENTAL",
                                    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL",
+                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "CARGO_CACHE_RUSTC_INFO",
+                                   "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CMAKE_BUILD_PARALLEL_LEVEL",
                                    "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH",
                                    "VERGEN_GIT_SHA", "CARGO_BUILD_RUSTC_WRAPPER"}
                         or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))}
@@ -387,6 +426,9 @@ def run(argv, api):
                     for value in report["toolchain"].values():
                         if api.RUSTC_PROFILE.stable_file_identity(Path(value["path"])) != {key: value[key] for key in ("bytes", "sha256")}:
                             raise ValueError("toolchain changed during measurement")
+                    wrapper = Path(environment["RUSTC_WRAPPER"])
+                    if api.RUSTC_PROFILE.stable_file_identity(wrapper)["sha256"] != report["compiler_wrapper_sha256"]:
+                        raise ValueError("compiler wrapper changed during measurement")
                     report["summary"] = summarize(report["samples"])
                     report["valid"] = True
             except (OSError, ValueError, subprocess.SubprocessError) as error:

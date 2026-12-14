@@ -199,6 +199,62 @@ fn observation_retains_the_exact_original_wire_through_pending_custody() {
 }
 
 #[test]
+fn lane_replay_removal_requires_the_exact_original_incarnation_and_frame() {
+    let chain = chain();
+    let view = chain.state().view();
+    let lane = LocalLane {
+        lane: iroha_model_base::topology::LaneId::new(7),
+        incarnation: [3; 32],
+        instance: [4; 32],
+        created_at: 1,
+    };
+    let budget = AllocationBudget::new(MAX_LOCAL_EVIDENCE_BYTES);
+    let mut pending = NativeEvidencePool::default();
+    let mut frames = Vec::new();
+    for index in 0..3 {
+        let native = vote_pair(&chain, index, 0);
+        let frame = Evidence::from_native_in(&native, &budget).unwrap();
+        let original = frame.as_slice().as_ptr();
+        let proof = Evidence::from_native(&native).unwrap();
+        frames.push((evidence_key(&proof), proof, original));
+        assert!(
+            pending
+                .retain(view.world(), frame, 2, Some(lane), &budget)
+                .unwrap()
+        );
+    }
+    frames.sort_unstable_by_key(|row| row.0);
+    let (key, proof, original) = &frames[1];
+    let retained = budget.reserved_bytes();
+    let total = pending.bytes;
+    let other = LocalLane {
+        incarnation: [5; 32],
+        ..lane
+    };
+    assert!(pending.take_lane_replay(*key, other, proof).is_none());
+    assert!(pending.take_lane_replay(*key, lane, &frames[0].1).is_none());
+    assert_eq!(pending.bytes, total);
+    let removed = pending.take_lane_replay(*key, lane, proof).unwrap();
+    assert_eq!(removed.frame.as_slice().as_ptr(), *original);
+    assert_eq!(budget.reserved_bytes(), retained);
+    assert_eq!(pending.bytes, total - proof.native_frame().len());
+    assert!(pending.take_lane_replay(*key, lane, proof).is_none());
+    drop(removed);
+    assert_eq!(
+        budget.reserved_bytes(),
+        retained - proof.native_frame().len()
+    );
+    let remaining = pending.entries.as_ref().unwrap().as_slice();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(
+        (remaining[0].key, remaining[1].key),
+        (frames[0].0, frames[2].0)
+    );
+    drop(pending);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn observer_pool_is_charged_and_refusal_preserves_original_source() {
     let mut chain = chain();
     chain.commit(Vec::new());

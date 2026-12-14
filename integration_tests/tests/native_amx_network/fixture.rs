@@ -187,6 +187,130 @@ pub fn payer(index: usize) -> KeyPair {
 pub fn relay(index: usize) -> KeyPair {
     key(0x91 + u8::try_from(index).expect("fixture root index fits one byte"))
 }
+
+/// Bind the public key, account and signature of each private proof reader to
+/// the exact request. The listener credential is attached independently by the root.
+pub(super) fn signed_proof_request(
+    network: &iroha_data_model::NetworkId,
+    signer: &KeyPair,
+    method: reqwest::Method,
+    url: reqwest::Url,
+    body: Vec<u8>,
+    nonce: &str,
+) -> Result<reqwest::RequestBuilder> {
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
+    };
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let timestamp = now_ms()?;
+    let message = canonical_network_request_signature_message(
+        network, &method, &url, &body, timestamp, nonce,
+    )?;
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &message)?;
+    let mut request = client
+        .request(method, url)
+        .header("Accept", "application/x-norito")
+        .header(
+            "x-iroha-account",
+            canonical_request_account_header_value(&account(signer))?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(signer.public_key())?,
+        )
+        .header(
+            "x-iroha-signature",
+            canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-timestamp-ms",
+            canonical_request_timestamp_header_value(timestamp)?,
+        )
+        .header("x-iroha-nonce", nonce);
+    if !body.is_empty() {
+        request = request
+            .header("Content-Type", "application/x-norito")
+            .body(body);
+    }
+    Ok(request)
+}
+
+#[test]
+fn proof_reads_present_the_actual_relay_and_fee_auditor_signing_keys() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+    };
+    use iroha_crypto::{Hash, HashOf, Signature};
+
+    let network = iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        Hash::new(b"private proof reader"),
+    ));
+    for (signer, other, method, body, nonce) in [
+        (
+            relay(1),
+            genesis_key(1),
+            reqwest::Method::POST,
+            norito::encode_canonical(&1_u64)?,
+            "amx-bank-cut-1",
+        ),
+        (
+            genesis_key(1),
+            relay(1),
+            reqwest::Method::GET,
+            Vec::new(),
+            "amx-fee-audit-1",
+        ),
+    ] {
+        let url = reqwest::Url::parse("http://127.0.0.1/v1/proof")?;
+        let request = signed_proof_request(
+            &network,
+            &signer,
+            method.clone(),
+            url.clone(),
+            body.clone(),
+            nonce,
+        )?
+        .build()?;
+        assert_eq!(request.method(), &method);
+        assert_eq!(request.url(), &url);
+        assert_eq!(
+            request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .unwrap_or_default(),
+            body
+        );
+        let headers = request.headers();
+        let header = |name: &str| {
+            let mut values = headers.get_all(name).iter();
+            let value = values.next().expect("required proof authentication header");
+            assert!(values.next().is_none());
+            value.to_str().unwrap()
+        };
+        assert!(
+            header("x-iroha-account") == canonical_request_account_header_value(&account(&signer))?
+        );
+        assert!(
+            STANDARD.decode(header("x-iroha-public-key"))? == signer.public_key().try_to_bytes()?.1
+        );
+        assert_eq!(header("x-iroha-nonce"), nonce);
+        let timestamp = header("x-iroha-timestamp-ms").parse()?;
+        let message = canonical_network_request_signature_message(
+            &network, &method, &url, &body, timestamp, nonce,
+        )?;
+        let signature = Signature::try_from_bytes(&STANDARD.decode(header("x-iroha-signature"))?)?;
+        signature.verify(signer.public_key(), &message)?;
+        assert!(signature.verify(other.public_key(), &message).is_err());
+    }
+    Ok(())
+}
+
 pub fn fee_asset() -> AssetDefinitionId {
     AssetDefinitionId::parse_address_literal(
         &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),

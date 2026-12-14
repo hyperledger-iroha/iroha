@@ -215,6 +215,9 @@ async fn run_key_change() -> Result<()> {
         "staking must use real genesis-pinned XOR"
     );
     npos.validate().map_err(|error| eyre!(error))?;
+    let eligibility =
+        iroha::data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(&npos)
+            .map_err(|error| eyre!(error))?;
     let clock = GovernanceClockParametersV1 {
         due_work_max_lag_ms: DUE_WORK_LAG_MS,
         ..GovernanceClockParametersV1::default()
@@ -485,6 +488,7 @@ async fn run_key_change() -> Result<()> {
             .collect::<BTreeSet<_>>();
         ensure!(
             preparation.network_id == network_id
+                && preparation.eligibility == eligibility
                 && preparation.selection_epoch == 0
                 && preparation.selection_height == SELECTION
                 && preparation.target_epoch == 2
@@ -545,7 +549,7 @@ async fn run_key_change() -> Result<()> {
             .find(|block| block.height() == SELECTION)
             .ok_or_else(|| eyre!("missing original SCCP selection"))?;
         verify_equal_vote_context(selection, &genesis_voters)?;
-        verify_selection_attachment(&chain, selection, &selected.selecting_finality)?;
+        verify_committee_observation(&chain, &before, &preparation, SELECTION + 1)?;
         ensure!(
             selection
                 .commitment()
@@ -575,7 +579,7 @@ async fn run_key_change() -> Result<()> {
             .as_ref()
             .ok_or_else(|| eyre!("key-change boundary lacks native epoch effect"))?
             .next;
-        ensure!(next.authorization.decision == ValidatorEpochDecisionV1::Activate);
+        verify_activation(next, &preparation, &prepared)?;
         ensure!(next.authorization.epoch == 2 && next.authorization.authority_generation == 1);
         ensure!(
             next.authorization.transition_id

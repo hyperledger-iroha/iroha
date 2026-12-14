@@ -1,10 +1,6 @@
 //! Independent destination finality, exact relay execution and complete World balance evidence.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
 use iroha_data_model::{
     asset::AssetValue,
     block::SignedBlock,
@@ -802,37 +798,17 @@ pub async fn approval_response(
             .trim_end_matches('/')
     )
     .parse()?;
-    let timestamp = now_ms()?;
     let nonce = format!("amx-bank-cut-{}", NONCE.fetch_add(1, Ordering::Relaxed));
-    let message = canonical_network_request_signature_message(
+    let request = fixture::signed_proof_request(
         &root.network.network_id(),
-        &reqwest::Method::POST,
-        &url,
-        &body,
-        timestamp,
+        &relay(root.index),
+        reqwest::Method::POST,
+        url,
+        body,
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(relay(root.index).private_key(), &message);
     let response = root
-        .authenticate_http(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?
-                .post(url),
-        )
-        .header("Content-Type", "application/x-norito")
-        .header("Accept", "application/x-norito")
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&relay(root.index)))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
-        .body(body)
+        .authenticate_http(request)
         .timeout(APPROVAL_REQUEST_TIMEOUT)
         .send()
         .await?;

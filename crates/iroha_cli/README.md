@@ -199,6 +199,22 @@ operation and one prepare, retained-envelope submit, or read-only recovery
 action; it is not a one-shot operator command. Keep onboarding tokens and all
 signing inputs in owner-only runtime files outside the repository.
 
+To check a public RAM-LFE affine evaluation, use a registered account and
+a client configuration pinned to the deployed Taira genesis. For example,
+
+```sh
+iroha --config /private/runtime/taira/client.toml taira ram-lfe-affine \
+  --challenge 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f --json
+```
+
+The node receives the 32 challenge bytes in clear. Use synthetic data only.
+The command signs one request, checks the returned RNS-BGV profile and
+compares every opened output with the public calculation. It submits no
+transaction. A passing check provides no proof of execution or production
+security qualification. If a slow debug node needs more than the default
+70 seconds, set `torii_request_timeout_ms = 120000` at the top level of
+the test client configuration.
+
 `iroha taira public-reset torii-rate-config-amend --config-fd 3
 --config-source-path /private/runtime/validator/config.toml --rate-per-second 1000000
 --burst 10000000 --output /private/runtime/validator/config.next.toml` creates a fresh

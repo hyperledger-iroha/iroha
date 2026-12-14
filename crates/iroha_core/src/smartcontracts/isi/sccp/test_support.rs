@@ -5,7 +5,7 @@
 use crate::{
     kura::Kura,
     query::store::LiveQueryStore,
-    state::{State, World, WorldBlock},
+    state::{RetainedEvidenceRecord, State, World, WorldBlock},
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::sccp::{
@@ -56,6 +56,27 @@ use std::num::NonZeroU64;
 /// Return a blank test State with explicit ordinary crypto authoring only.
 pub fn blank_state() -> State {
     blank_state_with_staking(None)
+}
+
+/// Publish one fixture record and its original preimage through the World evidence writers.
+pub(crate) fn publish_fixture_evidence(world: &World, id: Hash, record: RetainedEvidenceRecord) {
+    world
+        .consensus_evidence
+        .try_with_admitted_block(|block| {
+            block
+                .try_insert_admitted(id, record)
+                .map_err(|(_, error)| error)
+        })
+        .expect("admit the fixture evidence and its undo entry");
+}
+
+/// Remove a known fixture record in its own block, retaining it in the undo map.
+pub(super) fn remove_fixture_evidence(world: &World, id: Hash) -> RetainedEvidenceRecord {
+    world
+        .consensus_evidence
+        .try_with_admitted_block(|block| block.try_remove_admitted(id).map_err(|(_, error)| error))
+        .expect("admit the fixture evidence removal")
+        .expect("the original retained fixture record exists")
 }
 
 /// Construct a component State after the caller explicitly chooses its original
@@ -725,9 +746,26 @@ pub fn funded_xor_state_with_network(
     state
 }
 
-/// Initialize SCCP (Taira default parameters and the route escrows) unless it already
-/// exists, and add revision `revision` of `network` with `activation` and the cap
-/// `max_wrapped_supply`. `RegisterRoute` enactment is fail-closed, so tests seed their routes.
+fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
+    super::store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
+    super::escrow::create_route_escrows(stx).expect("register SCCP route escrows at genesis");
+}
+
+/// Register protocol accounts at genesis for tests that add revisions in later blocks.
+/// Publish only the World overlay, without synthesizing certified history.
+pub(super) fn initialize_route_escrows(state: &State) {
+    let mut genesis = state.block(header(1));
+    let mut stx = genesis.transaction();
+    create_empty_routes(&mut stx);
+    stx.apply();
+    genesis
+        .commit_world_overlay_for_testing()
+        .expect("publish genesis escrow accounts and empty routes");
+}
+
+/// Add revision `revision` of `network` with `activation` and the cap `max_wrapped_supply`.
+/// At genesis this can also initialize the routes. At later heights, first call
+/// [`initialize_route_escrows`]. `RegisterRoute` enactment is fail-closed.
 pub fn install_value_route(
     stx: &mut crate::state::StateTransaction<'_, '_>,
     network: SccpNetworkV1,
@@ -735,10 +773,9 @@ pub fn install_value_route(
     activation: iroha_data_model::sccp::registry::SccpRouteActivationV1,
     max_wrapped_supply: u128,
 ) {
-    use super::{escrow, store};
+    use super::store;
     if store::parameters::get(&*stx.world).is_none() {
-        store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        create_empty_routes(stx);
     }
     let mut route = store::routes::get(&*stx.world, &network)
         .cloned()

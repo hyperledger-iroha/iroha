@@ -67,6 +67,7 @@ pub mod status;
 #[cfg(test)]
 mod status_http_tests;
 pub(crate) mod subscriptions;
+mod taira_affine;
 mod transaction_dispatch_error;
 mod transaction_wait;
 mod validator_committee;
@@ -192,6 +193,7 @@ pub use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
 };
+pub use iroha_torii_shared::ram_lfe::TairaAffineResponse;
 #[cfg(test)]
 use iroha_torii_shared::status::Status;
 #[cfg(test)]

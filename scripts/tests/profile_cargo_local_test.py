@@ -363,12 +363,16 @@ def test_command_and_report_use_pinned_toolchain_paths_and_bytes(measured_run, m
     monkeypatch.setenv("CARGO_INCREMENTAL", "0")
     monkeypatch.setenv("CARGO_BUILD_JOBS", "1")
     monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "1")
+    monkeypatch.setenv("CARGO_CACHE_RUSTC_INFO", "1")
     for profile in ("DEV", "TEST", "RELEASE", "BENCH"):
         for override in ("", "BUILD_OVERRIDE_"):
             monkeypatch.setenv(f"CARGO_PROFILE_{profile}_{override}CODEGEN_UNITS", "1")
     result, report = case.invoke(*options)
     assert result == 0 and report["valid"]
-    for environment in [report["command_environment"], *(env for _, env in case.calls)]:
+    # The first ownership guard runs before any private executable exists.
+    initial = case.calls[0][1]
+    assert initial["RUSTC_WRAPPER"] == initial["RUSTC_WORKSPACE_WRAPPER"] == ""
+    for environment in [report["command_environment"], *(env for _, env in case.calls[1:])]:
         assert environment["CARGO_BUILD_JOBS"] == environment["CMAKE_BUILD_PARALLEL_LEVEL"] == "1"
         assert environment["CARGO_PROFILE_DEV_CODEGEN_UNITS"] == "1"
         assert environment["CARGO_INCREMENTAL"] == "1"
@@ -377,12 +381,71 @@ def test_command_and_report_use_pinned_toolchain_paths_and_bytes(measured_run, m
         assert environment["RUSTC"] == str(case.compiler)
         assert environment["PATH"].split(os.pathsep)[0] == str(case.cargo.parent)
         assert environment["CARGO_TARGET_DIR"] == str(case.target)
-        assert environment["RUSTC_WRAPPER"] == environment["RUSTC_WORKSPACE_WRAPPER"] == ""
+        assert environment["CARGO_CACHE_RUSTC_INFO"] == "1"
+        assert "RUSTC_WORKSPACE_WRAPPER" not in environment
+        wrapper = Path(environment["RUSTC_WRAPPER"])
+        assert wrapper.parent == case.target / ".iroha-local-profile"
+        assert hashlib.sha256(wrapper.read_bytes()).hexdigest() == report["compiler_wrapper_sha256"]
     for name, path in (("cargo", case.cargo), ("rustc", case.compiler)):
         assert report["toolchain"][name]["path"] == str(path)
         assert report["toolchain"][name]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert report["summary"]["zero_rebuilt_artifacts"]
     assert report["samples"][0]["fresh"] == 1
+
+
+def test_darwin_compiler_library_setup_survives_quoting_and_preserves_existing_path(tmp_path, monkeypatch):
+    home = tmp_path / "selected compiler's directory"
+    compiler = home / "bin/rustc"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert local.compiler_library_setup(compiler) == ""
+    lib = home / "lib"
+    lib.mkdir(parents=True)
+    (lib / "libLLVM.dylib").touch()
+    setup = local.compiler_library_setup(compiler)
+    for initial, expected in [("unset DYLD_FALLBACK_LIBRARY_PATH", str(lib)),
+                              ("DYLD_FALLBACK_LIBRARY_PATH=original", "original")]:
+        script = initial + "\n" + setup + 'printf %s "$DYLD_FALLBACK_LIBRARY_PATH"'
+        assert subprocess.check_output(["/bin/sh", "-c", script], text=True) == expected
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert local.compiler_library_setup(compiler) == ""
+
+
+def test_pinned_wrapper_only_executes_the_selected_compiler(tmp_path):
+    compiler = tmp_path / "test compiler's path"
+    compiler.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 37\n')
+    compiler.chmod(0o700)
+    refused = tmp_path / "unselected"
+    refused.write_text("#!/bin/sh\nexit 99\n")
+    refused.chmod(0o700)
+    env = {"RUSTC": str(compiler), "RUSTC_WORKSPACE_WRAPPER": str(refused),
+           "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": str(refused)}
+    digest = local.pin_cargo_wrapper(tmp_path, env)
+    assert set(env) == {"RUSTC", "RUSTC_WRAPPER"}
+    wrapper = Path(env["RUSTC_WRAPPER"])
+    assert digest == local.pin_cargo_wrapper(tmp_path, env)
+    result = subprocess.run([wrapper, compiler, "one two", "--version"], capture_output=True, text=True)
+    assert result.returncode == 37 and result.stdout == "one two\n--version\n"
+    for args in ([], [refused], [refused, compiler], [refused, refused, compiler]):
+        assert subprocess.run([wrapper, *args]).returncode == 125
+    wrapper.chmod(0o700)
+    wrapper.write_text("#!/bin/sh\nexit 0\n")
+    wrapper.chmod(0o500)
+    with pytest.raises(ValueError, match="instrument changed"):
+        local.pin_cargo_wrapper(tmp_path, env)
+
+
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+def test_wrapper_drift_invalidates_profile(measured_run, options):
+    def replace_wrapper():
+        wrapper = Path(measured_run.calls[-1][1]["RUSTC_WRAPPER"])
+        wrapper.unlink()
+        wrapper.write_text("#!/bin/sh\nexit 0\n")
+        wrapper.chmod(0o500)
+
+    measured_run.on_cargo = replace_wrapper
+    result, report = measured_run.invoke(*options)
+    assert result == 3 and not report["valid"]
+    assert "compiler wrapper changed" in report["error"]
 
 
 def test_direct_cargo_keeps_lane_checks_and_times_only_cargo(measured_run):
@@ -627,19 +690,22 @@ def test_local_snapshot_rejects_wrong_worktree(gitlink_repo):
         local.source_snapshot(root, environment, git, api)
 
 
-@pytest.mark.skipif(shutil.which("cargo") is None or shutil.which("rustup") is None,
-                    reason="real Cargo and Rustup required")
-def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwrite(tmp_path, monkeypatch):
+@pytest.fixture
+def real_local_profile(tmp_path, monkeypatch):
+    if not shutil.which("cargo") or not shutil.which("rustup"):
+        pytest.skip("real Cargo and Rustup required")
     root = tmp_path / "workspace"
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("cargo_fast.sh", "check_cargo_target_owner.py"):
+    for name in ("cargo_fast.sh", "check_cargo_target_owner.py", "rustc_incremental.sh"):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
     shutil.copy2(ROOT / "rust-toolchain.toml", root / "rust-toolchain.toml")
     (root / "Cargo.toml").write_text('[package]\nname="local_profile_fixture"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n')
     (root / "lib.rs").write_text('//! Local profiling fixture.\npub fn value() -> u8 { 7 }\n')
-    for key in ("IROHA_GIT_COMMIT_HASH", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+    for key in ("IROHA_GIT_COMMIT_HASH", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CARGO_CACHE_RUSTC_INFO", "1")
     subprocess.run(["git", "init", "--quiet", str(root)], check=True)
     subprocess.run(["git", "-C", str(root), "add", "."], check=True)
     monkeypatch.setattr(api, "closed_git_revision", lambda *_: "fixture-uncommitted")
@@ -647,6 +713,36 @@ def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwr
     out = tmp_path / "reports" / "first.json"
     arguments = ["--local", "--root", str(root), "--target-dir", str(tmp_path / "target"),
                  "--out", str(out), "--measure-compiler", "--warmup", "1", "--repeat", "2", "--", "check", "--lib"]
+    return root, out, arguments
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_pinned_profile_refuses_prewarmed_workspace_wrapper(real_local_profile, tmp_path, direct):
+    root, out, arguments = real_local_profile
+    workspace = tmp_path / "workspace-wrapper"
+    workspace.write_text('#!/bin/sh\necho called >> "$0.calls"\nexec "$@" --cfg from_wrapper\n')
+    workspace.chmod(0o700)
+    config = root / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text(f"[build]\nrustc-workspace-wrapper = {json.dumps(str(workspace))}\n")
+    (root / "lib.rs").write_text('#[cfg(not(from_wrapper))] compile_error!("missing wrapper flag");\n')
+    # Ordinary Cargo already built this target with a different command line.
+    subprocess.run(["cargo", "check", "--lib", "--offline", "--locked", "--target-dir",
+                    str(tmp_path / "target")], cwd=root, check=True)
+    calls = tmp_path / "workspace-wrapper.calls"
+    before = calls.read_bytes()
+    assert before
+    if direct:
+        arguments.insert(1, "--direct")
+    assert api.main(arguments) == 3
+    report = json.loads(out.read_text())
+    assert not report["valid"]
+    assert "workspace wrapper" in Path(report["warmup"][0]["stderr"]).read_text()
+    assert calls.read_bytes() == before
+
+
+def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwrite(real_local_profile):
+    _, out, arguments = real_local_profile
     assert api.main(arguments) == 0
     report = json.loads(out.read_text())
     assert report["valid"] and report["source_unchanged"]
@@ -654,6 +750,8 @@ def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwr
     assert report["warmup"][0]["compiled"] == 1
     assert len(report["warmup"][0]["compiler_measurements"]["compiled"]) == 1
     assert report["warmup"][0]["compiler_measurements"]["compiled"][0]["peak_rss_bytes"] > 0
+    assert report["warmup"][0]["compiler_measurements"]["probes"]
+    assert all(not row["compiler_measurements"]["probes"] for row in report["samples"])
     original = out.read_bytes()
     assert api.main(arguments) == 3
     assert out.read_bytes() == original
@@ -673,3 +771,5 @@ def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwr
     assert comparison["warmup"][0]["compiled"] == 0
     assert comparison["summary"]["zero_rebuilt_artifacts"]
     assert comparison["samples"][0]["units"] == report["samples"][0]["units"]
+    assert comparison["compiler_wrapper_sha256"] == report["compiler_wrapper_sha256"]
+    assert all(not row["compiler_measurements"]["probes"] for row in comparison["samples"])

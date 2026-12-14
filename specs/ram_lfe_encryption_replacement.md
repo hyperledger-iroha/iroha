@@ -221,7 +221,10 @@ bootstrap, or increase limits as a substitute for any gate.
 Task C.3 of the delivery plan implemented the candidate in
 [`crates/iroha_fhe/src/bgv`](../crates/iroha_fhe/src/bgv/mod.rs). What follows
 are implementation facts and measurements. None of it is a security
-qualification. Generic RAM-LFE arithmetic uses this owner; no production encrypted-execution path in RAM-LFE, Torii or SoraCloud is enabled.
+qualification. Generic RAM-LFE arithmetic and the
+[Taira public-input evaluation](ram_lfe_execution_proof.md#taira-affine-evaluation)
+use this owner. Production encrypted execution in RAM-LFE, Torii and SoraCloud
+remains disabled.
 
 **Construction.** `R = Z[X]/(X^N + 1)`. Main primes `q_0..q_L` and special
 primes `p_0..p_(K-1)` are the first primes of their bit length congruent to one

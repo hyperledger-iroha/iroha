@@ -1099,21 +1099,27 @@ fn staged_and_committed_wsv_hashes_commit_consensus_evidence() {
     let (evidence, attribution) = snapshot_evidence_fixture(*state.network_id_ref());
     let evidence_key = crate::sumeragi::evidence::evidence_key(&evidence);
     let mut staged = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
-    staged.world.consensus_evidence.insert(
-        evidence_key,
-        crate::state::RetainedEvidenceRecord::from_fixture(
-            EvidenceRecord {
-                evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(evidence),
-                attribution,
-                recorded_at_height: 2,
-                recorded_at_view: 0,
-                recorded_at_ms: 2_000,
-                penalty_status: EvidencePenaltyStatus::Pending,
-            },
-            &state.ivm_execution_budget(),
+    staged
+        .world
+        .consensus_evidence
+        .try_insert_admitted(
+            evidence_key,
+            crate::state::RetainedEvidenceRecord::from_fixture(
+                EvidenceRecord {
+                    evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                        evidence,
+                    ),
+                    attribution,
+                    recorded_at_height: 2,
+                    recorded_at_view: 0,
+                    recorded_at_ms: 2_000,
+                    penalty_status: EvidencePenaltyStatus::Pending,
+                },
+                &state.ivm_execution_budget(),
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+        .unwrap();
     let staged_with_evidence = canonical_staged_state_snapshot_hash(&staged);
     assert_ne!(
         staged_with_evidence, committed_without_evidence,
@@ -1215,23 +1221,28 @@ async fn staged_snapshot_wsv_hash_commits_consensus_evidence() {
         let mut state_block = state.block(header);
         if let Some((evidence, attribution)) = evidence {
             let key = crate::sumeragi::evidence::evidence_key(&evidence);
-            state_block.world.consensus_evidence.insert(
-                key,
-                crate::state::RetainedEvidenceRecord::from_fixture(
-                    EvidenceRecord {
-                        evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
-                            evidence,
-                        ),
-                        attribution,
-                        recorded_at_height: 1,
-                        recorded_at_view: 0,
-                        recorded_at_ms: 1_000,
-                        penalty_status: EvidencePenaltyStatus::Pending,
-                    },
-                    &state.ivm_execution_budget(),
+            state_block
+                .world
+                .consensus_evidence
+                .try_insert_admitted(
+                    key,
+                    crate::state::RetainedEvidenceRecord::from_fixture(
+                        EvidenceRecord {
+                            evidence:
+                                iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                                    evidence,
+                                ),
+                            attribution,
+                            recorded_at_height: 1,
+                            recorded_at_view: 0,
+                            recorded_at_ms: 1_000,
+                            penalty_status: EvidencePenaltyStatus::Pending,
+                        },
+                        &state.ivm_execution_budget(),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            );
+                .unwrap();
         }
         let staged_hash = canonical_staged_state_snapshot_hash(&state_block);
         state_block

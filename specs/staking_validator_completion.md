@@ -326,7 +326,12 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   Snapshot restore rejects native proof arrays above the wire cap before
   allocating the frame. Slash planning and application charge the exact
   live share array to the execution pool, skipping rows already exhausted by
-  an earlier ordered penalty. Mutable World storage, semantic proof decoding,
+  an earlier ordered penalty. The evidence table funds current and undo nodes
+  from the original execution pool. Its values share the immutable proof and
+  copy only lifecycle fields. Refusal while pruning, admitting a report or
+  marking it applied survives child rollback. Snapshot recovery streams both
+  ordered maps, including absent preimages, before publishing either one.
+  Staking and asset storage, semantic proof decoding,
   nested history, share contents and remaining slash arithmetic still need
   original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
@@ -357,9 +362,17 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   byte for byte, since exact quorums can have different signers. The first
   paid successor remains a separate check. The SCCP key-change case checks
   the same selection attachment and verifies actual XOR receipts at both
-  the preparation and activation successors. Committee reads and witness
-  observations must finish within their original deadlines, including the
-  final poll that returns a successful response. Following
+  the preparation and activation successors. SCCP and AMX check the activated
+  roster and beacon against the frozen target and actual DKG transcript.
+  AMX debit-approval and fee-audit reads present the relay's and auditor's
+  respective signing keys alongside the canonical account signatures. The
+  listener credential remains separate. Authentication failures are terminal.
+  After restart and readiness renewal, the selecting and latest attachments
+  must match the reporting peer's certified history at both observed heights.
+  Committee, stake, reward and witness observations must finish within their
+  original deadlines, including the final poll returning a typed refusal.
+  Waiting for the withdrawal time uses one deadline across ledger reads and
+  the paid work needed to advance ledger time. Following
   retention and restart the missing operator renews readiness against the exact
   certified cancellation hash. Replay must fail without altering either draw.
   The connected Parliament

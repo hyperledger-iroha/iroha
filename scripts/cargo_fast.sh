@@ -556,14 +556,18 @@ select_linker() {
 
 enabled_sccache="no"
 # Explicit incremental compilation and sccache cannot share one invocation.
-# An empty RUSTC_WRAPPER overrides Cargo's file configuration; unsetting it
-# reactivates a configured sccache. Preserve explicit environment instrumentation
-# (including Cargo's config environment spelling), with RUSTC_WRAPPER precedence.
+# Unsetting RUSTC_WRAPPER reactivates configured sccache. An empty path
+# disables Cargo's rustc info cache. Use a transparent outer wrapper unless
+# the caller selected instrumentation or the parallel front end supplies one.
 if [[ "${CARGO_INCREMENTAL:-}" == 1 ]]; then
 	incremental_wrapper="${RUSTC_WRAPPER-${CARGO_BUILD_RUSTC_WRAPPER-}}"
 	case "${incremental_wrapper}" in
 	'' | sccache | */sccache)
-		export RUSTC_WRAPPER=""
+		if [[ -z "${parallel_frontend}" ]]; then
+			export RUSTC_WRAPPER="${SCRIPT_DIR}/rustc_incremental.sh"
+		else
+			export RUSTC_WRAPPER=""
+		fi
 		export CARGO_BUILD_RUSTC_WRAPPER=""
 		;;
 	*) export RUSTC_WRAPPER="${incremental_wrapper}" ;;

@@ -30,9 +30,9 @@ function withInbox(run) {
 
 test("raw native handles reject other owner types, ordinary objects, and forged prototypes", () => {
   withInbox(inbox => {
-    // Object.create tries to normalize the opaque N-API External as an ordinary
-    // prototype on V8. Set the same prototype after allocating the JS object.
-    const inherited = Object.setPrototypeOf({}, inbox);
+    // Installing an opaque N-API External as a prototype crashes V8 during
+    // normalization. Forge the same observable prototype on a plain JS target.
+    const inherited = new Proxy({}, { getPrototypeOf: () => inbox });
     assert.equal(Object.getPrototypeOf(inherited), inbox);
     for (const wrong of [inbox, {}, Object.create(null), inherited, new Uint8Array([1])]) {
       for (const operation of [

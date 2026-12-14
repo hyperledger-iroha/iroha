@@ -474,7 +474,12 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
             worker.discard(2, &[]);
             assert!(worker.live.is_none());
             let budget = worker.state.ivm_execution_budget();
-            let mut occupied = None;
+            // Reserve part of the pool outside the job. Refunds from inside the
+            // attempt stay with that job and cannot fund certificate verification.
+            let external = budget
+                .try_reserve_bytes((budget.limit_bytes() - budget.reserved_bytes()) / 2)
+                .unwrap();
+            let mut attempt_blocker = None;
             let initial =
                 worker.run_execution_with_finisher(&body, qc.block_hash, false, |worker| {
                     if phase >= 1 {
@@ -483,7 +488,7 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
                     if phase >= 2 {
                         worker.prepare_original_context_archive().unwrap();
                     }
-                    occupied = Some(
+                    attempt_blocker = Some(
                         budget
                             .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
                             .expect("occupy the actual original execution pool"),
@@ -516,7 +521,8 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
             // Release initial fixture occupancy so the normal independent
             // certificate read can complete. Reoccupy only at the original
             // cold execution boundary, without changing or replacing its result.
-            drop(occupied.take());
+            drop(external);
+            let mut occupied = None;
             let failure = worker
                 .prepare_with_operations(
                     &original.block,
@@ -533,6 +539,7 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
                     },
                 )
                 .unwrap_err();
+            let occupied = occupied.expect("the authenticated certificate reached cold execution");
             let PublicationError::Deferred(source) = &failure else {
                 panic!("cold preparation erased its original refusal: {failure:?}");
             };
@@ -598,6 +605,8 @@ fn cold_prepare_refusal_retains_original_finishing_owner_and_exact_release() {
                 worker.prepare(&body, &changed),
                 Err(PublicationError::Retryable(_))
             ));
+            drop(attempt_blocker.unwrap());
+            assert_eq!(budget.reserved_bytes(), retained);
             assert_eq!(registration.poll_wait(&wait, &mut context), Poll::Pending);
             drop(occupied);
             assert_eq!(registration.poll_wait(&wait, &mut context), Poll::Ready(()));

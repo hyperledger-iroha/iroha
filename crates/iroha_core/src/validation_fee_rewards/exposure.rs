@@ -961,6 +961,8 @@ mod tests {
             parameter::{Parameter, system::SumeragiNposParameters},
         };
         let lane = LaneId::SINGLE;
+        let npos = SumeragiNposParameters::default();
+        let terms = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
         let make_share = |staker: AccountId, amount| PublicLaneStakeShare {
             lane_id: lane,
             validator: ALICE_ID.clone(),
@@ -968,10 +970,11 @@ mod tests {
             lots: [(1, Quantity::from(amount))].into(),
             bonded: Quantity::from(amount),
             pending_unbonds: BTreeMap::new(),
-            metadata: iroha_model_base::metadata::Metadata::default(),
+            metadata: terms.clone(),
         };
         let mut validator = make_share(ALICE_ID.clone(), 20u32);
         let request_id = Hash::new("historical-unbond");
+        let slashable_through_height = 100_u64;
         validator.pending_unbonds.insert(
             request_id,
             PublicLaneUnbonding {
@@ -979,8 +982,11 @@ mod tests {
                 lots: [(1, Quantity::from(80u32))].into(),
                 amount: Quantity::from(80u32),
                 release_at_ms: 50,
-                slashable_through_height: 100,
-                liability_release_height: 200,
+                slashable_through_height,
+                liability_release_height: slashable_through_height
+                    .checked_add(npos.evidence_horizon_blocks())
+                    .and_then(|height| height.checked_add(npos.slashing_delay_blocks()))
+                    .unwrap(),
             },
         );
         let world = crate::state::World::with(
@@ -991,7 +997,6 @@ mod tests {
             ],
             [],
         );
-        let npos = SumeragiNposParameters::default();
         let asset = AssetId::new(npos.xor_asset_definition_id.clone(), ALICE_ID.clone());
         {
             let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
@@ -1042,7 +1047,7 @@ mod tests {
                     stake_account: ALICE_ID.clone(),
                     total_stake: Quantity::from(50u32),
                     self_stake: Quantity::from(20u32),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
+                    metadata: terms.clone(),
                     status: PublicLaneValidatorStatus::Active,
                     activation_height: 1,
                     election_exit_height: None,
@@ -1129,13 +1134,15 @@ fn historical_operator_payment_changes_start_a_new_cohort() {
 #[cfg(test)]
 #[test]
 fn recovered_operator_and_commission_share_one_beneficiary() {
-    let original = super::tests::account(0);
+    let original = iroha_test_samples::BOB_ID.clone();
     let current = super::tests::account(1);
     let mut stakes = (1..=u8::MAX)
         .map(|i| (super::tests::account(i), Quantity::one()))
         .collect::<BTreeMap<_, _>>();
     stakes.insert(iroha_test_samples::ALICE_ID.clone(), Quantity::one());
     assert_eq!(stakes.len(), MAX_REWARD_RECIPIENTS);
+    assert!(!stakes.contains_key(&original));
+    assert!(stakes.contains_key(&current));
     let mut page = ValidationFeeExposurePage {
         earning_period_start_ms: 0,
         validator: original.clone(),
@@ -1145,6 +1152,7 @@ fn recovered_operator_and_commission_share_one_beneficiary() {
     // Counting the old and new operator keys separately would block service
     // at the admissible stake limit, even though there is only one payee.
     assert!(!append_service(&mut page, &stakes, 500).unwrap());
+    assert!(page.exposure.is_empty());
     operator_stake_identity(&mut stakes, &current, &original).unwrap();
     assert!(!stakes.contains_key(&current));
     assert_eq!(stakes.get(&original), Some(&Quantity::one()));

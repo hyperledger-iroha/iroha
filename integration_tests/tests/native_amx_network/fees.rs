@@ -1,10 +1,6 @@
 //! Reconcile every paid carrier with authenticated fee-account balances and burned supply.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
 use iroha_data_model::{
     asset::AssetValue, block::consensus::NexusFeeSettlementV1, isi::sumeragi_amx::PrepareAmxV1,
     nexus::FeeDebitSource, query::asset::FindAssetDefinitionById, sumeragi_amx::AmxRecordV1,
@@ -292,36 +288,17 @@ async fn world_cut_once(
         peer.torii_url().trim_end_matches('/')
     )
     .parse()?;
-    let timestamp = now_ms()?;
-    let key = genesis_key(root.index);
-    let message = canonical_network_request_signature_message(
+    let request = fixture::signed_proof_request(
         &root.network.network_id(),
-        &reqwest::Method::GET,
-        &url,
-        &[],
-        timestamp,
+        &genesis_key(root.index),
+        reqwest::Method::GET,
+        url,
+        Vec::new(),
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(key.private_key(), &message);
     let mut response = root
-        .authenticate_http(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?
-                .get(url),
-        )
-        .header("Accept", "application/x-norito")
+        .authenticate_http(request)
         .header("X-Iroha-Finality-Challenge", challenge_hex)
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&key))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
         .timeout(Duration::from_secs(30))
         .send()
         .await?;

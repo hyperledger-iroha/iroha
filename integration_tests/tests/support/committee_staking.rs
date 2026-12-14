@@ -288,32 +288,22 @@ impl WithdrawalLifecycle {
         request: &PublicLanePreparationRequestV1,
         deadline: Instant,
     ) -> Result<PublicLanePreparationV1> {
-        loop {
-            let result = tokio::time::timeout_at(
-                deadline.into(),
-                self.owner
-                    .client
-                    .client()
-                    .nexus()
-                    .prepare_public_lane_plan(request),
-            )
-            .await
-            .wrap_err("staking preparation exceeded its read deadline")?;
-            match result {
-                Ok(prepared) => return Ok(prepared),
-                Err(error) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if let Some(delay) = committee_read_retry_delay(&error, remaining) {
-                        sleep(delay).await;
-                    } else {
-                        return Err(error.into());
-                    }
-                }
-            }
-        }
+        let bounded = self.owner.client.client().with_request_deadline(deadline);
+        Ok(committee_read_until(deadline, async || {
+            bounded.nexus().prepare_public_lane_plan(request).await
+        })
+        .await??)
     }
 
     async fn observe(&self, operation: PublicLanePreparationOperationV1) -> Result<Observation> {
+        self.observe_until(operation, Instant::now() + WAIT).await
+    }
+
+    async fn observe_until(
+        &self,
+        operation: PublicLanePreparationOperationV1,
+        deadline: Instant,
+    ) -> Result<Observation> {
         let request = PublicLanePreparationRequestV1 {
             lane_id: LaneId::SINGLE,
             valid_for_blocks: EPOCH,
@@ -328,7 +318,6 @@ impl WithdrawalLifecycle {
                 amount: 1_u64.into(),
             }),
         };
-        let deadline = Instant::now() + WAIT;
         let (prepared, auxiliary, supply) = loop {
             ensure!(
                 Instant::now() < deadline,
@@ -347,8 +336,8 @@ impl WithdrawalLifecycle {
                 continue;
             }
             validate_joined_custody(&prepared, &auxiliary)?;
-            let supply = tokio::time::timeout_at(
-                deadline.into(),
+            let supply = committee_observation_until(
+                deadline,
                 read_on_dedicated_thread({
                     let client = self.owner.client.clone();
                     let xor = self.escrow.definition().clone();
@@ -381,8 +370,8 @@ impl WithdrawalLifecycle {
             validate_joined_custody(&confirmed, &confirmed_auxiliary)?;
             break (prepared, auxiliary, supply);
         };
-        let chain = tokio::time::timeout_at(
-            deadline.into(),
+        let chain = committee_observation_until(
+            deadline,
             read_on_dedicated_thread({
                 let client = self.owner.client.clone();
                 let history = Arc::clone(&self.history);
@@ -871,12 +860,25 @@ impl WithdrawalLifecycle {
             .observed_height;
         let release = self.pending.liability_release_height;
         advance_liability_horizon(observed, release, async |checkpoint, tick| {
-            advance_progress_window(network, voters, checkpoint, release, tick, None).await
+            advance_progress_window(
+                network,
+                voters,
+                checkpoint,
+                release,
+                tick,
+                None,
+                Instant::now() + WAIT,
+            )
+            .await
         })
         .await?;
         let deadline = Instant::now() + WAIT;
         let before = loop {
-            let observation = self.observe(self.unbond_intent()).await?;
+            let observation = committee_observation_until(
+                deadline,
+                self.observe_until(self.unbond_intent(), deadline),
+            )
+            .await??;
             if observation.prepared.observed_ledger_time_ms >= self.pending.release_at_ms {
                 break observation;
             }
@@ -886,8 +888,13 @@ impl WithdrawalLifecycle {
             );
             // Wait on the actual clock, then let a paid transaction establish ledger time.
             // Neither a fabricated timestamp nor empty-block production advances release.
-            sleep(Duration::from_secs(1)).await;
-            advance_to_height(network, voters, observation.prepared.observed_height + 1).await?;
+            committee_observation_until(deadline, sleep(Duration::from_secs(1))).await?;
+            let target = observation
+                .prepared
+                .observed_height
+                .checked_add(1)
+                .ok_or_else(|| eyre!("unbond release height overflow"))?;
+            advance_progress_window(network, voters, target, target, 0, None, deadline).await?;
         };
         let before = self.withdraw_nomination(nomination, before).await?;
         let transaction =

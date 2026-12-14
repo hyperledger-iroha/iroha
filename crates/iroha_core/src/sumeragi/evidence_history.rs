@@ -10,8 +10,9 @@
 //! evidence/context allocations in the original preparation pool; source-read accounting alone
 //! does not fund that graph. Root demotion slots move their header owners into an exact
 //! execution-pool buffer. Native lane evidence retains its original source and branch owner;
-//! completed offender vectors/compact keys move funded into admission. World record/COW
-//! clones, decoded proofs and cryptographic context allocations remain unfunded TODOs.
+//! completed offender vectors/compact keys move funded into admission. World current/undo
+//! nodes are prepaid and retain the original immutable record body. Decoded proofs
+//! and cryptographic context allocations remain unfunded TODOs.
 
 use std::num::NonZeroUsize;
 
