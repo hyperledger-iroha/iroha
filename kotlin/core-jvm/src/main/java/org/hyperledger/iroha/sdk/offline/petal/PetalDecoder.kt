@@ -158,9 +158,9 @@ class PetalDecodeResult internal constructor(
  * distortion: a cheap camera's barrel distortion moves the petals by a third of
  * their pitch at the edge of a 480p frame, while the finders that fix the
  * homography sit far outside the field. Field lanes the finder levels leave
- * unread are read again from *local levels*: every petal rescaled by the
- * darkest and brightest petals around it, so shadows, glare, banding and
- * veiling light cancel.
+ * unread get a second read. Each sector chooses between local contrast
+ * normalisation for uneven light and subtraction of neighbouring petals'
+ * light for lens blur.
  *
  * After a frame decodes, [track] reads the next ones from its pose without the
  * finder search (what [PetalScanSession] does within 500 ms). The session also
@@ -172,6 +172,7 @@ class PetalDecodeResult internal constructor(
  * between frames; direct calls allocate their own.
  */
 object PetalDecoder {
+    private val NO_ERASURES = IntArray(0)
     private const val MIN_SIDE = 48
 
     /**
@@ -815,6 +816,7 @@ object PetalDecoder {
      * random words).
      */
     internal fun decodeWithErasures(lane: PetalLane, word: ByteArray, confidence: DoubleArray): PetalLaneResult? {
+        PetalLanes.decodeLaneCountedOrNull(lane, word, NO_ERASURES, 0)?.let { return it }
         val n = word.size
         // Stable sort of byte positions by confidence (`sort_by` with `total_cmp`).
         val order = IntArray(n) { it }
@@ -829,9 +831,9 @@ object PetalDecoder {
             order[j + 1] = position
         }
         val nsym = lane.parityLength
-        val schedule = intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)
+        val schedule = intArrayOf(nsym / 8, nsym / 4, nsym / 3, nsym / 2)
         val trial = ByteArray(n)
-        var previous = -1
+        var previous = 0
         for (erasures in schedule) {
             if (erasures == previous) continue // `dedup` of consecutive repeats
             previous = erasures
@@ -897,10 +899,19 @@ object PetalDecoder {
         val CELLS: ShortArray
         val LARGEST: Int
 
+        // Positive weights for the closer neighbours, in the original cell order.
+        val CLOSE_START = IntArray(PetalLayout.FIELD_CELLS + 1)
+        val CLOSE_CELLS: ShortArray
+        val WEIGHTS: DoubleArray
+        val TOTAL_WEIGHT = DoubleArray(PetalLayout.FIELD_CELLS)
+
         init {
             var cells = ShortArray(PetalLayout.FIELD_CELLS * 32)
             var count = 0
             var largest = 0
+            var close = ShortArray(PetalLayout.FIELD_CELLS * 6)
+            var weights = DoubleArray(close.size)
+            var used = 0
             val limit = NEIGHBOURHOOD * NEIGHBOURHOOD
             for (cell in 0 until PetalLayout.FIELD_CELLS) {
                 val x = PetalLayout.CELL_X[cell]
@@ -909,20 +920,35 @@ object PetalDecoder {
                 val first = PetalLayout.BAND_OFFSETS[maxOf(band - 3, 0)]
                 val last = PetalLayout.BAND_OFFSETS[minOf(band + 4, PetalLayout.BAND_COUNT)]
                 START[cell] = count
+                CLOSE_START[cell] = used
                 for (other in first until last) {
                     val dx = PetalLayout.CELL_X[other] - x
                     val dy = PetalLayout.CELL_Y[other] - y
-                    if (dx * dx + dy * dy <= limit) {
+                    val distance2 = dx * dx + dy * dy
+                    if (distance2 <= limit) {
                         if (count == cells.size) cells = cells.copyOf(2 * cells.size)
                         cells[count] = other.toShort()
                         count += 1
+                        if (other == cell || distance2 >= 16.0 * 16.0) continue
+                        if (used == close.size) {
+                            close = close.copyOf(2 * used)
+                            weights = weights.copyOf(2 * used)
+                        }
+                        close[used] = other.toShort()
+                        weights[used] = 16.0 - Math.sqrt(distance2)
+                        TOTAL_WEIGHT[cell] += weights[used]
+                        used += 1
                     }
                 }
+                TOTAL_WEIGHT[cell] = PetalNumerics.max(TOTAL_WEIGHT[cell], 1e-8)
                 largest = maxOf(largest, count - START[cell])
             }
             START[PetalLayout.FIELD_CELLS] = count
             CELLS = cells.copyOf(count)
             LARGEST = largest
+            CLOSE_START[PetalLayout.FIELD_CELLS] = used
+            CLOSE_CELLS = close.copyOf(used)
+            WEIGHTS = weights.copyOf(used)
         }
     }
 
@@ -932,11 +958,13 @@ object PetalDecoder {
      * 0.05). About half the petals around any cell are lit, so shadows, glare, banding and veiling
      * light, which the finder levels cannot describe, cancel.
      */
-    internal fun localLevels(levels: DoubleArray, out: DoubleArray, workspace: PetalWorkspace) {
+    private fun localLevels(levels: DoubleArray, out: DoubleArray, workspace: PetalWorkspace, skip: Int) {
         val start = Neighbourhoods.START
         val neighbours = Neighbourhoods.CELLS
         val values = workspace.neighbourValues(Neighbourhoods.LARGEST)
-        for (cell in 0 until PetalLayout.FIELD_CELLS) {
+        for (position in PetalLayout.SECTOR_ORDER.indices) {
+            if (skip and (1 shl (position / PetalLayout.SECTOR_CELLS)) != 0) continue
+            val cell = PetalLayout.SECTOR_ORDER[position]
             val from = start[cell]
             val n = start[cell + 1] - from
             // insertion sort by `total_cmp` (equal keys are identical values)
@@ -960,10 +988,53 @@ object PetalDecoder {
         }
     }
 
+    /** Prefer the candidate whose distances from the two-means threshold are more uniform. */
+    private fun fieldQuality(values: DoubleArray): Double {
+        val threshold = twoMeans(values, FIELD_BITS)
+        var magnitude = 0.0
+        var squared = 0.0
+        for (bit in 0 until FIELD_BITS) {
+            val delta = values[bit] - threshold
+            magnitude += Math.abs(delta)
+            squared += delta * delta
+        }
+        return magnitude * magnitude / PetalNumerics.max(squared, 1e-12)
+    }
+
+    /**
+     * A soft lens spreads light between nearby petals. For each unread sector, compare
+     * the local contrast read with a subtraction of that spill. The better one gets
+     * the existing per-colour thresholds and one error-correction schedule. Ties stay local.
+     */
+    internal fun retryLevels(levels: DoubleArray, skip: Int, workspace: PetalWorkspace): DoubleArray {
+        val out = workspace.localLevels
+        localLevels(levels, out, workspace, skip)
+        val local = workspace.sectorValues
+        val sharpened = workspace.classValues
+        for (sector in 0 until SECTORS) {
+            if (skip and (1 shl sector) != 0) continue
+            val base = sector * PetalLayout.SECTOR_CELLS
+            for (bit in 0 until FIELD_BITS) {
+                val cell = PetalLayout.SECTOR_ORDER[base + bit]
+                var sum = 0.0
+                for (i in Neighbourhoods.CLOSE_START[cell] until Neighbourhoods.CLOSE_START[cell + 1]) {
+                    val weight = Neighbourhoods.WEIGHTS[i]
+                    sum += weight * levels[Neighbourhoods.CLOSE_CELLS[i].toInt()]
+                }
+                local[bit] = out[cell]
+                sharpened[bit] = levels[cell] - 0.6 * (sum / Neighbourhoods.TOTAL_WEIGHT[cell])
+            }
+            if (fieldQuality(sharpened) > fieldQuality(local)) {
+                for (bit in 0 until FIELD_BITS) out[PetalLayout.SECTOR_ORDER[base + bit]] = sharpened[bit]
+            }
+        }
+        return out
+    }
+
     /**
      * The field lanes read from normalised cell levels into [out] (cleared first), skipping the
      * sectors whose bit is set in [skip], and how far the cells sit from their thresholds on
-     * average. Sectors the levels leave unread are read again from their local levels.
+     * average. Sectors the levels leave unread are read again from their selected levels.
      */
     private fun readFields(levels: DoubleArray, skip: Int, out: Array<PetalLaneResult?>, workspace: PetalWorkspace): Double {
         Arrays.fill(out, null)
@@ -975,9 +1046,7 @@ object PetalDecoder {
             if (out[sector] == null) unread = true else retrySkip = retrySkip or (1 shl sector)
         }
         if (unread) {
-            val local = workspace.localLevels
-            localLevels(levels, local, workspace)
-            readSectors(local, retrySkip, out, workspace)
+            readSectors(retryLevels(levels, retrySkip, workspace), retrySkip, out, workspace)
         }
         return separation
     }
@@ -1086,14 +1155,12 @@ object PetalDecoder {
         into.decoded = into.fields.count { it != null }
     }
 
-    /** Reads the sectors [read]'s pose left unread again from their local levels. */
+    /** Reads the sectors [read]'s pose left unread again from their selected levels. */
     private fun finish(read: FieldRead, workspace: PetalWorkspace): FieldRead {
         if (read.decoded < SECTORS) {
             var skip = 0
             for (sector in 0 until SECTORS) if (read.fields[sector] != null) skip = skip or (1 shl sector)
-            val local = workspace.localLevels
-            localLevels(read.levels, local, workspace)
-            readSectors(local, skip, read.fields, workspace)
+            readSectors(retryLevels(read.levels, skip, workspace), skip, read.fields, workspace)
             read.decoded = read.fields.count { it != null }
         }
         return read
@@ -1104,7 +1171,7 @@ object PetalDecoder {
      * searches the distortion while some field lane stays unread: [start] plus each of
      * [DISTORTION_STEPS] in turn, then the best ±[DISTORTION_REFINE]. The pose that decodes the
      * most lanes wins (ties: the clearer separation); the search stops once every lane decodes.
-     * Lanes the winning pose still leaves unread are read again from its local levels. `null` when
+     * Lanes the winning pose still leaves unread are read again from its selected levels. `null` when
      * no pose through [dst] has usable finder levels. The result is one of the workspace's two
      * reads, valid until the next read.
      */

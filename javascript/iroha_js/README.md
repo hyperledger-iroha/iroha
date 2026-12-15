@@ -393,8 +393,12 @@ band's tiles is a lane `P0`/`P1` of one atom and their katakana a lane `K0`/`K1`
 of seven, each closed by a CRC-32C that binds the atoms to the stream tag, the
 frame and the lane. If a glyph word fails, a verified polarity word lets
 the reader score all sixteen possible glyphs for each tile under its known
-polarity. It makes up to four further attempts, each requiring the same
-frame and a valid check. A card carries up to 52 atoms (832 bytes). A phone held
+polarity. If the four erasure trials fail, the reader can retry on the
+central 8 × 8 samples. At the strongest fitted blur it uses a 6 × 6 grid
+across the tile and templates that downweight light from neighbouring
+tiles. For weak bands it can reuse those samples to subtract light predicted
+by the four neighbours' verified polarities. All retries require a valid
+check for the exact polarity frame. A card carries up to 52 atoms (832 bytes). A phone held
 upright sees both bands. A camera that frames only the square can still read
 the payload.
 
@@ -432,20 +436,45 @@ bit-exact and the decoder follows the reference step by step. It is pure
 JavaScript on typed arrays, with no Node built-ins, WebAssembly or dependencies,
 and runs in browsers, Node and React Native-like engines.
 
+Use a full-screen canvas with a black surround and zero page margins for
+the sender. Setting both the CSS size and the backing pixels preserves the
+fine strokes on high-density displays. The player scales its own drawing.
+
 ```js
 import {
+  PETAL_LAYOUT,
   PetalCameraScanner,
   PetalStreamEncoder,
   PetalStreamPlayer,
+  petalCardHeight,
 } from "@iroha/iroha-js/petal";
 
-// Sender: animate the frames on a canvas.
+// Fit the whole card, including the two katakana bands.
+const canvas = document.querySelector("canvas");
+canvas.style.display = "block";
+canvas.style.margin = "0 auto";
+const aspect = PETAL_LAYOUT.canvas / PETAL_LAYOUT.cardHeight;
 const encoder = new PetalStreamEncoder(payloadBytes, /* kind */ 2);
 const player = new PetalStreamPlayer({
   encoder,
   context: canvas.getContext("2d"),
 });
+function fitCard() {
+  const cssWidth = Math.min(window.innerWidth, window.innerHeight * aspect);
+  canvas.style.width = `${cssWidth}px`;
+  canvas.style.height = `${cssWidth / aspect}px`;
+  const width = Math.max(1, Math.round(cssWidth * window.devicePixelRatio));
+  const height = petalCardHeight(width);
+  if (canvas.width === width && canvas.height === height) return;
+  canvas.width = width;
+  canvas.height = height;
+  // Resizing clears the bitmap. Repaint without advancing the counter.
+  player.drawFrame(player.frame);
+}
+fitCard();
+window.addEventListener("resize", fitCard);
 player.start();
+// On teardown, call player.stop() and window.removeEventListener("resize", fitCard).
 
 // Receiver: read frames from the camera until the payload is complete.
 const stream = await navigator.mediaDevices.getUserMedia({
@@ -557,28 +586,35 @@ directly should also skip these lanes when the method returns `false`.
 The assembler delivers the payload once its CRC-32C matches the beacon.
 The transport carries no authentication of its own.
 
-Every petal is one bit, thresholded per sector and colour against the light and
-dark levels measured at the finders. While field lanes stay unread the decoder
-searches the pose for the barrel distortion of cheap lenses, and a lane the
-finder levels cannot read is read again from local levels, which rescale every
-petal by its neighbourhood, so over-exposure, veiling light, shadows and banding
-cost little (a deep glare still defeats every lane in the frames it covers);
-lane `D` carries the stream alone when nothing else reads. The turn reader
-samples every carrier petal in its own outward frame, after correcting the pose
-by a cubic fitted to the carriers' centroids, fits the camera's blur, and
-decides each turn with the lit neighbours subtracted; a turn lane passes only
-when its check matches the header of the field lane it rides on. From a fitted
-blur of 3.2 canvas units on (a soft or distant camera) it reads no turn lanes and
-the field lanes and lane `D` carry the stream as before. The band reader extends
-the square's pose beyond the square to place every tile, finds each band's
-pilots by a small search around their places, fits an affine correction to their
-offsets that moves every tile, lets them choose the blur of the glyph templates
-and the levels that tell light tiles from dark ones, and then reads each tile's
-polarity from its level and its glyph from the best-correlating template; a kana
-lane passes when its check matches the square's frame or the frame before or
-after it (a rolling shutter can show a band of a neighbouring frame), and its
-atoms take that frame's ids. The scanner does not change the camera's settings,
-so set the stream up for it (`specs/petal_stream.md` section 8):
+Each field petal carries one bit. The decoder measures light and dark levels
+at the finders, sets a threshold per sector and colour, and checks for barrel
+distortion if any sectors fail. Each unread sector gets one more pass. The
+decoder compares local contrast correction for uneven lighting with subtraction
+of light spilled from nearby petals under blur. It decodes whichever result
+separates light and dark petals better, including when averaging captures.
+Lane `D` can carry the stream alone when no field lanes read.
+
+The turn reader fits a cubic correction to the carriers' centroids, samples
+each carrier relative to its outward direction and estimates the camera's blur.
+At a fitted blur of 3.2 canvas units or more it skips the turns. Otherwise, it
+subtracts the light from neighbouring petals before deciding each turn. If the
+core and available parity fail, it removes the average bias toward each turn
+in four arcs of the sector and tries up to three more times. If the lane still
+fails, it uses saved scores to subtract more light from neighbouring petals.
+Consistent winning margins across the sector allow one final attempt. Every
+attempt must pass the check against the sector's field header.
+
+The band reader extends the square's pose to locate each band's pilots. Their
+offsets guide an affine correction to the tile positions. The pilots also
+determine the glyph templates' blur and the threshold for light and dark tiles.
+The reader takes each tile's polarity from its level and its glyph from the
+best-correlating template. If polarity fails, the reader estimates a new
+threshold from visible data tiles and tries up to three more times. A rolling
+shutter can show a band from an adjacent frame, so the reader checks the
+square's frame and both neighbours. The atoms take the matching frame's ids.
+
+The scanner leaves camera settings to the caller. Follow the setup guidance
+in `specs/petal_stream.md` section 8.
 
 - Ask `getUserMedia` for about 1280×720; the default `maxSide` of 1280 already
   matches it. Only drop to 640 when the device cannot sustain about 5 decoded

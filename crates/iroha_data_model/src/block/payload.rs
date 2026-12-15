@@ -649,13 +649,27 @@ impl SignedBlock {
 }
 /// Typed output-tree leaf, equal to [`HashOf::new`] of the same row.
 ///
-/// Unmetered callers hash one buffered fixed-V1 bare encoding of the row; the
-/// bytes are the ones the streaming owner feeds its hasher, so the leaf is equal.
+/// A simple network success can stage its complete fixed-V1 bare encoding on
+/// the stack. A scratch miss keeps the ordinary buffered encoding. Both hash
+/// the same bytes as the streaming owner.
 /// A decode-limit scope or any bounded encode work/count scope keeps the
 /// original streaming owner, so its charges and refusals are unchanged.
 pub(super) fn output_leaf_hash(output: &ExecutionOutputV1) -> HashOf<ExecutionOutputV1> {
     if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
         return HashOf::new(output);
+    }
+    if let ExecutionOutputV1::Network(row) = output
+        && matches!(&*row.result, Ok(steps) if steps.is_empty())
+        && row.result.batch_transfer_outcomes().is_empty()
+        && row.result.contract_events().is_empty()
+        && row.completions.is_empty()
+    {
+        // Keep arbitrary trigger instructions out of the repeatable scratch
+        // traversal. Encode the entire row, including any actual fee receipt.
+        let mut bytes = [0; 512];
+        if let Ok(Some(len)) = norito::codec::encode_adaptive_into_scratch(output, &mut bytes) {
+            return HashOf::from_untyped_unchecked(Hash::new(&bytes[..len]));
+        }
     }
     HashOf::from_untyped_unchecked(Hash::new(norito::codec::encode_adaptive(output)))
 }

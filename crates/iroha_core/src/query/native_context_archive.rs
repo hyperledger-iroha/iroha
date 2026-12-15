@@ -542,7 +542,7 @@ impl NativeContextArchive {
     /// The caller must keep it in `PendingCommit` until publication and remaining notifications finish.
     ///
     /// # Errors
-    /// Foreign backing, changed canonical record, or a write/link/directory-sync failure.
+    /// Foreign backing, changed canonical record, or a write, promotion or sync failure.
     pub fn publish(
         &self,
         original: &PreparedNativeContext,
@@ -1180,7 +1180,7 @@ fn publish_stored(
     stored: &(impl packed::StoredContent + ?Sized),
     original: &[u8],
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags};
+    use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
     let context = target.is_context();
     match open_named_record(directory, target) {
@@ -1200,8 +1200,11 @@ fn publish_stored(
     }
     // Only this unlinked stage may be rewritten after interruption. Its authoritative
     // original bytes remain held by PendingCommit or exact certified execution replay.
-    file.set_len(0)?;
-    file.rewind()?;
+    // A newly opened descriptor starts at byte zero. Only an interrupted
+    // nonempty stage needs truncation before the complete rewrite.
+    if metadata.len() != 0 {
+        file.set_len(0)?;
+    }
     stored.write_to(&mut file)?;
     if file.metadata()?.len() != stored.len() as u64 {
         return Err(io::Error::other("native context stored length differs"));
@@ -1211,26 +1214,54 @@ fn publish_stored(
     process_crash::observe(target, process_crash::Boundary::StageSynced);
     // The path must still name the original open descriptor before publication.
     verify_named_file(directory, staged.as_str(), &file)?;
-    match rustix::fs::linkat(
+    // Where supported, one exclusive rename both publishes the synced inode
+    // and retires its private name. One directory barrier covers both changes.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    let promotion = rustix::fs::renameat_with(
         directory,
         staged.as_str(),
         directory,
         target.as_str(),
-        AtFlags::empty(),
-    ) {
-        Ok(()) => stored.verify(&mut open_named_record(directory, target)?)?,
-        Err(rustix::io::Errno::EXIST) => packed::verify_original(
-            directory,
-            &mut open_named_record(directory, target)?,
-            original,
-            context,
-        )?,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map(|()| true);
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    let promotion = rustix::fs::linkat(
+        directory,
+        staged.as_str(),
+        directory,
+        target.as_str(),
+        rustix::fs::AtFlags::empty(),
+    )
+    .map(|()| false);
+    let stage_retired = match promotion {
+        Ok(retired) => {
+            verify_named_file(directory, target.as_str(), &file)?;
+            if retired && file.metadata()?.nlink() != 1 {
+                return Err(io::Error::other(
+                    "promoted native context has foreign links",
+                ));
+            }
+            stored.verify(&mut open_named_record(directory, target)?)?;
+            retired
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            packed::verify_original(
+                directory,
+                &mut open_named_record(directory, target)?,
+                original,
+                context,
+            )?;
+            false
+        }
         Err(error) => return Err(error.into()),
-    }
+    };
     directory.sync_all()?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::CanonicalSynced);
-    remove_matching_stage(directory, staged, original, context)?;
+    if !stage_retired {
+        remove_matching_stage(directory, staged, original, context)?;
+    }
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::Complete);
     Ok(())

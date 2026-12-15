@@ -16,9 +16,30 @@ for the wire format, geometry, receiver rules and simulator measurements.
 The first 360 lit petals in each sector's shuffled order carry a 90-byte core.
 Each subsequent group of four adds a parity byte, up to 16 bytes per sector.
 `turns::carriers` returns the core positions. `turns::physical_carriers` includes
-the extra parity drawn by `FrameCells::set_turns`. The decoder tries the core
-first. A failed katakana read can use the band's verified polarity to score
-all sixteen symbols per tile again. Both retries require the bound lane CRC.
+the extra parity drawn by `FrameCells::set_turns`. The decoder tries the core,
+then the available parity. If both fail, it subtracts each orientation's mean
+score over short arcs to compensate for directional blur. If that fails,
+it estimates stronger light spill from the same template scores. It tries
+once more only if the winning scores have consistent leads across the sector.
+
+For unread field sectors, the decoder chooses between correcting uneven
+lighting and subtracting light from nearby petals before a single retry.
+When the pilot threshold fails, the band reader estimates the light and dark
+levels directly from the visible polarity tiles. A verified polarity lets it
+score all sixteen glyphs per tile again. A failed glyph word with sufficient
+contrast between candidates can retry on the central 8 × 8 samples. At
+the strongest fitted blur the retry uses a 6 × 6 grid across the tile and
+templates that downweight light from neighbouring tiles. For weak bands the
+reader can reuse these samples and subtract the light predicted by each
+neighbour's verified polarity. All retries require the same frame-bound CRC.
+
+Run `cargo run --release -p iroha_petal --example qualify -- 60 upright`
+to check glyph recovery (`K%`) separately from tile polarity (`P%`) at
+several projected sizes. The simulator checks every accepted band against
+the displayed data and counts both bands even when the camera clips one.
+Append `--sender-width 320` to rasterize the reference artwork at 320
+physical pixels instead of 768. The first line gives the sender's glyph
+and stroke sizes. The table reports the projected size in camera pixels.
 
 Every frame carries a beacon in a rotating petal sector. The rings repeat it every fourth
 frame. Both copies bind the metadata to the header and physical lane with CRC-32C. The receiver

@@ -1045,10 +1045,11 @@ absolute timeouts.
   stream codecs; `PetalDecoder.decode(_:)` reads one `PetalLuma` frame (any
   rotation, optionally mirrored) and `PetalScanSession` combines decoding,
   reassembly and idle/absolute timeouts. The field lanes are first read against
-  the light and dark levels of the finders; a lane that stays unreadable is read
-  again with every petal rescaled by its neighbourhood, so over-exposure,
-  veiling light, glare and shadows cancel out, and the pose (`PetalPose`) is
-  searched for lens distortion when the plain pose misses the outer petals.
+  the light and dark levels of the finders. The decoder searches the pose
+  (`PetalPose`) for lens distortion when it misses the outer petals. For unread
+  sectors it compares local contrast normalisation with subtraction of light
+  from nearby petals. Only the more uniformly separated result gets a second
+  Reed–Solomon search per sector, including when captures are averaged.
 - `PetalScanSession` averages up to four captures of each of the last six
   shown frames to recover field lanes lost to noise or display banding.
   Independently decoded lane headers identify each group; unkeyed or torn
@@ -1065,8 +1066,13 @@ absolute timeouts.
   `PetalFrameCells.setTurns(_:)` places the core and computes this parity.
   `turnWord(sector:)` returns the 90-byte core. The reader tries the core
   first. If it fails and extra parity is available, the reader retries with
-  up to 38 parity bytes, treating any missing suffix as erasures. Both
-  reads require the field-bound CRC-32C.
+  up to 38 parity bytes, treating any missing suffix as erasures. If the lane
+  still fails, the reader divides its sector into four arcs and removes each
+  turn position's mean score per arc to compensate for directional blur.
+  A final trial uses stronger neighbour subtraction on that sector's saved
+  samples. If score margins are consistent, it retries Reed–Solomon once
+  with one low-confidence byte erased per four available parity bytes.
+  Every attempt requires the field-bound CRC-32C.
   `PetalTurns.readTurns(_:frame:skip:)` fits pose offsets and camera blur
   from a sample of the carrier petals and their neighbours. If the fitted
   blur is too high the reader stops there. Otherwise it reuses the sampled
@@ -1086,12 +1092,16 @@ absolute timeouts.
   fits an affine correction, the camera's blur and the light and dark levels to
   them, and gives each data tile the polarity its level shows and the katakana
   whose template correlates best. The initial check also accepts the frames
-  before and after the square's, which a rolling shutter can show. Polarity
-  gets a final attempt with 13 erasures. If the glyph lane fails, a verified
-  polarity lane selects the light or dark template scores for each tile.
-  All 16 glyph scores contribute to a confidence estimate. The reader can
-  retry up to four times, erasing uncertain bytes and accepting only the
-  verified polarity frame's CRC-32C. `PetalScanSession` reads each band
+  before and after the square's, which a rolling shutter can show. If the pilot
+  threshold fails even with 13 erasures, the reader fits a new threshold to
+  visible polarity tiles and retries with 0, 7 or 13 erasures. If the glyph
+  lane fails, a verified polarity lane selects the light or dark template
+  scores for each tile. All 16 glyph scores contribute to a confidence estimate.
+  If four erasure trials fail, the reader can retry on the central 8 × 8
+  samples. At the strongest fitted blur it uses a 6 × 6 grid across the tile
+  and templates that downweight light from neighbours. For weak bands it can
+  reuse those samples to subtract light predicted by the four neighbours'
+  verified polarities. All retries require the verified polarity frame's CRC-32C. `PetalScanSession` reads each band
   once per shown frame with its own back-off. After merging,
   the session skips optional reads as soon as the payload verifies. If no band
   reads a lane it can try turns immediately. After a successful band read,

@@ -162,6 +162,103 @@ public sealed class PetalTurnTests
     }
 
     [Fact]
+    public void CenteredTurnRecoveryCancelsDirectionalBiasAndChecksTheFrame()
+    {
+        var header = new PetalLaneHeader(7, 77);
+        var data = PetalTurns.TurnData(header, 2, Atoms(11));
+        var core = PetalTurns.EncodeTurnLane(2, data);
+        var word = new byte[core.Length + PetalTurns.ExtraParity];
+        core.CopyTo(word, 0);
+        PetalTurns.EncodeExtension(2, core, word.AsSpan(core.Length));
+        foreach (var n in new[] { 90, 97, 106 })
+        {
+            var cells = PetalTurns.CarrierOrder(2).Take(4 * n).ToArray();
+            var scores = new double[cells.Length * 4];
+            for (var i = 0; i < cells.Length; i++)
+            {
+                var (band, slot) = PetalLayout.CellBandSlot(cells[i]);
+                var bin = ((2 * slot + band % 2) * 8 / PetalLayout.BandSlots[band]) % 4;
+                scores[4 * i + bin] = 1.5;
+                scores[4 * i + PetalTurns.CarrierPosition(word, i)] += 1.0;
+            }
+
+            var result = PetalTurns.RecoverCentered(2, header, cells, scores);
+            Assert.NotNull(result);
+            Assert.Equal(data, result.Data);
+            Assert.Equal((0, 0), (result.Corrected, result.Erasures));
+            Assert.Null(PetalTurns.RecoverCentered(2, header with { Frame = 78 }, cells, scores));
+        }
+    }
+
+    [Fact]
+    public void StrongerNeighbourCorrectionRequiresConsistentLeadsAndChecksTheHeader()
+    {
+        var header = new PetalLaneHeader(7, 77);
+        var data = PetalTurns.TurnData(header, 2, Atoms(11));
+        var core = PetalTurns.EncodeTurnLane(2, data);
+        var word = new byte[core.Length + PetalTurns.ExtraParity];
+        core.CopyTo(word, 0);
+        PetalTurns.EncodeExtension(2, core, word.AsSpan(core.Length));
+        foreach (var n in new[] { 90, 97, 106 })
+        {
+            var cells = PetalTurns.CarrierOrder(2).Take(4 * n).ToArray();
+            var initial = new double[cells.Length * 4];
+            var final = new double[initial.Length];
+            Assert.Null(PetalTurns.RecoverSpill(2, header, cells, final, initial.ToArray()));
+            for (var i = 0; i < cells.Length; i++)
+            {
+                var winner = PetalTurns.CarrierPosition(word, i);
+                initial[4 * i + (winner ^ 1)] = 4.0;
+                final[4 * i + (winner ^ 1)] = 2.0;
+                initial[4 * i + winner] = final[4 * i + winner] = 1.0;
+            }
+
+            Assert.Null(PetalTurns.RecoverCentered(2, header, cells, final));
+            var result = PetalTurns.RecoverSpill(2, header, cells, final, initial.ToArray());
+            Assert.NotNull(result);
+            Assert.Equal(data, result.Data);
+            Assert.Equal((n - PetalTurns.TurnDataLength) / 4, result.Erasures);
+            Assert.Null(PetalTurns.RecoverSpill(2, header with { Frame = 78 }, cells, final, initial.ToArray()));
+
+            // A single outlier leaves a decodable word but fails the consistency gate.
+            final[PetalTurns.CarrierPosition(word, 0)] += 10.0;
+            var adjusted = final.Zip(initial, static (f, i) => 1.875 * f - 0.875 * i).ToArray();
+            Assert.NotNull(PetalTurns.RecoverCentered(2, header, cells, adjusted));
+            Assert.Null(PetalTurns.RecoverSpill(2, header, cells, final, initial.ToArray()));
+        }
+    }
+
+    [Fact]
+    public void Rotated720pCaptureRecoversTurnsFromTheSameSamples()
+    {
+        // Rotated older-phone camera, qualification trial 229.
+        const ushort frame = 36854;
+        var payload = Enumerable.Range(0, 900)
+            .Select(static i => (byte)(unchecked((uint)i * 2_654_435_761u) >> 11)).ToArray();
+        var encoder = new PetalStreamEncoder(payload, 2);
+        var source = Rendered(encoder.Cells(frame));
+        var config = PetalCaptureConfig.Legacy() with
+        {
+            Seed = 230, RotationDeg = 150.52497788783896, TiltXDeg = 9.921043494987096,
+            TiltYDeg = -4.363714116533989, ShiftX = 0.01639777116753753,
+            ShiftY = 0.012410679201213963, GradientDeg = 332.30781561443496,
+        };
+        var image = PetalCaptureSimulator.Capture(source, PetalCaptureSimulator.FitToFrame(config, 4.0));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var turns = PetalTurns.ReadTurns(image, decoded.Frame);
+        var expected = encoder.LaneData(frame).Turns;
+        (int Corrected, int Erasures)[] counts = [(19, 9), (22, 9), (7, 0), (10, 0)];
+        for (var sector = 0; sector < turns.Length; sector++)
+        {
+            var read = turns[sector];
+            Assert.NotNull(read);
+            Assert.Equal(expected[sector], read.Data);
+            Assert.Equal(counts[sector], (read.Corrected, read.Erasures));
+        }
+    }
+
+    [Fact]
     public void MissingParityNeverCountsAsAnObservedErasure()
     {
         var header = new PetalLaneHeader(8, 11);

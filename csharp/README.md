@@ -658,9 +658,10 @@ When the ring is unreadable the field reader tries all allowed rotations and
 reflections in gate-score order. Every petal is one bit: its level, normalised by the light and dark levels measured
 at the finders, is compared with a two-means threshold of its sector and colour
 class. When a plain pose leaves a field lane unread, the decoder searches the pose
-for radial lens distortion (`PetalPose.Distortion`), then reads the sectors still
-unread from local levels that rescale every petal by its 32-unit neighbourhood,
-which cancels shadows, glare, banding and veiling light. `PetalScanSession` follows
+for radial lens distortion (`PetalPose.Distortion`). For each sector still unread,
+the decoder compares local contrast in 32-unit neighbourhoods with levels
+sharpened by subtracting light spill from nearby petals. It retries once with
+the estimate that best separates light and dark cells. `PetalScanSession` follows
 the code from frame to frame and also averages the field evidence of up to four
 captures of each of six shown frames to recover missing field lanes. Independently
 decoded headers must agree, and recovered lane headers must name that frame.
@@ -669,16 +670,21 @@ recovery separately from individual captures (`LaneD`, `FieldLanes`); reset and
 stream timeouts discard held evidence. `PetalDecoder.FieldEvidence` and
 `MergeFields` expose the same low-level read.
 
-`PetalTurns.ReadTurns` reads the turn lanes of the field lanes a capture decoded:
-it samples every carrier petal in its own outward frame under a smooth correction
+`PetalTurns.ReadTurns` reads turns from the sectors whose field lanes decoded.
+It samples every carrier petal in its own outward frame under a smooth correction
 of the pose, fits the blur under which the petals and their lit neighbours explain
 the image, and gives each carrier the turn whose template matches best once its
 neighbours are subtracted. The reader tries the core first. A failed read can use
 the extra parity, correcting up to 19 unknown byte errors when all 16 extra
-bytes are present. Both paths require the turn lane's CRC-32C to match
-its sector and field header. A
-camera too soft to resolve the petals' shapes reads no turn lane and loses nothing
-else. The session tries each turn lane once per shown frame (`PetalScanOutcome.Turned`,
+bytes are present. If the lane is still unreadable, the reader divides the
+sector into four arcs and subtracts the mean score for each orientation in
+each arc before retrying with the same samples. If that fails, the reader
+uses the scores from before and after neighbour subtraction to increase
+the correction for light spill. It makes one final attempt only when the
+new winning margins are consistent across carriers. Every attempt requires the
+turn lane's CRC-32C to match its sector and field header. A camera too soft
+to resolve petal shapes can still read the other lanes.
+The session tries each turn lane once per shown frame (`PetalScanOutcome.Turned`,
 `PetalScanStats.TurnTries` and `TurnLanes`) and, after tries that read nothing,
 passes over the next captures that would try one, at most `TurnBackoff` of them.
 `PetalTurns.ObservedTurns` reports every carrier's decided turn, including
@@ -696,11 +702,16 @@ light tiles from dark ones; each data tile then takes the polarity its level sho
 the glyph whose template correlates best. A lane passes when its Reed–Solomon codeword
 decodes (with an erasure schedule) into data whose check matches the square's frame,
 the frame after it or the frame before it (a rolling shutter or a stale display can
-show a band from a neighbouring frame). Polarity has one additional attempt
-with 13 erasures. If the glyph lane fails and polarity passes, the reader
-uses the verified tile colours and all 16 glyph scores to rank uncertain
-bytes. It can try up to four more erasure counts. Each retry requires a
-valid codeword and the exact frame identified by polarity.
+show a band from a neighbouring frame). If a polarity lane fails even with
+13 erasures, the reader fits light and dark levels to the visible polarity
+tiles and retries with 0, 7 or 13 erasures. If the glyph lane fails and
+polarity passes, the reader uses the verified tile colours and all 16 glyph
+scores to rank uncertain bytes. If the four erasure trials fail, the reader
+can retry on the central 8 × 8 samples. At the strongest fitted blur it
+uses a 6 × 6 grid across the tile and templates that downweight light from
+neighbouring tiles. For weak bands it can reuse those samples to subtract
+the light predicted by the four neighbours' verified polarities.
+Each retry requires a valid codeword and the exact frame identified by polarity.
 A phone held upright sees both bands. A camera framing only the square
 can still recover the payload. The session reads each band
 once per shown frame (`PetalScanOutcome.Kana`, `PetalScanStats.KanaTries` and

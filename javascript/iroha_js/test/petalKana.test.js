@@ -43,6 +43,13 @@ import {
   trackPetalFrame,
   turnFirstId,
 } from "../src/petal.js";
+import {
+  blurredGlyph,
+  blurredTemplate,
+  neighbourBias,
+  neighbourMasks,
+  recoverPolarity,
+} from "../src/petal/kana.js";
 import { renderPetalSquare } from "../src/petal/render.js";
 
 const hex = (bytes) => Buffer.from(bytes).toString("hex");
@@ -349,6 +356,67 @@ test("kana templates are unit vectors that tell the glyphs apart", () => {
   assert.throws(() => kanaTemplateProbe(0, 0, true, 12, 0), RangeError);
 });
 
+test("the strongest blur's 6 × 6 weights recover each pooled glyph", () => {
+  const choice = {};
+  for (const light of [false, true]) {
+    const full = Array.from({ length: 16 }, (_, glyph) =>
+      Float64Array.from({ length: GRID * GRID }, (_, p) =>
+        kanaTemplateProbe(4, glyph, light, p % GRID, Math.floor(p / GRID))));
+    const templates = full.map((t) => blurredTemplate(t));
+    // Rust broad_templates at glyph 12, row 2, column 1, after weighted normalization.
+    const expected = light ? 0.1932135022770359 : -0.08506717349999725;
+    assert.ok(Math.abs(templates[12][13] - expected) < 1e-12);
+    const corrected = full.map((t) => blurredTemplate(t, true));
+    const bias = neighbourBias(corrected, light);
+    assert.deepEqual(bias[0], new Float64Array(16));
+    assert.ok(Math.abs(corrected[12][13] - (light ? 0.22731284890939912 : -0.023755836280411488)) < 1e-12);
+    assert.ok(Math.abs(bias[5][12] - (light ? 1.5240045699804678 : -13.173213059812515)) < 1e-12);
+    for (const [glyph, weights] of templates.entries()) {
+      assert.equal(weights.length, 36);
+      assert.ok(Math.abs(weights.reduce((sum, v) => sum + v, 0)) < 1e-12);
+      const samples = new Float64Array(36);
+      for (const [p, value] of full[glyph].entries()) {
+        samples[Math.floor(p / 24) * 6 + Math.floor((p % GRID) / 2)] += value / 4;
+      }
+      const energy = samples.reduce((sum, v) => sum + v * v, 0);
+      blurredGlyph(samples, energy, templates, choice);
+      assert.equal(choice.glyph, glyph);
+      assert.ok(choice.confidence > 0);
+    }
+  }
+});
+
+test("strong blur scores use the top gap and give ties and flat tiles zero confidence", () => {
+  const choice = {};
+  const templates = Array.from({ length: 16 }, () => new Float64Array(36));
+  const samples = new Float64Array(36);
+  samples.set([1, -1]);
+  templates[3] = samples;
+  blurredGlyph(samples, 2, templates, choice);
+  assert.deepEqual(choice, { glyph: 3, confidence: 4 / (4 + 2 / 4096) });
+  const bias = new Float64Array(16);
+  bias[3] = 1;
+  blurredGlyph(samples, 2, templates, choice, bias);
+  assert.deepEqual(choice, { glyph: 3, confidence: 1 / (1 + 2 / 16384) });
+  templates[7] = samples;
+  blurredGlyph(samples, 2, templates, choice);
+  assert.deepEqual(choice, { glyph: 3, confidence: 0 });
+  blurredGlyph(new Float64Array(36), 0, templates, choice);
+  assert.deepEqual(choice, { glyph: 0, confidence: 0 });
+});
+
+test("neighbour masks include pilots and the two fixed light tiles without wrapping", () => {
+  const masks = new Uint8Array(PETAL_KANA.dataTiles);
+  for (const band of [0, 1]) {
+    const signs = new Uint8Array(PETAL_KANA.polarity.wordLen);
+    neighbourMasks(band, signs, masks);
+    assert.equal(masks[0], 1);
+    assert.deepEqual([...masks.slice(-3)], [2, 2, 3]);
+    neighbourMasks(band, signs.fill(255), masks);
+    assert.deepEqual([masks[0], masks.at(-1)], [11, 7]);
+  }
+});
+
 // ---------------------------------------------------------------- rendering
 
 test("katakana tiles show their polarity and glyph", () => {
@@ -405,6 +473,27 @@ test("katakana tiles show their polarity and glyph", () => {
 function kanaStream() {
   return new PetalStreamEncoder(payload(3000, 3), 2);
 }
+
+test("a polarity retry clusters only visible polarity tiles and verifies the frame", () => {
+  const encoder = kanaStream();
+  const header = { tag: encoder.meta.tag, frame: 5 };
+  const data = encoder.laneData(5).kana[0];
+  const word = encodeKanaLane("P0", data);
+  const read = new Uint8Array(298).fill(1);
+  const means = Float64Array.from(read, (_, i) => ((word[i >> 3] >> (7 - (i & 7))) & 1) ? 128 : 42);
+  means.fill(1e8, 296);
+  const result = recoverPolarity(0, { ...header, frame: 4 }, read, means);
+  assert.deepEqual(result, { data, header, corrected: 0, erasures: 0 });
+  assert.equal(recoverPolarity(0, { ...header, frame: 7 }, read, means), null);
+  assert.equal(recoverPolarity(0, { ...header, tag: header.tag ^ 1 }, read, means), null);
+  read.fill(0, 0, 88);
+  means.fill(1e8, 0, 88);
+  const partial = recoverPolarity(0, header, read, means);
+  assert.deepEqual(partial?.data, data);
+  assert.equal(partial.erasures, 7);
+  read.fill(0, 0, 296);
+  assert.equal(recoverPolarity(0, header, read, means), null);
+});
 
 test("a clean card reads all four kana lanes and skips what it is told", () => {
   const encoder = kanaStream();
@@ -553,6 +642,40 @@ function headerOf(frame) {
   return frame.atomPackets()[0]?.header ?? frame.beacon().header;
 }
 
+test("small 480p glyphs use the verified band frame even when the square is a frame ahead", () => {
+  const entry = captureFixture.captures.find(({ name }) => name === "small-480p");
+  const image = captureLuma(entry);
+  const frame = decodePetalFrame(image);
+  const header = headerOf(frame);
+  const next = { tag: header.tag, frame: header.frame + 1 };
+  const [p, k, p1, k1] = readKana(image, frame, next, [false, true]);
+  assert.deepEqual([p.header, k.header], [header, header]);
+  assert.equal(hex(k.data), entry.kana_data[1]);
+  assert.deepEqual([p1, k1], [null, null]);
+  assert.deepEqual(readKana(image, frame, { ...next, tag: next.tag ^ 1 }), [null, null, null, null]);
+});
+
+test("neighbour correction recovers a 480p band after extra blur", () => {
+  const entry = captureFixture.captures.find(({ name }) => name === "small-480p");
+  const image = captureLuma(entry);
+  const { width, data } = image;
+  for (let pass = 0; pass < 3; pass += 1) {
+    for (const step of [1, width]) {
+      const source = data.slice();
+      for (let p = step; p < data.length - step; p += 1) {
+        if (step === 1 && (p % width === 0 || p % width === width - 1)) continue;
+        data[p] = (source[p - step] + 2 * source[p] + source[p + step] + 2) >> 2;
+      }
+    }
+  }
+  const frame = decodePetalFrame(image);
+  const header = headerOf(frame);
+  const [, glyph] = readKana(image, frame, header, [false, true]);
+  assert.deepEqual(glyph.header, header);
+  assert.equal(hex(glyph.data), entry.kana_data[1]);
+  assert.deepEqual([glyph.corrected, glyph.erasures], [14, 7]);
+});
+
 /**
  * What the reference band reader (`read_kana` with no band passed over, under the header the
  * capture's lanes name) reads from the golden captures: corrected/erasures per kana lane, and per
@@ -564,7 +687,7 @@ const REFERENCE_KANA = Object.freeze({
   "modern-720p-rotated": ["P0:13/13 K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286"],
   "legacy-540p-tilted": ["P0:- K0:- P1:8/0 K1:-", "0:3/5/188 1:3/6/255"],
   "soft-480p-blur1.9": ["P0:12/8 K0:- P1:15/13 K1:-", "0:4/5/285 1:4/4/242"],
-  "small-480p": ["P0:2/0 K0:- P1:0/0 K1:-", "0:4/6/294 1:4/6/294"],
+  "small-480p": ["P0:2/0 K0:7/7 P1:0/0 K1:9/7", "0:4/6/294 1:4/6/294"],
   "selfie-mirrored-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/145 1:2/4/110"],
   "overexposed-540p": ["P0:- K0:- P1:12/8 K1:28/23", "0:2/5/207 1:2/6/250"],
   "veiled-720p": ["P0:6/0 K0:16/0 P1:0/0 K1:10/0", "0:2/6/283 1:2/8/298"],

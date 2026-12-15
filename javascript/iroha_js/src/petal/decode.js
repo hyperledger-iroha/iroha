@@ -13,8 +13,8 @@
 // distortion: a cheap camera's barrel distortion moves the petals by a third
 // of their pitch at the edge of a 480p frame, while the finders that fix the
 // homography sit far outside the field. Sectors the finder levels leave
-// unread are read again from local levels, which shadows, glare, banding and
-// veiling light do not disturb. A scan session follows a code from one frame
+// unread get one retry with local contrast correction or a model of light
+// spilled from nearby petals. A scan session follows a code from one frame
 // to the next by tracking its pose instead of searching again.
 //
 // A camera can capture a recovery card several times. `fieldEvidence` keeps what
@@ -66,7 +66,7 @@ import {
 } from "./layout.js";
 import { finderCandidates, followFinder } from "./locate.js";
 import { parseAtomLane, parseDLane } from "./stream.js";
-import { PetalError, clamp, fmax, fmin, totalCmp } from "./support.js";
+import { PetalError, clamp, fmax, fmin, totalCmp, twoMeans } from "./support.js";
 
 /**
  * Distortion steps tried, relative to the starting pose, when a plain pose leaves field lanes
@@ -401,44 +401,6 @@ export function decodeWithErasures(lane, word, confidence) {
 }
 
 /**
- * The two-means threshold of the first `count` values: start at their mean, then move to the
- * midpoint of the means of the values above and at or below the threshold, at most eight times,
- * stopping when it moves less than 1e-4 or one side is empty. Sums run in the order given.
- * Exported for tests only.
- */
-export function twoMeans(values, count = values.length) {
-  let sum = -0;
-  for (let index = 0; index < count; index += 1) sum += values[index];
-  let threshold = sum / count;
-  for (let round = 0; round < 8; round += 1) {
-    let low = 0;
-    let lows = 0;
-    let high = 0;
-    let highs = 0;
-    for (let index = 0; index < count; index += 1) {
-      const value = values[index];
-      if (value > threshold) {
-        high += value;
-        highs += 1;
-      } else {
-        low += value;
-        lows += 1;
-      }
-    }
-    if (lows === 0 || highs === 0) {
-      break;
-    }
-    const next = 0.5 * (low / lows + high / highs);
-    const moved = Math.abs(next - threshold);
-    threshold = next;
-    if (moved < 1e-4) {
-      break;
-    }
-  }
-  return threshold;
-}
-
-/**
  * The level of every field cell under one pose, normalised by the finder levels; written to
  * `out` (allocated when omitted) and returned. Exported for tests only.
  */
@@ -467,6 +429,10 @@ export function neighbourhoods() {
   if (neighbourTable === null) {
     const start = new Uint32Array(FIELD_CELLS + 1);
     const lists = [];
+    const nearStart = new Uint32Array(FIELD_CELLS + 1);
+    const totals = new Float64Array(FIELD_CELLS);
+    const close = [];
+    const rawWeights = [];
     let total = 0;
     let longest = 0;
     for (let cell = 0; cell < FIELD_CELLS; cell += 1) {
@@ -476,11 +442,17 @@ export function neighbourhoods() {
       const first = BAND_OFFSETS[Math.max(band - 3, 0)];
       const last = BAND_OFFSETS[Math.min(band + 4, BAND_COUNT)];
       const around = [];
+      nearStart[cell] = close.length;
       for (let other = first; other < last; other += 1) {
         const dx = CELL_CENTER_X[other] - x;
         const dy = CELL_CENTER_Y[other] - y;
-        if (dx * dx + dy * dy <= NEIGHBOURHOOD * NEIGHBOURHOOD) {
-          around.push(other);
+        const distance2 = dx * dx + dy * dy;
+        if (distance2 <= NEIGHBOURHOOD * NEIGHBOURHOOD) around.push(other);
+        if (cell !== other && distance2 < 16 * 16) {
+          const weight = 16 - Math.sqrt(distance2);
+          close.push(other);
+          rawWeights.push(weight);
+          totals[cell] += weight;
         }
       }
       start[cell] = total;
@@ -494,7 +466,11 @@ export function neighbourhoods() {
     const sorted = new Float64Array(longest);
     // one view per neighbourhood size, so sorting a neighbourhood allocates nothing
     const views = Array.from({ length: longest + 1 }, (_, length) => sorted.subarray(0, length));
-    neighbourTable = Object.freeze({ start, cells, sorted, views });
+    nearStart[FIELD_CELLS] = close.length;
+    neighbourTable = Object.freeze({
+      start, cells, sorted, views, nearStart, totals,
+      nearCells: Uint16Array.from(close), weights: Float64Array.from(rawWeights),
+    });
   }
   return neighbourTable;
 }
@@ -507,24 +483,26 @@ export function neighbourhoods() {
  * returns it. Exported for tests only.
  */
 export function localLevels(levels, out = new Float64Array(FIELD_CELLS)) {
-  const { start, cells, views } = neighbourhoods();
-  for (let cell = 0; cell < FIELD_CELLS; cell += 1) {
-    const begin = start[cell];
-    const length = start[cell + 1] - begin;
-    const values = views[length];
-    for (let index = 0; index < length; index += 1) values[index] = levels[cells[begin + index]];
-    // ascending, -0 before +0 and NaN last: the reference's `total_cmp` order
-    values.sort();
-    const ends = Math.max(Math.min(NEIGHBOURHOOD_ENDS, Math.floor(length / 2)), 1);
-    let low = -0;
-    for (let index = 0; index < ends; index += 1) low += values[index];
-    low /= ends;
-    let high = -0;
-    for (let index = length - ends; index < length; index += 1) high += values[index];
-    high /= ends;
-    out[cell] = (levels[cell] - low) / fmax(high - low, 0.05);
-  }
+  const table = neighbourhoods();
+  for (let cell = 0; cell < FIELD_CELLS; cell += 1) out[cell] = localLevel(levels, cell, table);
   return out;
+}
+
+function localLevel(levels, cell, { start, cells, views }) {
+  const begin = start[cell];
+  const length = start[cell + 1] - begin;
+  const values = views[length];
+  for (let index = 0; index < length; index += 1) values[index] = levels[cells[begin + index]];
+  // ascending, -0 before +0 and NaN last: the reference's `total_cmp` order
+  values.sort();
+  const ends = Math.max(Math.min(NEIGHBOURHOOD_ENDS, Math.floor(length / 2)), 1);
+  let low = -0;
+  for (let index = 0; index < ends; index += 1) low += values[index];
+  low /= ends;
+  let high = -0;
+  for (let index = length - ends; index < length; index += 1) high += values[index];
+  high /= ends;
+  return (levels[cell] - low) / fmax(high - low, 0.05);
 }
 
 // Bit positions (within a sector's 840 bit cells) of the light and the pink cells.
@@ -606,9 +584,46 @@ export function readSectors(levels, skip, results) {
 
 const LEVELS_LOCAL = new Float64Array(FIELD_CELLS);
 
+/** Compare how tightly the lit and dark values cluster, independent of scale. */
+function separationQuality(values) {
+  const threshold = twoMeans(values);
+  let magnitude = 0;
+  let square = 0;
+  for (const value of values) {
+    const delta = value - threshold;
+    magnitude += Math.abs(delta);
+    square += delta * delta;
+  }
+  return (magnitude * magnitude) / Math.max(square, 1e-12);
+}
+
+/** Choose one secondary read per failed sector, including for merged captures.
+ * Use the original levels to estimate light from nearby petals. A tie keeps
+ * the local contrast correction. Neither changes the captured evidence.
+ */
+export function retryLevels(levels, skip) {
+  const table = neighbourhoods();
+  const { nearStart, nearCells, weights, totals } = table;
+  LEVELS_LOCAL.set(levels);
+  for (let sector = 0; sector < SECTORS; sector += 1) {
+    if (skip[sector]) continue;
+    const order = SECTOR_CELL_LIST[sector];
+    for (let bit = 0; bit < FIELD_BITS; bit += 1) {
+      const cell = order[bit];
+      let sum = -0;
+      for (let i = nearStart[cell]; i < nearStart[cell + 1]; i += 1) sum += weights[i] * levels[nearCells[i]];
+      SECTOR_VALUES[bit] = levels[cell] - 0.6 * (sum / Math.max(totals[cell], 1e-8));
+      CLASS_VALUES[bit] = localLevel(levels, cell, table);
+    }
+    const chosen = separationQuality(SECTOR_VALUES) > separationQuality(CLASS_VALUES) ? SECTOR_VALUES : CLASS_VALUES;
+    for (let bit = 0; bit < FIELD_BITS; bit += 1) LEVELS_LOCAL[order[bit]] = chosen[bit];
+  }
+  return LEVELS_LOCAL;
+}
+
 /**
  * The field lanes read from normalised cell levels, skipping the sectors in `skip`; sectors the
- * levels leave unread are read again from their `localLevels`. Writes the results to `results`
+ * levels leave unread are read again using `retryLevels`. Writes the results to `results`
  * and returns the separation of the first read. Exported for tests only.
  */
 export function readFields(levels, skip, results) {
@@ -623,7 +638,7 @@ export function readFields(levels, skip, results) {
   }
   if (unread) {
     const retry = [null, null, null, null];
-    readSectors(localLevels(levels, LEVELS_LOCAL), retrySkip, retry);
+    readSectors(retryLevels(levels, retrySkip), retrySkip, retry);
     for (let sector = 0; sector < SECTORS; sector += 1) {
       if (results[sector] === null) results[sector] = retry[sector];
     }
@@ -668,12 +683,12 @@ function readFieldAt(image, dstX, dstY, distortion, inferred, levels) {
   return { pose, reference, levels, fields, decoded: countDecoded(fields), separation };
 }
 
-/** Reads the sectors a field read left unread again from its `localLevels`. */
+/** Retries only the sectors the finder levels left unread. */
 function finishRead(read) {
   if (read.decoded < SECTORS) {
     const skip = read.fields.map((field) => field !== null);
     const retry = [null, null, null, null];
-    readSectors(localLevels(read.levels, LEVELS_LOCAL), skip, retry);
+    readSectors(retryLevels(read.levels, skip), skip, retry);
     for (let sector = 0; sector < SECTORS; sector += 1) {
       if (read.fields[sector] === null) read.fields[sector] = retry[sector];
     }
@@ -687,7 +702,7 @@ function finishRead(read) {
  * `start`, and searches the distortion while some field lane stays unread: `start` plus each of
  * `DISTORTION_STEPS` in turn, then the best +-`DISTORTION_REFINE`. The pose that decodes the most
  * lanes wins (ties: the clearer separation); the search stops once every lane decodes. Lanes the
- * winning pose still leaves unread are read again from its `localLevels`.
+ * winning pose still leaves unread are read again using `retryLevels`.
  */
 function readFieldSearching(image, dstX, dstY, start, inferred) {
   let best = readFieldAt(image, dstX, dstY, start, inferred, LEVELS_BEST);
@@ -995,8 +1010,8 @@ function decodeCandidate(image, options, set) {
  * `inferredCorner`). Orientations are ranked by the ring gates; lane D is tried under the best
  * three, the field lanes under all allowed orientations. Every petal is thresholded per codeword and colour
  * class; the pose is searched for lens distortion while field lanes stay unread, and lanes the
- * finder levels cannot read (shadows, glare, banding, veiling light) are read again from local
- * levels. An orientation is accepted when lane D or a field lane decodes.
+ * finder levels cannot read get one retry with local contrast correction or subtraction of
+ * light from nearby petals. An orientation is accepted when lane D or a field lane decodes.
  *
  * @param {{width: number, height: number, data: Uint8Array | Uint8ClampedArray}} image luma plane
  * @param {{tryMirrored?: boolean, maxPixels?: number}} [options]
@@ -1199,7 +1214,7 @@ const LEVELS_MEAN = new Float64Array(FIELD_CELLS);
 /**
  * The field lanes from several captures of one shown frame: the cell-by-cell mean of their
  * levels (summed in capture order, then divided by the number of captures), read as one
- * capture's levels are, local read included. Averaging cancels the sensor noise, banding and
+ * capture's levels are, including the secondary read. Averaging cancels the sensor noise, banding and
  * shake that differ between captures; one evidence reads exactly the field lanes the decoder
  * read from that capture's pose. The caller checks that every evidence comes from captures of the
  * same shown frame: a lane read here names its frame in its own header. Sectors flagged in `skip`

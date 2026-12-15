@@ -32,11 +32,12 @@
 // moves every tile of the band. The pilots also pick the blur of the glyph
 // templates and the levels that tell light tiles from dark ones. Each data tile
 // then takes the polarity its mean level shows and the glyph whose template
-// correlates best with its samples.
+// correlates best with its samples. The reader can retry polarity by clustering
+// tile levels and score glyphs again under verified polarities.
 //
 // Every floating-point expression follows the reference operation by operation
-// (sums over a sequence start at -0 like Rust's `Iterator::sum`; the only `exp`
-// is in the template blur weights). The templates are built once, on first use,
+// (sums over a sequence start at -0 like Rust's `Iterator::sum`).
+// The templates are built once, on first use,
 // and the reader's buffers are reused, so a read allocates almost nothing.
 //
 // This module does not import `lanes.js` (which imports it for the tile
@@ -50,13 +51,17 @@ import {
   CANVAS,
   KANA_BANDS,
   KANA_BAND_DATA_TILES,
+  KANA_COLUMNS,
   KANA_DATA_TILE_LIST,
   KANA_PILOTS,
   KANA_PILOT_SYMBOLS,
   KANA_PILOT_TILE_LIST,
+  KANA_ROWS,
   KANA_TILE,
   KANA_TILE_COUNT,
+  TILE_COLUMN,
   TILE_PILOT,
+  TILE_ROW,
   TILE_X,
   TILE_Y,
   kanaInkedAt,
@@ -64,7 +69,7 @@ import {
 } from "./layout.js";
 import { PetalXorshift32 } from "./prng.js";
 import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE, rsCorrect } from "./rs.js";
-import { PetalError, fmax, fmin, requireIndex, toBytes, totalCmp } from "./support.js";
+import { PetalError, fmax, fmin, requireIndex, toBytes, totalCmp, twoMeans } from "./support.js";
 
 /** Bytes of a fountain atom (`ATOM_LEN` of `lanes.js`). */
 const ATOM_LEN = 16;
@@ -426,6 +431,8 @@ function gridPoint(i, side) {
 
 /** The fine grid's offsets from the tile centre on either axis. */
 const FINE_OFFSETS = Float64Array.from({ length: KANA_GRID }, (_, i) => gridPoint(i, KANA_GRID) - HALF_TILE);
+// Exclude the two outer rows and columns on each side, retaining the original sample spacing.
+const INNER_OFFSETS = FINE_OFFSETS.subarray(2, -2);
 /** The coarse grid's offsets from the tile centre on either axis. */
 const COARSE_OFFSETS = Float64Array.from({ length: KANA_COARSE_GRID }, (_, i) => gridPoint(i, KANA_COARSE_GRID) - HALF_TILE);
 
@@ -675,11 +682,13 @@ const LINE_Y = new Float64Array(KANA_PILOTS);
 const LINE = new Float64Array(2);
 // the band's readings, in data order
 const TILE_READ = new Uint8Array(KANA_DATA_TILES);
+const TILE_MEAN = new Float64Array(KANA_DATA_TILES);
 const TILE_LIGHT = new Uint8Array(KANA_DATA_TILES);
 const TILE_MARGIN = new Float64Array(KANA_DATA_TILES);
 const TILE_GLYPH = new Uint8Array(KANA_DATA_TILES);
 const TILE_LEAD = new Float64Array(KANA_DATA_TILES);
 const SCORES = new Float64Array(GLYPH_COUNT);
+const GLYPH_CHOICE = { glyph: 0, confidence: 0 };
 // Retain both sets of correlations for a single band. The first read uses their maxima.
 const LIGHT_SCORES = new Float64Array(KANA_DATA_TILES * GLYPH_COUNT);
 const DARK_SCORES = new Float64Array(KANA_DATA_TILES * GLYPH_COUNT);
@@ -1157,6 +1166,7 @@ function observeInto(image, pose, band) {
       if (glyph !== first) second = fmax(second, SCORES[glyph]);
     }
     TILE_READ[i] = 1;
+    TILE_MEAN[i] = mean;
     TILE_LIGHT[i] = mean > threshold ? 1 : 0;
     TILE_MARGIN[i] = Math.abs(mean - threshold) / half;
     TILE_GLYPH[i] = first;
@@ -1168,13 +1178,18 @@ function observeInto(image, pose, band) {
 }
 
 const POLARITY_ERASURES = [0, 2, 4, 5, 8, 13];
+const RECLUSTERED_ERASURES = [0, 7, 13];
 const GLYPH_ERASURES = [0, 4, 8, 11, 16];
 const SOFT_ERASURES = [7, 15, 23, 29];
 
 /** Try only the specified erasure schedule, sorting on first failure for clean reads. */
-function decodeKanaWord(spec, header, word, confidence, soft = false) {
-  const frames = soft ? [header.frame] : [header.frame, (header.frame + 1) & 0xffff, (header.frame - 1) & 0xffff];
-  const counts = soft ? SOFT_ERASURES : spec.glyph ? GLYPH_ERASURES : POLARITY_ERASURES;
+function decodeKanaWord(spec, header, word, confidence, retry = false) {
+  const frames = retry && spec.glyph
+    ? [header.frame]
+    : [header.frame, (header.frame + 1) & 0xffff, (header.frame - 1) & 0xffff];
+  const counts = spec.glyph
+    ? (retry ? SOFT_ERASURES : GLYPH_ERASURES)
+    : (retry ? RECLUSTERED_ERASURES : POLARITY_ERASURES);
   let order;
   for (const erasures of counts) {
     if (erasures && !order) {
@@ -1200,9 +1215,204 @@ function decodeKanaWord(spec, header, word, confidence, soft = false) {
   return null;
 }
 
+/** Re-centre and normalize each cropped template on the same 8 × 8 points as the retry. */
+function innerTemplate(template) {
+  const side = INNER_OFFSETS.length;
+  const inner = new Float64Array(side * side);
+  let sum = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    inner[i] = template[(Math.floor(i / side) + 2) * KANA_GRID + (i % side) + 2];
+    sum += inner[i];
+  }
+  const mean = sum / inner.length;
+  for (let i = 0; i < inner.length; i += 1) inner[i] -= mean;
+  return scaled(inner, norm(inner));
+}
+
+// Centred sum and difference of opposing edges decaying as 4^(-distance)
+// for the ordinary read and 3^(-distance) when accounting for neighbours.
+const EDGE_PROFILES = [[38, -13, -25, -25, -13, 38], [341, 84, 16, -16, -84, -341]];
+const NEIGHBOUR_PROFILES = [[23, -7, -16, -16, -7, 23], [121, 39, 9, -9, -39, -121]];
+
+/** Pool the strongest blur's fine template and suppress light from neighbouring tiles. */
+export function blurredTemplate(full, corrected = false) {
+  const side = KANA_COARSE_GRID;
+  const pooled = new Float64Array(COARSE_POINTS);
+  for (let p = 0; p < COARSE_POINTS; p += 1) {
+    const j = 2 * (Math.floor(p / side) * KANA_GRID + (p % side));
+    pooled[p] = (full[j] + full[j + 1] + full[j + KANA_GRID] + full[j + KANA_GRID + 1]) * 0.25;
+  }
+  if (corrected) {
+    // Separable [1,3,1]/5 filter with the nearest sample repeated at each edge.
+    for (const step of [1, side]) {
+      const source = pooled.slice();
+      for (let p = 0; p < COARSE_POINTS; p += 1) {
+        const i = Math.floor(p / step) % side;
+        const left = i === 0 ? source[p] : source[p - step];
+        const right = i + 1 === side ? source[p] : source[p + step];
+        pooled[p] = (left + 3 * source[p] + right) / 5;
+      }
+    }
+  }
+  let sum = 0;
+  for (const value of pooled) sum += value;
+  const mean = sum / COARSE_POINTS;
+  for (let p = 0; p < COARSE_POINTS; p += 1) pooled[p] -= mean;
+  const weights = pooled.slice();
+  for (const axis of corrected ? NEIGHBOUR_PROFILES : EDGE_PROFILES) {
+    let dx = 0;
+    let dy = 0;
+    for (let p = 0; p < COARSE_POINTS; p += 1) {
+      dx += pooled[p] * axis[p % side];
+      dy += pooled[p] * axis[Math.floor(p / side)];
+    }
+    const scale = (corrected ? 0.75 : 0.9375) / (side * dot(axis, axis));
+    for (let p = 0; p < COARSE_POINTS; p += 1) {
+      weights[p] -= (dx * axis[p % side] + dy * axis[Math.floor(p / side)]) * scale;
+    }
+  }
+  return scaled(weights, Math.sqrt(dot(weights, pooled)));
+}
+
+/** Precompute score offsets for the 16 patterns of light neighbours. */
+export function neighbourBias(templates, light) {
+  const side = KANA_COARSE_GRID;
+  const edge = Float64Array.from({ length: side }, (_, i) => 1 / 3 ** i);
+  const profile = new Float64Array(COARSE_POINTS);
+  return Array.from({ length: 16 }, (_, mask) => {
+    for (let y = 0; y < side; y += 1) {
+      for (let x = 0; x < side; x += 1) {
+        let value = mask & 1 ? edge[x] : 0;
+        if (mask & 2) value += edge[side - 1 - x];
+        if (mask & 4) value += edge[y];
+        if (mask & 8) value += edge[side - 1 - y];
+        profile[y * side + x] = value * (light ? 12 : 18);
+      }
+    }
+    return Float64Array.from(templates, (weights) => dot(profile, weights));
+  });
+}
+
+/** Measure the raw gap between the two leading glyphs relative to sample energy. */
+export function blurredGlyph(samples, energy, templates, choice, bias) {
+  choice.glyph = 0;
+  if (energy <= 1e-9) {
+    choice.confidence = 0;
+    return;
+  }
+  let best = -Infinity;
+  let second = -Infinity;
+  for (let g = 0; g < GLYPH_COUNT; g += 1) {
+    const score = dot(samples, templates[g]) - (bias ? bias[g] : 0);
+    if (score > best) {
+      choice.glyph = g;
+      second = best;
+      best = score;
+    } else if (score > second) {
+      second = score;
+    }
+  }
+  const gap = best - second;
+  choice.confidence = (gap * gap) / (gap * gap + energy / (bias ? 16384 : 4096));
+}
+
+/** Estimate reliability from the full set of normalized template correlations. */
+function softGlyph(scores, base, choice) {
+  let first = 0;
+  for (let g = 1; g < GLYPH_COUNT; g += 1) {
+    if (scores[base + g] > scores[base + first]) first = g;
+  }
+  const best = scores[base + first];
+  let mass = 0;
+  for (let g = 0; g < GLYPH_COUNT; g += 1) {
+    mass += Math.exp(((scores[base + g] - best) * 8) / (1.01 - best));
+  }
+  choice.glyph = first;
+  choice.confidence = 1 / mass;
+}
+
+const LATTICE_STRIDE = KANA_COLUMNS + 2;
+const LATTICE = new Uint8Array((KANA_ROWS + 2) * LATTICE_STRIDE);
+const NEIGHBOUR_MASKS = new Uint8Array(KANA_DATA_TILES);
+let savedTiles;
+
+function latticeCell(tile) {
+  return (TILE_ROW[tile] + 1) * LATTICE_STRIDE + TILE_COLUMN[tile] + 1;
+}
+
+/** Include even the clipped tiles, using the verified polarity word and a dark padded border. */
+export function neighbourMasks(band, signs, out) {
+  LATTICE.fill(0);
+  const pilots = KANA_PILOT_TILE_LIST[band];
+  for (let p = 0; p < KANA_PILOTS; p += 1) {
+    LATTICE[latticeCell(pilots[p])] = KANA_PILOT_SYMBOLS[p][1] ? 1 : 0;
+  }
+  const tiles = KANA_DATA_TILE_LIST[band];
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    LATTICE[latticeCell(tiles[i])] = i >= KANA_POLARITY_WORD * 8 ? 1 : (signs[i >> 3] >> (7 - (i & 7))) & 1;
+  }
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    const p = latticeCell(tiles[i]);
+    out[i] = LATTICE[p - 1] | (LATTICE[p + 1] << 1)
+      | (LATTICE[p - LATTICE_STRIDE] << 2) | (LATTICE[p + LATTICE_STRIDE] << 3);
+  }
+}
+
+/** Select the ordinary resample and the neighbour correction independently. */
+function resampleGlyphs(band, header, signs, image, pose) {
+  let missing = 0;
+  let count = 0;
+  let lead = 0;
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if ((i & 1) && (!TILE_READ[i - 1] || !TILE_READ[i])) missing += 1;
+    if (TILE_READ[i]) {
+      count += 1;
+      lead += TILE_LEAD[i];
+    }
+  }
+  if (missing > KANA_GLYPH_PARITY || !count) return null;
+  const blurred = bandBlur === KANA_BLURS.length - 1;
+  const mean = lead / count;
+  const ordinary = mean >= (blurred ? 3 / 64 : 0.06);
+  const corrected = blurred && mean >= 11 / 256 && mean < 1 / 16;
+  let saved;
+  if (ordinary && corrected) {
+    savedTiles ??= {
+      samples: Array.from({ length: KANA_DATA_TILES }, () => new Float64Array(COARSE_POINTS)),
+      energy: new Float64Array(KANA_DATA_TILES),
+    };
+    saved = savedTiles;
+    saved.energy.fill(-1);
+  }
+  if (ordinary) {
+    const result = recoverGlyphs(band, header, signs, image, pose, saved);
+    if (result || !corrected) return result;
+  }
+  if (!corrected) return null;
+  neighbourMasks(band, signs, NEIGHBOUR_MASKS);
+  return recoverGlyphs(band, header, signs, image, pose, saved, NEIGHBOUR_MASKS);
+}
+
 /** A verified polarity codeword selects the correct templates, including parity tiles. */
-function recoverGlyphs(band, polarity) {
-  const signs = encodeKanaLane(KANA_LANES[2 * band], polarity.data);
+function recoverGlyphs(band, header, signs, image, pose, saved, masks) {
+  let inner;
+  const blurred = image && bandBlur === KANA_BLURS.length - 1;
+  const offsets = blurred ? COARSE_OFFSETS : INNER_OFFSETS;
+  if (image) {
+    const templates = tables().blurs[bandBlur];
+    if (masks) {
+      if (!templates.corrected) {
+        const light = templates.light.map((full) => blurredTemplate(full, true));
+        const dark = templates.dark.map((full) => blurredTemplate(full, true));
+        templates.corrected = { light, dark, biases: [neighbourBias(dark, false), neighbourBias(light, true)] };
+      }
+      inner = templates.corrected;
+    } else {
+      const build = blurred ? (full) => blurredTemplate(full) : innerTemplate;
+      templates.inner ??= { light: templates.light.map(build), dark: templates.dark.map(build) };
+      inner = templates.inner;
+    }
+  }
   GLYPHS.fill(0);
   GLYPH_CONFIDENCE.fill(1);
   let uncertainty = 0;
@@ -1212,17 +1422,32 @@ function recoverGlyphs(band, polarity) {
       const light = i >= KANA_POLARITY_WORD * 8 || ((signs[i >> 3] >> (7 - (i & 7))) & 1) !== 0;
       const scores = light ? LIGHT_SCORES : DARK_SCORES;
       const base = i * GLYPH_COUNT;
-      let first = 0;
-      for (let g = 1; g < GLYPH_COUNT; g += 1) {
-        if (scores[base + g] > scores[base + first]) first = g;
+      if (inner) {
+        const samples = saved ? saved.samples[i] : FINE_SAMPLES;
+        let energy = saved ? saved.energy[i] : -1;
+        // The first attempt may have stopped early on high uncertainty.
+        if (energy < 0) {
+          const tile = KANA_DATA_TILE_LIST[band][i];
+          const x = TILE_X[tile];
+          const y = TILE_Y[tile];
+          shiftAt(x + HALF_TILE, y + HALF_TILE);
+          sampleTile(image, pose, x, y, SHIFT[0] / 2, SHIFT[1] / 2, offsets, samples);
+          energy = tileEnergy;
+          if (saved) saved.energy[i] = energy;
+        }
+        const templates = light ? inner.light : inner.dark;
+        if (blurred) {
+          const bias = masks ? inner.biases[light ? 1 : 0][masks[i]] : undefined;
+          blurredGlyph(samples, energy, templates, GLYPH_CHOICE, bias);
+        } else {
+          for (let g = 0; g < GLYPH_COUNT; g += 1) {
+            scores[base + g] = correlate(samples, energy, templates[g]);
+          }
+        }
       }
-      const best = scores[base + first];
-      let mass = 0;
-      for (let g = 0; g < GLYPH_COUNT; g += 1) {
-        mass += Math.exp(((scores[base + g] - best) * 8) / (1.01 - best));
-      }
-      GLYPHS[index] |= (i & 1) === 0 ? first << 4 : first;
-      GLYPH_CONFIDENCE[index] *= 1 / mass;
+      if (!blurred) softGlyph(scores, base, GLYPH_CHOICE);
+      GLYPHS[index] |= (i & 1) === 0 ? GLYPH_CHOICE.glyph << 4 : GLYPH_CHOICE.glyph;
+      GLYPH_CONFIDENCE[index] *= GLYPH_CHOICE.confidence;
     } else {
       GLYPH_CONFIDENCE[index] = 0;
     }
@@ -1231,7 +1456,7 @@ function recoverGlyphs(band, polarity) {
       if (uncertainty > 48) return null;
     }
   }
-  return decodeKanaWord(KANA_SPECS[2 * band + 1], polarity.header, GLYPHS, GLYPH_CONFIDENCE, true);
+  return decodeKanaWord(KANA_SPECS[2 * band + 1], header, GLYPHS, GLYPH_CONFIDENCE, true);
 }
 
 function isByteArray(value) {
@@ -1263,8 +1488,27 @@ function readable(image, frame) {
 const NO_SKIP = Object.freeze([false, false]);
 const POLARITY = new Uint8Array(KANA_POLARITY_WORD);
 const POLARITY_CONFIDENCE = new Float64Array(KANA_POLARITY_WORD);
+const POLARITY_LEVELS = new Float64Array(KANA_POLARITY_WORD * 8);
 const GLYPHS = new Uint8Array(KANA_GLYPH_WORD);
 const GLYPH_CONFIDENCE = new Float64Array(KANA_GLYPH_WORD);
+
+/** Estimate polarity directly from visible data tiles if pilot levels failed. */
+export function recoverPolarity(band, header, read, means) {
+  let count = 0;
+  for (let i = 0; i < POLARITY_LEVELS.length; i += 1) {
+    if (read[i]) POLARITY_LEVELS[count++] = means[i];
+  }
+  if (count === 0) return null;
+  const threshold = twoMeans(POLARITY_LEVELS, count);
+  POLARITY.fill(0);
+  POLARITY_CONFIDENCE.fill(Number.MAX_VALUE);
+  for (let i = 0; i < POLARITY_LEVELS.length; i += 1) {
+    if (read[i] && means[i] > threshold) POLARITY[i >> 3] |= 1 << (7 - (i & 7));
+    const margin = read[i] ? Math.abs(means[i] - threshold) : 0;
+    POLARITY_CONFIDENCE[i >> 3] = fmin(POLARITY_CONFIDENCE[i >> 3], margin);
+  }
+  return decodeKanaWord(KANA_SPECS[2 * band], header, POLARITY, POLARITY_CONFIDENCE, true);
+}
 
 /**
  * Reads the kana lanes of the bands not flagged in `skip` (one flag per band, band 0 first) of a
@@ -1274,8 +1518,12 @@ const GLYPH_CONFIDENCE = new Float64Array(KANA_GLYPH_WORD);
  * pilots pick the band's blur, an affine shift field fitted to their offsets moves every tile and
  * their levels set the threshold between light and dark tiles; each data tile then takes the
  * polarity its level shows and the glyph whose template correlates best. Both Reed-Solomon and
- * {@link kanaCheck} must pass for the square or a neighbouring frame. When a glyph word fails,
+ * {@link kanaCheck} must pass for the square or a neighbouring frame. A failed polarity read
+ * gets a second threshold from the data tiles themselves. When a glyph word fails,
  * verified polarity lets the reader rank soft glyph decisions under that exact frame only.
+ * If that also fails, the reader can retry on the central 8 × 8 samples or, at the strongest
+ * blur, a 6 × 6 grid across the tile with reduced sensitivity to light from its neighbours.
+ * A weak band can use verified polarity to remove neighbouring light on the same samples.
  *
  * @param {{width: number, height: number, data: Uint8Array | Uint8ClampedArray}} image the luma
  *   plane `frame` was decoded from
@@ -1318,10 +1566,16 @@ export function readKana(image, frame, header, skip = NO_SKIP) {
       GLYPHS[i >> 1] |= (i & 1) === 0 ? glyph << 4 : glyph;
       GLYPH_CONFIDENCE[i >> 1] = fmin(GLYPH_CONFIDENCE[i >> 1], lead);
     }
-    results[2 * band] = decodeKanaWord(KANA_SPECS[2 * band], shown, POLARITY, POLARITY_CONFIDENCE);
+    results[2 * band] = decodeKanaWord(KANA_SPECS[2 * band], shown, POLARITY, POLARITY_CONFIDENCE)
+      ?? recoverPolarity(band, shown, TILE_READ, TILE_MEAN);
     results[2 * band + 1] = decodeKanaWord(KANA_SPECS[2 * band + 1], shown, GLYPHS, GLYPH_CONFIDENCE);
-    if (!results[2 * band + 1] && results[2 * band]) {
-      results[2 * band + 1] = recoverGlyphs(band, results[2 * band]);
+    const verified = results[2 * band];
+    if (!results[2 * band + 1] && verified) {
+      const signs = encodeKanaLane(KANA_LANES[2 * band], verified.data);
+      results[2 * band + 1] = recoverGlyphs(band, verified.header, signs);
+      if (!results[2 * band + 1]) {
+        results[2 * band + 1] = resampleGlyphs(band, verified.header, signs, image, frame.pose);
+      }
     }
   }
   return results;

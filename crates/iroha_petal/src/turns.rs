@@ -31,8 +31,8 @@ use crate::geometry::Pose;
 use crate::image::Luma;
 use crate::lanes::{ATOM_LEN, FIELD_WORD, Lane, encode_lane};
 use crate::layout::{
-    BAND_COUNT, BAND_OFFSETS, FIELD_CELLS, SECTORS, cell_angle, cell_band_slot, cell_center,
-    petal_lit, sector_cells,
+    BAND_COUNT, BAND_OFFSETS, BAND_SLOTS, FIELD_CELLS, SECTORS, cell_angle, cell_band_slot,
+    cell_center, petal_lit, sector_cells,
 };
 use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError, gf_exp, gf_inv, gf_mul};
@@ -686,12 +686,20 @@ fn add_neighbour(window: &mut [f64], template: &Template, near: &Near, turn: f64
 /// The best turn position for a window and how far its score leads the runner-up's (ties: the
 /// lower position).
 fn decide(window: &Window, filters: &TurnFilters) -> (u8, f64) {
+    pick_turn(turn_scores(window, filters))
+}
+
+fn turn_scores(window: &Window, filters: &TurnFilters) -> [f64; TURN_POSITIONS] {
     let mut scores = [-0.0; TURN_POSITIONS];
     for (&x, kernel) in window.iter().zip(&filters.kernels) {
         for (score, &weight) in scores.iter_mut().zip(kernel) {
             *score += x * weight;
         }
     }
+    scores
+}
+
+fn pick_turn(scores: [f64; TURN_POSITIONS]) -> (u8, f64) {
     let mut best = 0;
     for k in 1..TURN_POSITIONS {
         if scores[k] > scores[best] {
@@ -711,6 +719,8 @@ struct Reading {
     ranges: [Option<core::ops::Range<usize>>; SECTORS],
     carriers: Vec<usize>,
     decided: Vec<(u8, f64)>,
+    initial: Vec<[f64; TURN_POSITIONS]>,
+    scores: Vec<[f64; TURN_POSITIONS]>,
     fitted: usize,
 }
 
@@ -850,9 +860,13 @@ fn decide_turns(
     // the turns, decided with the next wider blur
     let blur = (fitted + 1).min(TURN_BLURS.len() - 1);
     let filters = &tables.blurs[blur];
-    let mut decided: Vec<(u8, f64)> = (0..carrier_cells.len())
-        .map(|i| decide(window_of(i), filters))
+    // Keep the uncorrected scores for a stronger spill estimate. Both
+    // correlations use the same kernel. Neither needs a second image pass.
+    let initial: Vec<_> = (0..carrier_cells.len())
+        .map(|i| turn_scores(window_of(i), filters))
         .collect();
+    let mut decided: Vec<_> = initial.iter().copied().map(pick_turn).collect();
+    let mut scores = Vec::with_capacity(carrier_cells.len());
     for (index, &cell) in carrier_cells.iter().enumerate() {
         scratch.copy_from_slice(window_of(index));
         for near in &neighbours()[cell] {
@@ -866,13 +880,17 @@ fn decide_turns(
             };
             add_neighbour(&mut scratch, &filters.template, near, turn, -1.0);
         }
-        decided[index] = decide(&scratch, filters);
+        let values = turn_scores(&scratch, filters);
+        decided[index] = pick_turn(values);
+        scores.push(values);
     }
     Some(Reading {
         headers,
         ranges,
         carriers: carrier_cells,
         decided,
+        initial,
+        scores,
         fitted,
     })
 }
@@ -884,7 +902,9 @@ fn decide_turns(
 /// none when the image is too blurred to show turns. A lane passes when its Reed–Solomon codeword
 /// decodes with confidence-ranked erasures (a byte's confidence is the
 /// smallest lead of its four carriers' turns), into data whose [`turn_check`] matches its sector's
-/// field lane header. Returns the lane data (atoms and check) per sector.
+/// field lane header. Failed sectors can reuse the same correlations to
+/// compensate for directional bias and stronger neighbour spill. Returns
+/// the lane data (atoms and check) per sector.
 #[must_use]
 pub fn read_turns(
     image: &Luma,
@@ -892,7 +912,7 @@ pub fn read_turns(
     skip: [bool; SECTORS],
 ) -> [Option<LaneResult>; SECTORS] {
     let mut results: [Option<LaneResult>; SECTORS] = Default::default();
-    let Some(reading) = decide_turns(image, frame, skip.map(|s| !s), true) else {
+    let Some(mut reading) = decide_turns(image, frame, skip.map(|s| !s), true) else {
         return results;
     };
     for sector in 0..SECTORS {
@@ -909,7 +929,15 @@ pub fn read_turns(
             let c = &mut confidence[j / 4];
             *c = c.min(margin);
         }
-        results[sector] = decode_turn_word(sector as u8, header, &word, &confidence);
+        let sector_id = sector as u8;
+        let cells = &reading.carriers[range.clone()];
+        let scores = &reading.scores[range.clone()];
+        results[sector] = decode_turn_word(sector_id, header, &word, &confidence)
+            .or_else(|| recover_centered(sector_id, header, cells, scores, false))
+            .or_else(|| {
+                let initial = &mut reading.initial[range.clone()];
+                recover_spill(sector_id, header, cells, scores, initial)
+            });
     }
     results
 }
@@ -966,6 +994,100 @@ fn decode_turn_word(
     if core.is_some() || word.len() == TURN_WORD {
         return core;
     }
+    let p = word.len() - TURN_DATA;
+    decode_extension(
+        sector,
+        header,
+        word,
+        confidence,
+        &[0, p / 8, p / 4, p / 3, p / 2],
+    )
+}
+
+/// On soft captures the nominal neighbour template can underestimate
+/// light spill. Correlation is linear, so the difference of the two scores
+/// already measures the subtracted light. Extrapolate by another 7/8 of
+/// that amount, calibrated on simulated blur and motion. Reuse the initial
+/// scores as scratch only after all other reads of this sector failed.
+fn recover_spill(
+    sector: u8,
+    header: LaneHeader,
+    cells: &[usize],
+    scores: &[[f64; TURN_POSITIONS]],
+    initial: &mut [[f64; TURN_POSITIONS]],
+) -> Option<LaneResult> {
+    for (before, after) in initial.iter_mut().zip(scores) {
+        for (old, &new) in before.iter_mut().zip(after) {
+            *old = 1.875 * new - 0.875 * *old;
+        }
+    }
+    recover_centered(sector, header, cells, initial, true)
+}
+
+/// Suppress orientation bias from directional blur. Over short arcs a
+/// camera tends to favour the same turns, whereas whitening spreads the
+/// data across all four positions. Retain the original decisions for
+/// diagnostics and never resample pixels or alter the neighbour fit.
+fn recover_centered(
+    sector: u8,
+    header: LaneHeader,
+    cells: &[usize],
+    scores: &[[f64; TURN_POSITIONS]],
+    stronger_spill: bool,
+) -> Option<LaneResult> {
+    let mut sums = [[0.0; TURN_POSITIONS]; 4];
+    let mut counts = [0_u16; 4];
+    let mut bins = [0_u8; FULL_WORD * 4];
+    for (i, (&cell, row)) in cells.iter().zip(scores).enumerate() {
+        let (band, slot) = cell_band_slot(cell);
+        // Four equal arcs per sector. Integer arithmetic keeps the half-slot
+        // phase on odd bands and puts boundary cells in the following arc.
+        let bin = ((2 * slot + band % 2) * 8 / usize::from(BAND_SLOTS[band])) % 4;
+        bins[i] = bin as u8;
+        counts[bin] += 1;
+        for (sum, &score) in sums[bin].iter_mut().zip(row) {
+            *sum += score;
+        }
+    }
+    for (row, count) in sums.iter_mut().zip(counts) {
+        for x in row {
+            *x /= f64::from(count.max(1));
+        }
+    }
+    let mut word = [0_u8; FULL_WORD];
+    let mut confidence = [f64::MAX; FULL_WORD];
+    let (mut sum, mut squared) = (0.0, 0.0);
+    for (i, row) in scores.iter().enumerate() {
+        let mean = &sums[usize::from(bins[i])];
+        let (position, margin) = pick_turn(core::array::from_fn(|k| row[k] - mean[k]));
+        sum += margin;
+        squared += margin * margin;
+        word[i / 4] |= turn_label(position) << (6 - 2 * (i % 4));
+        confidence[i / 4] = confidence[i / 4].min(margin);
+    }
+    let n = cells.len() / 4;
+    let p = n - TURN_DATA;
+    let schedule = [0, p / 4, p / 2];
+    let counts = if stronger_spill {
+        // Require a broad response, not just a few very strong carriers.
+        // The squared mean lead must reach 3/4 of the mean squared lead.
+        if !(sum > 0.0 && 4.0 * sum * sum >= 3.0 * cells.len() as f64 * squared) {
+            return None;
+        }
+        &schedule[1..2]
+    } else {
+        &schedule[..]
+    };
+    decode_extension(sector, header, &word[..n], &confidence[..n], counts)
+}
+
+fn decode_extension(
+    sector: u8,
+    header: LaneHeader,
+    word: &[u8],
+    confidence: &[f64],
+    counts: &[usize],
+) -> Option<LaneResult> {
     // Only failed core reads pay for the larger code. Missing parity is
     // always erased, never treated as an observed zero or ranked by confidence.
     let ext = extension();
@@ -979,31 +1101,26 @@ fn decode_turn_word(
     let n = word.len();
     let missing = FULL_WORD - n;
     let mut erasures: Vec<_> = (n..FULL_WORD).collect();
-    crate::rs::retry_erasures(
-        &observed[..n],
-        confidence,
-        n - TURN_DATA,
-        |trial, positions| {
-            let mut full = [0; FULL_WORD];
-            full[..n].copy_from_slice(trial);
-            erasures.truncate(missing);
-            erasures.extend_from_slice(positions);
-            let corrected = ReedSolomon::new(FULL_PARITY)
-                .decode(&mut full, &erasures)
-                .ok()?;
-            let data = full[..TURN_DATA]
-                .iter()
-                .zip(&ext.scale)
-                .map(|(&b, &d)| gf_mul(b, d))
-                .collect::<Vec<_>>();
-            turn_packet(header, sector, &data)?;
-            Some(LaneResult {
-                data,
-                corrected: corrected.saturating_sub(missing),
-                erasures: positions.len(),
-            })
-        },
-    )
+    crate::rs::retry_counts(&observed[..n], confidence, counts, |trial, positions| {
+        let mut full = [0; FULL_WORD];
+        full[..n].copy_from_slice(trial);
+        erasures.truncate(missing);
+        erasures.extend_from_slice(positions);
+        let corrected = ReedSolomon::new(FULL_PARITY)
+            .decode(&mut full, &erasures)
+            .ok()?;
+        let data = full[..TURN_DATA]
+            .iter()
+            .zip(&ext.scale)
+            .map(|(&b, &d)| gf_mul(b, d))
+            .collect::<Vec<_>>();
+        turn_packet(header, sector, &data)?;
+        Some(LaneResult {
+            data,
+            corrected: corrected.saturating_sub(missing),
+            erasures: positions.len(),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1102,6 +1219,88 @@ mod tests {
                 0xb1, 0x17,
             ]
         );
+    }
+
+    #[test]
+    fn centered_turns_cancel_bias_without_relaxing_the_header_check() {
+        let header = LaneHeader { tag: 7, frame: 77 };
+        let data = turn_data(header, 2, &atoms(11));
+        let mut word = encode_turn_lane(2, &data);
+        word.extend(extra_parity(2, &word));
+        for n in [TURN_WORD, TURN_WORD + 7, FULL_WORD] {
+            let cells = &carrier_order(2)[..4 * n];
+            let scores: Vec<_> = cells
+                .iter()
+                .enumerate()
+                .map(|(i, &cell)| {
+                    let (band, slot) = cell_band_slot(cell);
+                    let bin = ((2 * slot + band % 2) * 8 / usize::from(BAND_SLOTS[band])) % 4;
+                    let mut row = [0.0; TURN_POSITIONS];
+                    row[bin] = 1.5;
+                    row[usize::from(carrier_position(&word, i))] += 1.0;
+                    assert_eq!(usize::from(pick_turn(row).0), bin);
+                    row
+                })
+                .collect();
+            let got = recover_centered(2, header, cells, &scores, false).unwrap();
+            assert_eq!(got.data, data);
+            assert_eq!((got.corrected, got.erasures), (0, 0));
+            assert!(
+                recover_centered(
+                    2,
+                    LaneHeader {
+                        frame: 78,
+                        ..header
+                    },
+                    cells,
+                    &scores,
+                    false
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stronger_spill_uses_one_ranked_attempt_and_checks_frame() {
+        let header = LaneHeader { tag: 9, frame: 500 };
+        let data = turn_data(header, 1, &atoms(17));
+        let mut word = encode_turn_lane(1, &data);
+        word.extend(extra_parity(1, &word));
+        for n in [TURN_WORD, TURN_WORD + 7, FULL_WORD] {
+            let cells = &carrier_order(1)[..4 * n];
+            // A neighbour favours the wrong orientation even after the
+            // first subtraction. Another 7/8 subtraction removes it.
+            let scores = |spill| {
+                (0..cells.len())
+                    .map(|i| {
+                        let correct = usize::from(carrier_position(&word, i));
+                        let mut row = [0.0; TURN_POSITIONS];
+                        row[correct] = 1.0;
+                        row[correct ^ 1] = spill;
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let after = scores(1.75);
+            assert!(recover_centered(1, header, cells, &after, false).is_none());
+            let got = recover_spill(1, header, cells, &after, &mut scores(3.75)).unwrap();
+            assert_eq!(got.data, data);
+            assert_eq!(got.erasures, (n - TURN_DATA) / 4);
+            let wrong = LaneHeader {
+                frame: 501,
+                ..header
+            };
+            assert!(recover_spill(1, wrong, cells, &after, &mut scores(3.75)).is_none());
+            let flat = vec![[1.0; TURN_POSITIONS]; cells.len()];
+            assert!(recover_centered(1, header, cells, &flat, true).is_none());
+            // A few unusually bright petals must not qualify the extra
+            // attempt, even when their labels would pass RS and CRC.
+            let mut uneven = scores(0.0);
+            uneven[0][usize::from(carrier_position(&word, 0))] += 24.0;
+            assert!(recover_centered(1, header, cells, &uneven, false).is_some());
+            assert!(recover_centered(1, header, cells, &uneven, true).is_none());
+        }
     }
 
     #[test]

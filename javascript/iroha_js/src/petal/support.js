@@ -109,3 +109,40 @@ export function deepFreeze(value) {
   }
   return value;
 }
+
+/**
+ * The two-means threshold of the first `count` values: start at their mean, then move to the
+ * midpoint of the means of the values above and at or below the threshold, at most eight times,
+ * stopping when it moves less than 1e-4 or one side is empty. Sums run in the order given.
+ */
+export function twoMeans(values, count = values.length) {
+  let sum = -0;
+  for (let index = 0; index < count; index += 1) sum += values[index];
+  let threshold = sum / count;
+  for (let round = 0; round < 8; round += 1) {
+    let low = 0;
+    let lows = 0;
+    let high = 0;
+    let highs = 0;
+    for (let index = 0; index < count; index += 1) {
+      const value = values[index];
+      if (value > threshold) {
+        high += value;
+        highs += 1;
+      } else {
+        low += value;
+        lows += 1;
+      }
+    }
+    if (lows === 0 || highs === 0) {
+      break;
+    }
+    const next = 0.5 * (low / lows + high / highs);
+    const moved = Math.abs(next - threshold);
+    threshold = next;
+    if (moved < 1e-4) {
+      break;
+    }
+  }
+  return threshold;
+}

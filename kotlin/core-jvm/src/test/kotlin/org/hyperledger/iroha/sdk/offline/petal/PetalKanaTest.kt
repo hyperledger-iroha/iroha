@@ -16,6 +16,178 @@ class PetalKanaTest {
         )
 
     @Test
+    fun interiorAndClippedTileSamplesMatchTheScalarReaderBitForBit() {
+        val reader = PetalKanaReader()
+        val image = assertNotNull(PetalLuma.fromRaw(65, 47, ByteArray(65 * 47) { (it * 37 + it / 65 * 13).toByte() }))
+        val single = assertNotNull(PetalLuma.fromRaw(1, 1, byteArrayOf(117)))
+        val poses = listOf(
+            doubleArrayOf(32.25, 22.75, 33.3, 22.91, 32.42, 23.68),
+            doubleArrayOf(32.25, 22.75, 31.59, 22.03, 31.67, 23.16),
+            doubleArrayOf(1.0, 0.5, 0.125, 0.55, 1.2, 1.875),
+            doubleArrayOf(64.5, 46.5, 65.0, 46.25, 64.5, 47.125),
+            doubleArrayOf(13.0, 13.0, 14.0, 13.0, 13.0, 14.0),
+            doubleArrayOf(52.0, 34.0, 53.0, 34.0, 52.0, 35.0),
+        )
+        for (grid in listOf(PetalKanaTables.GRID, PetalKanaTables.COARSE_GRID)) {
+            val samples = DoubleArray(grid.size * grid.size)
+            val side = PetalLayout.KANA_TILE
+            for (luma in listOf(image, single)) for (p in poses) {
+                val actual = reader.sampleGrid(luma, p, grid, samples)
+                var expected = 0.0
+                for (j in grid.indices) for (i in grid.indices) {
+                    val b = (j + 0.5) * side / grid.size - side / 2
+                    val a = (i + 0.5) * side / grid.size - side / 2
+                    val x = p[0] + b * (p[4] - p[0]) + a * (p[2] - p[0])
+                    val y = p[1] + b * (p[5] - p[1]) + a * (p[3] - p[1])
+                    val value = luma.sample(x, y)
+                    assertEquals(value.toRawBits(), samples[j * grid.size + i].toRawBits())
+                    expected += value
+                }
+                assertEquals(expected.toRawBits(), actual.toRawBits())
+            }
+        }
+    }
+
+    @Test
+    fun sparseBlurMatchesDenseConvolutionAtEveryInterpolationTap() {
+        val side = 67
+        val step = 0.5
+        val margin = 4.0
+        val source = DoubleArray(side * side) { ((it * 29 + it / side) % 37).toDouble() }
+        for ((index, sigma) in PetalKana.KANA_BLURS.withIndex()) {
+            val reach = Math.ceil(3.0 * sigma / step).toInt()
+            val weights = DoubleArray(2 * reach + 1) {
+                val d = (it - reach) * step
+                StrictMath.exp(-(d * d) / (2.0 * sigma * sigma))
+            }
+            val sum = weights.sum()
+            var dense = source
+            for (horizontal in listOf(true, false)) {
+                val input = dense
+                dense = DoubleArray(input.size) { at ->
+                    var value = 0.0
+                    for (k in -reach..reach) {
+                        val x = at % side + if (horizontal) k else 0
+                        val y = at / side + if (horizontal) 0 else k
+                        if (x in 0 until side && y in 0 until side) value += (weights[k + reach] / sum) * input[y * side + x]
+                    }
+                    value
+                }
+            }
+            val sparse = DoubleArray(source.size) { Double.NaN }
+            PetalKanaTables.RasterBlur(index).apply(source, sparse.copyOf(), sparse)
+            for (grid in listOf(PetalKana.KANA_GRID, PetalKana.KANA_COARSE_GRID)) {
+                if (grid == PetalKana.KANA_COARSE_GRID && index != PetalKanaTables.COARSE_BLUR) continue
+                val taps = (0 until grid).flatMap {
+                    val low = (((it + 0.5) * PetalLayout.KANA_TILE / grid + margin) / step).toInt()
+                    listOf(low, low + 1)
+                }
+                for (y in taps) for (x in taps) {
+                    val at = y * side + x
+                    assertEquals(dense[at].toRawBits(), sparse[at].toRawBits(), "blur $index at ($x, $y)")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun interleavedInkPreservesBothPolaritiesAtEveryGridPoint() {
+        val side = PetalKana.KANA_GRID
+        for (blur in PetalKana.KANA_BLURS.indices) {
+            for (glyph in 0 until PetalGlyphs.GLYPH_COUNT) {
+                val norm = blur * PetalGlyphs.GLYPH_COUNT + glyph
+                val block = PetalKanaTables.offset(blur, glyph / 8 * 8)
+                for (p in 0 until side * side) {
+                    val ink = PetalKanaTables.INK[block + 8 * p + glyph % 8]
+                    val inside = PetalKanaTables.INSIDE[blur * side * side + p]
+                    val dark = ink / PetalKanaTables.DARK_NORM[norm]
+                    val light = (inside - ink) / PetalKanaTables.LIGHT_NORM[norm]
+                    assertEquals(PetalKana.templateProbe(blur, glyph, false, p % side, p / side), dark)
+                    assertEquals(PetalKana.templateProbe(blur, glyph, true, p % side, p / side), light)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun cleanWordsSkipRankingAndRetriesRestoreScratchWithoutChangingResults() {
+        val header = PetalLaneHeader(93, 1234)
+        for (lane in PetalKanaLane.ALL) {
+            val data = PetalKana.kanaData(header, lane, ByteArray(16 * lane.atoms) { (17 * it + 34).toByte() })
+            val word = PetalKana.encodeKanaLane(lane, data)
+            val order = IntArray(word.size) { -1 }
+            val trial = ByteArray(word.size)
+            val confidence = DoubleArray(word.size) { 1.0 }
+            val scratch = ByteArray(data.size)
+            fun read(input: ByteArray, expected: PetalLaneHeader) =
+                PetalKana.decodeKanaWord(lane, expected, input, confidence, order, trial, scratch)
+            val clean = assertNotNull(read(word, header))
+            assertTrue(order.all { it == -1 })
+            val damaged = word.copyOf()
+            for (i in 0..lane.parityLength / 2) damaged[i] = (damaged[i].toInt() xor 0x53).toByte()
+            val original = damaged.copyOf()
+            assertNull(read(damaged, PetalLaneHeader(94, 1234)))
+            val corrected = assertNotNull(read(damaged, header))
+            assertEquals(if (lane.isGlyph) 4 else 2, corrected.result.erasures)
+            assertContentEquals(original, damaged)
+            trial.fill(23)
+            assertContentEquals(data, clean.result.data)
+            assertContentEquals(data, corrected.result.data)
+        }
+    }
+
+    @Test
+    fun boundedErasuresMatchStableFullRankingForEverySchedule() {
+        val header = PetalLaneHeader(93, 1234)
+        val wrong = PetalLaneHeader(94, header.frame)
+        for (lane in PetalKanaLane.ALL) {
+            val n = lane.wordLength
+            val data = PetalKana.kanaData(header, lane, ByteArray(16 * lane.atoms) { (it + 1).toByte() })
+            val word = PetalKana.encodeKanaLane(lane, data)
+            val cases = listOf(
+                DoubleArray(n) { 1.0 },
+                DoubleArray(n) { (n - it).toDouble() },
+                DoubleArray(n) { ((it * 53) % 19).toDouble() },
+                DoubleArray(n) { if (it % 7 == 0) -0.0 else 0.0 },
+            )
+            for (retry in listOf(false, true)) for (confidence in cases) {
+                val keep = if (!lane.isGlyph) 13 else if (retry) 29 else 16
+                val order = IntArray(n) { -1 }
+                // Refuse the valid word under a different tag to force all erasure trials.
+                assertNull(PetalKana.decodeKanaWord(lane, wrong, word, confidence, order, ByteArray(n), ByteArray(data.size), retry))
+                val sorted = confidence.indices.sortedWith { a, b -> PetalNumerics.totalCompare(confidence[a], confidence[b]) }
+                assertEquals(sorted.take(keep), order.take(keep))
+                assertTrue((keep until n).all { order[it] == -1 })
+            }
+        }
+    }
+
+    @Test
+    fun rawPolarityFitsOnlyVisibleDataTilesAndChecksTheFrame() {
+        val lane = PetalKanaLane.P1
+        val header = PetalLaneHeader(9, 0)
+        val data = PetalKana.kanaData(header, lane, ByteArray(16) { 11 })
+        val word = PetalKana.encodeKanaLane(lane, data)
+        val read = BooleanArray(PetalKana.KANA_DATA_TILES) { true }
+        val levels = DoubleArray(read.size) { 1e6 }
+        val reader = PetalKanaReader()
+        for (missing in intArrayOf(0, 10, 13)) {
+            for (i in 0 until word.size * 8) {
+                read[i] = i >= missing * 8
+                val lit = (word[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0
+                levels[i] = if (!read[i]) 1e6 else if (lit) 89.0 else 85.0
+            }
+            val got = assertNotNull(reader.recoverPolarity(lane, PetalLaneHeader(9, 65535), read, levels))
+            assertContentEquals(data, got.result.data)
+            assertEquals(header, got.header)
+            assertEquals(if (missing == 10) 7 else missing, got.result.erasures)
+            assertNull(reader.recoverPolarity(lane, PetalLaneHeader(9, 3), read, levels))
+        }
+        read.fill(false, 0, word.size * 8)
+        assertNull(reader.recoverPolarity(lane, header, read, levels))
+    }
+
+    @Test
     fun extendedPolarityRequiresAMatchingCrcEvenAtWrap() {
         val lane = PetalKanaLane.P0
         val header = PetalLaneHeader(33, 0)
@@ -43,6 +215,7 @@ class PetalKanaTest {
         val data = PetalKana.kanaData(header, k, ByteArray(112) { 7 })
         val word = PetalKana.encodeKanaLane(k, data)
         val seen = BooleanArray(PetalKana.KANA_DATA_TILES) { it != 0 }
+        val leads = DoubleArray(seen.size)
         val light = DoubleArray(seen.size * 16)
         val dark = DoubleArray(light.size)
         for (i in seen.indices) {
@@ -56,13 +229,251 @@ class PetalKanaTest {
         }
         assertNull(decode(k, header, word, DoubleArray(word.size)))
         val reader = PetalKanaReader()
-        val result = assertNotNull(reader.recoverGlyphs(k, verified, seen, light, dark))
+        val result = assertNotNull(reader.recoverGlyphs(k, verified, seen, light, dark, leads))
         assertContentEquals(data, result.result.data)
         assertEquals(29, result.result.erasures)
         val other = PetalKanaResult(verified.result, PetalLaneHeader(header.tag, 3))
-        assertNull(reader.recoverGlyphs(k, other, seen, light, dark))
+        assertNull(reader.recoverGlyphs(k, other, seen, light, dark, leads))
         seen.fill(false)
-        assertNull(reader.recoverGlyphs(k, verified, seen, light, dark))
+        assertNull(reader.recoverGlyphs(k, verified, seen, light, dark, leads))
+    }
+
+    @Test
+    fun centreTemplatesRetainTheOriginalSpacingAndRenormalizeEachPolarity() {
+        val centres = PetalKanaTables.Centres
+        assertContentEquals(PetalKanaTables.GRID.copyOfRange(2, 10), centres.grid)
+        for (light in listOf(false, true)) for (blur in PetalKana.KANA_BLURS.indices) {
+            val table = if (light) centres.light else centres.dark
+            for (glyph in 0 until PetalGlyphs.GLYPH_COUNT) {
+                val crop = DoubleArray(64) { i ->
+                    PetalKana.templateProbe(blur, glyph, light, 2 + i % 8, 2 + i / 8)
+                }
+                val mean = crop.average()
+                val norm = Math.sqrt(crop.sumOf { (it - mean) * (it - mean) })
+                val first = (blur * PetalGlyphs.GLYPH_COUNT + glyph / 8 * 8) * 64 + glyph % 8
+                for (p in crop.indices) assertEquals((crop[p] - mean) / norm, table[first + 8 * p], 1e-12)
+            }
+        }
+    }
+
+    @Test
+    fun fullGridBoundOnlyRejectsWordsThatExceedTheExactUncertaintyLimit() {
+        val reader = PetalKanaReader()
+        val signs = ByteArray(PetalKana.KANA_POLARITY_WORD) { (it * 37).toByte() }
+        val n = PetalKana.KANA_DATA_TILES
+        val present = BooleanArray(n) { true }
+        val clear = DoubleArray(n * 16) { if (it % 16 == 7) 1.0 else 0.0 }
+        val flat = DoubleArray(n * 16)
+        assertTrue(reader.fullReadTooUncertain(signs, present, flat, flat))
+        assertFalse(reader.fullReadTooUncertain(signs, present, clear, clear))
+        // The exact limit is allowed. A pair with either tile missing contributes one.
+        for (i in 0 until 96 step 2) present[i] = false
+        assertFalse(reader.fullReadTooUncertain(signs, present, clear, clear))
+        present[96] = false
+        assertTrue(reader.fullReadTooUncertain(signs, present, clear, clear))
+
+        val random = java.util.Random(106)
+        var rejected = 0
+        repeat(64) { run ->
+            val scale = (run + 1) / 64.0
+            val light = DoubleArray(n * 16) { random.nextDouble() * scale }
+            val dark = DoubleArray(n * 16) { random.nextDouble() * scale }
+            for (i in present.indices) present[i] = random.nextDouble() > 0.02
+            if (reader.fullReadTooUncertain(signs, present, light, dark)) {
+                rejected++
+                val weights = DoubleArray(n / 2) { 1.0 }
+                for (i in present.indices) {
+                    val isLight = i >= signs.size * 8 || (signs[i / 8].toInt() and (128 ushr (i % 8))) != 0
+                    val row = (if (isLight) light else dark).copyOfRange(i * 16, (i + 1) * 16)
+                    val best = row.max()
+                    val mass = row.sumOf { StrictMath.exp((it - best) * 8.0 / (1.01 - best)) }
+                    weights[i / 2] *= if (present[i]) 1.0 / mass else 0.0
+                }
+                assertTrue(weights.sumOf { 1.0 - it } > 48.0)
+            }
+        }
+        assertTrue(rejected in 1..63)
+    }
+
+    @Test
+    fun broadBlurTemplatesIdentifyEveryPooledGlyph() {
+        val table = PetalKanaTables.BroadBlur
+        for (light in listOf(false, true)) {
+            val weights = if (light) table.light else table.dark
+            fun at(glyph: Int, p: Int) = weights[glyph / 8 * 8 * 36 + p * 8 + glyph % 8]
+            val expected = if (light) 0.1932135022770359 else -0.08506717349999725
+            assertEquals(expected, at(12, 13), 1e-12)
+            for (glyph in 0 until 16) {
+                val pooled = DoubleArray(36)
+                for (y in 0 until 12) for (x in 0 until 12) {
+                    pooled[y / 2 * 6 + x / 2] += PetalKana.templateProbe(4, glyph, light, x, y) / 4.0
+                }
+                val scores = DoubleArray(16) { g -> pooled.indices.sumOf { pooled[it] * at(g, it) } }
+                assertEquals(0.0, pooled.indices.sumOf { at(glyph, it) }, 1e-12)
+                assertEquals(glyph, scores.indices.maxBy { scores[it] })
+                assertTrue(table.confidence(scores, glyph, pooled.sumOf { it * it }) > 0.0)
+            }
+        }
+    }
+
+    @Test
+    fun correctedScoresUseTheWiderBlurAndVerifiedNeighbours() {
+        val table = PetalKanaTables.BroadBlur.Neighbours
+        val index = 8 * 36 + 13 * 8 + 4 // Point 13, glyph 12 in the second block.
+        assertEquals(-0.023755836280412, table.dark[index], 1e-12)
+        assertEquals(0.227312848909399, table.light[index], 1e-12)
+        assertEquals(-13.173213059812518, table.darkBias[5 * 16 + 12], 1e-12)
+        assertEquals(1.524004569980471, table.lightBias[5 * 16 + 12], 1e-12)
+
+        val band = PetalKanaReader.BroadBand()
+        for (b in 0..1) {
+            fun mask(i: Int) = band.mask(PetalLayout.KANA_DATA_TILES[b * PetalKana.KANA_DATA_TILES + i])
+            band.prepare(b, ByteArray(PetalKana.KANA_POLARITY_WORD) { -1 })
+            assertEquals(11, mask(0))
+            assertEquals(if (b == 0) 11 else 15, mask(23))
+            band.savedThrough = 77
+            band.prepare(b, ByteArray(PetalKana.KANA_POLARITY_WORD))
+            assertEquals(-1, band.savedThrough)
+            assertEquals(1, mask(0)) // Fixed light pilot on the left.
+            assertEquals(0, mask(1))
+            assertEquals(2, mask(295)) // Both trailing data tiles stay light.
+            assertEquals(3, mask(297))
+        }
+    }
+
+    @Test
+    fun broadBlurConfidenceUsesTheNormalizedLead() {
+        val table = PetalKanaTables.BroadBlur
+        val scores = DoubleArray(16)
+        assertEquals(0.0, table.confidence(scores, 0, 0.0))
+        scores[7] = 1.0
+        scores[11] = 1.0
+        assertEquals(0.0, table.confidence(scores, 7, 1.0))
+        scores[11] += 1.0 / 64.0
+        assertEquals(0.5, table.confidence(scores, 11, 1.0))
+        assertEquals(0.5, table.confidence(DoubleArray(16) { scores[it] * 2 }, 11, 4.0))
+        assertEquals(0.5, table.confidence(scores, 11, 4.0, corrected = true))
+        assertEquals(0.0, table.confidence(scores, 11, 0.0, corrected = true))
+    }
+
+    @Test
+    fun centreRetryCountsClippedBytesOnceAndIgnoresStaleLeads() {
+        val reader = PetalKanaReader()
+        val read = BooleanArray(PetalKana.KANA_DATA_TILES) { it >= 66 }
+        val leads = DoubleArray(read.size) { if (read[it]) 0.0625 else Double.NaN }
+        assertEquals(0.0625, reader.centreLead(read, leads))
+        read[67] = false
+        assertEquals(0.0, reader.centreLead(read, leads))
+        read[67] = true
+        leads.fill(0.059, 66)
+        assertEquals(0.059, reader.centreLead(read, leads), 1e-12)
+    }
+
+    @Test
+    fun sixPixelGlyphsRecoverBothVerifiedBandsAfterTheFullTileReadFails() {
+        val encoder = PetalStreamEncoder(ByteArray(900) { (it * 0x9E3779B1L ushr 11).toByte() }, 2)
+        val counter = 25
+        val source = PetalRenderer.render(encoder.cells(counter), PetalRenderOptions(768, 2))
+        // At 60% of 480 px the glyph box is 6.47 px wide before tilt.
+        val config = PetalCaptureConfig.modern().copy(
+            width = 640, height = 480, fill = 0.6, rotationDeg = 95.0, tiltXDeg = 5.0, tiltYDeg = -7.0,
+            blurSigma = 1.2, noise = 5.0, seed = 3,
+        )
+        val image = PetalCameraSimulator.capture(source, config)
+        val frame = assertNotNull(PetalDecoder.decode(image).frame)
+        val header = PetalLaneHeader(encoder.meta.tag, counter)
+        val expected = encoder.laneData(counter)
+        // The full grid misreads more bytes than the lower band's entire parity budget.
+        val reading = assertNotNull(PetalKana.observeBand(image, frame, 1))
+        val word = encoder.words(counter).kana(PetalKanaLane.K1)
+        val errors = word.indices.count { i ->
+            reading.tiles[2 * i]?.glyph != ((word[i].toInt() ushr 4) and 15) ||
+                reading.tiles[2 * i + 1]?.glyph != (word[i].toInt() and 15)
+        }
+        assertTrue(errors > PetalKana.KANA_GLYPH_PARITY)
+
+        val reader = PetalKanaReader()
+        val results = arrayOfNulls<PetalKanaResult>(PetalKanaLane.ALL.size)
+        val skip = BooleanArray(2)
+        reader.read(image, frame, PetalLaneHeader(header.tag, counter - 1), skip, results)
+        for (lane in PetalKanaLane.ALL) {
+            val result = assertNotNull(results[lane.ordinal])
+            assertEquals(header, result.header)
+            assertContentEquals(expected.kana(lane), result.result.data)
+        }
+        reader.read(image, frame, PetalLaneHeader(header.tag xor 1, counter), skip, results)
+        assertTrue(results.all { it == null })
+    }
+
+    @Test
+    fun heavyBlurRecoversSixPixelGlyphsAboveAndBelowTheBroadReadThreshold() {
+        val encoder = PetalStreamEncoder(ByteArray(900) { (it * 0x9E3779B1L ushr 11).toByte() }, 2)
+        val reader = PetalKanaReader()
+        val results = arrayOfNulls<PetalKanaResult>(PetalKanaLane.ALL.size)
+        val base = PetalCaptureConfig.modern().copy(width = 640, height = 480, fill = 0.6, blurSigma = 1.6, noise = 5.0)
+        // Trials 2 and 20 of the reference upright sweep. One reuses a previous
+        // 6×6 read and the other must start with an empty cache on the same reader.
+        val poses = listOf(
+            38619 to base.copy(
+                rotationDeg = 279.7647820119158, tiltXDeg = 6.518455763486234, tiltYDeg = 1.8633399569410418,
+                shiftX = 0.023873657609675657, shiftY = 0.0009449231687756812, gradientDeg = 22.14283949718658, seed = 3,
+            ),
+            13765 to base.copy(
+                rotationDeg = 93.553803630798, tiltXDeg = 0.35970941362275966, tiltYDeg = -0.8708414168191858,
+                shiftX = -0.026537927207564743, shiftY = -0.023552083734210427, gradientDeg = 143.07949637551846, seed = 21,
+            ),
+        )
+        for ((counter, config) in poses) {
+            val source = PetalRenderer.render(encoder.cells(counter), PetalRenderOptions(768, 2))
+            val image = PetalCameraSimulator.capture(source, PetalCameraSimulator.fitToFrame(config, 4.0))
+            val frame = assertNotNull(PetalDecoder.decode(image).frame)
+            val observation = assertNotNull(reader.observe(image, frame, 0))
+            val lead = observation.tiles.filterNotNull().map { it.glyphLead }.average()
+            assertTrue(lead >= 11.0 / 256 && lead < 1.0 / 16)
+            assertEquals(counter == 38619, lead >= 3.0 / 64)
+            val header = PetalLaneHeader(encoder.meta.tag, counter)
+            val skip = booleanArrayOf(false, true)
+            reader.read(image, frame, PetalLaneHeader(header.tag, counter - 1), skip, results)
+            val result = assertNotNull(results[PetalKanaLane.K0.ordinal])
+            assertEquals(header, result.header)
+            assertContentEquals(encoder.laneData(counter).kana(PetalKanaLane.K0), result.result.data)
+            reader.read(image, frame, PetalLaneHeader(header.tag xor 1, counter), skip, results)
+            assertTrue(results.all { it == null })
+        }
+    }
+
+    @Test
+    fun pairedTilesSkipAFlatTileAndScoreTheUnmatchedLastTile() {
+        val encoder = PetalStreamEncoder(PetalTestSupport.payload(3_000, 3), 2)
+        val image = PetalTestSupport.renderLuma(encoder, 3, 448, 2)
+        val frame = assertNotNull(PetalDecoder.decode(image).frame)
+        val reader = PetalKanaReader()
+        val clean = assertNotNull(reader.observe(image, frame, 0)).tiles
+        assertTrue(clean.all { it != null && it.glyphLead > 0.0 })
+        // Remove contrast from one tile far from the pilots. This changes
+        // pairing for the rest of the band, leaving the last tile alone.
+        val tile = assertNotNull(clean[75]).tile
+        val half = PetalLayout.KANA_TILE / 2.0
+        val centre = frame.pose.apply(PetalLayout.TILE_X[tile] + half, PetalLayout.TILE_Y[tile] + half)
+        val pixels = image.pixels.copyOf()
+        for (dy in -8..8) {
+            val start = (centre[1].toInt() + dy) * image.width + centre[0].toInt() - 8
+            pixels.fill(100, start, start + 17)
+        }
+        val flat = assertNotNull(PetalLuma.fromRaw(image.width, image.height, pixels))
+        val changed = assertNotNull(reader.observe(flat, frame, 0)).tiles
+        assertEquals(0.0, assertNotNull(changed[75]).glyphLead)
+        assertEquals(297, changed.count { it != null && it.glyphLead > 0.0 })
+        for (i in clean.indices) {
+            val expected = assertNotNull(clean[i])
+            // The patch can also touch the edge of an adjacent tile.
+            val dx = PetalLayout.TILE_COLUMN[tile] - PetalLayout.TILE_COLUMN[expected.tile]
+            val dy = PetalLayout.TILE_ROW[tile] - PetalLayout.TILE_ROW[expected.tile]
+            if (dx in -1..1 && dy in -1..1) continue
+            val actual = assertNotNull(changed[i])
+            assertEquals(expected.glyph, actual.glyph)
+            assertEquals(expected.glyphLead.toBits(), actual.glyphLead.toBits(), "data tile $i")
+        }
     }
 
     @Test

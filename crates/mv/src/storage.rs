@@ -944,9 +944,19 @@ mod block {
         pub fn try_transaction(
             &mut self,
         ) -> Result<Transaction<'_, K, V>, concread::bptree::PlanningError> {
-            self.assert_operable();
+            // Each deferred checkpoint checks its cursor before the generation
+            // limit. Check the block flag here and visit each writer just once.
+            assert!(!self.failed, "block edit unwound; abandon the block");
             let OriginalWriters { revert, blocks } = self.writers.as_mut();
-            let blocks = blocks.deferred_checkpoint()?;
+            let blocks = match blocks.deferred_checkpoint() {
+                Ok(blocks) => blocks,
+                Err(reason) => {
+                    // A poisoned undo cursor still takes precedence over a
+                    // recoverable generation refusal on the current cursor.
+                    revert.len();
+                    return Err(reason);
+                }
+            };
             let revert = revert.deferred_checkpoint()?;
             Ok(Transaction {
                 blocks: Some(blocks),
@@ -1272,21 +1282,25 @@ mod block {
         // force it to save the whole partial-move cleanup state at every field.
         #[inline(always)]
         pub fn apply(mut self) {
-            self.assert_operable();
-            let current = self.blocks.as_ref().expect("live transaction current root");
-            let undo = self.revert.as_ref().expect("live transaction undo root");
-            current.len();
-            undo.len();
             let TransactionChanges::Unopened(parent) = &mut self.changes else {
                 return self.apply_edited();
             };
+            assert!(
+                !self.failed,
+                "transaction edit unwound; abort the transaction"
+            );
+            let parent = parent.as_deref_mut().expect("original parent");
+            assert!(!*parent, "parent block is unusable");
+            let current = self.blocks.as_ref().expect("live transaction current root");
+            let undo = self.revert.as_ref().expect("live transaction undo root");
 
-            // The first attempted edit installs its touch owner before either
-            // checkpoint can open. Check both guards here too, while rollback
-            // remains armed, before advancing the application lineage.
+            // Opening checked both cursors and the child holds their exclusive
+            // borrows. An edit must install the touch owner and open a checkpoint
+            // before it can change a cursor. Verify both guards while rollback
+            // is armed, without revisiting the writers of every untouched field.
             assert!(current.is_unopened() && undo.is_unopened());
             let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
-                **parent.as_mut().expect("original parent") = true;
+                *parent = true;
                 panic!("applied transaction count exceeds the finite block domain");
             };
             *self.parent_applied_transactions = applied;
@@ -1310,6 +1324,15 @@ mod block {
 
         #[inline(never)]
         fn apply_edited(mut self) {
+            self.assert_operable();
+            self.blocks
+                .as_ref()
+                .expect("live transaction current root")
+                .len();
+            self.revert
+                .as_ref()
+                .expect("live transaction undo root")
+                .len();
             let TransactionChanges::Untracked(touches, parent) = &mut self.changes else {
                 unreachable!("ordinary edit owns its original touch set")
             };
@@ -2238,6 +2261,29 @@ mod quantity_write_observation_tests {
             view.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
             [(1, 10), (2, 20), (3, 30)]
         );
+    }
+
+    #[test]
+    fn unopened_child_checks_block_and_transaction_failures_before_advancing_lineage() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        let mut child = block.try_transaction().unwrap();
+        child.failed = true;
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert_eq!(block.write_observation(), (false, 0));
+
+        let mut child = block.try_transaction().unwrap();
+        let TransactionChanges::Unopened(Some(parent)) = &mut child.changes else {
+            panic!("untouched transaction must retain its original parent");
+        };
+        **parent = true;
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert_eq!(block.applied_transactions, 0);
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(block.try_transaction()))).is_err());
+        drop(block);
+        assert_eq!(storage.view().get(&1), Some(&10));
     }
 
     #[test]

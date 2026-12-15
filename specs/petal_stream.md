@@ -495,7 +495,10 @@ them. It must never report a lane whose Reed–Solomon check failed, and it must
 
 The reference algorithm, which the golden captures are calibrated to:
 
-1. **Finders.** Adaptive threshold against the local mean (integral image; window radius `clamp(short side / 8, 12, 64)`).
+1. **Finders.** Threshold against the mean of the square window of radius
+   `clamp(short side / 8, 12, 64)` clipped to the image. The reference uses
+   an integral image. The Kotlin reader maintains the same integer sums in
+   sliding columns and tests pixels while labelling connected components.
    With `range = max(P99.5 − P2, 8)` over the luma percentiles, a pixel is lit when it exceeds the local mean by
    `max(s·range, 5)` and also exceeds `P2 + 0.2·range`, for sensitivities `s = 0.12, 0.22, 0.34`.
    Label 4-connected components. A finder candidate is a component with `size ≥ 14 px` (larger bounding-box side), area ≥ 100,
@@ -553,11 +556,25 @@ The reference algorithm, which the golden captures are calibrated to:
    class with fewer than 16 cells uses the threshold of all 840): start at the mean of the values, then move to the midpoint of
    the mean of the values above and the mean of the values at or below the threshold, at most eight times, stopping when it
    moves less than 10⁻⁴ or one side is empty (sums run in cell order). A cell above its class threshold is lit; a byte's
-   confidence is the least `|level − threshold|` of its eight cells. *Local read*: a field lane the levels leave unread is read
-   again from **local levels**: every cell's level rescaled so that the mean of the five lowest and the mean of the five highest
-   levels of its neighbourhood (the cells whose centres lie within 32 units, itself included) become 0 and 1 (a span below 0.05
-   counts as 0.05). About half the petals around any cell are lit, so shadows, glare, banding and veiling light, which the
-   finder levels cannot describe, cancel.
+   confidence is the least `|level − threshold|` of its eight cells.
+
+   For the *local read*, choose one correction per unread sector before retrying
+   Reed–Solomon. Both use the original finder-normalised levels `x`.
+
+   * For uneven light, rescale each cell so the means of the five lowest and
+     five highest levels within 32 units, itself included, become 0 and 1.
+     Use a minimum span of 0.05.
+   * For blur, estimate the light spilling into cell `i` from cells `j ≠ i`.
+     Let `wᵢⱼ = max(0, 16 − distance(i,j))` using centre distances in canvas units.
+     In ascending cell index order, compute
+     `xᵢ − 0.6 · (Σⱼ wᵢⱼ xⱼ / max(Σⱼ wᵢⱼ, 10⁻⁸))`.
+   * For each candidate, fit one two-means threshold to the sector's 840 values
+     in bit order. For deviations `d` from this threshold compute
+     `Q = (Σ |d|)² / max(Σ d², 10⁻¹²)` in that order. Uniformly separated
+     levels score higher, independent of overall contrast. Select blur correction
+     only when its score is strictly higher. Apply the usual per-colour
+     thresholds and confidence rules to the selected values. The choice
+     does not affect the separation used to rank poses.
 6. **Lens distortion.** When the plain pose leaves field lanes unread, the field is read again (step 5, without the local
    read) under the poses with distortion `k₀ + Δ` for `Δ = −0.03, −0.06, −0.09, −0.12, −0.16, +0.03` in turn and then the best
    `k ± 0.015`, where `k₀` is the starting distortion (0, or the previous frame's when tracking). A pose wins over the best so far
@@ -638,6 +655,31 @@ The reference algorithm, which the golden captures are calibrated to:
       additional erasures. Multiply the first 68 corrected bytes by their `Dᵢ`.
       Both passes require zero syndromes and the CRC for this sector and field
       header (§5.3). Diagnostic erasure and correction counts exclude unsent bytes.
+   9. *Directional blur.* If the sector still fails, reuse the four final scores
+      per carrier from step 9.7. Split the sector into four arcs by assigning a
+      cell in band `b` and slot `s` to
+      `floor((2s + (b mod 2)) · 8 / BAND_SLOTS[b]) mod 4`. For each arc, take
+      the mean of each position's score over its carriers in transmission order,
+      including the available suffix. Subtract those four means from each
+      carrier's scores in that arc. Choose positions and leads again, breaking
+      ties toward the lower position, and repack as in step 9.8. Keep the
+      original neighbour fit and diagnostic observations. Retry the punctured
+      RS(106, 68) code even when `r = 0`, with 0, `⌊(22+r)/4⌋`, then
+      `⌊(22+r)/2⌋` additional erasures. Keep the same missing suffix,
+      zero-syndrome and header-bound CRC requirements.
+   10. *Light spill.* Only if step 9.9 fails, compensate for neighbours
+       contributing more light than their templates predict. For each carrier
+       and position let `I` and `F` be the step 9.7 scores before and after
+       subtracting neighbours, using the same blur. Correlation is linear, so
+       `I − F` is the modelled contribution. Repeat the arc centring and
+       ranking of step 9.9 on `1.875 · F − 0.875 · I`. This uses the original
+       samples and neighbour decisions. Sum the resulting carrier leads and
+       their squares in transmission order to obtain `S` and `Q` over all
+       `N = 4 · (90 + r)` carriers. Require `S > 0` and `4S² ≥ 3NQ` so a few
+       strong responses cannot dominate the sector. Only then try the
+       punctured code once, erasing the `16 − r` missing bytes and the
+       `⌊(22+r)/4⌋` least confident observed bytes, even for `r = 0`.
+       Apply the same syndrome and CRC checks as in step 9.8.
 10. **Kana lanes.** The bands are read from a capture whose square decoded, under the `(tag, frame)` header its lanes name.
    A scan session reads each band once per shown frame: it remembers the last 12 `(tag, frame, band)` it tried and passes
    those bands over, and after a try that reads no kana lane it passes over the next captures that would try one, as for the
@@ -710,6 +752,12 @@ The reference algorithm, which the golden captures are calibrated to:
       bytes as erasures in the order 0, 2, 4, 5, 8, 13 for polarity and 0, 4, 8, 11, 16 for glyphs.
       Each candidate needs zero syndromes and a matching check (§5.3). Test the square's frame,
       then its successor, then its predecessor, with counter wrap.
+      If polarity fails, fit the two-means threshold of step 5 to the raw
+      levels of the visible polarity tiles in data order, excluding missing
+      tiles and the two fixed light tiles. Skip this retry if none are visible.
+      A level above this threshold is light. Use the absolute distance from
+      the threshold as confidence, with the same byte minimum and missing-tile
+      rules. Retry polarity with 0, 7 and 13 erasures and the same frame checks.
    9. *Soft decisions.* Only if the glyph lane failed and the polarity lane passed, re-encode
       the polarity data including parity and whitening. This selects the correct light or dark
       correlations from step 7 for each tile. The final two tiles are always light.
@@ -726,6 +774,97 @@ The reference algorithm, which the golden captures are calibrated to:
       erasures in ascending weight order, breaking ties by byte position. Require zero
       syndromes and a CRC matching the **exact frame of the verified polarity lane**.
       The scores are reused from the same image. No additional camera capture is required.
+   10. *Final glyph sampling pass.* If both glyph reads failed and polarity verified,
+       count bytes with either tile missing. Skip the retry when this exceeds
+       33 or the mean original glyph lead over present tiles is below the
+       threshold for the fitted blur. Sample at half the fitted shift from
+       step 5, since light from adjacent tiles can bias the pilot positions.
+       Use the verified polarity of each tile and the original blur index.
+
+       For σ below 4.8 design units the minimum lead is 0.06. Sample rows
+       and columns 2 through 9 of the 12 × 12 grid, indexing from zero.
+       Crop the 16 templates to the same 64 positions, subtract each cropped
+       mean and normalize to unit length. Centre the samples and correlate
+       as in step 7, including the zero-energy rule. Use the step 9 weights.
+
+       At σ 4.8 use the 6 × 6 grid across the entire tile. Let `L` be the
+       mean original lead. Skip this pass for `L < 11/256`. Use these rules
+       in order, stopping at the first verified word.
+
+       | Mean lead | Scoring order |
+       | --- | --- |
+       | `11/256 ≤ L < 3/64` | Neighbour correction only |
+       | `3/64 ≤ L < 1/16` | Edge suppression, then neighbour correction on failure |
+       | `L ≥ 1/16` | Edge suppression only |
+
+       **Edge suppression.** Neighbours can brighten one edge or both opposing
+       edges. Model the contribution from each edge as proportional to
+       `4^(−distance)` in grid steps. The following two orthogonal vectors
+       are the centred sum and difference of opposite profiles, scaled to
+       integers. They have zero mean, so the four row and column projections
+       are mutually orthogonal.
+
+       ```text
+       even = [38, −13, −25, −25, −13, 38]
+       odd  = [341, 84, 16, −16, −84, −341]
+       ```
+
+       For each glyph, average disjoint 2 × 2 blocks of the 12 × 12 template
+       at the fitted blur. Subtract the mean of these 36 values to obtain
+       `t`. Start with `v = t` and retain 1/16 of each edge component. For
+       each vector `u` above in order, sum over all 36 positions in row order.
+
+       ```text
+       dx = Σ t[y,x] · u[x]
+       dy = Σ t[y,x] · u[y]
+       scale = (15/16) / (6 · dot(u,u))
+       v[y,x] -= (dx · u[x] + dy · u[y]) · scale
+       ```
+
+       Store `v / sqrt(dot(v,t))` once. Score each glyph by the dot product
+       of these weights and the mean-centred samples. Choose the first maximum.
+       For sample energy `E` and lead `d` over the runner-up, use the weight
+       `d² / (d² + E/4096)`. A normalized lead of 1/64 gives half confidence.
+       For `E ≤ 1e−9`, return glyph zero with zero weight.
+
+       **Neighbour correction.** Reuse the same centred samples and energy.
+       If the first scoring rule stopped early, sample the remaining visible
+       tiles as needed. Start from the 2 × 2 block averages above. Smooth
+       horizontally and then vertically with `[1, 3, 1] / 5`, extending the
+       nearest value at each end, before subtracting the mean. Apply the
+       same projection and normalization with these axes for `3^(−distance)`
+       and replace the numerator `15/16` in `scale` with `3/4`.
+
+       ```text
+       even = [23, −7, −16, −16, −7, 23]
+       odd  = [121, 39, 9, −9, −39, −121]
+       ```
+
+       On the physical lattice let `l, r, a, b` be 1 for a light tile to
+       the left, right, above or below the current tile, respectively.
+       Set them to 0 for dark or absent neighbours. Use the fixed pilot
+       signs and re-encoded polarity bits even for clipped tiles. The last
+       two data tiles are light. For each glyph with normalized weights
+       `w`, subtract the predicted contribution to the raw score. The
+       amplitude `A` is 12 luma levels for a light centre and 18 for dark.
+
+       ```text
+       spill[y,x] = l/3^x + r/3^(5−x) + a/3^y + b/3^(5−y)
+       bias = Σ spill[y,x] · A · w[y,x]
+       score = dot(samples,w) − bias
+       ```
+
+       Precompute the biases for all 16 patterns and each centre polarity.
+       Choose the first maximum. Use `d² / (d² + E/16384)` for the corrected
+       lead with the same zero-energy rule. Tied scores have zero weight.
+
+       For each score set, repeat the byte weighting, uncertainty limit, erasure
+       schedule and exact-frame checks of step 9. Diagnostics retain the first
+       tile decisions. Kotlin can reject a full-grid trial early using
+       `max(0, 1 + x/64)^64 ≤ exp(x)` in the step 9 denominator. This gives
+       an upper bound on confidence. It only skips a trial if the resulting
+       lower bound on uncertainty exceeds 48 by more than 1e−8. The bound
+       never contributes to ranking bytes or accepting a word.
 
 **Tracking.** A scan session that decoded a frame reads the next ones by following that pose instead of searching the
 whole image, as long as the pose is at most 500 ms old. Each corner finder is re-found from where the previous pose puts it:
@@ -763,25 +902,98 @@ the turn tests recover at the error bound `⌊(22 + r)/2⌋` and reject a differ
 With 10 extra bytes the tests also recover 14 unknown errors and four known erasures.
 The core is independently decodable even when the extra positions are damaged.
 
-A paired simulation compared the core and initial kana reader with the extended
-encoder and soft reader. Each version rendered the same 900-byte stream at 768 px
-with 2× supersampling, using the same poses and noise seeds. The eight conditions
-were upright worst 480p, 480p with blur 1.2 and 1.4 px, 720p with blur 2.2 and
-2.6 px, upright legacy 720p with blur 1.8 and 1.3 px, and legacy 720p at arbitrary
-rotation. Each used 120 held-out poses (trial indices 120–239).
+The recovery test renders a 900-byte stream at 768 px with 2× supersampling.
+It uses eight conditions with 120 poses each, pairing identical images before
+and after the receiver changes. These include upright worst 480p, 480p with
+blur 1.2 and 1.4 px, 720p with blur 2.2 and 2.6 px, upright legacy 720p with
+blur 1.8 and 1.3 px, and legacy 720p at arbitrary rotation. Both readers use
+the extended turn encoder and soft glyph decisions. The revised reader adds
+the field, turn and polarity corrections in §7 and the blur-dependent glyph retry.
 
-| Lane | Core and initial reader | Extended encoder and soft reader | Newly recovered | Previously readable, now missed |
+| Lane | Trials 120–239 before | Revised | Trials 240–359 before | Revised |
 | --- | ---: | ---: | ---: | ---: |
-| Field | 3,745 | 3,745 | 3 | 3 |
-| Turn | 702 | 808 | 110 | 4 |
-| Polarity | 1,690 | 1,748 | 59 | 1 |
-| Glyph | 841 | 995 | 154 | 0 |
+| Field | 3,745 | 3,822 | 3,740 | 3,813 |
+| Turn | 808 | 916 | 762 | 881 |
+| Polarity | 1,748 | 1,807 | 1,756 | 1,816 |
+| Glyph | 995 | 1,478 | 1,008 | 1,478 |
 
-All recovered lane bytes matched. The four missed turns occurred at arbitrary
-rotation. The other four misses occurred under the worst 480p setting. That
-setting recovered no glyphs or turns in either run. Isolating just the kana
-reader on identical images recovered 1,749 polarity and 995 glyph lanes,
-retaining every prior kana success. These are individual lane counts.
+The additional reads matched the displayed bytes. Across both sets the
+neighbour correction kept all 2,928 glyph bands verified with edge suppression
+and added 28. Trials 240–359 were held out for validation. The worst 480p
+setting still yielded no turns or glyphs.
+
+Step 9.10 alone added 150 turn lanes, raising the two
+sets from 846 to 916 and from 801 to 881. On the 240 legacy 720p captures
+at arbitrary rotation, the reader recovered 820 of 960 turn lanes, up
+from 708. Trial 229 at 150.5° now reads all four, including sector 1.
+The following release test checks the revised counts and decoded bytes.
+
+```sh
+cargo test --release -p iroha_petal --example qualify recovery_matrix -- --ignored --nocapture
+```
+
+**Katakana resolution.** Each glyph occupies a box of side `23W/1024`, with
+stroke width `6.5/32` of that side, for a front-facing square of width `W`.
+The 12 × 12 sampling grid interpolates the captured pixels. A nominal 8.4 px
+box leaves about 1.7 camera pixels across a stroke. The reader chooses among
+16 fixed shapes. A verified glyph lane contributes 112 bytes of repair
+atoms. The light/dark lane can contribute another 16 bytes independently.
+The qualification tool compares the frame header and all 116 decoded
+glyph bytes, including the check, with the displayed data.
+
+In this simulation, 60 upright poses per setting gave 120 glyph bands,
+including clipped bands and failed reads. The profiles use noise 5 and up
+to 12° tilt. The fill target specifies square width relative to the short
+side before fitting the corners. The box sizes are averages at the
+square centre. Projected sizes vary across the card. Each column uses the
+same 768 px source and images. Only the final sampling pass at the
+strongest fitted blur changes between columns.
+
+| Simulated capture | Glyph box | Blur σ | Interior only | Edge suppression | With neighbour correction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 480p, 60% fill | 6.4 px | 1.2 px | 88 | 115 | 115 |
+| 480p, 60% fill | 6.4 px | 1.6 px | 0 | 24 | 47 |
+| 480p, 80% fill | 8.4 px | 1.2 px | 103 | 103 | 103 |
+| 480p, 80% fill | 8.4 px | 1.6 px | 62 | 93 | 95 |
+
+Run `cargo run --release -p iroha_petal --example qualify -- 60 upright`
+to reproduce the current rates. `K%` counts glyph lanes and `P%` counts
+polarity lanes. Each has two opportunities per capture. `kana%` combines
+all four. In the worst 480p preset, polarity passed on 112 of 120 bands
+while no glyph band verified. A completed transfer alone cannot establish
+glyph readability.
+
+The release test checks the polarity and glyph counts for each row separately.
+
+```sh
+cargo test --release -p iroha_petal --example qualify glyph_recovery_at_480p -- --ignored
+```
+
+For the same four profiles with new poses, the 768 px sender (trials
+1600–1719) went from 689 to 728 verified glyph bands out of 960. At 60%
+fill with σ 1.6, the count rose from 36 to 69 out of 240. The 320 px
+sender (trials 1600–1689) held at 175 of 720 across the four profiles
+and zero of 180 in the heavy 60% case. All previous reads survived.
+Rust, Kotlin on Android, Swift, C#, JavaScript and Python agreed on all
+lane masks and verified bytes across these 840 captures and the original 240.
+
+For another 150 poses at 60% fill and σ 1.6 (trials 13000–13149), the
+reference renderer at 768 px went from 43 to 98 verified glyph bands out
+of 300. The same poses at 480 px went from zero to eight. Both sender
+widths gave 300 verified polarity bands. Sender resolution and stroke
+rasterization matter even at fixed camera resolution.
+
+The Kotlin reader centres samples while accumulating the first template
+product. It scores pairs of visible tiles against the same ink weights,
+retaining each sum's original order. An Android 14 ARM64 emulator replayed
+the 180 heavy 60% captures from the 768 px sender ten times, alternating
+reader order. The median paired CPU ratio per frame was 0.938. The pooled
+95th percentile fell from 6.52 to 5.94 ms across 1,792 timed pairs after
+excluding eight zero-duration measurements. Each call used a persistent
+`PetalKanaReader` with a decoded square and both bands enabled. Input
+loading, square detection, rendering and camera latency were outside
+the timing. Physical cameras, displays and older devices still need
+qualification.
 
 A binary (1192, 928) LDPC prototype with an interleaver and a glyph mapping
 trained on likely confusions helped with blur. It lost six previously readable
@@ -791,39 +1003,88 @@ all 134. The selected mapping keeps each glyph within a single nibble.
 Changing the labels of visually similar glyphs can reduce bit errors without
 reducing the number of erroneous bytes that Reed–Solomon must repair.
 
-**Slow-camera simulation.** Times are mean simulated seconds to verify 12,182
-bytes from counter zero. Both runs used the same payload, camera seeds,
+**Sender resolution.** The display must preserve strokes before the camera
+can sample them. Give the full card as many physical pixels as fit. Enlarging
+a low-resolution bitmap cannot restore lost strokes. To vary the reference
+renderer independently of camera resolution, run
+
+```sh
+cargo run --release -p iroha_petal --example qualify -- 24 '480p upright fill 0.8' --sender-width 320
+```
+
+The first line reports sender pixels. The table's `px/glyph` reports camera
+pixels. The default sender width is 768 px with 2× supersampling.
+
+A separate Android 14 emulator study used `PetalCanvasRenderer` on an
+ARGB_8888 bitmap at each width, with the 900-byte stream and upright poses
+0–23 from `qualify`. The clean column uses direct bitmap readback. The other
+columns project those Android bitmaps through the four 480p profiles above
+and the legacy 720p profile at 80% fill with up to 15° tilt. Each entry
+counts verified glyph bands out of 48. The Android and Rust decoders agreed
+on polarity and glyph lanes for all 720 simulated captures. Every accepted
+lane matched its frame and bytes.
+
+| Width | Stroke | Clean | 480p 60% σ 1.2 | 480p 60% σ 1.6 | 480p 80% σ 1.2 | 480p 80% σ 1.6 | 720p σ 1.3 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 160 px | 0.73 px | 0 | 0 | 0 | 0 | 0 | 0 |
+| 192 px | 0.88 px | 39 | 0 | 0 | 0 | 0 | 0 |
+| 256 px | 1.17 px | 48 | 10 | 0 | 19 | 2 | 21 |
+| 320 px | 1.46 px | 48 | 31 | 1 | 36 | 19 | 46 |
+| 480 px | 2.19 px | 48 | 43 | 13 | 37 | 29 | 47 |
+| 768 px | 3.50 px | 48 | 45 | 21 | 37 | 33 | 48 |
+
+In a separate 8,192-byte playback, the Android session sampled one card
+every 200 ms starting at time zero. At 80% fill the 160 px sender recovered
+the exact payload in 24 captures at both blur settings with no glyph lanes.
+At 320 px, σ 1.2 took 17 captures with 23 glyph lanes and σ 1.6 took
+20 captures with 14. At 60% fill and σ 1.6 the 320 px sender recovered
+the payload in 24 captures with zero glyph lanes. For that same heavy-blur
+profile, neighbour correction reduced the 480 px sender's capture count
+from 23 to 21 and the 768 px sender's from 22 to 20. All 16 combinations
+of four widths and four profiles delivered the exact payload with the
+same or fewer captures. These single runs use simulated timestamps.
+Minimum screen width and real-time device throughput remain unqualified.
+
+**Slow-camera simulation.** These runs predate the tile-interior retry.
+Times are mean simulated seconds to verify 12,182 bytes from counter zero. Both runs used the same payload, camera seeds,
 33 ms exposure, 20 ms rolling readout and §5.4 playback. The Cortex-A55
 cost model processes the newest capture when the decoder becomes free.
-The baseline includes the two-interval scheduler with the core turn word
-and initial kana reader. The current run adds the coding changes and
-steady-interval rule. Both recovered all 50 transfers, five per profile and rate.
+Both runs use the extended turn encoder, soft glyph reader and steady-interval
+rule. The revised reader also applies the receiver corrections in §7. Both
+recovered all 50 transfers, five per profile and rate, with no false deliveries.
 
-| Capture fps | Legacy 720p baseline | Legacy 720p current | Worst 480p baseline | Worst 480p current |
+| Capture fps | Legacy 720p before | Legacy 720p revised | Worst 480p before | Worst 480p revised |
 | ---: | ---: | ---: | ---: | ---: |
-| 5 | 3.85 | 3.65 | 10.98 | 10.70 |
-| 6 | 3.04 | 3.00 | 9.48 | 9.28 |
-| 10 | 2.15 | 2.11 | 5.64 | 5.39 |
-| 12 | 2.08 | 2.08 | 4.95 | 4.82 |
-| 15 | 2.11 | 2.09 | 4.33 | 4.27 |
+| 5 | 3.65 | 3.62 | 10.70 | 9.01 |
+| 6 | 3.00 | 2.96 | 9.28 | 7.81 |
+| 10 | 2.11 | 2.07 | 5.39 | 4.50 |
+| 12 | 2.08 | 2.04 | 4.82 | 4.11 |
+| 15 | 2.09 | 2.07 | 4.27 | 3.40 |
 
-Both comparisons hold modeled work costs fixed. Additional carriers and retries
-can use more CPU. In a sensitivity check with a 90 ms turn read and 16.5 ms
-per band, the steady-interval rule reduced the legacy 10 fps mean from 2.43 s
-to 2.12 s. With the same higher costs at 15 fps the mean was 2.16 s.
-Physical device times remain unmeasured.
+The table holds work costs fixed. In a separate sensitivity run, increasing
+**every** modeled decoder cost by 20% for the revised reader still completed
+all 50 transfers. At 10 fps, the worst 480p mean was 4.53 s and the legacy
+720p mean rose to 2.41 s as fewer turns fit the work budget.
+
+To isolate the effect of lower processing costs on that slower model, a
+second sweep reduced tracking and band costs by 10% and turn cost by 5%.
+Search and merge stayed at 126 and 12 ms. All 50 transfers completed with
+no false deliveries. At 10 fps the legacy mean fell from 2.41 to 2.22 s
+and the worst 480p mean changed from 4.53 to 4.52 s. These cost changes
+are simulation inputs. Physical device times remain unmeasured.
 
 When joining at counter 53, an 8 fps camera with 45 ms exposure and 25 ms
-readout completed all three trials on each profile, averaging 2.61 s on
-legacy 720p and 7.76 s on worst 480p.
+readout completed all three trials on each profile, averaging 2.59 s on
+legacy 720p and 5.89 s on worst 480p.
 
 With the rings and bands hidden, a 6 fps camera joining at counter 17 with a 4 ms
 exposure recovered the payload in all three trials on each of two profiles.
-The modern profile averaged 3.50 s and the soft profile averaged 6.67 s.
+The modern profile averaged 3.50 s. On the soft profile, the extra turn
+reads reduced the mean from 6.67 s to 5.83 s at the same modelled costs.
 
 **Fast-camera trade-off.** With a 30 fps virtual camera, 16.7 ms exposure, no
 rolling readout and the desktop work model, five trials per profile averaged
-1.23 s (modern), 1.27 s (legacy), 1.84 s (soft) and 3.48 s (worst). All
+1.23 s (modern), 1.23 s (legacy), 1.68 s (soft) and 3.07 s (worst). All
 completed. A faster opening can reduce latency for a sharp camera. The sender
 uses the slower schedule by default because it cannot measure the receiving
 camera's exposure or capture rate. Physical camera latency and failure rates
@@ -1103,7 +1364,8 @@ lens distortion and the beacon of one frame. `simulate` holds the receiving phon
   local read gets through, a covered blossom and a corner outside the frame (both inferred), a cheap lens whose barrel
   distortion the decoder must search for, and four phones held upright (a sharp, an older and a soft 720p camera and a
   480p one), which see both bands: the sharp, older and soft ones read all four kana lanes and the 480p one `P0`, `P1` and
-  `K1`. The clean card and the veiled capture read all four kana lanes too; the tilted captures read the band in view.
+  `K1`. The soft 720p capture also reads turns `T0`, `T1` and `T2` after the
+  light spill correction. The clean card and the veiled capture read all four kana lanes too. The tilted captures read the band in view.
 * Regenerate with `cargo run -p iroha_petal --example gen_fixtures -- fixtures/petal/petal_stream_v6.json` and
   `cargo run --release -p iroha_petal --example gen_captures -- fixtures/petal/petal_captures_v6.json`; `cargo test -p iroha_petal`
   fails if the files and the reference drift apart.
@@ -1122,8 +1384,10 @@ Implementations: Rust (`crates/iroha_petal`, `iroha offline petal`), Swift (`Iro
   accept can cause an integrity reset. Both beacon copies also check their metadata, physical lane and header. A turn lane has 22 to 38 parity bytes
   and must also match the CRC bound to its field header and sector. A kana candidate must
   match the check for its tag, counter and lane. Each additional trial is another chance
-  for a spurious match. Limit turn trials to five core and five extended attempts, polarity
-  to six attempts, and glyphs to five ordinary and four soft attempts. The soft attempts
+  for a spurious match. Limit turn trials to five core, five extended, three
+  directionally corrected and one conditional light spill attempt. Limit
+  polarity to six ordinary and three refitted
+  attempts, and glyphs to five ordinary and four soft attempts. The soft attempts
   test only the verified polarity counter. Never relax the final payload check.
 * The payload CRC-32C and the Reed–Solomon codes detect corruption, not forgery. A screen in front of the camera can always show
   garbage or a different stream; the application must authenticate the payload (KAGEMUSHA messages carry their own proofs and

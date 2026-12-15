@@ -40,6 +40,33 @@ class PetalCodecTest {
     }
 
     @Test
+    fun syndromeBatchesAndTailsMatchHornerForEveryRoot() {
+        val word = IntArray(255) { (it * 53 + 12) and 255 }
+        val expected = IntArray(254) { i ->
+            val root = PetalGf256.exp(i)
+            var value = 0
+            for (symbol in word) value = PetalGf256.mul(value, root) xor symbol
+            value
+        }
+        for (parity in intArrayOf(1, 2, 3, 4, 11, 17, 22, 33, 38, 253, 254)) {
+            assertContentEquals(expected.copyOf(parity), PetalReedSolomon(parity).syndromes(word))
+        }
+    }
+
+    @Test
+    fun fullErasureLocatorCorrectsAllKnownErrorsIncludingTheLastCoefficient() {
+        for (parity in intArrayOf(1, 11, 22, 38, 254)) {
+            val code = PetalReedSolomon(parity)
+            val clean = code.encode(ByteArray(255 - parity) { (it * 37).toByte() })
+            val damaged = clean.copyOf()
+            val erased = IntArray(parity) { 254 - it }
+            for (i in erased) damaged[i] = (damaged[i].toInt() xor 0x93).toByte()
+            assertEquals(parity, code.decode(damaged, erased))
+            assertContentEquals(clean, damaged)
+        }
+    }
+
+    @Test
     fun reedSolomonCorrectsRandomErrorsAndErasuresUpToCapacity() {
         val rng = Lcg(7)
         for ((k, nsym) in listOf(16 to 16, 60 to 68, 12 to 18, 13 to 115)) {

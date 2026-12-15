@@ -28248,6 +28248,16 @@
         ]
       },
       {
+        "path": "crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs",
+        "reason": "Local scratch for reusing a complete canonical field frame in one public transcript seal. A miss still emits the entire frame through the ordinary writer. The threshold changes neither transcript eligibility nor the bytes hashed.",
+        "symbols": [
+          "FIELD_BYTES"
+        ],
+        "exprs": {
+          "FIELD_BYTES": "128"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/query/native_context_archive/packed.rs",
         "reason": "Fixed local packing geometry for the same length- and hash-checked canonical record: header width, complete anchor-piece granularity, the lane sharing threshold, and a bounded scratch/read-poll chunk. These values choose representation and read granularity; they do not change the canonical record admission ceiling, authenticated bytes, or monetary validity. The original record owner still admits the complete canonical extent.",
         "symbols": [

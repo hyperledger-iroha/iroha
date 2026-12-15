@@ -336,7 +336,12 @@ impl Kura {
                 reference.byte_len,
                 &path,
             )?;
-            if !self.publish_bound_noclobber_file_locked(
+            #[cfg(windows)]
+            let install = Self::publish_bound_noclobber_file_locked;
+            #[cfg(not(windows))]
+            let install = Self::promote_bound_noclobber_file_locked;
+            if !install(
+                self,
                 &namespace,
                 &path,
                 &directory.join(TEMPORARY),
@@ -346,8 +351,10 @@ impl Kura {
                 return Err(invalid(path, "FASTPQ artifact appeared during publication"));
             }
         }
-        // Existing bytes might be a previous publication whose directory sync
-        // failed. Presence never skips this exact-object sync/readback barrier.
+        // Both fresh promotions and retries pass the same durability barrier.
+        // Bind the promoted object's bytes before syncing the file and directory
+        // chain, then recheck its identity and bytes through the same descriptor.
+        // A failed sync can leave a visible name, which never suffices for a receipt.
         #[cfg(not(windows))]
         let _durability_original = {
             let (mut file, metadata) = self.open_bound_regular_file_with_exact_bytes_locked(
@@ -1302,6 +1309,28 @@ mod tests {
             kura.persist_fastpq_artifact(b"abc").unwrap().reference(),
             reference
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn new_source_and_retry_each_sync_the_complete_namespace_once() {
+        let kura = configured_fixture(generous());
+        let carrier = iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"carrier"));
+        let namespace = kura.open_fastpq_artifact_namespace(true).unwrap();
+        let ancestors = namespace.directories.len() - 1;
+        assert!(ancestors > 0);
+        // The first failure must be on the retry's first ancestor. A duplicate
+        // namespace walk fails the new publication, a skipped walk passes both.
+        super::super::fail_progress_sidecar_ancestor_sync_for_tests(ancestors, 1);
+        let publish = || kura.persist_fastpq_source_record(2, carrier, b"tape");
+        let first = publish().unwrap().reference();
+        assert!(publish().is_err());
+        assert_eq!(publish().unwrap().reference(), first);
+        assert!(
+            kura.persist_fastpq_source_record(2, carrier, b"other")
+                .is_err()
+        );
+        assert_eq!(publish().unwrap().reference(), first);
     }
 
     #[test]

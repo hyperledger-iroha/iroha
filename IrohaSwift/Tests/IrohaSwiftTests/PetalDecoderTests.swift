@@ -220,6 +220,35 @@ final class PetalDecoderTests: XCTestCase {
 
     // MARK: - The level read and the local read
 
+    func testFieldRetryChoosesBetweenLocalContrastAndLensSpillPerSector() {
+        let clean = (0..<PetalLayout.fieldCells).map { $0 % 2 == 0 ? 0.2 : 0.8 }
+        let cells = PetalDecoder.sectorBits[1]
+        let skip = [true, false, true, true]
+        let local = PetalDecoder.retryLevels(clean, skip: skip)
+        for cell in cells { XCTAssertEqual(local[cell], Double(cell % 2), accuracy: 1e-10) }
+        // Generate a field with a known sharp solution by iterating the forward blur.
+        let table = PetalDecoder.neighbourhoods
+        var blurred = clean
+        for _ in 0..<10 {
+            blurred = clean.indices.map { cell in
+                let c = PetalLayout.cellCenter(cell)
+                var sum = 0.0
+                var total = 0.0
+                for index in table.starts[cell]..<table.starts[cell + 1] {
+                    let other = Int(table.cells[index])
+                    if cell == other { continue }
+                    let o = PetalLayout.cellCenter(other)
+                    let weight = max(0, 16.0 - hypot(c.x - o.x, c.y - o.y))
+                    sum += weight * blurred[other]
+                    total += weight
+                }
+                return clean[cell] + 0.6 * (sum / total)
+            }
+        }
+        let sharp = PetalDecoder.retryLevels(blurred, skip: skip)
+        for cell in cells { XCTAssertEqual(sharp[cell], clean[cell], accuracy: 0.005) }
+    }
+
     func testLocalLevelsRescaleEveryNeighbourhood() {
         let table = PetalDecoder.neighbourhoods
         XCTAssertEqual(table.starts.count, PetalLayout.fieldCells + 1)

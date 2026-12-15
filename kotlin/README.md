@@ -913,17 +913,22 @@ absolute timeouts.
 front-camera previews ranked by the ring gates, reads lane `D` first and turns
 low-confidence bytes into Reed–Solomon erasures; a lane is only reported when
 its codeword checks out. Each petal is judged by its brightness against a
-two-means threshold of its sector and colour. A sector the finder levels leave
-unread is read again from *local levels* (every petal rescaled by the darkest
-and brightest petals within 32 units), so shadows, glare, banding and veiling
-light cancel, and while a field lane stays unread the pose is searched for
-radial lens distortion (`PetalDecodedFrame.pose.distortion`). When a thumb, a
-glare or the frame edge hides one corner blossom, three blossoms forming a
-corner still locate the code: the fourth corner is inferred, moved to where the
-dotted rings line up, and reported as `PetalDecodedFrame.inferredCorner`
-(canonical index). `PetalScanSession` reads the frames after a decoded one by
-`PetalDecoder.track`, which follows the last pose and its distortion (at most
-500 ms old) instead of searching the whole image, and counts both in
+two-means threshold of its sector and colour. For unread sectors the decoder
+searches the pose for radial lens distortion (`PetalDecodedFrame.pose.distortion`).
+It compares two ways to compensate for uneven light and blur. One rescales
+each petal by the darkest and brightest petals within 32 units. The other
+subtracts estimated light from neighbours within 16 units. Only the more
+uniformly separated result gets a second Reed–Solomon search per sector,
+including when captures are averaged. The decoder computes four Reed–Solomon
+syndromes together and delays ranking field bytes until the first attempt
+fails. When a thumb, glare or the frame edge hides one corner blossom, the
+other three still locate the code. The decoder infers the fourth corner,
+moves it to where the dotted rings line up and reports its canonical index
+in `PetalDecodedFrame.inferredCorner`. After decoding a frame, `PetalScanSession`
+uses `PetalDecoder.track` to follow the last pose and distortion for up to
+500 ms. To find each blossom's centre, the tracker follows the edges of
+its circular search area from row to row, testing the boundary pixels
+with the original distance calculation. The session counts tracked frames and inferred corners in
 `stats().tracked` and `stats().inferred`.
 When a capture loses a field lane, the session holds the petal levels of up to
 four captures of each of six shown frames and reads the missing lanes from
@@ -939,8 +944,14 @@ Each decoded field lane lets the session read the turn lane on top of it
 in its own outward frame using a cubic correction fitted to the carriers'
 centroids. It fits the blur against the carriers and their lit neighbours
 and stops when the camera is too soft to show turns. The reader subtracts
-neighbours at their latest turns in carrier order. It computes initial turns
-when needed and ends correction at the last requested sector.
+neighbours at their latest turns in carrier order. It caches the exact
+rotations and the rows and columns each neighbour can affect. The selected
+blur reuses initial decisions from the fitting step. Both axes of the cubic
+correction share one matrix solve. The reader keeps each window's weighted
+energy across blur candidates, then finishes a sector's retries before
+reusing its sample buffers for the next sector. Later sectors still use
+the corrected turns of earlier neighbours. Correction ends at the last
+requested sector.
 The session tries a turn lane once per shown frame and remembers the last
 24 attempts. When turns are unreadable it skips up to eight captures before
 trying again, because reading turns costs a slow phone core several times
@@ -953,19 +964,39 @@ also includes the complete extra parity bytes. `PetalFrameCells.withTurns`
 places the core and computes this parity, while `turnWord` returns the
 90-byte core. The reader tries the core first. If it fails and extra parity
 is available, the reader retries with up to 38 parity bytes, treating any
-missing suffix as erasures. Both reads require the field-bound CRC-32C.
+missing suffix as erasures. If the lane still fails, the reader divides its
+sector into four arcs and removes each turn position's mean score per arc
+to compensate for directional blur. A final trial uses stronger neighbour
+subtraction on that sector's saved samples. If score margins are consistent,
+it retries Reed–Solomon once with one low-confidence byte erased per four
+available parity bytes. Every attempt requires the field-bound CRC-32C.
 The band reader (`PetalKana.readKana`) extends the square's pose to place
 every tile. It searches near each pilot and fits an affine correction
 to the measured offsets. The pilots also determine the blur of the glyph
-templates and the levels that tell light tiles from dark ones. Each data tile then takes the polarity its level shows and the
-katakana whose template correlates best, and a lane passes when its check
-matches the square's frame or the frame before or after it (a rolling shutter
-can show a band of a neighbouring frame). The polarity lane gets a final
-attempt with 13 erasures. If the glyph lane fails, a verified polarity lane
-selects the light or dark template scores for each tile. All 16 glyph scores
-contribute to a confidence estimate. The reader can retry up to four times,
-erasing uncertain bytes and accepting only the verified polarity frame's
-CRC-32C. The session reads each band once per shown frame, with its own back-off.
+templates and the levels that tell light tiles from dark ones. The reader
+scores eight katakana templates together, preserving each sum's sample order.
+It checks the sample grid's bounds once for tiles entirely inside the
+image. Border tiles retain per-sample clamping. The decoder reuses the
+trial buffers and ranks bytes only when a trial needs erasures.
+Each tile takes the polarity its level shows and the katakana whose template
+correlates best. A lane passes when its check matches the square's frame
+or an immediately adjacent frame, as a rolling shutter can show a band
+from a neighbouring frame. If the pilot threshold fails even
+with 13 erasures, the reader fits a new threshold to visible polarity tiles
+and retries with 0, 7 or 13 erasures. If the glyph lane fails, a verified
+polarity lane selects the light or dark template scores for each tile.
+All 16 glyph scores contribute to a confidence estimate. If the four erasure
+trials fail, the reader can repeat them using the central 8 × 8 samples.
+At the strongest fitted blur it uses a 6 × 6 grid across each tile and
+precomputed templates that downweight light from neighbours. For weak bands
+it reuses these samples to subtract the light predicted by the four adjacent
+tiles' verified polarities. It reuses one band buffer across captures.
+The full-grid reader shares template loads across pairs of tiles without
+changing the order of additions. An upper bound on confidence skips exponential
+calculations only when the full grid cannot pass the uncertainty check.
+All glyph retries require the
+verified polarity frame's CRC-32C. The session reads each band once per
+shown frame, with its own back-off.
 
 After merging, the scanner reads bands first and tries turns whenever no
 kana lane reads. Verification ends any remaining auxiliary work. If the
@@ -1009,6 +1040,13 @@ rounded and their katakana stroked with round caps) and the dependency-free
 `ImageAnalysis`, Camera2 `ImageReader` and Camera1 NV21 previews); they use
 API 19 or older platform calls.
 
+Give the sender the largest available area. `PetalStreamView` fits the
+whole card inside the padding. In a scrolling layout, a bounded width
+determines the wrap-content height and vice versa. With both axes unbounded
+the intrinsic card is 1024 × 1668 physical pixels. A 320 px wide card has
+only 1.46 px across each katakana stroke. Render directly at display density
+and avoid enlarging a thumbnail.
+
 Use a single background analyzer and keep the same session across captures.
 With CameraX select `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST`. With Camera2
 use `acquireLatestImage()`. A slow phone can skip stale frames and still
@@ -1017,6 +1055,13 @@ into reusable storage, saving a 921,600-byte allocation per 720p frame after
 the first. It leaves the buffer position unchanged. Close the camera image in
 `finally` after the synchronous call. Use `PetalLumaAdapter` when you need an
 independently owned image.
+
+When locating the four blossoms, the scanner keeps the vertical sum for
+each column and a row of prefix sums. It applies the local brightness
+threshold while labelling components. At 1280×720 the two rows occupy
+10,244 bytes, saving about 4.4 MiB of scratch space compared with storing
+a full integral image and a separate mask. The public `adaptiveBinarize`
+method still returns an independent mask.
 
 The tests check every section of `../fixtures/petal/petal_stream_v6.json`
 (carrier orders, the katakana tiles and glyphs, turn and kana whitening, atom
@@ -1029,6 +1074,29 @@ noisy merge set, and refuse lanes from mixed-frame captures:
 ```bash
 ./gradlew :core-jvm:test --tests '*Petal*' --console=plain
 ```
+
+To check Android drawing, layout and decoding on a connected device, run
+
+```bash
+./gradlew :client-android:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.package=org.hyperledger.iroha.sdk.offline.petal
+```
+
+`PetalStreamViewTest` checks bounded and scrolling layouts with padding.
+`PetalCanvasRendererTest` decodes both bands from Android bitmap canvases
+at two densities and pixel offsets. It also checks a separate 8 KiB transfer
+with only the 160 × 160 px central square visible at five captures per second.
+
+`PetalScanReplayTest` feeds changing, rotated cards through a padded
+camera Y plane at simulated capture times of 10 fps at 720p and 5 fps at
+480p. It checks the recovered 8,192 bytes and requires both glyph lanes
+on attempted bands. A second untimed pass checks each reported lane's
+header and bytes. The `PetalReplay` logcat tag lists `P0`, `K0`, `P1` and
+`K1` counts separately alongside first-push and subsequent p50 and p95
+CPU and elapsed times in microseconds. Rendering is outside the timed region.
+These clean images measure decoder work. Optical resolution tests and
+physical camera qualification are described
+in [Petal Stream §8](../specs/petal_stream.md#8-qualification).
 
 ### Fee quotes and sponsorship
 

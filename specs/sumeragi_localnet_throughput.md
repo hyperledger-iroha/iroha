@@ -455,6 +455,16 @@ that inverse by the other factors gives each individual reciprocal.
 Padding contributes Z = 1 and has no output. Only the matching canonical
 encoding of an individual point can create its evidence.
 
+The individual Ed25519 verifier keeps 64 public keys per thread. A key
+becomes eligible for a table after eight valid equations. In a full cache,
+the least recently used key normally stays for 512 successful equations
+since its last use. This lets a subset warm during a 128-signer rotation.
+After eight further consecutive returns within 64 equations of the prior
+use, the grace period falls to 64 so that a small, regularly recurring
+set can turn over quickly. A longer gap restores the full grace period.
+Misses run the direct equation. Invalid equations neither warm a key
+nor advance the clock.
+
 The output attachment may borrow the bare payload field of the funded
 proposal wire. This requires a complete canonical comparison against the live
 unmerged proposal. The outer lengths, checksum, signatures, execution results
@@ -501,11 +511,12 @@ Ordinary storage children keep both checkpoint borrows from the start.
 Inlining their constructors lets the compiler initialize the deferred
 checkpoints directly in the World journal. Only prepaid checkpoints need
 a link to displaced parent buffers.
-A first edit installs the touch set and cleanup guard before cloning a key.
-An untouched child checks the parent and both cursors and confirms both
-checkpoints remain deferred. Only then can it advance the applied count
-without running the two empty rollback paths. Edited children retain
-their cleanup and rollback guards.
+Opening a deferred checkpoint checks its cursor and generation. A first
+edit installs the touch set and cleanup guard before cloning a key.
+An untouched child has exclusive borrows of the two checked cursors.
+Applying it checks both failure flags and confirms that both checkpoints
+remain deferred before advancing the applied count. Edited children
+recheck both cursors and retain their cleanup and rollback guards.
 
 Native state keys use account text. The formatter converts each 50-byte ID
 in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a
@@ -522,6 +533,14 @@ inventory, reconstructed wire or active codec budget causes a fresh check.
 Current State, allocation ownership, write order and the D7 manifest remain
 independently checked.
 
+An unmetered public transcript seal collects complete canonical field
+frames in 2 KiB of scratch. The last batch hash, recipient, asset and
+amount and the singleton count can reuse exact frames of up to 128 bytes
+within that pass. Each occurrence still contributes its complete frame in
+order. A simple successful network output can hash its full bare encoding
+in 512 bytes of scratch, including the actual fee receipt. Larger values
+and active codec budgets retain ordinary serialization.
+
 The signed identity calculation frames nested payload fields directly in
 the buffer used for all three hashes. On an immutable slice of transfer
 instructions, the AXT digest can frame each complete V1 entrypoint once
@@ -535,6 +554,21 @@ tree separately hashes the bare bytes of each leaf. Each traversal
 can stage a small data or time event in one reusable buffer. Larger
 events stream through the original encoder. Neither digest authorizes
 the other. Active work, count or decode limits retain ordinary encoding.
+
+## Durable publication
+
+On Apple platforms, Linux and Android the native context archive promotes
+the synced private stage by an exclusive rename. One directory sync covers
+the new canonical name and removal of the staging name. A competing name
+requires exact verification of the existing record. Other Unix targets
+use a hard link followed by durable stage removal. Replay can finish an
+interrupted publication from the original certified bytes.
+
+For FASTPQ transport on Unix, new promotions and retries use one common
+receipt check under the Kura storage locks. It binds the exact file and
+bytes, syncs the file and directory chain, verifies the same descriptor
+and bytes again and audits the inventory. A visible name alone cannot
+produce a durability receipt.
 
 ## Authenticated ordinary asset transfer gate
 

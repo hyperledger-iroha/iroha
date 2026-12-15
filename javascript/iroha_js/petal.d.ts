@@ -771,8 +771,11 @@ export interface PetalTurnFrame {
  * to the carriers and their lit neighbours (none is read from a fitted blur of 3.2 units on), and
  * each carrier takes the turn whose template matches best once its lit neighbours are
  * subtracted. The reader tries the core first and on failure includes available supplementary
- * parity. Both attempts require a check matching the sector's field lane header. Correction and
- * erasure counts exclude omitted parity. Returns the lane data (atoms and check) per sector.
+ * parity. A failed read gets up to three further attempts after correcting angular bias.
+ * If those fail, consistent turn margins allow one last attempt with stronger neighbour
+ * subtraction using the same samples. Every attempt requires a check matching the sector's
+ * field lane header. Correction and erasure counts exclude omitted parity. Returns the lane
+ * data (atoms and check) per sector.
  */
 export function readTurns(
   image: PetalLumaLike,
@@ -855,8 +858,10 @@ export interface PetalKanaFrame {
  * square, places every tile; each band's pilots are found by a small search, pick the band's blur
  * and set the light and dark levels, and an affine shift fitted to their offsets moves every tile.
  * The Reed-Solomon word and CRC must both pass for the square's frame or a neighbouring frame.
- * A failed glyph lane can use a verified polarity word to rank all glyph candidates. This retry
- * must match the polarity frame exactly. Returns `P0`, `K0`, `P1`, `K1`.
+ * A failed polarity read gets a new threshold from the visible data tiles.
+ * A failed glyph lane can use a verified polarity word to rank all glyph candidates.
+ * A final attempt can sample just the tile interiors. Both retries must match the
+ * polarity frame exactly. Returns `P0`, `K0`, `P1`, `K1`.
  */
 export function readKana(
   image: PetalLumaLike,
@@ -1122,8 +1127,9 @@ export class PetalFieldEvidence {
  * (reported in `inferredCorner`); orientations are ranked by the ring gates. Every petal is
  * thresholded per codeword and colour class; while field lanes stay unread the pose is searched
  * for lens distortion, and lanes the finder levels cannot read (shadows, glare, banding,
- * veiling light) are read again from local levels. An orientation is accepted when lane `D` or
- * a field lane decodes.
+ * veiling light) are retried with local contrast correction or subtraction of light from
+ * nearby petals, whichever separates lit and dark cells better. An orientation is accepted
+ * when lane `D` or a field lane decodes.
  *
  * @throws {PetalError} `unsupported_image` (a side below 48 pixels, more than
  *   `maxPixels` pixels or inconsistent data), `no_finders` or `no_orientation`
@@ -1172,9 +1178,10 @@ export function fieldEvidence(
 ): PetalFieldEvidence | null;
 
 /**
- * The field lanes read from the cell-by-cell mean of several captures of one shown frame (local
- * read included); sectors flagged in `skip` are not read. The caller checks that every evidence
- * comes from the same shown frame: a lane read here names its frame in its own header.
+ * The field lanes read from the cell-by-cell mean of several captures of one shown frame,
+ * including the same retries as a single capture. Sectors flagged in `skip` are not read.
+ * The caller verifies that all evidence comes from the same shown frame. Each lane
+ * names its frame in its own header.
  */
 export function mergeFields(
   evidence: readonly PetalFieldEvidence[],

@@ -162,14 +162,20 @@ class CliTest(unittest.TestCase):
             write_image(path, luma_of(capture))
             status, out, _ = run("inspect", str(path))
             self.assertEqual(status, 0)
-            # a 480p camera too soft for the turns: the turn reader fits a blur of 3.2 and stops;
-            # the polarity lanes of both bands are read under the square's frame
-            self.assertIn("lanes decoded: D0123; no turn lane; kana lanes: P0P1", out)
+            # The image is too soft for turns, but both glyph lanes recover from tile centres.
+            self.assertIn("lanes decoded: D0123; no turn lane; kana lanes: P0K0P1K1", out)
             self.assertIn(
                 f"kana lane P0: ok (2 corrected, 0 erased, frame 12) {capture['kana_data'][0]}",
                 out,
             )
-            self.assertNotIn("kana lane K0", out)
+            self.assertIn(
+                f"kana lane K0: ok (7 corrected, 7 erased, frame 12) {capture['kana_data'][1]}",
+                out,
+            )
+            self.assertIn(
+                f"kana lane K1: ok (9 corrected, 7 erased, frame 12) {capture['kana_data'][3]}",
+                out,
+            )
             self.assertIn("turn blur: 3.2 canvas units", out)
             self.assertIn("lane D: ok", out)
             self.assertIn("lane 0: ok", out)

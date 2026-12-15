@@ -122,12 +122,13 @@ import {
   readFields,
   readSectors,
   referenceLevels,
-  twoMeans,
+  retryLevels,
 } from "../src/petal/decode.js";
+import { twoMeans } from "../src/petal/support.js";
 import { completeTriple, strongFinders } from "../src/petal/locate.js";
 import { renderPetalSquare } from "../src/petal/render.js";
 import { KANA_MEMORY, TURN_MEMORY } from "../src/petal/session.js";
-import { decideWindow, decodeTurnWord, extendTurnWord, neighbours, prepareTurnReader, turnKernels } from "../src/petal/turns.js";
+import { decideWindow, decodeTurnWord, extendTurnWord, neighbours, prepareTurnReader, recoverCentered, turnKernels } from "../src/petal/turns.js";
 
 const STREAM_FIXTURE = new URL("../../../fixtures/petal/petal_stream_v6.json", import.meta.url);
 const CAPTURE_FIXTURE = new URL("../../../fixtures/petal/petal_captures_v6.json", import.meta.url);
@@ -1159,6 +1160,59 @@ function physicalCarriers(petals, sector) {
   const lit = carrierOrder(sector).filter((cell) => petals[cell]);
   return lit.length < 360 ? [] : lit.slice(0, Math.min(424, lit.length & ~3));
 }
+
+test("a directional turn bias is removed locally after the raw word fails", () => {
+  const header = { tag: 7, frame: 77 };
+  const data = turnData(header, 2, turnAtoms(11));
+  const word = extendTurnWord(2, encodeTurnLane(2, data), 106);
+  for (const length of [90, 97, 106]) {
+    const cells = carrierOrder(2).slice(0, length * 4);
+    const scores = new Float64Array(cells.length * 4);
+    cells.forEach((cell, i) => {
+      const [band, slot] = cellBandSlot(cell);
+      const bin = Math.floor(((2 * slot + (band & 1)) * 8) / PETAL_LAYOUT.bandSlots[band]) % 4;
+      scores[4 * i + bin] = 1.5;
+      scores[4 * i + carrierPosition(word, i)] += 1;
+    });
+    const raw = scores.slice();
+    assert.deepEqual(recoverCentered(2, header, cells, scores), { data, corrected: 0, erasures: 0 });
+    assert.equal(recoverCentered(2, { ...header, frame: 78 }, cells, scores), null);
+    assert.deepEqual(scores, raw);
+  }
+});
+
+test("stronger neighbour subtraction gets one gated trial even without extra parity", () => {
+  const header = { tag: 7, frame: 77 };
+  const data = turnData(header, 2, turnAtoms(11));
+  const word = extendTurnWord(2, encodeTurnLane(2, data), 106);
+  for (const length of [90, 97, 106]) {
+    const cells = carrierOrder(2).slice(0, length * 4);
+    const final = new Float64Array(cells.length * 4);
+    const initial = new Float64Array(final.length);
+    const uneven = new Float64Array(final.length);
+    const seen = new Set();
+    cells.forEach((cell, i) => {
+      const position = carrierPosition(word, i);
+      initial[4 * i + position] = -1;
+      // Each arc has one strong lead per angle. Subtracting the arc means
+      // would still decode every turn, but the remaining leads are weak.
+      const [band, slot] = cellBandSlot(cell);
+      const bin = Math.floor(((2 * slot + (band & 1)) * 8) / PETAL_LAYOUT.bandSlots[band]) % 4;
+      const key = bin * 4 + position;
+      uneven[4 * i + position] = seen.has(key) ? -1 : -100;
+      seen.add(key);
+    });
+    const original = initial.slice();
+    assert.equal(recoverCentered(2, header, cells, final), null);
+    const result = recoverCentered(2, header, cells, final, initial);
+    assert.deepEqual(result?.data, data);
+    assert.equal(result.erasures, Math.floor((length - 68) / 4));
+    assert.equal(recoverCentered(2, header, cells, final, uneven), null);
+    assert.equal(recoverCentered(2, { ...header, frame: 78 }, cells, final, initial), null);
+    assert.deepEqual(initial, original);
+    assert.ok(final.every((x) => x === 0));
+  }
+});
 
 test("turn extensions preserve the core and correct errors up to every punctured bound", () => {
   const data = Uint8Array.from({ length: 68 }, (_, i) => i);
@@ -2447,7 +2501,7 @@ test("evidence needs a usable image and a real corner", () => {
 });
 
 test("neighbourhoods hold every cell within 32 units, itself included", () => {
-  const { start, cells } = neighbourhoods();
+  const { start, cells, nearStart, nearCells, weights, totals } = neighbourhoods();
   assert.equal(start.length, PETAL_LAYOUT.fieldCells + 1);
   for (const cell of [0, 1, 100, 1500, 3375]) {
     const [x, y] = cellCenter(cell);
@@ -2459,7 +2513,43 @@ test("neighbourhoods hold every cell within 32 units, itself included", () => {
     }
     assert.deepEqual(around, brute, `cell ${cell}`);
     assert.ok(around.includes(cell));
+    let total = 0;
+    let index = nearStart[cell];
+    for (const other of around) {
+      const [ox, oy] = cellCenter(other);
+      const distance = Math.sqrt((ox - x) ** 2 + (oy - y) ** 2);
+      if (distance >= 16 || other === cell) continue;
+      assert.equal(nearCells[index], other);
+      assert.equal(weights[index], 16 - distance);
+      total += weights[index++];
+    }
+    assert.equal(index, nearStart[cell + 1]);
+    assert.equal(totals[cell], total);
   }
+});
+
+test("the field retry can remove light leaking from nearby petals", () => {
+  const encoder = decodeSetupEncoder();
+  const truth = encoder.laneData(5);
+  const lit = Float64Array.from(encoder.cells(5).petals);
+  const { nearStart, nearCells, weights, totals } = neighbourhoods();
+  // Synthesize levels with the reader's leakage model by fixed-point iteration.
+  let levels = lit;
+  for (let pass = 0; pass < 20; pass += 1) {
+    levels = lit.map((value, cell) => {
+      let sum = 0;
+      for (let i = nearStart[cell]; i < nearStart[cell + 1]; i += 1) sum += weights[i] * levels[nearCells[i]];
+      return value + 0.6 * (sum / Math.max(totals[cell], 1e-8));
+    });
+  }
+  const raw = levels.slice();
+  const corrected = retryLevels(levels, [true, false, false, false]);
+  for (const cell of sectorCells(0).slice(0, 840)) assert.equal(corrected[cell], levels[cell]);
+  for (const cell of sectorCells(1).slice(0, 840)) assert.ok(Math.abs(corrected[cell] - lit[cell]) < 0.001);
+  const recovered = [null, null, null, null];
+  readSectors(retryLevels(levels, NO_SKIP), NO_SKIP, recovered);
+  recovered.forEach((result, sector) => assert.deepEqual(result?.data, truth.fields[sector]));
+  assert.deepEqual(levels, raw);
 });
 
 test("the local read cancels light the finder levels cannot describe", () => {
@@ -3556,8 +3646,8 @@ test("a scan session reads the recorded lanes of every golden capture", () => {
 
 test("the golden turn lanes cover the cameras the spec names", () => {
   const turned = Object.fromEntries(captureFixture.captures.map((capture) => [capture.name, capture.reference_turned]));
-  // The older upright camera recovers all four turn lanes. Glare and veiling
-  // leave some sectors readable, while extreme blur hides the rotations.
+  // The older upright and overexposed cameras recover all four turn lanes.
+  // Veiling leaves one sector readable. Extreme blur hides the rotations.
   for (const name of [
     "clean-512",
     "modern-720p-rotated",
@@ -3569,10 +3659,11 @@ test("the golden turn lanes cover the cameras the spec names", () => {
   ]) {
     assert.equal(turned[name], "0123", name);
   }
-  assert.equal(turned["overexposed-540p"], "023");
+  assert.equal(turned["overexposed-540p"], "0123");
   assert.equal(turned["veiled-720p"], "2");
   assert.equal(turned["upright-legacy-720p"], "0123");
-  for (const name of ["legacy-540p-tilted", "soft-480p-blur1.9", "small-480p", "barrel-480p", "upright-soft-720p", "upright-480p"]) {
+  assert.equal(turned["upright-soft-720p"], "012");
+  for (const name of ["legacy-540p-tilted", "soft-480p-blur1.9", "small-480p", "barrel-480p", "upright-480p"]) {
     assert.equal(turned[name], "", name);
   }
   for (const pair of captureFixture.tracks) assert.equal(pair.reference_turned, "0123", pair.name);
@@ -3581,6 +3672,12 @@ test("the golden turn lanes cover the cameras the spec names", () => {
   const image = captureLuma(capture);
   const corrected = readTurns(image, decodePetalFrame(image)).map((result) => result.corrected);
   assert.deepEqual(corrected, [7, 5, 1, 8]);
+  const glare = captureLuma(namedCapture("overexposed-540p"));
+  const centered = readTurns(glare, decodePetalFrame(glare))[1];
+  assert.deepEqual([centered.corrected, centered.erasures], [23, 9]);
+  const soft = captureLuma(namedCapture("upright-soft-720p"));
+  const adjusted = readTurns(soft, decodePetalFrame(soft));
+  assert.deepEqual(adjusted.map((t) => t && [t.corrected, t.erasures]), [[12, 7], [17, 9], [21, 9], null]);
 });
 
 test("the golden kana lanes cover the cameras the spec names", () => {
