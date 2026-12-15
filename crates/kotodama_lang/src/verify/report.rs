@@ -172,6 +172,9 @@ pub struct VerificationReport {
     pub assumptions: Vec<String>,
     /// Comparison with the emitted bytecode, when it was requested.
     pub bytecode: Option<BytecodeCoverage>,
+    /// Complete image supplied by the compiler session to the bytecode checker.
+    /// Kept outside the default JSON report for opt-in byte-for-byte comparison.
+    pub compared_artifact: Option<Vec<u8>>,
 }
 
 impl VerificationReport {
@@ -181,6 +184,7 @@ impl VerificationReport {
             units: Vec::new(),
             assumptions: Vec::new(),
             bytecode: None,
+            compared_artifact: None,
         }
     }
 

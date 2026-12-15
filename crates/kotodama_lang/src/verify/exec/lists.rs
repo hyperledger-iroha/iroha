@@ -562,7 +562,14 @@ impl Machine<'_> {
             let cell = cell(&state, id)?;
             let len = cell.len.clone();
             let capacity = position(cell.items.len())?;
-            let ok = self.arena.lt(&len, &capacity);
+            let ok = if self.exact
+                && self.private_lists
+                && super::upper_len(&self.arena, &len).is_some_and(|k| k < cell.items.len())
+            {
+                self.arena.truth()
+            } else {
+                self.arena.lt(&len, &capacity)
+            };
             if checked {
                 self.list_check(&mut state, "the list has room", ok, 2);
                 if ok == self.arena.falsity() {
