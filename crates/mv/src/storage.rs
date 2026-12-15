@@ -1281,9 +1281,20 @@ mod block {
         // hundreds of these fields in turn. Even an out-of-line empty drop can
         // force it to save the whole partial-move cleanup state at every field.
         #[inline(always)]
-        pub fn apply(mut self) {
+        pub fn apply(self) {
+            if matches!(self.changes, TransactionChanges::Unopened(_)) {
+                self.finish_unopened(true);
+            } else {
+                self.apply_edited();
+            }
+        }
+
+        // A deferred aggregate slot only checks admission here. It retains
+        // the exclusive parent borrow until it applies or drops the child.
+        #[inline(always)]
+        pub(super) fn finish_unopened(mut self, record_application: bool) {
             let TransactionChanges::Unopened(parent) = &mut self.changes else {
-                return self.apply_edited();
+                unreachable!("only unedited ordinary checkpoints may be elided");
             };
             assert!(
                 !self.failed,
@@ -1299,11 +1310,9 @@ mod block {
             // before it can change a cursor. Verify both guards while rollback
             // is armed, without revisiting the writers of every untouched field.
             assert!(current.is_unopened() && undo.is_unopened());
-            let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
-                *parent = true;
-                panic!("applied transaction count exceeds the finite block domain");
-            };
-            *self.parent_applied_transactions = applied;
+            if record_application {
+                advance_unopened(parent, self.parent_applied_transactions);
+            }
 
             // No touch set, parent failure guard, saved roots, or retirement
             // buffers exist here. Only borrows and scalars remain, and both
@@ -1450,6 +1459,20 @@ mod block {
     }
 }
 pub use block::{Block, Transaction};
+#[path = "storage/deferred_transaction.rs"]
+mod deferred_transaction;
+pub use deferred_transaction::DeferredTransaction;
+
+// Both forms of an untouched ordinary child advance exactly one generation
+// of the enclosing write observation. Exhaustion must poison the same owner.
+#[inline(always)]
+fn advance_unopened(failed: &mut bool, applied: &mut u64) {
+    let Some(next) = applied.checked_add(1) else {
+        *failed = true;
+        panic!("applied transaction count exceeds the finite block domain");
+    };
+    *applied = next;
+}
 #[path = "storage/admitted_transaction.rs"]
 mod admitted_transaction;
 #[cfg(test)]

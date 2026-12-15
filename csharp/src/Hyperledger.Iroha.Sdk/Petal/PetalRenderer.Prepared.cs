@@ -61,6 +61,9 @@ public static partial class PetalRenderer
         private readonly double[] xs;
         private readonly double[] ys;
         private readonly int stride;
+        private readonly CompactBands? bands;
+        private int FirstRow => bands?.FirstRow ?? 0;
+        private int EndRow => bands?.EndRow ?? rows.Length;
 
         internal PetalRenderOptions Options { get; }
 
@@ -86,10 +89,13 @@ public static partial class PetalRenderer
 
             var palette = options.Palette;
             var n = s * s;
-            stride = n + 1;
+            // Compact bands have their own coverage tables. Prepare only the
+            // rows touching the square, retaining the exact boundary samples.
+            bands = CompactBands.ForOptions(options);
+            stride = bands is null ? n + 1 : 0;
             light = new PetalColor[stride * stride];
             dark = new PetalColor[PetalLayout.KanaTileCount * stride];
-            for (var ink = 0; ink <= n; ink++)
+            for (var ink = 0; ink < stride; ink++)
             {
                 for (var inside = ink; inside <= n; inside++)
                     light[inside * stride + ink] = Average(Pack(palette.Background) * (n - inside)
@@ -102,7 +108,7 @@ public static partial class PetalRenderer
             background = new byte[size * height * 3];
             rows = new Row[height];
             // Each worker reuses exact glyph coordinates within a bounded table.
-            Parallel.For(0, height, new ParallelOptions { MaxDegreeOfParallelism = 8 },
+            Parallel.For(FirstRow, EndRow, new ParallelOptions { MaxDegreeOfParallelism = 8 },
                 () => new Dictionary<(double, double), UInt128>(),
                 (y, _, masks) =>
                 {
@@ -276,10 +282,11 @@ public static partial class PetalRenderer
             }
 
             if (Options.Size >= 512 && Environment.ProcessorCount > 1)
-                Parallel.For(0, rows.Length, new ParallelOptions { MaxDegreeOfParallelism = 4 }, PaintRow);
+                Parallel.For(FirstRow, EndRow, new ParallelOptions { MaxDegreeOfParallelism = 4 }, PaintRow);
             else
-                for (var py = 0; py < rows.Length; py++)
+                for (var py = FirstRow; py < EndRow; py++)
                     PaintRow(py);
+            bands?.Draw(cells, data);
             return new PetalRgbImage(Options.Size, rows.Length, data);
         }
     }

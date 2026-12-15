@@ -4309,10 +4309,7 @@ impl<'s> Worker<'s> {
                 }
             };
         }
-        match job.finish(
-            |source| source.block.resultless_proposal_wire_len(),
-            |source, writer| source.block.write_resultless_proposal_wire(writer),
-        ) {
+        match job.finish_proposal(|source| &source.block) {
             Ok((source, payload)) => {
                 iroha_logger::debug!(
                     height = scope.height,

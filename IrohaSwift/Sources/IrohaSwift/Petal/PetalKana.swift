@@ -321,8 +321,12 @@ public enum PetalKana {
 
     /// Reads the kana lanes of the bands not flagged in `skip` (two flags,
     /// band 0 first) of a capture whose square `frame` decoded under `header`
-    /// (the stream tag and frame its lanes name). A lane passes when its
-    /// Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓ or ½ of its parity bytes'
+    /// (the stream tag and frame its lanes name). At 5–7.5 pixels per glyph,
+    /// first try a paired read at the square pose. Failed glyph words can
+    /// reuse their samples to correct for nearby tiles and uneven blur. Both
+    /// lanes must verify for the same frame or the full pilot search runs.
+    /// A lane passes when its Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓
+    /// or ½ of its parity bytes'
     /// worth of its least confident bytes erased, into data whose
     /// ``kanaCheck(_:lane:atoms:)`` matches `header`'s frame, the frame after
     /// it or the frame before it. Polarity gets one additional trial at 13 erasures.
@@ -339,9 +343,19 @@ public enum PetalKana {
         skip: [Bool] = [false, false]
     ) -> [PetalKanaResult?] {
         var results = [PetalKanaResult?](repeating: nil, count: PetalKanaLane.allCases.count)
+        let compact = canReadCompact(frame.pose)
         Reader.lease { reader in
             image.withView { view in
                 for band in 0..<PetalLayout.kanaBands where !(band < skip.count && skip[band]) {
+                    let polarityLane = PetalKanaLane(band: band, glyph: false)!
+                    let glyphLane = PetalKanaLane(band: band, glyph: true)!
+                    if compact, let pair = reader.readCompact(
+                        view, pose: frame.pose, header: header, polarity: polarityLane, glyphs: glyphLane
+                    ) {
+                        results[polarityLane.rawValue] = pair.0
+                        results[glyphLane.rawValue] = pair.1
+                        continue
+                    }
                     guard reader.observe(view, pose: frame.pose, band: band) else { continue }
                     var polarity = [UInt8](repeating: 0, count: polarityWordLength)
                     var polarityConfidence = [Double](repeating: .greatestFiniteMagnitude, count: polarityWordLength)
@@ -360,8 +374,6 @@ public enum PetalKana {
                         glyphs[i / 2] |= i % 2 == 0 ? glyph << 4 : glyph
                         glyphConfidence[i / 2] = PetalNumeric.minNum(glyphConfidence[i / 2], lead)
                     }
-                    let polarityLane = PetalKanaLane(band: band, glyph: false)!
-                    let glyphLane = PetalKanaLane(band: band, glyph: true)!
                     let signs = decodeKanaWord(
                         polarityLane, header: header, word: polarity, confidence: polarityConfidence
                     ) ?? recoverPolarity(
@@ -382,7 +394,7 @@ public enum PetalKana {
         return results
     }
 
-    /// What ``readKana(_:frame:header:skip:)`` sees of band `band` (`0..<2`)
+    /// What the full pilot search sees of band `band` (`0..<2`)
     /// before any Reed–Solomon correction, for diagnostics; `nil` when fewer
     /// than two pilots are found, the pilots show no contrast between light and
     /// dark tiles, or the band is out of range.
@@ -454,7 +466,7 @@ public enum PetalKana {
         return nil
     }
 
-    /// A failed pilot threshold gets one independent fit to the observed polarity tiles.
+    /// Fit an independent threshold to the observed polarity tiles.
     static func recoverPolarity(
         _ lane: PetalKanaLane,
         header: PetalLaneHeader,
@@ -475,6 +487,60 @@ public enum PetalKana {
             confidence[i / 8] = PetalNumeric.minNum(confidence[i / 8], margin)
         }
         return decodeKanaWord(lane, header: header, word: word, confidence: confidence, retry: true)
+    }
+
+    /// Gate on the RMS of the two projected glyph dimensions at the square centre.
+    static func canReadCompact(_ pose: PetalPose) -> Bool {
+        let c = PetalLayout.center
+        let half = PetalLayout.kanaGlyphBox / 2
+        let (lx, ly) = pose.apply(c - half, c)
+        let (rx, ry) = pose.apply(c + half, c)
+        let (tx, ty) = pose.apply(c, c - half)
+        let (bx, by) = pose.apply(c, c + half)
+        let width2 = (rx - lx) * (rx - lx) + (ry - ly) * (ry - ly)
+        let height2 = (bx - tx) * (bx - tx) + (by - ty) * (by - ty)
+        let sum = width2 + height2
+        return sum >= 50 && sum <= 112.5
+    }
+
+    /// The table bounds the absolute sum for any byte samples within Int32.
+    /// Score all 16 glyphs in parallel, retaining the first maximum on ties.
+    static func compactGlyph(
+        _ taps: [UInt8], offset: Int, pedestal: Int, light: Bool, mask: UInt8
+    ) -> (Int, Double) {
+        compactChoice(compactScores(
+            taps, offset: offset, pedestal: pedestal, mask: mask, rows: PetalKanaWeights.rows, base: light ? 41 : 0
+        ))
+    }
+
+    private static func compactScores(
+        _ taps: [UInt8], offset: Int, pedestal: Int, mask: UInt8, rows: [SIMD16<Int32>], base: Int,
+        maskStart: Int = 36, bias: Int = 40
+    ) -> SIMD16<Int32> {
+        var scores = rows[base + bias]
+        for b in 0..<4 where mask & (1 << b) != 0 {
+            scores &+= rows[base + maskStart + b]
+        }
+        for p in 0..<Tables.coarsePoints {
+            let value = Int32(taps[offset + p]) - Int32(pedestal)
+            scores &+= rows[base + p] &* value
+        }
+        return scores
+    }
+
+    private static func compactChoice(_ scores: SIMD16<Int32>) -> (Int, Double) {
+        var first = 0
+        var second = Int32.min
+        for g in 1..<PetalGlyphs.glyphCount {
+            if scores[g] > scores[first] {
+                second = scores[first]
+                first = g
+            } else if scores[g] > second {
+                second = scores[g]
+            }
+        }
+        let gap = Double(scores[first]) - Double(second)
+        return (first, gap * gap / (gap * gap + 65536.0))
     }
 
     /// Correlation ties go to the first glyph in the alphabet.
@@ -539,15 +605,19 @@ public enum PetalKana {
         i >= signs.count * 8 || (signs[i / 8] >> (7 - i % 8)) & 1 != 0
     }
 
+    private static let paddedStride = PetalLayout.kanaColumns + 2
+    private static let directions = [-1, 1, -paddedStride, paddedStride]
+
+    private static func slot(_ index: Int) -> Int {
+        let tile = PetalLayout.kanaTiles[index]
+        return (tile.row + 1) * paddedStride + tile.column + 1
+    }
+
     /// Use the entire verified band, including clipped tiles and pilots. Zero
     /// padding keeps gaps and cells outside the band dark in all four directions.
     static func neighbourMasks(band: Int, signs: [UInt8]) -> [UInt8] {
-        let stride = PetalLayout.kanaColumns + 2
+        let stride = paddedStride
         var light = [UInt8](repeating: 0, count: (PetalLayout.kanaRows + 2) * stride)
-        func slot(_ index: Int) -> Int {
-            let tile = PetalLayout.kanaTiles[index]
-            return (tile.row + 1) * stride + tile.column + 1
-        }
         let tiles = PetalLayout.kanaDataTable[band]
         for (i, tile) in tiles.enumerated() where isLight(i, signs: signs) { light[slot(tile)] = 1 }
         for (p, tile) in PetalLayout.kanaPilotTable[band].enumerated() where PetalLayout.kanaPilotSymbols[p].light {
@@ -557,6 +627,377 @@ public enum PetalKana {
             let at = slot(tile)
             return light[at - 1] | light[at + 1] << 1 | light[at - stride] << 2 | light[at + stride] << 3
         }
+    }
+
+    /// Estimate local brightness and bleed from the complete first prediction.
+    /// Each polarity has three groups of up to twelve columns in this band.
+    private static func refinedWord(
+        _ lane: PetalKanaLane, header: PetalLaneHeader, read: [Bool], signs: [UInt8],
+        taps: [UInt8], pedestals: [Int], masks: [UInt8], word: [UInt8]
+    ) -> PetalKanaResult? {
+        let rows = PetalKanaWeights.refined
+        let tiles = PetalLayout.kanaDataTable[lane.band]
+        let points = Tables.coarsePoints
+        let stripWidth = 12
+        let strips = (PetalLayout.kanaColumns + stripWidth - 1) / stripWidth
+        // The first 41 rows have the same layout as the direct read.
+        let spill = points + 5
+        let residual = spill + 4 * PetalGlyphs.glyphCount
+        let symbol = residual + points
+        let mask = symbol + PetalGlyphs.glyphCount
+        let rowsPerSide = mask + 4
+        var counts = [Int32](repeating: 0, count: 2 * strips)
+        var sums = [Int32](repeating: 0, count: 2 * strips * points)
+        var corrections = [SIMD16<Int32>](repeating: .zero, count: 2 * strips)
+        // Signed one-based predictions leave zero for pilots, gaps and unread tiles.
+        var guesses = [Int8](repeating: 0, count: (PetalLayout.kanaRows + 2) * paddedStride)
+        for (i, tile) in tiles.enumerated() where read[i] {
+            let side = isLight(i, signs: signs) ? 1 : 0
+            let group = strips * side + PetalLayout.kanaTiles[tile].column / stripWidth
+            let guess = Int(i % 2 == 0 ? word[i / 2] >> 4 : word[i / 2] & 15)
+            guesses[slot(tile)] = Int8(side == 1 ? guess + 1 : -guess - 1)
+            counts[group] += 1
+            let level = Int32(pedestals[side])
+            for p in 0..<points {
+                sums[group * points + p] += Int32(taps[i * points + p]) - level
+            }
+            let base = rowsPerSide * side
+            corrections[group] &+= rows[base + symbol + guess]
+            for b in 0..<4 where masks[i] & (1 << b) != 0 {
+                corrections[group] &+= rows[base + mask + b]
+            }
+        }
+        for group in counts.indices where counts[group] > 0 {
+            let base = group < strips ? 0 : rowsPerSide
+            var value = corrections[group]
+            for p in 0..<points {
+                value &+= rows[base + residual + p] &* sums[group * points + p]
+            }
+            corrections[group] = value / counts[group]
+        }
+        var confidence = [Double](repeating: 0, count: dataTiles)
+        return softWord(lane, header: header, read: read, signs: signs, completionLimit: 56, onFailure: { prediction in
+            opticalWord(
+                lane, header: header, read: read, signs: signs, taps: taps, pedestals: pedestals,
+                masks: masks, word: prediction, confidence: confidence
+            )
+        }) { i, light in
+            let side = light ? 1 : 0
+            let tile = tiles[i]
+            let base = rowsPerSide * side
+            var scores = compactScores(
+                taps, offset: i * points, pedestal: pedestals[side], mask: masks[i], rows: rows, base: base
+            )
+            scores &+= corrections[strips * side + PetalLayout.kanaTiles[tile].column / stripWidth]
+            let at = slot(tile)
+            for b in 0..<4 {
+                let guess = Int(guesses[at + directions[b]])
+                if guess == 0 { continue }
+                let row = rows[base + spill + PetalGlyphs.glyphCount * b + abs(guess) - 1]
+                if guess > 0 { scores &+= row } else { scores &-= row }
+            }
+            let choice = compactChoice(scores)
+            confidence[i] = choice.1
+            return choice
+        }
+    }
+
+    /// Fit one plane per pooled sample. The sums fit Int32, but the products
+    /// in the slope and intercept calculations need Int64.
+    private struct OpticalPlane {
+        var n: Int64 = 0
+        var x: Int64 = 0
+        var y: Int64 = 0
+        var xx: Int64 = 0
+        var yy: Int64 = 0
+        var value = SIMD16<Int32>.zero
+        var horizontal = SIMD16<Int32>.zero
+        var vertical = SIMD16<Int32>.zero
+
+        mutating func add(_ residual: SIMD16<Int32>, column: Int, row: Int) {
+            let u = Int64(column - 17)
+            let v = Int64(2 * row - 9)
+            n += 1
+            x += u
+            y += v
+            xx += u * u
+            yy += v * v
+            value &+= residual
+            horizontal &+= residual &* Int32(u)
+            vertical &+= residual &* Int32(v)
+        }
+
+        mutating func fit() {
+            guard n > 0 else { return }
+            let dx = n * xx - x * x
+            let dy = n * yy - y * y
+            for k in 0..<9 {
+                let t = Int64(value[k])
+                let bx = dx == 0 ? 0 : 16 * (n * Int64(horizontal[k]) - x * t) / dx
+                let by = dy == 0 ? 0 : 16 * (n * Int64(vertical[k]) - y * t) / dy
+                value[k] = Int32((16 * t - x * bx - y * by) / n)
+                horizontal[k] = Int32(bx)
+                vertical[k] = Int32(by)
+            }
+        }
+
+        func predict(column: Int, row: Int) -> SIMD16<Int32> {
+            let u = Int32(column - 17)
+            let v = Int32(2 * row - 9)
+            var r = value &+ (horizontal &* u) &+ (vertical &* v)
+            for k in 0..<9 { r[k] = max(-512, min(512, (r[k] + 8) >> 4)) }
+            return r
+        }
+    }
+
+    /// Round to nearest, including negative values, with ties toward +infinity.
+    private static func nearest(_ numerator: Int32, _ divisor: Int32) -> Int32 {
+        let shifted = numerator + divisor / 2
+        return (shifted < 0 ? shifted - divisor + 1 : shifted) / divisor
+    }
+
+    /// The fitted residual describes local brightness, gradients and contrast.
+    private static func opticalFeatures(
+        _ r: SIMD16<Int32>, side: Int, pedestals: [Int]
+    ) -> SIMD8<Int32> {
+        var h = SIMD8<Int32>.zero
+        var total: Int32 = 0
+        for k in 0..<9 { total += r[k] }
+        h[0] = nearest(total, 72)
+        h[1] = nearest(r[6] + r[7] + r[8] - r[0] - r[1] - r[2], 36)
+        h[2] = nearest(r[2] + r[5] + r[8] - r[0] - r[3] - r[6], 24)
+        h[3] = nearest(9 * r[4] - total, 72)
+        h[4] = Int32(2 * (pedestals[1] - pedestals[0] - 50))
+        h[5] = nearest(Int32(pedestals[side]) - (side == 1 ? 182 : 133), 2)
+        for k in 0..<6 { h[k] = max(-32, min(32, h[k])) }
+        return h
+    }
+
+    /// Freeze all visible predictions and pool each 6×6 tile into nine 2×2
+    /// sums. Strong predictions contribute to the fit but keep their scores.
+    private static func opticalWord(
+        _ lane: PetalKanaLane, header: PetalLaneHeader, read: [Bool], signs: [UInt8],
+        taps: [UInt8], pedestals: [Int], masks: [UInt8], word: [UInt8], confidence: [Double]
+    ) -> PetalKanaResult? {
+        let tiles = PetalLayout.kanaDataTable[lane.band]
+        let profiles = PetalKanaWeights.profiles
+        var planes = [OpticalPlane(), OpticalPlane()]
+        var guesses = [Int8](repeating: 0, count: (PetalLayout.kanaRows + 2) * paddedStride)
+        var pooled = [Int32](repeating: 0, count: guesses.count * 9)
+        for (i, index) in tiles.enumerated() where read[i] {
+            let side = isLight(i, signs: signs) ? 1 : 0
+            let at = slot(index)
+            let guess = Int(i % 2 == 0 ? word[i / 2] >> 4 : word[i / 2] & 15)
+            guesses[at] = Int8(side == 1 ? guess + 1 : -guess - 1)
+            let base = side * 20 * 9
+            var residual = SIMD16<Int32>.zero
+            for k in 0..<9 {
+                let p = i * Tables.coarsePoints + 12 * (k / 3) + 2 * (k % 3)
+                let top = Int32(taps[p]) + Int32(taps[p + 1])
+                let bottom = Int32(taps[p + 6]) + Int32(taps[p + 7])
+                let z = top + bottom - 4 * Int32(pedestals[side])
+                pooled[9 * at + k] = z
+                residual[k] = 8 * z - profiles[base + 9 * guess + k]
+            }
+            for b in 0..<4 where masks[i] & (1 << b) != 0 {
+                let start = base + 9 * (PetalGlyphs.glyphCount + b)
+                for k in 0..<9 { residual[k] -= profiles[start + k] }
+            }
+            let tile = PetalLayout.kanaTiles[index]
+            planes[side].add(residual, column: tile.column, row: tile.row)
+        }
+        for side in planes.indices { planes[side].fit() }
+
+        let rows = PetalKanaWeights.optical
+        func opticalScores(_ i: Int, _ light: Bool) -> SIMD16<Int32> {
+            let index = tiles[i]
+            let at = slot(index)
+            let tile = PetalLayout.kanaTiles[index]
+            let side = light ? 1 : 0
+            let base = 204 * side
+            let r = planes[side].predict(column: tile.column, row: tile.row)
+            let h = opticalFeatures(r, side: side, pedestals: pedestals)
+            var scores = compactScores(
+                taps, offset: i * Tables.coarsePoints, pedestal: pedestals[side], mask: masks[i],
+                rows: rows, base: base, maskStart: 135, bias: 203
+            )
+            for p in 0..<9 {
+                scores &+= rows[base + 36 + p] &* r[p]
+                let z = pooled[9 * at + p]
+                for k in 0..<6 {
+                    let interaction = (z * h[k] + 16) >> 5
+                    scores &+= rows[base + 81 + 6 * p + k] &* interaction
+                }
+            }
+            for b in 0..<4 {
+                let neighbour = at + directions[b]
+                let guess = Int(guesses[neighbour])
+                if guess == 0 { continue }
+                for p in 0..<9 {
+                    scores &+= rows[base + 45 + 9 * b + p] &* pooled[9 * neighbour + p]
+                }
+                let row = rows[base + 139 + PetalGlyphs.glyphCount * b + abs(guess) - 1]
+                if guess > 0 { scores &+= row } else { scores &-= row }
+            }
+            return scores
+        }
+        var scores = [SIMD16<Int32>](repeating: .zero, count: dataTiles)
+        return softWord(lane, header: header, read: read, signs: signs, onFailure: { _ in
+            // Only now score the strong predictions retained from the previous pass.
+            for i in tiles.indices where read[i] && confidence[i] >= 0.9 {
+                scores[i] = opticalScores(i, isLight(i, signs: signs))
+            }
+            return resolveGlyphs(lane, header: header, scores: scores)
+        }) { i, light in
+            if confidence[i] >= 0.9 { return (abs(Int(guesses[slot(tiles[i])])) - 1, confidence[i]) }
+            scores[i] = opticalScores(i, light)
+            return compactChoice(scores[i])
+        }
+    }
+
+    /// Each set bit in an unwhitened byte at position p contributes
+    /// α^((148−p)j + bit) to syndrome j. The first 32 roots fit in 256 bits.
+    private typealias Bits = SIMD4<UInt64>
+    private static let glyphColumns: [Bits] = (0..<(glyphWordLength * 8)).map { index in
+        let exponent = glyphWordLength - 1 - index / 8
+        var column = Bits.zero
+        for j in 0..<32 {
+            let value = PetalGF256.exp(exponent * j + index % 8)
+            column[j / 8] |= UInt64(value) << (8 * (j % 8))
+        }
+        return column
+    }
+
+    private struct Equation {
+        var syndrome = Bits.zero
+        var selected = Bits.zero
+    }
+
+    /// Keep a basis of likely nibble changes at each tile. Sorting the packed
+    /// keys breaks ties by data order, then glyph. Missing tiles have 16 zeros.
+    private static func glyphMoves(_ scores: [SIMD16<Int32>], hard: inout [UInt8]) -> [Int] {
+        var candidates = [Int]()
+        for (i, row) in scores.enumerated() {
+            var best = 0
+            for g in 1..<16 where row[g] > row[best] { best = g }
+            hard[i / 2] |= UInt8(i % 2 == 0 ? best << 4 : best)
+            for g in 0..<16 where g != best {
+                let gap = Int(row[best]) - Int(row[g])
+                if gap < 3072 { candidates.append((gap << 13) | (i << 4) | g) }
+            }
+        }
+        candidates.sort()
+        var spans = [Int](repeating: 1, count: dataTiles)
+        var moves = [Int]()
+        for key in candidates {
+            let tile = (key >> 4) & 511
+            let pos = tile / 2
+            let shift = tile % 2 == 0 ? 4 : 0
+            let delta = (Int(hard[pos]) >> shift & 15) ^ (key & 15)
+            var span = spans[tile]
+            if span & (1 << delta) != 0 { continue }
+            while span != 0 {
+                spans[tile] |= 1 << (span.trailingZeroBitCount ^ delta)
+                span &= span - 1
+            }
+            moves.append((pos << 8) | (delta << shift))
+            if moves.count == 384 { break }
+        }
+        return moves
+    }
+
+    /// Solve the 256 binary parity equations in the first 224 moves. Match
+    /// any remaining syndrome with at most two additional moves, in score order.
+    private static func solveGlyphs(_ moves: [Int], target: Bits) -> [UInt8]? {
+        let count = min(224, moves.count)
+        var pivots = [Equation](repeating: Equation(), count: 256)
+        var occupied = Bits.zero
+        func reduce(_ syndrome: Bits) -> Equation {
+            var row = Equation(syndrome: syndrome)
+            for part in 0..<4 {
+                while row.syndrome[part] & occupied[part] != 0 {
+                    let bit = (row.syndrome[part] & occupied[part]).trailingZeroBitCount
+                    let pivot = pivots[64 * part + bit]
+                    row.syndrome ^= pivot.syndrome
+                    row.selected ^= pivot.selected
+                }
+            }
+            return row
+        }
+        for i in 0..<count {
+            let move = moves[i]
+            var row = reduce(glyphSyndrome(move >> 8, UInt8(truncatingIfNeeded: move)))
+            guard let part = (0..<4).first(where: { row.syndrome[$0] != 0 }) else { return nil }
+            let bit = row.syndrome[part].trailingZeroBitCount
+            row.selected[i / 64] |= 1 << (i % 64)
+            pivots[64 * part + bit] = row
+            occupied[part] |= 1 << bit
+        }
+        var answer = reduce(target)
+        var changes = [UInt8](repeating: 0, count: glyphWordLength)
+        func apply(_ move: Int) {
+            changes[move >> 8] ^= UInt8(truncatingIfNeeded: move)
+        }
+        if answer.syndrome != .zero {
+            var extras = [Equation]()
+            for move in moves.dropFirst(count) {
+                let row = reduce(glyphSyndrome(move >> 8, UInt8(truncatingIfNeeded: move)))
+                let residual = answer.syndrome ^ row.syndrome
+                if residual != .zero {
+                    guard let i = extras.firstIndex(where: { $0.syndrome == residual }) else {
+                        extras.append(row)
+                        continue
+                    }
+                    answer.selected ^= extras[i].selected
+                    apply(moves[count + i])
+                }
+                answer.selected ^= row.selected
+                apply(move)
+                answer.syndrome = .zero
+                break
+            }
+            guard answer.syndrome == .zero else { return nil }
+        }
+        for i in 0..<count where answer.selected[i / 64] & (1 << (i % 64)) != 0 {
+            apply(moves[i])
+        }
+        return changes
+    }
+
+    private static func glyphSyndrome(_ position: Int, _ byte: UInt8) -> Bits {
+        var bits = byte
+        var sum = Bits.zero
+        while bits != 0 {
+            sum ^= glyphColumns[position * 8 + bits.trailingZeroBitCount]
+            bits &= bits - 1
+        }
+        return sum
+    }
+
+    /// Accept only the first solution, with all 33 parity bytes and the check
+    /// for the verified polarity header intact. No further correction is allowed.
+    static func resolveGlyphs(
+        _ lane: PetalKanaLane, header: PetalLaneHeader, scores: [SIMD16<Int32>]
+    ) -> PetalKanaResult? {
+        var word = [UInt8](repeating: 0, count: glyphWordLength)
+        let moves = glyphMoves(scores, hard: &word)
+        let mask = lane.whitening
+        var target = Bits.zero
+        for i in word.indices {
+            word[i] ^= mask[i]
+            target ^= glyphSyndrome(i, word[i])
+        }
+        guard let changes = solveGlyphs(moves, target: target) else { return nil }
+        var corrected = 0
+        for i in word.indices where changes[i] != 0 {
+            word[i] ^= changes[i]
+            corrected += 1
+        }
+        let data = Array(word.prefix(lane.dataLength))
+        guard lane.codec.encodeValidated(data) == word, checkMatches(header, lane: lane, data: data) else { return nil }
+        return PetalKanaResult(
+            result: PetalLaneResult(data: data, corrected: corrected, erasures: 0), header: header
+        )
     }
 
     /// Reconstruct the verified polarity word including parity. Only a failed
@@ -597,6 +1038,8 @@ public enum PetalKana {
     /// Score only the verified polarity. Stop sampling as soon as the word is too uncertain.
     private static func softWord(
         _ lane: PetalKanaLane, header: PetalLaneHeader, read: [Bool], signs: [UInt8],
+        completionLimit: Double = 48,
+        onFailure: ([UInt8]) -> PetalKanaResult? = { _ in nil },
         glyphForTile: (Int, Bool) -> (Int, Double)
     ) -> PetalKanaResult? {
         var word = [UInt8](repeating: 0, count: glyphWordLength)
@@ -613,10 +1056,14 @@ public enum PetalKana {
             }
             if i % 2 == 1 {
                 uncertainty += 1.0 - confidence[byte]
-                if uncertainty > 48.0 { return nil }
+                if uncertainty > completionLimit { return nil }
             }
         }
-        return decodeKanaWord(lane, header: header, word: word, confidence: confidence, retry: true)
+        // A compact prediction can seed a better fit even above the RS cutoff.
+        if uncertainty <= 48, let result = decodeKanaWord(
+            lane, header: header, word: word, confidence: confidence, retry: true
+        ) { return result }
+        return onFailure(word)
     }
 
     /// The kana reader builds templates once on first use. At each blur it
@@ -1016,6 +1463,7 @@ public enum PetalKana {
         private(set) var tileGlyph = [UInt8](repeating: 0, count: PetalKana.dataTiles)
         private(set) var tileLead = [Double](repeating: 0, count: PetalKana.dataTiles)
         private var scores = [Double](repeating: 0, count: PetalGlyphs.glyphCount)
+        private lazy var compactTaps = [UInt8](repeating: 0, count: PetalKana.dataTiles * Tables.coarsePoints)
         private lazy var cachedSamples = [Double](repeating: 0, count: PetalKana.dataTiles * (Tables.coarsePoints + 1))
         private(set) var lightScores = [Double](repeating: 0, count: PetalKana.dataTiles * PetalGlyphs.glyphCount)
         private(set) var darkScores = [Double](repeating: 0, count: PetalKana.dataTiles * PetalGlyphs.glyphCount)
@@ -1042,6 +1490,63 @@ public enum PetalKana {
             lock.lock()
             if idle.count < 2 { idle.append(reader) }
             lock.unlock()
+        }
+
+        /// Sample once at the square pose. Reuse the raw taps only if the
+        /// polarity word verifies and gives us both background levels.
+        func readCompact(
+            _ view: PetalLumaView, pose: PetalPose, header: PetalLaneHeader,
+            polarity: PetalKanaLane, glyphs: PetalKanaLane
+        ) -> (PetalKanaResult, PetalKanaResult)? {
+            guard view.width > 0, view.height > 0 else { return nil }
+            self.view = view
+            self.pose = pose
+            let points = Tables.coarsePoints
+            var missing = 0
+            for (i, tile) in PetalLayout.kanaDataTable[polarity.band].enumerated() {
+                tileRead[i] = tileInImage(tile)
+                if i % 2 == 1 && (!tileRead[i - 1] || !tileRead[i]) {
+                    missing += 1
+                    if missing > glyphParityLength { return nil }
+                }
+                guard tileRead[i] else { continue }
+                let sum = sampleRaw(
+                    PetalLayout.kanaTileX[tile], PetalLayout.kanaTileY[tile], 0, 0, tables.coarseGrid, PetalKana.coarseGrid
+                )
+                guard sum.isFinite else { return nil }
+                var level = 0
+                for p in 0..<points {
+                    let tap = UInt8(samples[p] + 0.5)
+                    compactTaps[i * points + p] = tap
+                    level += Int(tap)
+                }
+                tileLevel[i] = Double(level)
+            }
+            guard let verified = recoverPolarity(polarity, header: header, read: tileRead, levels: tileLevel) else {
+                return nil
+            }
+            let signs = encodeValidated(polarity, data: verified.result.data)
+            var sums = [0, 0]
+            var counts = [0, 0]
+            for i in 0..<dataTiles where tileRead[i] {
+                let s = isLight(i, signs: signs) ? 1 : 0
+                sums[s] += Int(tileLevel[i])
+                counts[s] += points
+            }
+            guard counts[0] > 0, counts[1] > 0 else { return nil }
+            let dark = (sums[0] + counts[0] / 2) / counts[0]
+            let light = (sums[1] + counts[1] / 2) / counts[1]
+            let masks = neighbourMasks(band: polarity.band, signs: signs)
+            let result = softWord(glyphs, header: verified.header, read: tileRead, signs: signs, completionLimit: 56, onFailure: { word in
+                refinedWord(
+                    glyphs, header: verified.header, read: tileRead, signs: signs, taps: compactTaps,
+                    pedestals: [dark, light], masks: masks, word: word
+                )
+            }) { i, isLight in
+                compactGlyph(compactTaps, offset: i * points, pedestal: isLight ? light : dark, light: isLight, mask: masks[i])
+            }
+            guard let result else { return nil }
+            return (verified, result)
         }
 
         /// Reads band `band`'s data tiles into the tile arrays; `false` when
@@ -1272,11 +1777,10 @@ public enum PetalKana {
         /// `grid` into ``samples``: the pose maps the tile's centre `o` and the
         /// points one unit to its right and below it (`o + u`, `o + v`), and
         /// grid point `(a, b)` from the centre is sampled at `(o + b·v) + a·u`.
-        /// The samples are left minus their mean; the mean goes to ``mean`` and
-        /// their energy (the sum of their squares) to ``energy``.
-        private func sampleTile(
+        /// Leaves raw luminance in ``samples`` and returns the sum.
+        private func sampleRaw(
             _ x: Double, _ y: Double, _ sx: Double, _ sy: Double, _ grid: UnsafeMutablePointer<Double>, _ side: Int
-        ) {
+        ) -> Double {
             let view = self.view!
             let half = PetalLayout.kanaTile / 2.0
             let cx = x + half + sx
@@ -1302,6 +1806,15 @@ public enum PetalKana {
                     index += 1
                 }
             }
+            return sum
+        }
+
+        /// Centre the samples and record their mean and energy for correlation.
+        private func sampleTile(
+            _ x: Double, _ y: Double, _ sx: Double, _ sy: Double, _ grid: UnsafeMutablePointer<Double>, _ side: Int
+        ) {
+            let sum = sampleRaw(x, y, sx, sy, grid, side)
+            let index = side * side
             let m = sum / Double(index)
             var e = 0.0
             for k in 0..<index {

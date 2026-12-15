@@ -15,9 +15,11 @@ from operator import add
 from typing import Callable, List
 
 from petal_test_support import (
+    FIXTURES,
     camera_homography,
     capture,
     captures_fixture,
+    decode_test_payload,
     luma_of,
     payload,
     rendered,
@@ -483,6 +485,44 @@ class BandReaderTest(unittest.TestCase):
                 self.assertEqual((read.glyph, read.light), tuple(self.cells.kana[tile]), tile)
                 self.assertGreater(read.glyph_lead, 0.0)
                 self.assertGreater(read.light_margin, 0.0)
+
+    def test_blurred_320px_card_at_60_percent_fill_in_480p_verifies_both_bands(self) -> None:
+        encoder = StreamEncoder(decode_test_payload()[:900], 2)
+        image = Luma(640, 480, (FIXTURES / "narrow_320_480p.y").read_bytes())
+        frame = decode_frame(image)
+        header = frame.atom_packets()[0].header
+        self.assertEqual(header, LaneHeader(encoder.meta.tag, 41881))
+        lanes = read_kana(image, frame, replace(header, frame=header.frame + 1))
+        for result, data in zip(lanes, encoder.lane_data(header.frame).kana, strict=True):
+            self.assertIsNotNone(result)
+            self.assertEqual(result.header, header)
+            self.assertEqual(result.result.data, data)
+        self.assertEqual(read_kana(image, frame, replace(header, tag=header.tag ^ 1)), (None,) * 4)
+
+    def test_legacy_480p_checks_refined_optical_and_binary_reads_under_the_band_frame(self) -> None:
+        encoder = StreamEncoder(payload(15411, 20261215), 2)
+        plane = (FIXTURES / "narrow_320_legacy.y").read_bytes()
+        # At 90% brightness K0 needs optical correction. At 80% both words need binary
+        # recovery, using two extra moves and none. Quantization exercises one extra move.
+        for samples, corrections in (
+            (plane, [(0, 0), (19, 7), (0, 0), (18, 7)]),
+            (bytes(9 * v // 10 for v in plane), [(0, 0), (24, 15), (0, 0), (19, 7)]),
+            (bytes(4 * v // 5 for v in plane), [(0, 0), (23, 0), (0, 0), (19, 0)]),
+            (bytes(v // 14 * 14 for v in plane), [(0, 0), (19, 0), (0, 0), (23, 0)]),
+        ):
+            image = Luma(640, 480, samples)
+            frame = decode_frame(image)
+            header = frame.atom_packets()[0].header
+            self.assertEqual(header, LaneHeader(encoder.meta.tag, 36937))
+            lanes = read_kana(image, frame, replace(header, frame=header.frame - 1))
+            expected = encoder.lane_data(header.frame).kana
+            for lane, data, counts in zip(lanes, expected, corrections, strict=True):
+                self.assertIsNotNone(lane)
+                self.assertEqual(lane.header, header)
+                self.assertEqual(lane.result.data, data)
+                self.assertEqual((lane.result.corrected, lane.result.erasures), counts)
+            wrong = replace(header, tag=header.tag ^ 1)
+            self.assertEqual(read_kana(image, frame, wrong), (None,) * 4)
 
     def test_inner_glyphs_recover_small_480p_only_under_verified_frame(self) -> None:
         entry = next(c for c in captures_fixture()["captures"] if c["name"] == "small-480p")

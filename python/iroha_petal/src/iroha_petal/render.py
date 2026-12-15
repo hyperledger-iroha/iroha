@@ -22,6 +22,8 @@ finders, the rings, the field and the tiles never overlap; a sample that two
 petals claim, or that sits at a petal tip, is shaded by the reference's own petal
 search, and a tile's glyph strokes are classified a row at a time exactly as the
 reference's per-sample test would (:func:`~iroha_petal.glyphs.inked_flags`).
+At widths of 256–438 pixels the bands use an eighth-pixel coverage grid
+independent of the square's supersampling.
 :func:`render_square` renders the square alone, for tests that work on bare
 squares.
 
@@ -153,7 +155,7 @@ class RenderOptions:
 
     #: Output width in pixels; the card is :func:`card_height_px` pixels tall.
     size: int = 1024
-    #: Samples per pixel side for anti-aliasing (1-4).
+    #: Samples per pixel side (1-4). Compact cards always sample the bands at 8×8.
     supersample: int = 3
     #: Colours.
     palette: Palette = field(default_factory=Palette)
@@ -500,6 +502,8 @@ _TILE_INSET = (KANA_PITCH - KANA_TILE) / 2.0
 #: The glyph box sits this far inside the tile square; design-grid units per tile unit.
 _GLYPH_INSET = (KANA_TILE - KANA_GLYPH_BOX) / 2.0
 _GLYPH_SCALE = GLYPH_GRID / KANA_GLYPH_BOX
+#: Width of a glyph's strokes in tile units.
+_KANA_STROKE_WIDTH = STROKE_WIDTH * KANA_GLYPH_BOX / GLYPH_GRID
 
 
 def _tile_index() -> Tuple[Optional[int], ...]:
@@ -587,6 +591,83 @@ def _paint_kana(
                 codes[start : start + count] = pattern
 
 
+_SUB = 8
+_AREA = _SUB * _SUB
+_WEIGHTS = tuple(math.floor(4096 * (n / _AREA) ** (5 / 8) + 0.5) for n in range(_AREA + 1))
+
+
+@lru_cache(maxsize=1)
+def _compact_coverage(size: int) -> Tuple[int, Tuple[bytes, ...]]:
+    """Counts in the 8×8 window ending at each grid point, for each glyph and the tile."""
+    scale = size * _SUB / CANVAS
+    side = math.ceil(KANA_TILE * scale)
+    stride = side + _SUB
+    points = [(i + 0.5) / scale for i in range(side)]
+    design = [(u - _GLYPH_INSET) * _GLYPH_SCALE for u in points]
+    tile = [int.from_bytes(bytes(kana_inside(x, y) for x in points), "little") for y in points]
+    # Pack one row of flags into an integer. Multiply by eight 01 bytes to
+    # sum eight adjacent columns. Even after summing eight rows, no byte exceeds 64.
+    repeat = int.from_bytes(b"\x01" * _SUB, "little")
+    masks = []
+    for glyph in range(GLYPH_COUNT + 1):
+        rows = tile
+        if glyph < GLYPH_COUNT:
+            rows = [
+                inside & int.from_bytes(inked_flags(glyph, y, design), "little")
+                for inside, y in zip(tile, design)
+            ]
+        out = bytearray(stride * stride)
+        window = 0
+        for v in range(1, stride):
+            if v <= side:
+                window += rows[v - 1] * repeat
+            if v > _SUB:
+                window -= rows[v - 1 - _SUB] * repeat
+            start = v * stride
+            out[start + 1 : start + stride] = window.to_bytes(stride - 1, "little")
+        masks.append(bytes(out))
+    return stride, tuple(masks)
+
+
+@lru_cache(maxsize=1)
+def _compact_colours(tables: Tuple[bytes, ...]) -> Tuple[List[List[bytes]], List[List[bytes]]]:
+    """Compensate for edge brightness while keeping solid colours exact."""
+
+    def mix(bright: int, total: int, lit: int) -> bytes:
+        return bytes(
+            (c[bright] * lit + c[_INK] * (total - lit) + c[_BACKGROUND] * (4096 - total) + 2048) >> 12
+            for c in tables
+        )
+
+    light = [
+        [mix(_LIGHT, total, _WEIGHTS[inside - ink]) for ink in range(inside + 1)]
+        for inside, total in enumerate(_WEIGHTS)
+    ]
+    dark = [[mix(_KANA_BASE + row, w, w) for w in _WEIGHTS] for row in range(KANA_ROWS)]
+    return light, dark
+
+
+def _paint_compact_kana(cells: FrameCells, size: int, tables: Tuple[bytes, ...], out: bytearray) -> None:
+    """Place tiles at their nearest eighth-pixel positions in the two bands."""
+    stride, masks = _compact_coverage(size)
+    light, dark = _compact_colours(tables)
+    inside = masks[GLYPH_COUNT]
+    scale = size * _SUB / CANVAS
+    for tile, (glyph, filled) in zip(kana_tiles(), cells.kana):
+        x = math.floor(tile.x * scale + 0.5)
+        y = math.floor((tile.y + SQUARE_TOP) * scale + 0.5)
+        mask = masks[glyph]
+        accent = dark[_kana_step(tile.band, tile.row)]
+        start = (y // _SUB * size + x // _SUB) * 3
+        for v in range(_SUB - y % _SUB, stride, _SUB):
+            at = start
+            for j in range(v * stride + _SUB - x % _SUB, (v + 1) * stride, _SUB):
+                ink = mask[j]
+                out[at : at + 3] = light[inside[j]][ink] if filled else accent[ink]
+                at += 3
+            start += size * 3
+
+
 def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: float) -> Rgb:
     """Renders ``height`` pixel rows of the card, the first ``top`` canvas units above the
     square's top edge."""
@@ -596,8 +677,13 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
         raise ValueError("render size must be positive and supersample within 1-4")
     unit = CANVAS / size
     span = size * s
+    # A one-pixel gutter separates adjacent tiles, and strokes span under two pixels.
+    compact = top == SQUARE_TOP and unit <= KANA_PITCH - KANA_TILE and _KANA_STROKE_WIDTH < 2 * unit
+    # Keep the square's original sample positions, including partial edge rows.
+    first = math.floor(top * size / CANVAS) if compact else 0
+    end = math.ceil(top * size / CANVAS) + size if compact else height
     xs = tuple((i // s + ((i % s) + 0.5) / s) * unit for i in range(span))
-    ys = tuple((j // s + ((j % s) + 0.5) / s) * unit - top for j in range(height * s))
+    ys = tuple((j // s + ((j % s) + 0.5) / s) * unit - top for j in range(first * s, end * s))
     # Keep the animation cache bounded even when a caller exports a very large card.
     if span * len(ys) <= 16 * 1024 * 1024:
         codes = bytearray(_fixed_layer(xs, ys))
@@ -605,14 +691,20 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
         codes = bytearray(span * len(ys))
         _paint_fixed(xs, ys, codes)
     _paint_square(cells, xs, ys, codes)
-    if ys and (ys[0] < 0.0 or ys[-1] >= CANVAS):
+    if not compact and ys and (ys[0] < 0.0 or ys[-1] >= CANVAS):
         _paint_kana(cells, xs, ys, codes)
     palette = options.palette
     colours = (palette.background, palette.light, palette.pink, palette.backdrop, palette.ink)
     colours += tuple(palette._gradient(ring, RING_COUNT - 1) for ring in range(RING_COUNT))
     colours += tuple(palette._gradient(step, KANA_ROWS - 1) for step in range(KANA_ROWS))
-    tables = [bytes(c[k] for c in colours) + bytes(256 - len(colours)) for k in range(3)]
-    return Rgb(size, height, _resolve_rgb(codes, tables, size, height, s))
+    tables = tuple(bytes(c[k] for c in colours) + bytes(256 - len(colours)) for k in range(3))
+    pixels = _resolve_rgb(codes, tables, size, end - first, s)
+    if compact:
+        out = bytearray(palette.background) * (size * height)
+        out[first * size * 3 : end * size * 3] = pixels
+        _paint_compact_kana(cells, size, tables, out)
+        pixels = out
+    return Rgb(size, height, pixels)
 
 
 def _resolve_rgb(
@@ -764,10 +856,6 @@ class KanaTileShape:
     #: Colour of the glyph's strokes.
     glyph_color: Color
 
-
-#: Width of a glyph's strokes in tile units: the design grid's stroke width scaled into the
-#: glyph box.
-_KANA_STROKE_WIDTH = STROKE_WIDTH * KANA_GLYPH_BOX / GLYPH_GRID
 
 #: Every glyph's strokes in tile-local units.
 _KANA_STROKES = tuple(

@@ -574,6 +574,8 @@ lane codecs (`PETAL_KANA`, `kanaFirstId`, `kanaData`, `kanaPacket`,
 (`PETAL_LAYOUT`, `kanaTiles`, `kanaTileAt`, `kanaInked`) and glyphs
 (`PETAL_GLYPHS`, `isGlyphInked`), `PetalReedSolomon`, the fountain code
 (`maskWords`, `encodeAtom`, `PetalFountainDecoder`) and `crc32c`.
+At widths of 256–438 px, `renderPetalFrame` samples the katakana bands on
+an 8 × 8 grid per pixel while keeping the requested supersampling for the square.
 Before the first beacon the assembler buffers up to 512 atoms by default.
 Repeated captures of the same tag, atom ID and bytes share a single slot.
 Calling `pushAtoms(packet)` processes a field's `packet.beacon` before its
@@ -604,11 +606,19 @@ fails, it uses saved scores to subtract more light from neighbouring petals.
 Consistent winning margins across the sector allow one final attempt. Every
 attempt must pass the check against the sector's field header.
 
-The band reader extends the square's pose to locate each band's pilots. Their
-offsets guide an affine correction to the tile positions. The pilots also
-determine the glyph templates' blur and the threshold for light and dark tiles.
-The reader takes each tile's polarity from its level and its glyph from the
-best-correlating template. If polarity fails, the reader estimates a new
+For glyphs projected at 5–7.5 px, the band reader first tries a 6 × 6 grid
+with integer weights. If the glyph word passes the uncertainty check but fails
+error correction, the reader estimates local brightness and spill from
+neighbouring strokes. If that retry also fails within the uncertainty limit,
+the reader estimates how blur varies across the band and rescores only glyphs
+with confidence below 0.9. Both retries reuse the same pixels. Only a
+complete, frame-matched pair skips the pilot search. The full read extends the
+square's pose to locate each band's pilots. Their offsets guide an affine
+correction to the tile positions. The pilots also determine the glyph
+templates' blur and the threshold for light and dark tiles. The reader takes
+each tile's polarity from its level and its glyph from the best-correlating
+template.
+If polarity fails, the reader estimates a new
 threshold from visible data tiles and tries up to three more times. A rolling
 shutter can show a band from an adjacent frame, so the reader checks the
 square's frame and both neighbours. The atoms take the matching frame's ids.

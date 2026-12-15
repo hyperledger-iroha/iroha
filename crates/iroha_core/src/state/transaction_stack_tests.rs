@@ -72,3 +72,30 @@ fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
         .join()
         .expect("transaction apply and discard stay within the stack budget");
 }
+
+#[test]
+fn world_sparse_map_children_retain_parent_application_counts() {
+    let world = World::default();
+    let mut block = world.block();
+    let initial = block.tx_sequences.write_observation();
+    let untouched = block.account_aliases.write_observation();
+    let mut child = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    child.tx_sequences.insert(ALICE_ID.clone(), 1);
+    child.apply();
+
+    let reader = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(reader.tx_sequences.get(&*ALICE_ID), Some(&1));
+    reader.apply();
+    let mut discarded = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    discarded.tx_sequences.insert(ALICE_ID.clone(), 2);
+    drop(discarded);
+    assert_eq!(block.tx_sequences.get(&*ALICE_ID), Some(&1));
+    assert_eq!(
+        block.tx_sequences.write_observation(),
+        (initial.0, initial.1 + 2)
+    );
+    assert_eq!(
+        block.account_aliases.write_observation(),
+        (untouched.0, untouched.1 + 2)
+    );
+}

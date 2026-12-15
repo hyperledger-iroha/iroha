@@ -16,6 +16,120 @@ class PetalKanaTest {
         )
 
     @Test
+    fun compactReaderUsesTheProjectedGlyphSize() {
+        val reader = PetalKanaReader()
+        fun accepts(size: Double): Boolean {
+            val scale = size / PetalLayout.KANA_GLYPH_BOX
+            val h = PetalHomography(doubleArrayOf(0.0, -scale, 416.0, scale, 0.0, 30.0, 0.0, 0.0, 1.0))
+            return reader.compactScale(PetalPose.plain(h))
+        }
+        assertFalse(accepts(4.99))
+        assertTrue(accepts(5.01))
+        assertTrue(accepts(7.49))
+        assertFalse(accepts(7.51))
+    }
+
+    @Test
+    fun narrowBlurredBandsVerifyTogetherAndRespectFrameAndSkip() {
+        val encoder = PetalStreamEncoder(ByteArray(900) { (it * 0x9E3779B1L ushr 11).toByte() }, 2)
+        checkNarrowBands(encoder, 41881, "narrow_320_480p.y")
+    }
+
+    @Test
+    fun stripCorrectionRecoversBothGlyphWordsUnderHeavyBlur() {
+        val rng = PetalXorshift32(20_261_215)
+        val encoder = PetalStreamEncoder(ByteArray(15_411) { rng.nextByte().toByte() }, 2)
+        checkNarrowBands(encoder, 36937, "narrow_320_legacy.y")
+        // At 90% luma the upper word also needs the local optical estimate.
+        checkNarrowBands(encoder, 36937, "narrow_320_legacy.y") { it * 9 / 10 }
+    }
+
+    @Test
+    fun blurredGlyphsRecoverWithZeroOneAndTwoAdditionalDifferences() {
+        val rng = PetalXorshift32(20_261_215)
+        val encoder = PetalStreamEncoder(ByteArray(15_411) { rng.nextByte().toByte() }, 2)
+        checkNarrowBands(encoder, 36937, "narrow_320_legacy.y", intArrayOf(23, 19)) { it * 4 / 5 }
+        checkNarrowBands(encoder, 36937, "narrow_320_legacy.y", intArrayOf(19, 23)) { it / 14 * 14 }
+    }
+
+    @Test
+    fun binaryResolutionRequiresExactParityAndTheVerifiedHeaderEvenWithMissingNibbles() {
+        val resolver = PetalKanaResolver()
+        val lane = PetalKanaLane.K1
+        val header = PetalLaneHeader(42, 900)
+        val data = PetalKana.kanaData(header, lane, ByteArray(lane.dataLength - 4) { 0xa3.toByte() })
+        val word = PetalKana.encodeKanaLane(lane, data)
+        val read = BooleanArray(word.size * 2) { true }
+        fun scores(): IntArray {
+            val values = IntArray(read.size * 16) { -3072 }
+            for (i in read.indices) {
+                val glyph = (word[i / 2].toInt() ushr (4 - (i % 2) * 4)) and 15
+                values[i * 16 + glyph] = 0
+            }
+            return values
+        }
+        val rows = scores()
+        for (i in 0 until 50 step 2) {
+            read[i] = false
+            rows.fill(0, 16 * i, 16 * (i + 1))
+        }
+        val recovered = assertNotNull(resolver.resolve(lane, header, rows, read))
+        assertContentEquals(data, recovered.result.data)
+        assertEquals(0, recovered.result.erasures)
+        assertEquals((0 until 25).count { (word[it].toInt() and 0xf0) != 0 }, recovered.result.corrected)
+        assertNull(resolver.resolve(lane, PetalLaneHeader(42, 901), rows, read))
+        assertNull(resolver.resolve(lane, PetalLaneHeader(43, 900), rows, read))
+        assertNull(resolver.resolve(PetalKanaLane.K0, header, rows, read))
+        // A nonzero parity tail with roots 0..31 leaves the searched syndromes
+        // and the CRC intact. The reserved root still has to reject this word.
+        read.fill(true)
+        val tail = PetalReedSolomon(32).encode(byteArrayOf(1))
+        for (j in tail.indices) {
+            val p = data.size + j
+            word[p] = (word[p].toInt() xor tail[j].toInt()).toByte()
+        }
+        assertNull(resolver.resolve(lane, header, scores(), read))
+        assertContentEquals(data, recovered.result.data)
+    }
+
+    private fun checkNarrowBands(
+        encoder: PetalStreamEncoder,
+        counter: Int,
+        fixture: String,
+        corrections: IntArray? = null,
+        transform: (Int) -> Int = { it },
+    ) {
+        val header = PetalLaneHeader(encoder.meta.tag, counter)
+        val data = java.nio.file.Files.readAllBytes(PetalTestSupport.fixturePath(fixture))
+        for (i in data.indices) data[i] = transform(data[i].toInt() and 255).toByte()
+        val image = assertNotNull(PetalLuma.fromRaw(640, 480, data))
+        val frame = assertNotNull(PetalDecoder.decode(image).frame)
+        val reader = PetalKanaReader()
+        val results = arrayOfNulls<PetalKanaResult>(PetalKanaLane.ALL.size)
+        val expected = encoder.laneData(counter)
+        for (skip in listOf(BooleanArray(2), booleanArrayOf(false, true), booleanArrayOf(true, false))) {
+            reader.read(image, frame, PetalLaneHeader(header.tag, counter + 1), skip, results)
+            for (lane in PetalKanaLane.ALL) {
+                if (skip[lane.band]) {
+                    assertNull(results[lane.ordinal])
+                } else {
+                    val result = assertNotNull(results[lane.ordinal])
+                    assertEquals(header, result.header)
+                    assertContentEquals(expected.kana(lane), result.result.data)
+                    if (lane.isGlyph && corrections != null) {
+                        assertEquals(corrections[lane.band], result.result.corrected)
+                        assertEquals(0, result.result.erasures)
+                    }
+                }
+            }
+        }
+        reader.read(image, frame, PetalLaneHeader(header.tag xor 1, counter), BooleanArray(2), results)
+        assertTrue(results.all { it == null })
+        reader.read(image, frame, PetalLaneHeader(header.tag, counter + 2), BooleanArray(2), results)
+        assertTrue(results.all { it == null })
+    }
+
+    @Test
     fun interiorAndClippedTileSamplesMatchTheScalarReaderBitForBit() {
         val reader = PetalKanaReader()
         val image = assertNotNull(PetalLuma.fromRaw(65, 47, ByteArray(65 * 47) { (it * 37 + it / 65 * 13).toByte() }))

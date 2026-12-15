@@ -464,6 +464,94 @@ final class PetalKanaTests: XCTestCase {
         }
     }
 
+    func testCompactReadUsesDistortedGlyphSizeAndKeepsBothEndpoints() {
+        func eligible(_ pixels: Double, distortion: Double = 0) -> Bool {
+            let shift = pixels * PetalLayout.center
+            let transform = PetalHomography(0, -pixels, shift, pixels, 0, -shift, 0, 0, PetalLayout.kanaGlyphBox)
+            return PetalKana.canReadCompact(PetalPose(
+                homography: transform, distortion: distortion, center: PetalPoint(x: 0, y: 0), scale2: 9
+            ))
+        }
+        XCTAssertFalse(eligible(4.99))
+        XCTAssertTrue(eligible(5))
+        XCTAssertTrue(eligible(7.5))
+        XCTAssertFalse(eligible(7.51))
+        XCTAssertFalse(eligible(6, distortion: 0.3))
+    }
+
+    func testCompactScoresUseTheNeighbourMaskEvenAtZeroContrast() {
+        let taps = [UInt8](repeating: 127, count: 36)
+        let dark = PetalKana.compactGlyph(taps, offset: 0, pedestal: 127, light: false, mask: 10)
+        XCTAssertEqual(dark.0, 8)
+        XCTAssertEqual(dark.1, 114.0 * 114 / (114 * 114 + 65536))
+        let light = PetalKana.compactGlyph(taps, offset: 0, pedestal: 127, light: true, mask: 15)
+        XCTAssertEqual(light.0, 6)
+        XCTAssertEqual(light.1, 81.0 / (81 + 65536))
+    }
+
+    func testCompactReadRecoversBothBandsFromBlurred320PixelCardAt480p() throws {
+        // 60% fill at 259°, sigma 1.6 px. The pilot search alone reads only the polarity lanes.
+        let pixels = try Data(contentsOf: Support.fixtureURL("narrow_320_480p.y"))
+        let image = try PetalLuma(width: 640, height: 480, pixels: Array(pixels))
+        let frame = try PetalDecoder.decode(image)
+        let payload = (0..<900).map { UInt8(truncatingIfNeeded: (UInt32($0) &* 2_654_435_761) >> 11) }
+        let stream = try PetalStreamEncoder(payload: payload, kind: 2)
+        let header = PetalLaneHeader(tag: stream.meta.tag, frame: 41_881)
+        let truth = stream.laneData(frame: header.frame)
+        let next = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 1)
+        let lanes = PetalKana.readKana(image, frame: frame, header: next)
+        for lane in PetalKanaLane.allCases {
+            let result = try XCTUnwrap(lanes[lane.rawValue])
+            XCTAssertEqual(result.header, header)
+            XCTAssertEqual(result.result.data, truth.kana(lane))
+            XCTAssertEqual(result.result.corrected, [0, 10, 0, 8][lane.rawValue])
+            XCTAssertEqual(result.result.erasures, lane.isGlyph ? 7 : 0)
+        }
+        let skipped = PetalKana.readKana(image, frame: frame, header: header, skip: [true, false])
+        XCTAssertNil(skipped[0])
+        XCTAssertNil(skipped[1])
+        XCTAssertEqual(skipped[3]?.result.data, truth.kana(.k1))
+        let wrong = PetalLaneHeader(tag: header.tag ^ 1, frame: header.frame)
+        XCTAssertTrue(PetalKana.readKana(image, frame: frame, header: wrong).allSatisfy { $0 == nil })
+    }
+
+    func testCompactRetryRecoversBothLegacyBandsWithoutReusingPredictions() throws {
+        // At 60% fill the uncorrected guesses recover only P0 and P1 on this 480p capture.
+        let pixels = try Data(contentsOf: Support.fixtureURL("narrow_320_legacy.y"))
+        let image = try PetalLuma(width: 640, height: 480, pixels: Array(pixels))
+        let frame = try PetalDecoder.decode(image)
+        let stream = try PetalStreamEncoder(payload: Support.payload(15_411, seed: 20_261_215), kind: 2)
+        let header = PetalLaneHeader(tag: stream.meta.tag, frame: 36_937)
+        let truth = stream.laneData(frame: header.frame)
+        let adjacent = PetalLaneHeader(tag: header.tag, frame: header.frame &- 1)
+        let lanes = PetalKana.readKana(image, frame: frame, header: adjacent)
+        for lane in PetalKanaLane.allCases {
+            let result = try XCTUnwrap(lanes[lane.rawValue])
+            XCTAssertEqual(result.header, header)
+            XCTAssertEqual(result.result.data, truth.kana(lane))
+            XCTAssertEqual(result.result.corrected, [0, 19, 0, 18][lane.rawValue])
+            XCTAssertEqual(result.result.erasures, lane.isGlyph ? 7 : 0)
+        }
+        let wrong = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 2)
+        XCTAssertTrue(PetalKana.readKana(image, frame: frame, header: wrong).allSatisfy { $0 == nil })
+        let first = PetalKana.readKana(image, frame: frame, header: header, skip: [false, true])
+        XCTAssertEqual(first[1]?.result.data, truth.kana(.k0))
+        XCTAssertNil(first[2])
+        XCTAssertNil(first[3])
+
+        // Dimming the same plane makes K0 require the optical correction.
+        let dim = try PetalLuma(width: 640, height: 480, pixels: pixels.map { UInt8(9 * Int($0) / 10) })
+        let dimFrame = try PetalDecoder.decode(dim)
+        let recovered = PetalKana.readKana(dim, frame: dimFrame, header: adjacent)
+        for lane in PetalKanaLane.allCases {
+            let result = try XCTUnwrap(recovered[lane.rawValue])
+            XCTAssertEqual(result.header, header)
+            XCTAssertEqual(result.result.data, truth.kana(lane))
+            XCTAssertEqual(result.result.corrected, [0, 24, 0, 19][lane.rawValue])
+            XCTAssertEqual(result.result.erasures, [0, 15, 0, 7][lane.rawValue])
+        }
+    }
+
     func testStrongBlurRetryReadsBothSmallGlyphBandsUnderPolarityFrame() throws {
         let entries = try Support.objects(XCTUnwrap(Support.capturesFixture), "captures")
         let capture = try XCTUnwrap(entries.first { $0["name"] as? String == "small-480p" })

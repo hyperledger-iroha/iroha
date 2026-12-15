@@ -30,8 +30,9 @@ CRC-32C check that binds them to the stream tag, the frame and the lane
 square's lanes and also tries the neighbouring frames, because a rolling shutter
 or a stale frame can show a band from the frame before or after the square.
 
-:func:`read_kana` reads the bands of a decoded capture. The square's pose,
-extended beyond the square, places every tile; each band's pilots are found by a
+:func:`read_kana` reads the bands of a decoded capture. For narrow projected glyphs
+it first tries to verify both words directly from a 6 × 6 grid per tile.
+On the full read the square's pose places every tile. Pilots are found by a
 small search around their places, and an affine correction fitted to their
 offsets moves every tile of the band. The pilots also pick the blur of the glyph
 templates and the levels that tell light tiles from dark ones. Each data tile
@@ -52,9 +53,11 @@ import math
 import threading
 from dataclasses import dataclass
 from functools import cache, reduce
-from operator import add, mul
-from typing import List, Optional, Sequence, Tuple
+from operator import add, mul, sub
+from typing import Callable, List, Optional, Sequence, Tuple
 
+from ._kana_binary import solve_glyph_word
+from ._kana_weights import KANA_OPTICAL, KANA_PROFILES, KANA_REFINED, KANA_WEIGHTS
 from ._numeric import F64_MAX, f64_max, f64_min, total_key
 from .crc import crc32c
 from .decode import DecodedFrame, LaneResult, _two_means
@@ -705,7 +708,7 @@ def coarse_template_probe(glyph: int, light: bool, i: int, j: int) -> float:
     return table[glyph][j * KANA_COARSE_GRID + i]
 
 
-def _sample_tile(
+def _sample_grid(
     image: Luma,
     pose: Pose,
     x: float,
@@ -713,14 +716,13 @@ def _sample_tile(
     shift_x: float,
     shift_y: float,
     steps: Sequence[float],
-) -> Tuple[List[float], float, float]:
+) -> List[float]:
     """Samples the tile whose top-left corner is ``(x, y)`` (square coordinates), moved by
     the shift, at the grid points ``steps`` (offsets from the tile centre, rows ``b`` outer
     and columns ``a`` inner): the pose maps the tile's centre ``o`` and the points one unit
     to its right and below it (``o + u``, ``o + v``), and grid point ``(a, b)`` is sampled
     at ``(o + b v) + a u`` (bilinearly, clamped to the border, as
-    :meth:`~iroha_petal.image.Luma.sample`). Returns the samples minus their mean, that mean
-    and their energy (the sum of their squares)."""
+    :meth:`~iroha_petal.image.Luma.sample`). Returns raw luma values."""
     half = _HALF_TILE
     cx = x + half + shift_x
     cy = y + half + shift_y
@@ -773,6 +775,20 @@ def _sample_tile(
             row_y = oy + b * vy
             for a in steps:
                 append(sample(row_x + a * ux, row_y + a * uy))
+    return samples
+
+
+def _sample_tile(
+    image: Luma,
+    pose: Pose,
+    x: float,
+    y: float,
+    shift_x: float,
+    shift_y: float,
+    steps: Sequence[float],
+) -> Tuple[List[float], float, float]:
+    """Centre the samples and return their mean and energy for the template reader."""
+    samples = _sample_grid(image, pose, x, y, shift_x, shift_y, steps)
     mean = reduce(add, samples, 0.0) / len(samples)
     centred = [value - mean for value in samples]
     energy = reduce(add, map(mul, centred, centred), 0.0)
@@ -1198,15 +1214,21 @@ def _recover_polarity(
     lane: KanaLane, header: LaneHeader, evidence: Sequence[Optional[_GlyphScores]]
 ) -> Optional[KanaResult]:
     """Refit a threshold to visible data tiles, excluding the two fixed light tiles."""
-    tiles = evidence[: KANA_POLARITY_WORD * 8]
-    levels = [row[2] for row in tiles if row is not None]
+    return _cluster_polarity(lane, header, [row[2] if row is not None else None for row in evidence])
+
+
+def _cluster_polarity(
+    lane: KanaLane, header: LaneHeader, values: Sequence[Optional[float]]
+) -> Optional[KanaResult]:
+    tiles = values[: KANA_POLARITY_WORD * 8]
+    levels = [value for value in tiles if value is not None]
     if not levels:
         return None
     threshold = _two_means(levels)
     word = bytearray(KANA_POLARITY_WORD)
     confidence = [F64_MAX] * KANA_POLARITY_WORD
-    for i, row in enumerate(tiles):
-        delta = row[2] - threshold if row is not None else 0.0
+    for i, value in enumerate(tiles):
+        delta = value - threshold if value is not None else 0.0
         if delta > 0:
             word[i >> 3] |= 1 << (7 - (i & 7))
         confidence[i >> 3] = f64_min(confidence[i >> 3], abs(delta))
@@ -1307,43 +1329,389 @@ def _recover_glyphs(
                 biases = (_neighbour_bias(False), _neighbour_bias(True))
         else:
             templates = (_inner_templates(blur, False), _inner_templates(blur, True))
+
+    def classify(i: int) -> Optional[Tuple[int, float]]:
+        scores = evidence[i]
+        if scores is None:
+            return None
+        light = _verified_light(signs, i)
+        if inner is None:
+            return _soft_glyph(scores[light])
+        sample = saved[i] if saved is not None else None
+        if sample is None:
+            # The first pass may have stopped early on high uncertainty.
+            tile = _TILES[tiles[i]]
+            sx, sy = field.at(tile.centre())
+            sample = _sample_tile(
+                image, pose, tile.x, tile.y, sx / 2, sy / 2,
+                _COARSE_STEPS if blurred else _INNER_STEPS,
+            )
+            if saved is not None:
+                saved[i] = sample
+        samples, _, energy = sample
+        if blurred:
+            bias = biases[light][masks[i]] if corrected else None
+            return _blurred_glyph(samples, energy, templates[light], bias)
+        return _soft_glyph([_correlate(samples, energy, t) for t in templates[light]])
+
+    return _soft_word(lane, polarity.header, classify)
+
+
+def _verified_light(signs: bytes, i: int) -> bool:
+    return i >= KANA_POLARITY_WORD * 8 or bool(signs[i >> 3] & (1 << (7 - (i & 7))))
+
+
+def _soft_word(
+    lane: KanaLane,
+    header: LaneHeader,
+    classify: Callable[[int], Optional[Tuple[int, float]]],
+    retry: Optional[Callable[[bytes], Optional[KanaResult]]] = None,
+    prediction_limit: float = 48.0,
+) -> Optional[KanaResult]:
+    """Both readers use the same erasure ranking and exact verified frame check."""
     word = bytearray(KANA_GLYPH_WORD)
     confidence = [1.0] * KANA_GLYPH_WORD
     uncertainty = 0.0
-    for i, scores in enumerate(evidence):
+    for i in range(KANA_DATA_TILES):
         byte = i >> 1
-        if scores is None:
+        choice = classify(i)
+        if choice is None:
             confidence[byte] = 0.0
         else:
-            light = i >= KANA_POLARITY_WORD * 8 or (signs[i >> 3] >> (7 - (i & 7))) & 1
-            if inner is None:
-                glyph, probability = _soft_glyph(scores[light])
-            else:
-                sample = saved[i] if saved is not None else None
-                if sample is None:
-                    # The first pass may have stopped early on high uncertainty.
-                    tile = _TILES[tiles[i]]
-                    sx, sy = field.at(tile.centre())
-                    sample = _sample_tile(
-                        image, pose, tile.x, tile.y, sx / 2, sy / 2,
-                        _COARSE_STEPS if blurred else _INNER_STEPS,
-                    )
-                    if saved is not None:
-                        saved[i] = sample
-                samples, _, energy = sample
-                if blurred:
-                    bias = biases[light][masks[i]] if corrected else None
-                    glyph, probability = _blurred_glyph(samples, energy, templates[light], bias)
-                else:
-                    values = [_correlate(samples, energy, t) for t in templates[light]]
-                    glyph, probability = _soft_glyph(values)
+            glyph, probability = choice
             word[byte] |= glyph if i & 1 else glyph << 4
             confidence[byte] *= probability
         if i & 1:
             uncertainty += 1.0 - confidence[byte]
-            if uncertainty > 48.0:
+            if uncertainty > prediction_limit:
                 return None
-    return _decode_kana_word(lane, polarity.header, bytes(word), confidence, verified_frame=True)
+    # A complete prediction can guide the next fit even when too uncertain to decode.
+    packed = bytes(word)
+    result = None
+    if uncertainty <= 48.0:
+        result = _decode_kana_word(lane, header, packed, confidence, verified_frame=True)
+    return retry(packed) if result is None and retry is not None else result
+
+
+def _compact_scale(pose: Pose) -> bool:
+    """Measure the projected glyph along both axes, including lens distortion."""
+    centre = CANVAS / 2
+    half = KANA_GLYPH_BOX / 2
+    lx, ly = pose.apply(centre - half, centre)
+    rx, ry = pose.apply(centre + half, centre)
+    tx, ty = pose.apply(centre, centre - half)
+    bx, by = pose.apply(centre, centre + half)
+    horizontal = (rx - lx) * (rx - lx) + (ry - ly) * (ry - ly)
+    vertical = (bx - tx) * (bx - tx) + (by - ty) * (by - ty)
+    return 50 <= horizontal + vertical <= 112.5
+
+
+_PREDICTION_LIMIT = 56.0
+_STRIP_WIDTH = 12
+_STRIPS = math.ceil(KANA_COLUMNS / _STRIP_WIDTH)
+# The refined table starts with the same 36 taps, four mask rows and intercept.
+_SPILL_ROW = _COARSE_POINTS + 5
+_RESIDUAL_ROW = _SPILL_ROW + 4 * GLYPH_COUNT
+_SYMBOL_ROW = _RESIDUAL_ROW + _COARSE_POINTS
+_MASK_ROW = _SYMBOL_ROW + GLYPH_COUNT
+
+
+@cache
+def _compact_templates(
+    light: bool, refined: bool, optical: bool,
+) -> Tuple[Tuple[Tuple[int, ...], ...], Tuple[Tuple[int, ...], ...]]:
+    """Transpose the weights per glyph and fold each neighbour mask into its intercept."""
+    if optical:
+        rows = KANA_OPTICAL[light]
+        mask_row, intercept = 135, 203
+    else:
+        rows = (KANA_REFINED if refined else KANA_WEIGHTS)[light]
+        mask_row, intercept = _COARSE_POINTS, _COARSE_POINTS + 4
+    columns = tuple(zip(*rows[:mask_row]))
+    offsets = tuple(
+        tuple(
+            rows[intercept][g] + sum(rows[mask_row + b][g] for b in range(4) if mask & (1 << b))
+            for g in range(GLYPH_COUNT)
+        )
+        for mask in range(16)
+    )
+    return columns, offsets
+
+
+def _compact_glyph(
+    centred: Sequence[int], light: bool, mask: int, correction: Optional[Sequence[int]] = None,
+    *, optical_scores: Optional[List[int]] = None,
+) -> Tuple[int, float]:
+    """Score all glyphs in exact integer arithmetic, keeping the first maximum on ties."""
+    columns, offsets = _compact_templates(light, correction is not None, optical_scores is not None)
+    intercept = offsets[mask]
+    if correction is not None:
+        intercept = tuple(map(add, intercept, correction))
+    first = 0
+    best = second = -math.inf
+    for g, weights in enumerate(columns):
+        score = sum(map(mul, centred, weights), intercept[g])
+        if optical_scores is not None:
+            optical_scores.append(score)
+        if score > best:
+            first, best, second = g, score, best
+        elif score > second:
+            second = score
+    gap = float(best - second)
+    return first, gap * gap / (gap * gap + 65536.0)
+
+
+def _refine_compact(
+    lane: KanaLane, header: LaneHeader, signs: bytes, masks: bytearray,
+    taps: Sequence[Optional[List[int]]], word: bytes, pedestals: Sequence[int],
+) -> Optional[KanaResult]:
+    """Pool the first decisions by polarity and 12-column strip, then correct adjacent spill."""
+    stride = KANA_COLUMNS + 2
+    directions = (-1, 1, -stride, stride)
+    grid = [0] * ((KANA_ROWS + 2) * stride)
+    counts = [0] * (2 * _STRIPS)
+    sums = [[0] * _COARSE_POINTS for _ in counts]
+    corrections = [[0] * GLYPH_COUNT for _ in counts]
+    confidence = [0.0] * KANA_DATA_TILES
+    tiles = kana_data_tiles(lane.band)
+    for i, samples in enumerate(taps):
+        if samples is None:
+            continue
+        tile = _TILES[tiles[i]]
+        light = _verified_light(signs, i)
+        rows = KANA_REFINED[light]
+        group = light * _STRIPS + tile.column // _STRIP_WIDTH
+        guess = word[i >> 1] & 15 if i & 1 else word[i >> 1] >> 4
+        counts[group] += 1
+        sums[group] = list(map(add, sums[group], samples))
+        correction = list(map(add, corrections[group], rows[_SYMBOL_ROW + guess]))
+        for bit in range(4):
+            if masks[i] & (1 << bit):
+                correction = list(map(add, correction, rows[_MASK_ROW + bit]))
+        corrections[group] = correction
+        # Signed (glyph + 1) leaves zero for pilots, missing tiles and the padded border.
+        grid[(tile.row + 1) * stride + tile.column + 1] = (1 if light else -1) * (guess + 1)
+
+    # Project the taps only once per group. Truncate each signed average towards zero.
+    for group, count in enumerate(counts):
+        if count:
+            columns = zip(*KANA_REFINED[group // _STRIPS][_RESIDUAL_ROW:_SYMBOL_ROW])
+            corrections[group] = [
+                int(sum(map(mul, sums[group], column), offset) / count)
+                for column, offset in zip(columns, corrections[group])
+            ]
+
+    def classify(i: int) -> Optional[Tuple[int, float]]:
+        samples = taps[i]
+        if samples is None:
+            return None
+        tile = _TILES[tiles[i]]
+        light = _verified_light(signs, i)
+        rows = KANA_REFINED[light]
+        correction = corrections[light * _STRIPS + tile.column // _STRIP_WIDTH]
+        cell = (tile.row + 1) * stride + tile.column + 1
+        for direction, delta in enumerate(directions):
+            neighbour = grid[cell + delta]
+            if neighbour:
+                row = rows[_SPILL_ROW + direction * GLYPH_COUNT + abs(neighbour) - 1]
+                correction = list(map(add if neighbour > 0 else sub, correction, row))
+        choice = _compact_glyph(samples, light, masks[i], correction)
+        confidence[i] = choice[1]
+        return choice
+
+    def retry(refined: bytes) -> Optional[KanaResult]:
+        return _optical_compact(lane, header, signs, masks, taps, refined, pedestals, confidence)
+
+    return _soft_word(lane, header, classify, retry, _PREDICTION_LIMIT)
+
+
+class _OpticalPlane:
+    """Estimate residual lighting over a band for one ink polarity and nine pooled samples."""
+
+    def __init__(self) -> None:
+        self.n = self.x = self.y = self.xx = self.yy = 0
+        self.total = [0] * 9
+        self.tx = [0] * 9
+        self.ty = [0] * 9
+
+    def add(self, x: int, y: int, residual: Sequence[int]) -> None:
+        self.n += 1
+        self.x += x
+        self.xx += x * x
+        self.y += y
+        self.yy += y * y
+        for k, value in enumerate(residual):
+            self.total[k] += value
+            self.tx[k] += x * value
+            self.ty[k] += y * value
+
+    def fit(self) -> None:
+        # Both polarities were required for the first read. Reuse the sums for the coefficients.
+        n, x, y = self.n, self.x, self.y
+        dx = n * self.xx - x * x
+        dy = n * self.yy - y * y
+        for k, total in enumerate(self.total):
+            self.tx[k] = int(16 * (n * self.tx[k] - x * total) / dx) if dx else 0
+            self.ty[k] = int(16 * (n * self.ty[k] - y * total) / dy) if dy else 0
+            self.total[k] = int((16 * total - x * self.tx[k] - y * self.ty[k]) / n)
+
+    def at(self, x: int, y: int) -> List[int]:
+        return [
+            max(-512, min(512, (b + x * bx + y * by + 8) >> 4))
+            for b, bx, by in zip(self.total, self.tx, self.ty, strict=True)
+        ]
+
+
+def _optical_features(r: Sequence[int], light: bool, pedestals: Sequence[int]) -> List[int]:
+    """Quantize brightness, gradients, centre contrast and the two band levels."""
+    total = sum(r)
+    features = (
+        (total + 36) // 72,
+        (r[6] + r[7] + r[8] - r[0] - r[1] - r[2] + 18) // 36,
+        (r[2] + r[5] + r[8] - r[0] - r[3] - r[6] + 12) // 24,
+        (9 * r[4] - total + 36) // 72,
+        2 * (pedestals[1] - pedestals[0] - 50),
+        (pedestals[light] - (182 if light else 133) + 1) // 2,
+    )
+    return [max(-32, min(32, value)) for value in features]
+
+
+def _optical_compact(
+    lane: KanaLane, header: LaneHeader, signs: bytes, masks: bytearray,
+    taps: Sequence[Optional[List[int]]], word: bytes, pedestals: Sequence[int],
+    confidence: Sequence[float],
+) -> Optional[KanaResult]:
+    """Fit all visible tiles, then rescore only the uncertain glyphs without resampling."""
+    stride = KANA_COLUMNS + 2
+    directions = (-1, 1, -stride, stride)
+    grid = [0] * ((KANA_ROWS + 2) * stride)
+    pooled: List[Sequence[int]] = [(0,) * 9] * len(grid)
+    planes = (_OpticalPlane(), _OpticalPlane())
+    tiles = kana_data_tiles(lane.band)
+    for i, samples in enumerate(taps):
+        if samples is None:
+            continue
+        tile = _TILES[tiles[i]]
+        light = _verified_light(signs, i)
+        profiles = KANA_PROFILES[light]
+        guess = word[i >> 1] & 15 if i & 1 else word[i >> 1] >> 4
+        cell = (tile.row + 1) * stride + tile.column + 1
+        grid[cell] = (1 if light else -1) * (guess + 1)
+        pooled[cell] = [
+            samples[p] + samples[p + 1] + samples[p + 6] + samples[p + 7]
+            for p in (0, 2, 4, 12, 14, 16, 24, 26, 28)
+        ]
+        residual = [8 * z - b for z, b in zip(pooled[cell], profiles[guess], strict=True)]
+        for j in range(4):
+            if masks[i] & (1 << j):
+                residual = list(map(sub, residual, profiles[GLYPH_COUNT + j]))
+        planes[light].add(tile.column - 17, 2 * tile.row - 9, residual)
+    for plane in planes:
+        plane.fit()
+
+    scores: List[List[int]] = [[] for _ in taps]
+
+    def optical(i: int, samples: List[int]) -> Tuple[int, float]:
+        tile = _TILES[tiles[i]]
+        cell = (tile.row + 1) * stride + tile.column + 1
+        light = _verified_light(signs, i)
+        rows = KANA_OPTICAL[light]
+        r = planes[light].at(tile.column - 17, 2 * tile.row - 9)
+        features = _optical_features(r, light, pedestals)
+        # The first 135 rows use the original taps, fitted residual, four neighbouring
+        # pools and the 54 interactions of the tile's own pool with the lighting features.
+        inputs = samples + r
+        correction = [0] * GLYPH_COUNT
+        for direction, delta in enumerate(directions):
+            inputs.extend(pooled[cell + delta])
+            neighbour = grid[cell + delta]
+            if neighbour:
+                row = rows[139 + direction * GLYPH_COUNT + abs(neighbour) - 1]
+                correction = list(map(add if neighbour > 0 else sub, correction, row))
+        inputs.extend((z * h + 16) >> 5 for z in pooled[cell] for h in features)
+        return _compact_glyph(inputs, light, masks[i], correction, optical_scores=scores[i])
+
+    def classify(i: int) -> Optional[Tuple[int, float]]:
+        samples = taps[i]
+        if samples is None:
+            return None
+        if confidence[i] >= 0.9:
+            return (word[i >> 1] & 15 if i & 1 else word[i >> 1] >> 4), confidence[i]
+        return optical(i, samples)
+
+    def retry(_: bytes) -> Optional[KanaResult]:
+        # Only now score the confident tiles. A missing tile has no preference.
+        for i, samples in enumerate(taps):
+            if samples is None:
+                scores[i] = [0] * GLYPH_COUNT
+            elif not scores[i]:
+                optical(i, samples)
+        candidate = solve_glyph_word(scores, _WHITENING[lane])
+        if candidate is None:
+            return None
+        transmitted, corrected = candidate
+        try:
+            data, changes = decode_kana_lane_counted(lane, transmitted)
+        except RsError:
+            return None
+        if changes or kana_packet(header, lane, data) is None:
+            return None
+        return KanaResult(result=LaneResult(data=data, corrected=corrected, erasures=0), header=header)
+
+    return _soft_word(lane, header, classify, retry)
+
+
+def _compact_pair(
+    image: Luma, pose: Pose, band: int, header: LaneHeader
+) -> Optional[Tuple[KanaResult, KanaResult]]:
+    """A single unshifted sample grid can settle both words without fitting pilots."""
+    taps: List[Optional[List[int]]] = [None] * KANA_DATA_TILES
+    levels: List[Optional[int]] = [None] * KANA_DATA_TILES
+    missing = 0
+    for i, index in enumerate(kana_data_tiles(band)):
+        tile = _TILES[index]
+        if _tile_in_image(image, pose, tile.x, tile.y):
+            raw = _sample_grid(image, pose, tile.x, tile.y, 0.0, 0.0, _COARSE_STEPS)
+            samples = [math.floor(value + 0.5) for value in raw]
+            taps[i] = samples
+            levels[i] = sum(samples)
+        if i & 1 and (taps[i - 1] is None or taps[i] is None):
+            missing += 1
+            if missing > KANA_GLYPH_PARITY:
+                return None
+    lane = KANA_LANES[2 * band]
+    polarity = _cluster_polarity(lane, header, levels)
+    if polarity is None:
+        return None
+    signs = encode_kana_lane(lane, polarity.result.data)
+    sums = [0, 0]
+    counts = [0, 0]
+    for i, level in enumerate(levels):
+        if level is not None:
+            light = _verified_light(signs, i)
+            sums[light] += level
+            counts[light] += _COARSE_POINTS
+    if not all(counts):
+        return None
+    pedestals = [(total + n // 2) // n for total, n in zip(sums, counts)]
+    masks = _neighbour_masks(band, signs)
+    glyph_lane = KANA_LANES[2 * band + 1]
+
+    def classify(i: int) -> Optional[Tuple[int, float]]:
+        samples = taps[i]
+        if samples is None:
+            return None
+        light = _verified_light(signs, i)
+        pedestal = pedestals[light]
+        centred = [value - pedestal for value in samples]
+        taps[i] = centred
+        return _compact_glyph(centred, light, masks[i])
+
+    def retry(word: bytes) -> Optional[KanaResult]:
+        return _refine_compact(glyph_lane, polarity.header, signs, masks, taps, word, pedestals)
+
+    glyphs = _soft_word(glyph_lane, polarity.header, classify, retry, _PREDICTION_LIMIT)
+    return (polarity, glyphs) if glyphs is not None else None
 
 
 _NO_SKIP = (False,) * KANA_BANDS
@@ -1359,7 +1727,11 @@ def read_kana(
     a capture whose square ``frame`` decoded under ``header`` (the stream tag and frame its
     lanes name).
 
-    The first pass tries 0, 2, 4, 5, 8 and 13 erasures on polarity and 0, 4, 8, 11
+    For glyphs around 5–7.5 pixels wide, a compact read first tries to verify both lanes
+    together. If the compact glyph word reaches Reed-Solomon and fails, its predictions
+    and samples correct local brightness and light from adjacent glyphs. If that word also
+    reaches Reed-Solomon and fails, a fitted lighting model rescores just the uncertain glyphs.
+    The pilot pass tries 0, 2, 4, 5, 8 and 13 erasures on polarity and 0, 4, 8, 11
     and 16 on glyphs. If polarity fails, fit a new threshold to the visible data
     tiles and retry at 0, 7 and 13 erasures. A failed glyph word may use verified polarity to
     retry with soft scores under that exact frame. A final read uses the central 8 × 8
@@ -1378,9 +1750,17 @@ def read_kana(
     if len(skip) != KANA_BANDS:
         raise ValueError("skip names the two bands")
     results: List[Optional[KanaResult]] = [None] * len(KANA_LANES)
+    if len(image.data) != image.width * image.height or all(skip):
+        return tuple(results)
+    compact = _compact_scale(frame.pose)
     for band in range(KANA_BANDS):
         if skip[band]:
             continue
+        if compact:
+            pair = _compact_pair(image, frame.pose, band, header)
+            if pair is not None:
+                results[2 * band], results[2 * band + 1] = pair
+                continue
         evidence: List[Optional[_GlyphScores]] = [None] * KANA_DATA_TILES
         observed = _observe_band(image, frame, band, evidence)
         if observed is None:

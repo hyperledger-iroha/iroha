@@ -127,6 +127,8 @@ return just the 90-byte core for each turn lane.
 `render_frame` reproduces the reference software renderer pixel for pixel: the
 card, `size` pixels wide and `card_height_px(size)` (`size * 1668 / 1024`,
 rounded) tall, its square `SQUARE_TOP` (322) units below the top edge.
+At widths of 256–438 px it samples the katakana bands on an 8 × 8 grid
+per pixel while keeping the requested supersampling for the square.
 `render_square` renders the square alone (what tests on bare squares use).
 `draw_list` describes the same card for vector backends, in square coordinates
 (the band above the square has negative `y`): finders (five light petals,
@@ -285,14 +287,21 @@ The turn lane codec is exported as well: `carrier_order`, `carriers`,
 `turn_label` and `turn_position`.
 
 The band reader (`read_kana(luma, frame, header, skip)`) places every tile with
-the square's pose, extended beyond the square. Each band's pilots are found by a
-coarse search on a 6 x 6 grid within their reach (4 units at the square's edge,
-growing away from it), then refined on the tile's 12 x 12 grid; they pick the
-blur of the glyph templates (σ 1.0-4.8 units), an affine shift field fitted to
-their offsets moves every tile, and their levels give the threshold between
-light and dark tiles. Each data tile then takes the polarity its mean level
-shows and the katakana whose light or dark template correlates best. The
-margins determine the byte confidences. The reader tries 0, 2, 4, 5, 8 and
+the square's pose, extended beyond the square. For glyphs projected at
+5–7.5 px it tries a 6 × 6 grid with integer weights. If the glyph word passes
+the uncertainty check but fails error correction, the reader estimates local
+brightness and spill from neighbouring strokes. If that retry also fails
+within the uncertainty limit, the reader estimates how blur varies across the
+band and rescores only glyphs with confidence below 0.9. Both retries reuse
+the same pixels. Only a complete, frame-matched pair skips the pilot search.
+The full read locates each band's pilots on a 6 × 6 grid, then refines their
+positions on a 12 × 12 grid. Search reach starts at 4 units near the square
+and increases with distance. The pilots determine template blur (σ 1.0–4.8
+units), an affine correction to tile positions and the threshold for light and
+dark tiles. Each data tile then takes the polarity its mean level shows and
+the katakana whose light or dark template correlates best. The margins
+determine the byte confidences.
+The reader tries 0, 2, 4, 5, 8 and
 13 erasures for polarity and 0, 4, 8, 11 and 16 for glyphs. Each check
 binds the data to the square's frame or an adjacent frame. If polarity
 fails, the reader fits a new two-means threshold to the visible polarity

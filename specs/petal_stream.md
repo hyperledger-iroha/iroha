@@ -472,13 +472,41 @@ offered atoms include duplicates and are diagnostic counters.
 ## 6. Rendering
 
 Any 2D API may draw a frame as long as geometry, polarity and colours match §2. The reference
-software renderer (`render.rs`) draws the whole card with 2×2 or 3×3 supersampling: in the square it
-shades each sample in this order: finders, ring dots, petals, the backdrop `天`, background; in the
-bands each sample takes its tile's colour (§2.5) or black. SDKs additionally expose a platform-neutral
+software renderer (`render.rs`) supersamples the square, including boundary pixels. It shades
+finders first, then ring dots, petals, the backdrop `天` and finally the background. The bands
+normally use the same sampling grid, with each sample taking its tile's colour (§2.5) or the
+background. SDKs additionally expose a platform-neutral
 *draw list* (finder discs, notches and stamens, backdrop cells, lit petals with centre, angle (the outward
 direction plus the turn) and colour, lit dots with ring colours, and tiles with their glyph and polarity over the sixteen
 glyphs' stroke polylines) so a native canvas can play a stream without per-pixel work. Petals are
-small (12 × 7.5 units) and tiles 25 units: draw them antialiased, notches included, at 768 px or more.
+small (12 × 7.5 units) and tiles 25 units. Draw them antialiased, notches included, at 768 px
+or more where space permits.
+
+**Small displays.** At 320 px wide, a stroke spans only 1.46 display pixels.
+The software renderers and Android canvas use finer antialiasing for the bands
+when the gap between tiles spans at least one pixel and a stroke spans less
+than two. For card width `w` in physical pixels, that means `4w ≥ 1024` and
+`(23 × 6.5 / 32)w < 2048`, or integer widths 256 through 438. The square,
+tile outlines, stroke paths and fully covered colours stay the same.
+
+Use an 8 × 8 grid per display pixel. Let `s = w / 128` and let `fx, fy` be
+the fractional parts of the card origin in pixels. In eighths of a pixel
+relative to the floored origin, round the tile origin
+`(s·x + 8fx, s·(y + 322) + 8fy)` to nearest, ties upward. Sample the
+rounded tile and glyph at tile-local coordinates `((i + 0.5)/s, (j + 0.5)/s)`
+for indices from zero through `ceil(25s) − 1`. Samples outside the tile
+contribute zero. For each pixel, count samples inside the tile (`T`) and
+inside the stroke (`I`). To retain brightness at partially covered edges,
+use `W[c] = floor(4096 × (c / 64)^(5/8) + 0.5)`. For each RGB channel,
+round the following sum to the nearest byte with `(sum + 2048) >> 12`.
+
+* Dark tile — `accent × W[I] + background × (4096 − W[I])`, using the row's accent.
+* Light tile — `light × W[T−I] + ink × (W[T] − W[T−I]) + background × (4096 − W[T])`.
+
+Cache the coverage of the rounded tile and 16 glyphs across frames.
+Android reuses two density-independent bitmap buffers at a fixed width,
+fractional origin and palette. It uses vector strokes for scaled, rotated
+or perspective canvases so the destination can resolve the detail.
 
 Display guidance: full screen brightness, a black surround, the whole card visible (on a phone the
 card's width fills the screen's width), no overlays within one finder diameter of the finders,
@@ -716,6 +744,118 @@ The reference algorithm, which the golden captures are calibrated to:
       `(o + b·v) + a·u`. The fine grid has 12 × 12 points `a, b = (i + ½)·25/12 − 12.5`, the coarse grid 6 × 6 points
       `(i + ½)·25/6 − 12.5` (rows `b` outer, columns `a` inner). The samples are taken minus their mean; that mean is the
       tile's *level* and the sum of their squares its *energy*.
+
+      **Paired read for narrow glyphs.** Before the pilot search, measure
+      the projected width and height of the central 23-unit glyph box.
+      Apply the decoded pose to `(512 ± 11.5, 512)` and `(512, 512 ± 11.5)`.
+      If the sum of squared spans lies in `[50, 112.5]` (root mean square
+      side 5–7.5 px), try the following once per requested band. This uses
+      the observed scale, independent of sender width or camera settings.
+      Return early only with two verified lanes. Otherwise discard this
+      attempt and continue at step 3. Diagnostic tile observations always
+      use the pilot fit.
+
+      * Use the coarse grid with zero shift. Round each raw luma sample
+        `v` to `floor(v + 0.5)` before any centring. If more than 33 glyph
+        bytes have a missing tile, stop this attempt. Use each tile's sum
+        of 36 samples as its level for the two-means polarity recovery in
+        step 8, with the same erasures, allowed frames and CRC check.
+      * Re-encode the verified polarity word. Include the last two light
+        tiles and use the four neighbour bits from step 10. For each
+        polarity separately, let `S` and `N` be the sum and count of all
+        samples on visible data tiles of that polarity. Stop if either
+        count is zero. Subtract `floor((S + N/2)/N)` from each sample of
+        its group. A stroke's area affects the tile mean even when blur
+        hides the edges. Centring across the group preserves that signal.
+      * For each visible tile form a vector of the 36 centred integers in
+        row order, the left, right, above and below bits and a trailing 1.
+        Multiply it by the polarity's 41 × 16 signed integer matrix in
+        `crates/iroha_petal/src/kana/weights.rs`. The 16 scores and their
+        differences fit signed 32-bit integers. Choose the first maximum.
+        For lead `d` over the runner-up use `d²/(d² + 65536)` with the
+        square computed in double precision. Use the byte weights,
+        uncertainty limit, erasure schedule and exact-frame check of step 9.
+
+      * If the complete glyph word is within the uncertainty limit but
+        fails correction, reuse its first guesses for a second score. Freeze
+        those guesses before erasure or correction. No further sampling is
+        needed. Group visible data tiles by verified polarity and by column
+        ranges 0–11, 12–23 and 24–34 in the current band. For the polarity's
+        161 × 16 matrix `REFINED`, write `R[j]` for zero-based row `j`.
+        Let `x` be the tile's 36 centred samples, `m` the four neighbour
+        bits in the order above, and `g` the original guess.
+      * Each tile contributes the vector
+        `Σ x[p] R[105+p] + R[141+g] + Σ m[j] R[157+j]` to its group.
+        Sum first, divide by the number of visible tiles in that group
+        and truncate each entry toward zero. Empty groups contribute zero.
+        The 36 tap sums can be projected once per group.
+      * Compute the tile's new score vector with rows 0–40 in the same
+        order as the first score. Add the group mean vector. For each
+        adjacent visible data tile in direction `j` with first guess `h`,
+        add `R[41+16j+h]` for light or subtract it for dark. Pilots, holes
+        and clipped neighbours supply no guesses. The verified mask still
+        includes pilots and clipped tiles. Apply the same maximum, lead,
+        uncertainty, Reed–Solomon and CRC rules. A guess never verifies a lane.
+
+      **Optical correction for uncertain glyphs.** If the second complete
+      word also passes the uncertainty limit and fails correction, freeze
+      its predictions and confidences. Use all visible data tiles to
+      estimate how the observed strokes vary across this band. Keep each
+      decision with confidence at least 0.9 (integer lead ≥ 768), including
+      its original confidence. Rescore the other visible tiles once.
+      Missing tiles remain missing. Use the same uncertainty limit, erasure
+      counts and exact-frame check. The pilot search remains available on
+      failure.
+
+      * Sum the four centred samples in each disjoint 2 × 2 block to get
+        nine values `z` in row order. For prediction `g` and mask `m`, the
+        residual vector is `E = 8z − P[g] − Σ m[j] P[16+j]`, where `P` is
+        the polarity's 20 × 9 table `PROFILES`. This uses 1/32 luma units.
+      * For each polarity and each of the nine components, use coordinates
+        `u = column − 17`, `v = 2·row − 9`. With `n` visible tiles estimate
+        each slope independently. For `a` equal to `u` or `v`, compute
+        `bₐ = 16(n Σ(aE) − Σa ΣE) / (n Σ(a²) − (Σa)²)`, taking zero on a
+        flat axis. Set `b₀ = (16 ΣE − bᵤ Σu − bᵥ Σv) / n`. Use signed 64-bit
+        intermediates and truncate each division toward zero.
+      * Evaluate `r = (b₀ + u bᵤ + v bᵥ) / 16` at the tile, rounding to
+        nearest with ties toward positive infinity from here on. Clamp
+        each component to [−512, 512]. With `t = Σr`, compute six factors
+        in order from the 3 × 3 grid and band pedestals `D` (dark), `L`
+        (light). Use `t/72`, (bottom row sum − top row sum)/36, (right
+        column sum − left column sum)/24, `(9r[4] − t)/72`, `2(L − D − 50)`
+        and either `(D − 133)/2` for dark or `(L − 182)/2` for light.
+        Round each and clamp to [−32, 32].
+      * Multiply the following vector by the tile polarity's 204 × 16
+        `OPTICAL` table. Rows 0–35 take the original centred samples,
+        36–44 take `r`, and 45–80 take each adjacent tile's own nine
+        `z` values in mask order (zero for missing data). Rows 81–134
+        take `z[p] · factor[k] / 32`, rounded, with `p` outer and `k`
+        inner. Rows 135–138 take the mask bits. Rows 139–202 take the
+        four signed one-hot neighbour predictions as in the second score,
+        now using its frozen guesses. Row 203 supplies the intercept.
+
+      The matrices implement regularized linear discriminant analysis.
+      The offline fit estimates 16 glyph means and four additive neighbour
+      profiles jointly per polarity. It adds 1/32 of the average residual
+      variance to the covariance diagonal. For glyph mean `m` and regularized
+      covariance `C`, the 36 coefficients are `w = C⁻¹m`. Subtract each
+      lit neighbour's profile dotted with `w` and add `−dot(m,w)/2`.
+      Remove the common offset across each row and round to units of 1/256.
+      The first fit uses 192 independent simulated captures at widths 295, 320
+      and 384 px, with separate payload, pose and noise sequences from §8.
+      The second fit uses 360 additional captures at those widths with a
+      mixture of the modern and older optics. It joins the 36 samples to
+      twice the mean residual in the group after subtracting the expected
+      profiles of the first guesses and their neighbour masks. The four
+      adjacent guesses enter the regression as signed one-hot vectors.
+      Folding the profile subtraction into the coefficients gives rows
+      105–160. On the same 360 captures the optical fit uses the second
+      score's predictions. The ridge penalty uses residuals divided by 8
+      and adjacent sums divided by 4. The fit reverses this scaling before
+      quantization. The generator bounds the strip accumulator and all
+      score differences in signed 32-bit arithmetic. All readers use the
+      same fixed coefficients. Only the per-band estimates run on a phone.
+
    3. *Templates.* For every blur, two coverage rasters of a tile: points `−4 + a/2` units (`a = 0 … 66`) on both axes, each
       the share of its 4 × 4 sub-points `(m − 1.5)/8` units around it that lie inside the rounded tile (the *inside*) or on the
       glyph's strokes (the glyph's *ink*), blurred by a Gaussian of `σ` (taps every ½ unit out to `⌈3σ / ½⌉`, weights
@@ -915,11 +1055,11 @@ the field, turn and polarity corrections in §7 and the blur-dependent glyph ret
 | Field | 3,745 | 3,822 | 3,740 | 3,813 |
 | Turn | 808 | 916 | 762 | 881 |
 | Polarity | 1,748 | 1,807 | 1,756 | 1,816 |
-| Glyph | 995 | 1,478 | 1,008 | 1,478 |
+| Glyph | 995 | 1,479 | 1,008 | 1,478 |
 
 The additional reads matched the displayed bytes. Across both sets the
 neighbour correction kept all 2,928 glyph bands verified with edge suppression
-and added 28. Trials 240–359 were held out for validation. The worst 480p
+and added 28. The paired read added one more. Trials 240–359 were held out for validation. The worst 480p
 setting still yielded no turns or glyphs.
 
 Step 9.10 alone added 150 turn lanes, raising the two
@@ -946,15 +1086,15 @@ including clipped bands and failed reads. The profiles use noise 5 and up
 to 12° tilt. The fill target specifies square width relative to the short
 side before fitting the corners. The box sizes are averages at the
 square centre. Projected sizes vary across the card. Each column uses the
-same 768 px source and images. Only the final sampling pass at the
-strongest fitted blur changes between columns.
+same 768 px source and images. The last column includes all three scores of the
+paired read before the pilot fit and retains all subsequent attempts on failure.
 
-| Simulated capture | Glyph box | Blur σ | Interior only | Edge suppression | With neighbour correction |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 480p, 60% fill | 6.4 px | 1.2 px | 88 | 115 | 115 |
-| 480p, 60% fill | 6.4 px | 1.6 px | 0 | 24 | 47 |
-| 480p, 80% fill | 8.4 px | 1.2 px | 103 | 103 | 103 |
-| 480p, 80% fill | 8.4 px | 1.6 px | 62 | 93 | 95 |
+| Simulated capture | Glyph box | Blur σ | Interior only | Edge suppression | Neighbour correction | With paired read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 480p, 60% fill | 6.4 px | 1.2 px | 88 | 115 | 115 | 120 |
+| 480p, 60% fill | 6.4 px | 1.6 px | 0 | 24 | 47 | 119 |
+| 480p, 80% fill | 8.4 px | 1.2 px | 103 | 103 | 103 | 103 |
+| 480p, 80% fill | 8.4 px | 1.6 px | 62 | 93 | 95 | 95 |
 
 Run `cargo run --release -p iroha_petal --example qualify -- 60 upright`
 to reproduce the current rates. `K%` counts glyph lanes and `P%` counts
@@ -963,25 +1103,19 @@ all four. In the worst 480p preset, polarity passed on 112 of 120 bands
 while no glyph band verified. A completed transfer alone cannot establish
 glyph readability.
 
-The release test checks the polarity and glyph counts for each row separately.
+The release test checks the polarity and glyph counts for each row separately
+at sender widths of 768 and 320 px.
 
 ```sh
 cargo test --release -p iroha_petal --example qualify glyph_recovery_at_480p -- --ignored
 ```
 
-For the same four profiles with new poses, the 768 px sender (trials
-1600–1719) went from 689 to 728 verified glyph bands out of 960. At 60%
-fill with σ 1.6, the count rose from 36 to 69 out of 240. The 320 px
-sender (trials 1600–1689) held at 175 of 720 across the four profiles
-and zero of 180 in the heavy 60% case. All previous reads survived.
-Rust, Kotlin on Android, Swift, C#, JavaScript and Python agreed on all
-lane masks and verified bytes across these 840 captures and the original 240.
-
-For another 150 poses at 60% fill and σ 1.6 (trials 13000–13149), the
-reference renderer at 768 px went from 43 to 98 verified glyph bands out
-of 300. The same poses at 480 px went from zero to eight. Both sender
-widths gave 300 verified polarity bands. Sender resolution and stroke
-rasterization matter even at fixed camera resolution.
+For the same four profiles with new poses at 768 px (trials 1600–1719),
+the paired read raised verified glyph bands from 728 to 900 out of 960.
+At 60% fill with σ 1.6, the count rose from 69 to 238 out of 240. For
+another 150 poses under that blur (trials 13000–13149), the count rose
+from 98 to 296 out of 300 at 768 px and from 8 to 168 at 480 px. Both
+sender widths gave 300 verified polarity bands.
 
 The Kotlin reader centres samples while accumulating the first template
 product. It scores pairs of visible tiles against the same ink weights,
@@ -1009,41 +1143,124 @@ a low-resolution bitmap cannot restore lost strokes. To vary the reference
 renderer independently of camera resolution, run
 
 ```sh
-cargo run --release -p iroha_petal --example qualify -- 24 '480p upright fill 0.8' --sender-width 320
+cargo run --release -p iroha_petal --example qualify -- 60 '480p upright fill 0.6' --sender-width 320
 ```
 
 The first line reports sender pixels. The table's `px/glyph` reports camera
 pixels. The default sender width is 768 px with 2× supersampling.
 
-A separate Android 14 emulator study used `PetalCanvasRenderer` on an
+At 320 px the following counts compare the same captures before and
+after optical correction. Both use the §6 renderer and retain all
+previous read attempts.
+
+| Simulated capture | Blur σ | Trials 0–59, out of 120 | Trials 1600–1689, out of 180 |
+| --- | ---: | ---: | ---: |
+| 480p, 60% fill | 1.2 px | 120 → 120 | 180 → 180 |
+| 480p, 60% fill | 1.6 px | 107 → 116 | 166 → 177 |
+| 480p, 80% fill | 1.2 px | 103 → 103 | 165 → 165 |
+| 480p, 80% fill | 1.6 px | 90 → 90 | 155 → 155 |
+
+The ignored `narrow_glyphs_with_older_camera_optics` test uses a separate
+15,411-byte stream at 60% fill, 640 × 480, σ 1.6 and up to 12° tilt.
+The test covers the first two profiles below. Two further stress runs
+used the same poses. The last column reports a separate set of poses.
+
+| Optics | Trials 6100–6199, out of 200 | Trials 9400–9519, out of 240 |
+| --- | ---: | ---: |
+| Standard, noise 5 | 179 → 194 | 219 → 233 |
+| Older sensor, barrel distortion, bloom, sharpening and noise 6 | 101 → 129 | 122 → 162 |
+| Noise 6, lens −0.04, bloom 0.06, gradient 0.12, sharpening 0.2 | 133 → 155 | 169 → 192 |
+| Motion 1.8 px, exposure 0.72–1.28, ambient 0.01–0.08 | 66 → 77 | 83 → 106 |
+
+All six readers agreed on the 1,120 lane masks from trials 0–59 at
+320 px and both columns of the stress table. All 3,849 accepted lanes
+matched the transmitted headers and payloads. No prior success was lost.
+
+The shared 640 × 480 luma planes in `fixtures/petal` cover all three
+scores. In `narrow_320_480p.y`, trial 1 shows frame 41881. In
+`narrow_320_legacy.y`, trial 6182 of the separate stream shows frame
+36937. Both glyph words require the second score there. After dimming
+each unsigned sample to `floor(9v/10)`, the upper glyph word also needs
+the optical correction. Each reader checks all four words. The Rust
+qualification tests recreate both planes from the sender and simulator.
+
+```sh
+cargo test --release -p iroha_petal --example qualify narrow_glyphs_with_older_camera_optics -- --ignored
+cargo test --release -p iroha_petal --lib narrow_discriminants_match_calibration -- --ignored
+python3 scripts/petal_weights.py --check
+```
+
+A separate Android 14 emulator study before the paired read used `PetalCanvasRenderer` on an
 ARGB_8888 bitmap at each width, with the 900-byte stream and upright poses
 0–23 from `qualify`. The clean column uses direct bitmap readback. The other
 columns project those Android bitmaps through the four 480p profiles above
 and the legacy 720p profile at 80% fill with up to 15° tilt. Each entry
-counts verified glyph bands out of 48. The Android and Rust decoders agreed
-on polarity and glyph lanes for all 720 simulated captures. Every accepted
-lane matched its frame and bytes.
+counts verified glyph bands out of 48. A width of 295 px approximates the
+full card fitted to an unpadded 320 × 480 display.
 
 | Width | Stroke | Clean | 480p 60% σ 1.2 | 480p 60% σ 1.6 | 480p 80% σ 1.2 | 480p 80% σ 1.6 | 720p σ 1.3 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 160 px | 0.73 px | 0 | 0 | 0 | 0 | 0 | 0 |
 | 192 px | 0.88 px | 39 | 0 | 0 | 0 | 0 | 0 |
-| 256 px | 1.17 px | 48 | 10 | 0 | 19 | 2 | 21 |
-| 320 px | 1.46 px | 48 | 31 | 1 | 36 | 19 | 46 |
+| 256 px | 1.17 px | 48 | 40 | 6 | 36 | 28 | 44 |
+| 295 px | 1.35 px | 48 | 45 | 16 | 37 | 34 | 44 |
+| 320 px | 1.46 px | 48 | 45 | 16 | 37 | 34 | 46 |
+| 384 px | 1.75 px | 48 | 46 | 18 | 37 | 34 | 48 |
 | 480 px | 2.19 px | 48 | 43 | 13 | 37 | 29 | 47 |
 | 768 px | 3.50 px | 48 | 45 | 21 | 37 | 33 | 48 |
 
-In a separate 8,192-byte playback, the Android session sampled one card
-every 200 ms starting at time zero. At 80% fill the 160 px sender recovered
-the exact payload in 24 captures at both blur settings with no glyph lanes.
-At 320 px, σ 1.2 took 17 captures with 23 glyph lanes and σ 1.6 took
-20 captures with 14. At 60% fill and σ 1.6 the 320 px sender recovered
-the payload in 24 captures with zero glyph lanes. For that same heavy-blur
-profile, neighbour correction reduced the 480 px sender's capture count
-from 23 to 21 and the 768 px sender's from 22 to 20. All 16 combinations
-of four widths and four profiles delivered the exact payload with the
-same or fewer captures. These single runs use simulated timestamps.
-Minimum screen width and real-time device throughput remain unqualified.
+At 320 px, 60% fill and σ 1.6, Android recovered 16 glyph bands out of
+48, up from one with vector strokes. In 120 additional poses per 480p
+profile (trials 2048–2167), that setting went from 2 to 55 of 240.
+It gained 54 glyph bands and lost one. Polarity went from 234 to 235
+of 240, gaining five and losing four. Across all four profiles the new
+poses yielded 680 of 960 glyph bands, up from 504. The Android and Rust
+decoders agreed on lane masks across all 1,440 simulated captures.
+Every accepted lane matched its frame and bytes.
+
+**Android optical correction.** The 320 px Android bitmap sender stayed
+fixed. An Android 14 ARM64 emulator replayed the same 640 × 480 captures
+at 60% fill and σ 1.6, with and without the final optical correction.
+The first 384 poses use trials 0–23, 2048–2167, 4096–4215 and 8000–8119.
+The last 120 use trials 12288–12407. Each uses the 900-byte stream.
+
+| Optics | First 384, glyphs / 768 | Last 120, glyphs / 240 | All glyphs / 1008 | All polarities / 1008 |
+| --- | ---: | ---: | ---: | ---: |
+| Standard, noise 5 | 691 → 738 | 219 → 232 | 910 → 970 | 1001 → 1005 |
+| Older, noise 6 | 358 → 476 | 121 → 157 | 479 → 633 | 1002 → 1003 |
+
+Including the three other 480p settings and 24 legacy 720p controls,
+Android and Rust agreed on all 1,584 lane masks. No earlier verified lane
+was lost. Every accepted header and payload matched.
+
+For an 8,192-byte playback sampled every 200 ms from time zero, both
+readers took 16 captures under standard optics and 18 under older
+optics at 60% fill and σ 1.6 (3.0 and 3.4 simulated seconds). Both
+took 15 captures at 60% fill and σ 1.2 and 16 in both 80% profiles.
+Each setting used a single playback. Additional usable words need not
+reduce the number of captures for a particular payload.
+
+At 60% fill and σ 1.6, aggregate kana CPU time fell by 6.4% under
+standard optics and 9.8% under older optics. For the latter, the
+median fell from 2.701 to 2.381 ms. An unsuccessful retry costs
+extra work. On the 332 older-optics poses that still yielded partial
+reads with no gain, median kana CPU time rose from 2.569 to 2.806 ms.
+
+Full decode time was similar. Across all 1,584 poses the median CPU
+time for square and kana together changed from 13.357 to 13.056 ms,
+and the 95th percentile from 20.723 to 19.943 ms. The median paired
+ratio was 0.997. Aggregate full decode CPU time fell 0.4% overall and
+rose 1.2% in the subset of 368 narrow captures with unchanged partial
+reads. The warmed comparison reversed reader order on the second run
+and excluded luma loading and test comparisons. Cold starts varied with
+table initialization and whether a pilot search was needed.
+
+In the earlier sender comparison, encoding and drawing a 320 px frame
+after warm-up took 4.67 → 2.82 ms of median CPU time across 600 pairs.
+Building the coverage cache increased first-frame CPU time including
+setup from 20.32 to 33.45 ms over 13 fresh processes per renderer.
+These bitmap measurements exclude the display, camera and GPU. Minimum
+screen width and throughput on older phones remain unqualified.
 
 **Slow-camera simulation.** These runs predate the tile-interior retry.
 Times are mean simulated seconds to verify 12,182 bytes from counter zero. Both runs used the same payload, camera seeds,

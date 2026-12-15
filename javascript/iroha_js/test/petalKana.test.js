@@ -642,6 +642,43 @@ function headerOf(frame) {
   return frame.atomPackets()[0]?.header ?? frame.beacon().header;
 }
 
+test("a blurred 320 px card at 60% fill in 480p verifies both bands under their own frame", () => {
+  const source = Uint8Array.from({ length: 900 }, (_, i) => Math.imul(i, 2654435761) >>> 11);
+  const encoder = new PetalStreamEncoder(source, 2);
+  const plane = readFileSync(new URL("../../../fixtures/petal/narrow_320_480p.y", import.meta.url));
+  const image = new PetalLuma(640, 480, plane);
+  const frame = decodePetalFrame(image);
+  const header = headerOf(frame);
+  assert.deepEqual(header, { tag: encoder.meta.tag, frame: 41881 });
+  const lanes = readKana(image, frame, { ...header, frame: header.frame + 1 });
+  assert.deepEqual(lanes.map((lane) => lane?.data), encoder.laneData(header.frame).kana);
+  for (const lane of lanes) assert.deepEqual(lane.header, header);
+  assert.deepEqual(readKana(image, frame, { ...header, tag: header.tag ^ 1 }), [null, null, null, null]);
+});
+
+test("legacy 480p recovery verifies refined, optical and binary reads under the band frame", () => {
+  const encoder = new PetalStreamEncoder(payload(15411, 20261215), 2);
+  const plane = readFileSync(new URL("../../../fixtures/petal/narrow_320_legacy.y", import.meta.url));
+  // At 90% brightness K0 needs optical correction. At 80% both words need binary
+  // recovery, using two extra moves and none. Quantization exercises one extra move.
+  for (const [samples, counts] of [
+    [plane, [[0, 0], [19, 7], [0, 0], [18, 7]]],
+    [Uint8Array.from(plane, (v) => Math.floor((9 * v) / 10)), [[0, 0], [24, 15], [0, 0], [19, 7]]],
+    [Uint8Array.from(plane, (v) => Math.floor((4 * v) / 5)), [[0, 0], [23, 0], [0, 0], [19, 0]]],
+    [Uint8Array.from(plane, (v) => Math.floor(v / 14) * 14), [[0, 0], [19, 0], [0, 0], [23, 0]]],
+  ]) {
+    const image = new PetalLuma(640, 480, samples);
+    const frame = decodePetalFrame(image);
+    const header = headerOf(frame);
+    assert.deepEqual(header, { tag: encoder.meta.tag, frame: 36937 });
+    const lanes = readKana(image, frame, { ...header, frame: header.frame - 1 });
+    assert.deepEqual(lanes.map((lane) => lane?.data), encoder.laneData(header.frame).kana);
+    for (const lane of lanes) assert.deepEqual(lane.header, header);
+    assert.deepEqual(lanes.map(({ corrected, erasures }) => [corrected, erasures]), counts);
+    assert.deepEqual(readKana(image, frame, { ...header, tag: header.tag ^ 1 }), [null, null, null, null]);
+  }
+});
+
 test("small 480p glyphs use the verified band frame even when the square is a frame ahead", () => {
   const entry = captureFixture.captures.find(({ name }) => name === "small-480p");
   const image = captureLuma(entry);

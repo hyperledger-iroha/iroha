@@ -24,6 +24,19 @@ once more only if the winning scores have consistent leads across the sector.
 
 For unread field sectors, the decoder chooses between correcting uneven
 lighting and subtracting light from nearby petals before a single retry.
+
+For glyphs projected at 5–7.5 camera pixels, the band reader first samples a 6
+× 6 grid at the square pose. It measures brightness relative to tiles of the
+same verified polarity and scores strokes and neighbour light together. If the
+glyph word passes the uncertainty check but fails error correction, the reader
+estimates local brightness and spill from neighbouring strokes. If that retry
+also fails within the uncertainty limit, the reader estimates how blur varies
+across the band and rescores only glyphs with confidence below 0.9. Both
+retries reuse the same pixels. Only a complete, frame-matched pair skips the
+pilot search.
+Run `python3 scripts/petal_weights.py --check` from the workspace root to
+verify the SDK copies of the fixed coefficients.
+
 When the pilot threshold fails, the band reader estimates the light and dark
 levels directly from the visible polarity tiles. A verified polarity lets it
 score all sixteen glyphs per tile again. A failed glyph word with sufficient
@@ -56,6 +69,9 @@ selects an exact rate throughout. For a finite animation, add `playback.opening_
 Use `render::StreamRenderer` for repeated draws. It prepares geometry once for widths up
 to 1024 px divisible by 64. Large and irregular sizes use the direct software renderer.
 The two paths produce identical RGB pixels at the same size, supersampling and palette.
+At card widths of 256–438 px, `StreamRenderer` also caches 8 × 8 subpixel
+coverage for the katakana bands, including at irregular sizes. The square
+keeps the requested supersampling. See [rendering and qualification](../../specs/petal_stream.md#6-rendering).
 
 Pass monotonic capture timestamps to `ScanSession::push`. A tracked camera with
 two slow capture intervals can spend more time reading the petal turns. Three

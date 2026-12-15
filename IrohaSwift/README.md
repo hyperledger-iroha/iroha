@@ -1088,10 +1088,17 @@ absolute timeouts.
   codeword of one repair atom, `K0`/`K1` one RS(149, 116) codeword of seven,
   each closed by a CRC-32C over the stream tag, the frame and the lane) and the
   band reader. `PetalKana.readKana(_:frame:header:skip:)` places every tile of
-  a decoded capture by the square's pose, finds each band's eight pilot tiles,
-  fits an affine correction, the camera's blur and the light and dark levels to
-  them, and gives each data tile the polarity its level shows and the katakana
-  whose template correlates best. The initial check also accepts the frames
+  a decoded capture by the square's pose. For 5–7.5 px projected glyphs it
+  tries a 6 × 6 grid with integer weights. If the glyph word passes the
+  uncertainty check but fails error correction, the reader estimates local
+  brightness and spill from neighbouring strokes. If that retry also fails
+  within the uncertainty limit, the reader estimates how blur varies across
+  the band and rescores only glyphs with confidence below 0.9. Both retries
+  reuse the same pixels. Only a complete, frame-matched pair skips the pilot
+  search. The full read fits an affine correction, blur and light and dark
+  levels to each band's eight pilots, then gives each data tile the polarity
+  its level shows and the katakana whose template correlates best.
+  The initial check also accepts the frames
   before and after the square's, which a rolling shutter can show. If the pilot
   threshold fails even with 13 erasures, the reader fits a new threshold to
   visible polarity tiles and retries with 0, 7 or 13 erasures. If the glyph
@@ -1128,7 +1135,9 @@ absolute timeouts.
   blossoms from the last pose (at most 500 ms old) instead of searching the
   whole image; `PetalScanStats.tracked` and `.inferred` count both.
 - `PetalRenderer` is the pixel-exact reference software renderer of the card
-  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width);
+  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width).
+  For widths of 256–438 px it samples the katakana bands on an 8 × 8 grid
+  per pixel while keeping the requested supersampling for the square.
   `PetalDrawList` describes a frame for vector backends (finders, the faint
   `天`, lit petals as notched ellipses along their turned axes, lit dots, and
   the katakana tiles with their glyph strokes, `kanaGlyphStrokes(_:)`) and

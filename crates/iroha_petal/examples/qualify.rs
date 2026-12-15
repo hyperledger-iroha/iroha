@@ -584,13 +584,21 @@ mod tests {
         // A 6.46 px glyph box. The full-tile classifier missed both K words.
         let sharp = checked_reads(&encoder, &renderer, &profile, 1);
         assert_eq!([sharp[2], sharp[3]], [0b11, 0b11]);
-        // Same bytes, framing, noise and pixel phase. With verified
-        // neighbours the bottom glyph word survives the heavier blur.
+        // The paired read now recovers both glyph words at the heavier blur,
+        // including a pose where only the two polarity words used to verify.
         profile.base.blur_sigma = 1.6;
-        let soft = checked_reads(&encoder, &renderer, &profile, 1);
-        assert_eq!([soft[2], soft[3]], [0b11, 0b10]);
+        for trial in [1, 12] {
+            let soft = checked_reads(&encoder, &renderer, &profile, trial);
+            assert_eq!([soft[2], soft[3]], [0b11, 0b11]);
+        }
+        // The optical fit recovers the missing first band on this pose.
+        let recovered = checked_reads(&encoder, &renderer, &profile, 13_107);
+        assert_eq!([recovered[2], recovered[3]], [0b11, 0b11]);
+        let partial = checked_reads(&encoder, &renderer, &profile, 10);
+        assert_eq!([partial[2], partial[3]], [0b11, 0b01]);
         // Both polarities can still pass when neither glyph word verifies.
-        let unresolved = checked_reads(&encoder, &renderer, &profile, 12);
+        profile.base.blur_sigma = 1.8;
+        let unresolved = checked_reads(&encoder, &renderer, &profile, 44);
         assert_eq!([unresolved[2], unresolved[3]], [0b11, 0]);
     }
 
@@ -651,7 +659,7 @@ mod tests {
             (768, "480p upright fill 0.6 blur1.6", 20),
             // The same correction can still recover a 480 px sender.
             (480, "480p upright fill 0.6 blur1.6", 13_031),
-            // Replacing the original score outright loses both of these.
+            // Small-sender cases at both fills that require the first score with uniform sampling.
             (320, "480p upright fill 0.6 blur1.2", 1621),
             (320, "480p upright fill 0.8 blur1.6", 1621),
         ] {
@@ -663,38 +671,143 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "240 paired 480p poses, run in release mode"]
+    fn narrow_sender_recovers_both_sides_under_heavy_blur() {
+        let (encoder, renderer) = test_stream(320);
+        let profile = scenarios()
+            .into_iter()
+            .find(|s| s.name == "480p upright fill 0.6 blur1.6")
+            .unwrap();
+        // Keep all SDKs on the same raw 640 × 480 Y plane, including
+        // readers with no optical simulator. Only P0 and P1 used to verify.
+        let (counter, config) = trial_pose(&profile, 1);
+        assert_eq!(counter, 41881);
+        let image = capture(&renderer.render(&encoder.cells(counter)), &config);
+        let fixture = include_bytes!("../../../fixtures/petal/narrow_320_480p.y");
+        assert!(image.data.as_slice() == fixture);
+        let [_, _, p, k] = checked_reads(&encoder, &renderer, &profile, 1);
+        assert_eq!((p, k), (3, 3));
+        for (trial, band) in [(0, 1), (2, 0)] {
+            let [_, _, polarity, glyphs] = checked_reads(&encoder, &renderer, &profile, trial);
+            assert_eq!(polarity, 0b11);
+            assert_ne!(glyphs & (1 << band), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "480 paired 480p poses, run in release mode"]
     fn glyph_recovery_at_480p() {
-        let (encoder, renderer) = test_stream(DEFAULT_SENDER_WIDTH);
         let profiles = scenarios();
-        std::thread::scope(|scope| {
-            for (name, min_p, min_k) in [
-                ("480p upright fill 0.6 blur1.2", 120, 115),
-                ("480p upright fill 0.6 blur1.6", 120, 47),
-                ("480p upright fill 0.8 blur1.2", 119, 103),
-                ("480p upright fill 0.8 blur1.6", 119, 95),
-            ] {
-                let profile = profiles
-                    .iter()
-                    .find(|s| s.name == name)
-                    .expect("480p profile");
-                let (encoder, renderer) = (&encoder, &renderer);
-                scope.spawn(move || {
-                    let mut polarity = 0;
-                    let mut glyphs = 0;
-                    for trial in 0..60 {
-                        let [_, _, p, k] = checked_reads(encoder, renderer, profile, trial);
-                        polarity += p.count_ones();
-                        glyphs += k.count_ones();
-                    }
-                    assert!(
-                        polarity >= min_p,
-                        "{name} recovered {polarity} polarity lanes"
-                    );
-                    assert!(glyphs >= min_k, "{name} recovered {glyphs} glyph lanes");
-                });
-            }
+        for (width, minimum) in [
+            (
+                DEFAULT_SENDER_WIDTH,
+                [(120, 120), (120, 119), (119, 103), (119, 95)],
+            ),
+            (320, [(120, 120), (120, 120), (119, 103), (119, 90)]),
+        ] {
+            let (encoder, renderer) = test_stream(width);
+            std::thread::scope(|scope| {
+                for (name, (min_p, min_k)) in [
+                    "480p upright fill 0.6 blur1.2",
+                    "480p upright fill 0.6 blur1.6",
+                    "480p upright fill 0.8 blur1.2",
+                    "480p upright fill 0.8 blur1.6",
+                ]
+                .into_iter()
+                .zip(minimum)
+                {
+                    let profile = profiles
+                        .iter()
+                        .find(|s| s.name == name)
+                        .expect("480p profile");
+                    let (encoder, renderer) = (&encoder, &renderer);
+                    scope.spawn(move || {
+                        let mut polarity = 0;
+                        let mut glyphs = 0;
+                        for trial in 0..60 {
+                            let [_, _, p, k] = checked_reads(encoder, renderer, profile, trial);
+                            polarity += p.count_ones();
+                            glyphs += k.count_ones();
+                        }
+                        assert!(
+                            polarity >= min_p,
+                            "{width}px {name} recovered {polarity} polarity lanes"
+                        );
+                        assert!(
+                            glyphs >= min_k,
+                            "{width}px {name} recovered {glyphs} glyph lanes"
+                        );
+                    });
+                }
+            });
+        }
+    }
+
+    fn narrow_stream() -> (StreamEncoder, StreamRenderer) {
+        let mut rng = iroha_petal::prng::Xorshift32::new(20_261_215);
+        let payload: Vec<_> = (0..15_411).map(|_| rng.next_byte()).collect();
+        let encoder = StreamEncoder::new(&payload, 2).unwrap();
+        let renderer = StreamRenderer::new(&RenderOptions {
+            size: 320,
+            supersample: 2,
+            ..RenderOptions::default()
         });
+        (encoder, renderer)
+    }
+
+    fn narrow_scenario(camera: CaptureConfig) -> Scenario {
+        Scenario {
+            name: "480p narrow glyphs with heavy blur".into(),
+            base: CaptureConfig {
+                width: 640,
+                height: 480,
+                fill: 0.6,
+                blur_sigma: 1.6,
+                ..camera
+            },
+            rotate_any: false,
+            tilt_max: 12.0,
+            upright: true,
+        }
+    }
+
+    #[test]
+    fn narrow_sender_recovers_both_glyphs_with_older_optics() {
+        let (encoder, renderer) = narrow_stream();
+        let scenario = narrow_scenario(CaptureConfig::legacy());
+        let (counter, config) = trial_pose(&scenario, 6182);
+        assert_eq!(counter, 36937);
+        let image = capture(&renderer.render(&encoder.cells(counter)), &config);
+        let fixture = include_bytes!("../../../fixtures/petal/narrow_320_legacy.y");
+        assert!(image.data.as_slice() == fixture);
+        let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, 6182);
+        assert_eq!((p, k), (3, 3));
+    }
+
+    #[test]
+    #[ignore = "200 heavy-blur captures on a separate stream, run in release mode"]
+    fn narrow_glyphs_with_older_camera_optics() {
+        let (encoder, renderer) = narrow_stream();
+        for (camera, min_p, min_k) in [
+            (
+                CaptureConfig {
+                    noise: 5.0,
+                    ..CaptureConfig::modern()
+                },
+                200,
+                200,
+            ),
+            (CaptureConfig::legacy(), 197, 162),
+        ] {
+            let scenario = narrow_scenario(camera);
+            let (mut polarity, mut glyphs) = (0, 0);
+            for trial in 6100..6200 {
+                let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+                polarity += p.count_ones();
+                glyphs += k.count_ones();
+            }
+            assert!(polarity >= min_p, "recovered {polarity} polarity lanes");
+            assert!(glyphs >= min_k, "recovered {glyphs} glyph lanes");
+        }
     }
 
     #[test]
@@ -703,7 +816,7 @@ mod tests {
         let (encoder, renderer) = test_stream(DEFAULT_SENDER_WIDTH);
         let profiles = recovery_scenarios();
         for (first, minimum) in [
-            (120, [3822, 916, 1807, 1478]),
+            (120, [3822, 916, 1807, 1479]),
             (240, [3813, 881, 1816, 1478]),
         ] {
             let totals: [u32; 4] = std::thread::scope(|scope| {

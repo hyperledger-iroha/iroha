@@ -13,16 +13,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Exercises the sender's Android paths and stroke rasterization before display or camera blur. */
+/** Exercises the Android sender's bitmap and vector paths before display or camera blur. */
 @RunWith(AndroidJUnit4::class)
 class PetalCanvasRendererTest {
     @Test
     fun smallCardsRetainBothGlyphBandsAcrossCanvasDensities() {
         val encoder = PetalStreamEncoder(ByteArray(900) { (it * 0x9E3779B1L ushr 11).toByte() }, 2)
         val renderer = PetalCanvasRenderer()
-        // About 6.5 and 8.6 physical pixels per glyph box. A centred card can start
+        // About 6.5, 7.2 and 8.6 physical pixels per glyph box. A centred card can start
         // between pixels when a view has one spare pixel after padding.
-        for (width in intArrayOf(288, 384)) {
+        for (width in intArrayOf(288, 320, 384)) {
             for (extra in 0..1) {
                 val counter = if (extra == 0) 0 else 13
                 val card = PetalDrawList.of(encoder.cells(counter))
@@ -48,6 +48,56 @@ class PetalCanvasRendererTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun compactBandsMatchPhysicalPixelsAcrossFramesOriginsAndPalettes() {
+        val encoder = PetalStreamEncoder(ByteArray(900) { it.toByte() }, 2)
+        val renderer = PetalCanvasRenderer()
+        val bitmap = Bitmap.createBitmap(340, 536, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.density = DisplayMetrics.DENSITY_XHIGH
+            val canvas = Canvas(bitmap)
+            canvas.translate(2.5f, 3.75f)
+            fun checkBands(frame: Int, width: Float, x: Float, y: Float, palette: PetalPalette = PetalPalette.DEFAULT) {
+                val card = PetalDrawList.of(encoder.cells(frame), palette)
+                renderer.draw(canvas, card, x - 2.5f, y - 3.75f, width)
+                val left = Math.floor(x.toDouble()).toInt()
+                val top = Math.floor(y.toDouble()).toInt()
+                val raster = PetalKanaRaster(width.toDouble(), x.toDouble() - left, y.toDouble() - top, palette)
+                for (band in 0 until PetalLayout.KANA_BANDS) {
+                    val w = raster.pixelWidth
+                    val h = raster.height(band)
+                    val expected = IntArray(w * h)
+                    val actual = IntArray(w * h)
+                    raster.render(card, band, expected)
+                    bitmap.getPixels(actual, 0, w, left + raster.left, top + raster.top(band), w, h)
+                    assertArrayEquals("frame=$frame width=$width x=$x y=$y band=$band", expected, actual)
+                }
+            }
+
+            // Centring a 320 × 521.25 card in 522 rows leaves 3/8 px at its top.
+            checkBands(0, 320f, 0f, 0.375f)
+            checkBands(1, 320f, 3f, 4.375f)
+            checkBands(1, 320f, -0.5f, 4.375f)
+            checkBands(1, 320f, -0.5f, 4.125f)
+            checkBands(1, 320f, -0.5f, 4.125f, PetalPalette(0x120820, 0xFFEECC, 0xEE5588, 0x332244))
+            checkBands(2, 480f / PetalStreamView.CARD_ASPECT, 12.625f, 0f)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun scaledCanvasKeepsVectorDetailAtTheDestinationSize() {
+        val renderer = PetalCanvasRenderer()
+        val card = PetalDrawList.of(PetalStreamEncoder(ByteArray(900) { it.toByte() }, 2).cells(7))
+        val width = 640
+        val w = width + 8
+        val h = PetalRenderer.cardHeightPx(width) + 8
+        val direct = render(renderer, card, width, w, h, DisplayMetrics.DENSITY_DEFAULT)
+        val scaled = render(renderer, card, width, w, h, DisplayMetrics.DENSITY_DEFAULT, canvasScale = 2f)
+        assertArrayEquals(direct, scaled)
     }
 
     @Test
@@ -101,6 +151,7 @@ class PetalCanvasRendererTest {
         w: Int,
         h: Int,
         density: Int,
+        canvasScale: Float = 1f,
     ): IntArray {
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
@@ -109,7 +160,8 @@ class PetalCanvasRendererTest {
             val saves = canvas.saveCount
             val left = (w - width) / 2f
             val top = (h - PetalCanvasRenderer.cardHeight(width.toFloat())) / 2f
-            renderer.draw(canvas, card, left, top, width.toFloat())
+            canvas.scale(canvasScale, canvasScale)
+            renderer.draw(canvas, card, left / canvasScale, top / canvasScale, width / canvasScale)
             assertEquals(saves, canvas.saveCount)
             // The opaque background reaches all four corners just inside the card,
             // while the margin beyond antialiased edge pixels stays transparent.

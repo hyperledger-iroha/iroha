@@ -23,8 +23,13 @@
 //! rolling shutter or a stale frame can show a band from the frame before or after the square.
 //!
 //! [`read_kana`] reads the bands of a decoded capture. The square's pose, extended beyond the
-//! square, places every tile; each band's pilots are found by a small search around their places,
-//! and an affine correction fitted to their offsets moves every tile of the band. The pilots also
+//! square, places every tile. For narrow glyphs a direct 6 × 6 read can verify both lanes
+//! using the square pose alone. A failed glyph word with reliable evidence can reuse
+//! those taps to compensate for local brightness and adjacent strokes. A final
+//! estimate of spatially varying blur can rescore uncertain glyphs. A bounded
+//! binary solve can then resolve ambiguous glyphs using the same parity. If the pair
+//! still fails, the reader searches for each band's pilots and fits an affine
+//! correction to their offsets to move every tile of the band. The pilots also
 //! pick the blur of the glyph templates and the levels that tell light tiles from dark ones. Each
 //! data tile initially takes the polarity its mean level shows and the glyph whose template
 //! correlates best with its samples. A failed polarity word gets a threshold fitted directly
@@ -50,6 +55,9 @@ use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError};
 use crate::stream::{AtomPacket, LaneHeader};
 use crate::turns::TURN_ID_BASE;
+
+mod narrow;
+mod weights;
 
 /// Data tiles of each band.
 pub const KANA_DATA_TILES: usize = 298;
@@ -627,10 +635,9 @@ pub fn coarse_template_probe(glyph: u8, light: bool, i: usize, j: usize) -> f64 
 /// Samples the tile whose top-left corner is `(x, y)` (square coordinates), moved by `shift`, at
 /// the `side × side` grid points into `out`: the pose maps the tile's centre `o` and the points
 /// one unit to its right and below it (`o + u`, `o + v`), and grid point `(a, b)` from the centre
-/// is sampled at `(o + b·v) + a·u`. The samples are left minus their mean; returns that mean and
-/// their energy (the sum of their squares). Trimming the outer rows and columns
+/// is sampled at `(o + b·v) + a·u`. Returns the sum. Trimming the outer rows and columns
 /// leaves the remaining offsets unchanged, including at fractional pixel scales.
-fn sample_tile<const TRIM: usize>(
+fn sample_raw<const TRIM: usize>(
     image: &Luma,
     frame: &DecodedFrame,
     x: f64,
@@ -638,7 +645,7 @@ fn sample_tile<const TRIM: usize>(
     shift: (f64, f64),
     side: usize,
     out: &mut [f64],
-) -> (f64, f64) {
+) -> f64 {
     let half = f64::from(KANA_TILE) / 2.0;
     let (cx, cy) = (x + half + shift.0, y + half + shift.1);
     let o = frame.pose.apply(cx, cy);
@@ -658,6 +665,21 @@ fn sample_tile<const TRIM: usize>(
             sum += value;
         }
     }
+    sum
+}
+
+/// Return the original mean and centred energy, leaving centred samples in `out`.
+fn sample_tile<const TRIM: usize>(
+    image: &Luma,
+    frame: &DecodedFrame,
+    x: f64,
+    y: f64,
+    shift: (f64, f64),
+    side: usize,
+    out: &mut [f64],
+) -> (f64, f64) {
+    let sum = sample_raw::<TRIM>(image, frame, x, y, shift, side, out);
+    let width = side - 2 * TRIM;
     let n = width * width;
     let mean = sum / n as f64;
     let mut energy = 0.0;
@@ -1201,27 +1223,33 @@ fn recover_polarity(
     reading: &BandReading,
     evidence: &[GlyphScores],
 ) -> Option<KanaResult> {
-    let tiles = reading
-        .tiles
-        .iter()
-        .zip(evidence)
-        .take(KANA_POLARITY_WORD * 8);
-    let levels: Vec<_> = tiles
-        .clone()
-        .filter_map(|(tile, scores)| tile.map(|_| scores.level))
-        .collect();
+    clustered_polarity(
+        lane,
+        header,
+        reading
+            .tiles
+            .iter()
+            .zip(evidence)
+            .map(|(tile, scores)| tile.map(|_| scores.level)),
+    )
+}
+
+/// A missing tile cannot vote for the threshold or contribute confidence.
+fn clustered_polarity(
+    lane: KanaLane,
+    header: LaneHeader,
+    levels: impl Iterator<Item = Option<f64>> + Clone,
+) -> Option<KanaResult> {
+    let tiles = levels.take(KANA_POLARITY_WORD * 8);
+    let levels: Vec<_> = tiles.clone().flatten().collect();
     if levels.is_empty() {
         return None;
     }
     let threshold = crate::decode::two_means(&levels);
     let mut word = [0; KANA_POLARITY_WORD];
     let mut confidence = [f64::MAX; KANA_POLARITY_WORD];
-    for (i, (tile, scores)) in tiles.enumerate() {
-        let delta = if tile.is_some() {
-            scores.level - threshold
-        } else {
-            0.0
-        };
+    for (i, level) in tiles.enumerate() {
+        let delta = level.map_or(0., |value| value - threshold);
         if delta > 0.0 {
             word[i / 8] |= 1 << (7 - i % 8);
         }
@@ -1445,14 +1473,23 @@ fn verified_light(signs: &[u8], i: usize) -> bool {
     i >= KANA_POLARITY_WORD * 8 || signs[i / 8] >> (7 - i % 8) & 1 != 0
 }
 
+const STRIDE: usize = KANA_COLUMNS + 2;
+const GRID_LEN: usize = STRIDE * (KANA_ROWS + 2);
+
+fn cell(i: usize) -> usize {
+    let t = kana_tiles()[i];
+    (usize::from(t.row) + 1) * STRIDE + usize::from(t.column) + 1
+}
+
+fn neighbours(j: usize) -> [usize; 4] {
+    [j - 1, j + 1, j - STRIDE, j + STRIDE]
+}
+
 /// The sparse lattice has holes and the two bands have different outlines.
 /// Include clipped neighbours and pilots. Padding keeps the outer edges dark.
 fn neighbour_masks(band: u8, signs: &[u8]) -> [u8; KANA_DATA_TILES] {
-    const STRIDE: usize = KANA_COLUMNS + 2;
-    let mut grid = [0_u8; STRIDE * (KANA_ROWS + 2)];
+    let mut grid = [0_u8; GRID_LEN];
     let tiles = kana_tiles();
-    let cell =
-        |i: usize| (usize::from(tiles[i].row) + 1) * STRIDE + usize::from(tiles[i].column) + 1;
     for tile in kana_pilot_tiles(band) {
         let pilot = tiles[tile].pilot.expect("pilot tile");
         grid[cell(tile)] = u8::from(KANA_PILOT_SYMBOLS[usize::from(pilot)].1);
@@ -1462,8 +1499,8 @@ fn neighbour_masks(band: u8, signs: &[u8]) -> [u8; KANA_DATA_TILES] {
         grid[cell(tile)] = u8::from(verified_light(signs, i));
     }
     core::array::from_fn(|i| {
-        let j = cell(data[i]);
-        grid[j - 1] | grid[j + 1] << 1 | grid[j - STRIDE] << 2 | grid[j + STRIDE] << 3
+        let [l, r, u, d] = neighbours(cell(data[i]));
+        grid[l] | grid[r] << 1 | grid[u] << 2 | grid[d] << 3
     })
 }
 
@@ -1567,14 +1604,45 @@ fn soft_word(
     reading: &BandReading,
     mut classify: impl FnMut(usize, usize, bool) -> (u8, f64),
 ) -> Option<KanaResult> {
+    weighted_word(|i| reading.tiles[i].map(|t| classify(i, t.tile, verified_light(signs, i))))?
+        .decode(lane, header)
+}
+
+struct WeightedWord {
+    uncertainty: f64,
+    word: [u8; KANA_GLYPH_WORD],
+    confidence: [f64; KANA_GLYPH_WORD],
+}
+
+impl WeightedWord {
+    /// All soft attempts use the same erasure schedule and exact-frame check.
+    fn decode(&self, lane: KanaLane, header: LaneHeader) -> Option<KanaResult> {
+        if self.uncertainty > 48.0 {
+            return None;
+        }
+        crate::rs::retry_counts(
+            &self.word,
+            &self.confidence,
+            &[7, 15, 23, 29],
+            |trial, positions| checked_kana(lane, header.tag, &[header.frame], trial, positions),
+        )
+    }
+}
+
+fn weighted_word(classify: impl FnMut(usize) -> Option<(u8, f64)>) -> Option<WeightedWord> {
+    predict_word(48., classify)
+}
+
+fn predict_word(
+    limit: f64,
+    mut classify: impl FnMut(usize) -> Option<(u8, f64)>,
+) -> Option<WeightedWord> {
     let mut word = [0u8; KANA_GLYPH_WORD];
     let mut confidence = [1.0; KANA_GLYPH_WORD];
     let mut uncertainty = 0.0;
-    for (i, tile) in reading.tiles.iter().enumerate() {
+    for i in 0..KANA_DATA_TILES {
         let byte = i / 2;
-        if let Some(tile) = tile {
-            let light = verified_light(signs, i);
-            let (glyph, probability) = classify(i, tile.tile, light);
+        if let Some((glyph, probability)) = classify(i) {
             word[byte] |= if i % 2 == 0 { glyph << 4 } else { glyph };
             confidence[byte] *= probability;
         } else {
@@ -1583,13 +1651,15 @@ fn soft_word(
         if i % 2 == 1 {
             uncertainty += 1.0 - confidence[byte];
             // Skip nearly random observations before sorting or running RS.
-            if uncertainty > 48.0 {
+            if uncertainty > limit {
                 return None;
             }
         }
     }
-    crate::rs::retry_counts(&word, &confidence, &[7, 15, 23, 29], |trial, positions| {
-        checked_kana(lane, header.tag, &[header.frame], trial, positions)
+    Some(WeightedWord {
+        word,
+        confidence,
+        uncertainty,
     })
 }
 
@@ -1604,8 +1674,13 @@ pub fn read_kana(
 ) -> [[Option<KanaResult>; 2]; KANA_BANDS] {
     let mut results: [[Option<KanaResult>; 2]; KANA_BANDS] = Default::default();
     let mut evidence = Vec::new();
+    let narrow = narrow::in_range(frame);
     for band in 0..KANA_BANDS as u8 {
         if skip[usize::from(band)] {
+            continue;
+        }
+        if narrow && let Some(pair) = narrow::read(image, frame, band, header) {
+            results[usize::from(band)] = pair.map(Some);
             continue;
         }
         let Some(fit) = observe_band_scored(image, frame, band, Some(&mut evidence)) else {

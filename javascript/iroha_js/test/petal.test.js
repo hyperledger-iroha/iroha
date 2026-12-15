@@ -1544,7 +1544,11 @@ test("the software renderer matches the reference renderer bit for bit", () => {
   const stream = new PetalStreamEncoder(payload(700, 2), 2);
   for (const [frame, size, supersample, expected] of [
     [0, 512, 2, 0xa5fcb896],
-    [1, 300, 3, 0xc9c5e549],
+    [1, 256, 1, 0x91476180],
+    [1, 300, 3, 0xa222acf2],
+    [1, 320, 2, 0x9842c877],
+    [0, 438, 2, 0xbb2f3584],
+    [0, 439, 2, 0x38d7e7da],
     [6, 777, 4, 0xb717f523],
   ]) {
     const image = renderPetalFrame(stream.cells(frame), { size, supersample });
@@ -1570,6 +1574,20 @@ test("the software renderer matches the reference renderer bit for bit", () => {
   assert.equal(fnv(rgbOf(square)), "95c0c34395db902d");
 });
 
+test("compact cards carry both katakana bands across successive frames", () => {
+  const encoder = new PetalStreamEncoder(payload(700, 2), 2);
+  for (const counter of [0, 1]) {
+    const image = cardLuma(encoder.cells(counter), 320, 2);
+    const frame = decodePetalFrame(image);
+    const expected = encoder.laneData(counter).kana;
+    const header = headerOf(frame);
+    assert.deepEqual(header, { tag: encoder.meta.tag, frame: counter });
+    const lanes = readKana(image, frame, header);
+    assert.deepEqual(lanes.map((lane) => lane?.data), expected);
+    for (const lane of lanes) assert.deepEqual(lane.header, header);
+  }
+});
+
 test("scanline rasterization preserves every supersampling level at odd widths", () => {
   const cells = new PetalFrameCells();
   cells.petals.fill(1);
@@ -1580,8 +1598,8 @@ test("scanline rasterization preserves every supersampling level at odd widths",
     cells.kanaLight[i] = i % 2;
   }
   const palette = { background: [43, 37, 2], pink: [223, 115, 28], ice: [128, 223, 247] };
-  // RGBA checksums of the point-by-point format 6 renderer with every petal and dot lit.
-  const pins = [[1, 1, 0xe1776ba2], [87, 4, 0x4730f2b0], [251, 3, 0xe70a2c84], [273, 2, 0x390a2f54], [365, 1, 0xfbe10ac8]];
+  // RGBA checksums of the Rust renderer with every petal and dot lit.
+  const pins = [[1, 1, 0xe1776ba2], [87, 4, 0x4730f2b0], [251, 3, 0xe70a2c84], [273, 2, 0x3c203d8f], [365, 1, 0x005e98e8]];
   for (const [size, supersample, expected] of pins) {
     assert.equal(crc32c(renderPetalFrame(cells, { size, supersample, palette }).data), expected);
   }

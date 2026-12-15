@@ -30687,6 +30687,17 @@
           ]
         },
         {
+          "reason": "The FASTPQ quantity census dispatches independent rows to the local execution pool at 256 entries. Smaller inventories use the same ordered seals and prepaid backing. A refused parallel pass replays serially to preserve the first failure. The threshold changes scheduling only.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs",
+              "sites": {
+                "inputs.len() >= 256": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Committee and epoch geometry of the first release (specs/sumeragi.md, section 1): a voting committee has 3f + 1 members with f from 1 to 10, so at least 4 and at most 31, and an epoch has at least three blocks. They are the structure of the protocol, fixed with it. The wire ceiling of a signer set is the listed transport.max_committee_size (1,024), far above them. The fault bound f is written `(n - 1) / 3` where a readiness quorum of n - f is counted. The native cadence of a SoraFS authority term grid applies the same three-block epoch minimum.",
           "files": [
             {

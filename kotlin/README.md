@@ -971,10 +971,18 @@ subtraction on that sector's saved samples. If score margins are consistent,
 it retries Reed–Solomon once with one low-confidence byte erased per four
 available parity bytes. Every attempt requires the field-bound CRC-32C.
 The band reader (`PetalKana.readKana`) extends the square's pose to place
-every tile. It searches near each pilot and fits an affine correction
-to the measured offsets. The pilots also determine the blur of the glyph
-templates and the levels that tell light tiles from dark ones. The reader
-scores eight katakana templates together, preserving each sum's sample order.
+every tile. At 5–7.5 camera pixels per glyph it first tries a 6 × 6 grid with
+integer weights. Comparing brightness across tiles of the same polarity
+retains information about strokes even after blur. If the glyph word passes
+the uncertainty check but fails error correction, the reader estimates local
+brightness and spill from neighbouring strokes. If that retry also fails
+within the uncertainty limit, the reader estimates how blur varies across the
+band and rescores only glyphs with confidence below 0.9. Both retries reuse
+the same pixels. Both words must verify for the same frame. Otherwise the
+reader searches near each pilot and fits an affine correction to the measured
+offsets. The pilots also determine the blur of the glyph templates and the
+levels that tell light tiles from dark ones. The reader scores eight katakana
+templates together, preserving each sum's sample order.
 It checks the sample grid's bounds once for tiles entirely inside the
 image. Border tiles retain per-sample clamping. The decoder reuses the
 trial buffers and ranks bytes only when a trial needs erasures.
@@ -1033,9 +1041,8 @@ if the short stream tags match.
 size (64 KiB by default) and stream lifetime (30 s idle, 180 s absolute), and
 deliver a payload only after its CRC-32C matches the beacon. `client-android`
 adds `PetalStreamView` (the portrait card, as large as the view allows),
-`PetalCanvasRenderer` (one path per colour, every lit petal antialiased, turned
-and notched: the notch tells a petal from one turned by half a turn; the tiles
-rounded and their katakana stroked with round caps) and the dependency-free
+`PetalCanvasRenderer` (one path per colour in the square, every lit petal
+antialiased, turned and notched) and the dependency-free
 `PetalLumaAdapter` (CameraX
 `ImageAnalysis`, Camera2 `ImageReader` and Camera1 NV21 previews); they use
 API 19 or older platform calls.
@@ -1046,6 +1053,14 @@ determines the wrap-content height and vice versa. With both axes unbounded
 the intrinsic card is 1024 × 1668 physical pixels. A 320 px wide card has
 only 1.46 px across each katakana stroke. Render directly at display density
 and avoid enlarging a thumbnail.
+
+For cards 256–438 physical pixels wide, `PetalRenderer` and the Android
+canvas use `PetalKanaRaster` to preserve narrow strokes. It samples the same
+rounded tiles and strokes on an 8 × 8 grid per pixel. Keep the canvas
+renderer across frames so it can reuse the coverage tables and two bitmap
+buffers. Scaled, rotated and perspective canvases use vector glyphs. See
+[rendering and qualification](../specs/petal_stream.md#6-rendering) for
+the first-frame cost and heavy-blur results.
 
 Use a single background analyzer and keep the same session across captures.
 With CameraX select `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST`. With Camera2
@@ -1084,7 +1099,8 @@ To check Android drawing, layout and decoding on a connected device, run
 
 `PetalStreamViewTest` checks bounded and scrolling layouts with padding.
 `PetalCanvasRendererTest` decodes both bands from Android bitmap canvases
-at two densities and pixel offsets. It also checks a separate 8 KiB transfer
+at two densities and pixel offsets. It checks fractional placement, palette
+changes, scaled canvases and a separate 8 KiB transfer
 with only the 160 × 160 px central square visible at five captures per second.
 
 `PetalScanReplayTest` feeds changing, rotated cards through a padded

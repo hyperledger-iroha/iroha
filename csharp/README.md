@@ -695,11 +695,19 @@ extra parity. `PetalTurns.Carriers` and `PetalFrameCells.TurnWord` expose the co
 
 `PetalKana.ReadKana` reads the kana lanes of a capture whose square decoded, under the
 `(tag, frame)` header its lanes name: the square's pose, extended beyond the square,
-places every tile; each band's pilots are found by a coarse search whose reach grows
-with the distance from the square, pick the blur of the glyph templates, correct every
-tile by an affine shift fitted to their offsets, and calibrate the levels that tell
-light tiles from dark ones; each data tile then takes the polarity its level shows and
-the glyph whose template correlates best. A lane passes when its Reed–Solomon codeword
+places every tile. For glyphs projected at 5–7.5 px the reader tries a 6 × 6
+grid with integer weights. If the glyph word passes the uncertainty check but
+fails error correction, the reader estimates local brightness and spill from
+neighbouring strokes. If that retry also fails within the uncertainty limit,
+the reader estimates how blur varies across the band and rescores only glyphs
+with confidence below 0.9. Both retries reuse the same pixels. Only a
+complete, frame-matched pair skips the pilot search. The full read searches
+for pilots farther afield as distance from the square increases. The pilots
+set the blur of the glyph templates, correct every tile by an affine shift
+fitted to their offsets, and calibrate the levels that tell light tiles from
+dark ones. Each data tile then takes the polarity its level shows and the
+glyph whose template correlates best.
+A lane passes when its Reed–Solomon codeword
 decodes (with an erasure schedule) into data whose check matches the square's frame,
 the frame after it or the frame before it (a rolling shutter or a stale display can
 show a band from a neighbouring frame). If a polarity lane fails even with
@@ -734,7 +742,9 @@ glyph for diagnostics. `PetalFrameCells.Kana`, `SetKana`, `KanaPolarityWord` and
 `IPetalCanvas.StrokePolyline` for the glyph strokes of `PetalDrawList.KanaGlyphStrokes`,
 round caps and joins, `KanaStrokeWidth` wide) expose the bands to senders.
 The direct renderer and bitmap preparation process independent rows on
-available cores. The kana reader builds blur tables only for the raster
+available cores. At widths of 256–438 px both use 8 × 8 subpixel coverage
+for the katakana bands while keeping the requested supersampling for the square.
+The kana reader builds blur tables only for the raster
 coordinates needed by its fine and coarse sampling grids, preserving tap
 order. The fountain encoder and decoder XOR whole 16-byte atoms. Elimination
 uses vector operations on mask words when available and a scalar loop for

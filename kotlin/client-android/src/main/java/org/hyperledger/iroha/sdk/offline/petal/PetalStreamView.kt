@@ -21,8 +21,9 @@ import android.view.View
  * view keeps the screen on while it plays and pauses its timer while it is
  * detached from a window. Frames are encoded on the UI thread (about 0.5 ms per
  * frame for a 12 KB payload on a desktop JVM, the turn and kana lanes' repair
- * atoms included) and drawn by a [PetalCanvasRenderer], one path per colour,
- * every lit petal turned and notched. Use from the UI thread only.
+ * atoms included) and drawn by a [PetalCanvasRenderer]. It reuses paths for
+ * the square and caches katakana coverage for small cards. Use from the UI
+ * thread only.
  */
 class PetalStreamView @JvmOverloads constructor(
     context: Context,

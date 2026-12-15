@@ -168,12 +168,51 @@ class PetalReedSolomon(
         return result
     }
 
+    /** A private copy of a word across a sequence of increasing erasure trials.
+     * Replacing symbol i changes each syndrome j by Δ·(α^(n−1−i))^j.
+     * Keep the received word separate from the output so even a rejected
+     * successful correction cannot affect any subsequent trial.
+     */
+    internal inner class Trials(word: ByteArray) {
+        private val received = IntArray(word.size) { word[it].toInt() and 255 }
+        private val sums = syndromes(received)
+
+        fun replace(i: Int, value: Byte) {
+            val v = value.toInt() and 255
+            val delta = received[i] xor v
+            if (delta == 0) return
+            received[i] = v
+            var term = delta
+            val base = (received.lastIndex - i) * 256
+            val products = PRODUCTS
+            for (j in sums.indices) {
+                sums[j] = sums[j] xor term
+                term = products[base + term].toInt() and 255
+            }
+        }
+
+        fun decodeInto(output: ByteArray, erasures: IntArray, erasureCount: Int): Int {
+            require(output.size == received.size)
+            return decodeTrial(output, erasures, erasureCount, received, sums)
+        }
+    }
+
     /**
      * Allocation-light decode used by the lane codecs: returns the number of
      * corrected positions, [INVALID_SHAPE] or [UNCORRECTABLE]. Only the first
      * [erasureCount] entries of [erasures] are used.
      */
     internal fun decodeInPlace(word: ByteArray, erasures: IntArray, erasureCount: Int): Int {
+        return decodeTrial(word, erasures, erasureCount, null, null)
+    }
+
+    private fun decodeTrial(
+        word: ByteArray,
+        erasures: IntArray,
+        erasureCount: Int,
+        source: IntArray?,
+        sums: IntArray?,
+    ): Int {
         val n = word.size
         if (n <= parityLength || n > 255 || erasureCount > parityLength) return INVALID_SHAPE
         val seen = if (erasureCount == 0) EMPTY else BooleanArray(n)
@@ -182,9 +221,12 @@ class PetalReedSolomon(
             if (position < 0 || position >= n || seen[position]) return INVALID_SHAPE
             seen[position] = true
         }
-        val received = IntArray(n) { word[it].toInt() and 0xFF }
-        val syndromes = syndromes(received)
-        if (syndromes.all { it == 0 }) return 0
+        val received = source ?: IntArray(n) { word[it].toInt() and 0xFF }
+        val syndromes = sums ?: syndromes(received)
+        if (syndromes.all { it == 0 }) {
+            if (source != null) for (i in 0 until n) word[i] = received[i].toByte()
+            return 0
+        }
         val f = erasureCount
         // Erasure locator Γ(x) = Π (1 + X_e x), lowest degree first.
         val gamma = IntArray(f + 1)
@@ -204,24 +246,36 @@ class PetalReedSolomon(
         val lambda = berlekampMassey(forney)
         val errorCount = lambda.size - 1
         if (2 * errorCount + f > parityLength) return UNCORRECTABLE
-        val psi = if (f == 0) lambda else PetalGf256.polyMul(lambda, gamma)
-        val degree = psi.size - 1
-        // Chien search over all positions.
+        // Γ's distinct roots are known. Search only for additional roots of
+        // Λ outside the erasures. A shared or repeated root still fails the
+        // degree check, just as a search over the product would.
+        val degree = f + errorCount
         val positions = IntArray(degree)
-        var found = 0
-        for (i in 0 until n) {
-            val xInverse = PetalGf256.exp(255 - ((n - 1 - i) % 255))
-            if (PetalGf256.polyEval(psi, xInverse) == 0) {
-                if (found == degree) return UNCORRECTABLE
-                positions[found++] = i
+        erasures.copyInto(positions, 0, 0, f)
+        var found = f
+        if (errorCount > 0) {
+            val products = PRODUCTS
+            for (i in 0 until n) {
+                if (f > 0 && seen[i]) continue
+                // X_i^-1 = α^(256 - n + i), with α^255 = 1.
+                val base = if (i == n - 1) 0 else (256 - n + i) * 256
+                var value = lambda[errorCount]
+                for (j in errorCount - 1 downTo 0) {
+                    value = (products[base + value].toInt() and 255) xor lambda[j]
+                }
+                if (value == 0) {
+                    if (found == degree) return UNCORRECTABLE
+                    positions[found++] = i
+                }
             }
+            if (found != degree) return UNCORRECTABLE
         }
-        if (found != degree) return UNCORRECTABLE
+        val psi = if (f == 0) lambda else PetalGf256.polyMul(lambda, gamma)
         // Ω(x) = S(x)Ψ(x) mod x^nsym.
         val omega = PetalGf256.polyMul(syndromes, psi).let { if (it.size > parityLength) it.copyOf(parityLength) else it }
         // Formal derivative of Ψ in characteristic 2 keeps odd-degree terms.
         val derivative = IntArray(psi.size - 1) { k -> if ((k + 1) % 2 == 1) psi[k + 1] else 0 }
-        val corrected = received
+        val corrected = if (source == null) received else received.copyOf()
         for (index in 0 until found) {
             val i = positions[index]
             val x = PetalGf256.exp(n - 1 - i)
@@ -238,11 +292,11 @@ class PetalReedSolomon(
 
     internal companion object {
         private val EMPTY = BooleanArray(0)
-        // Row j is multiplication by generator root α^j. Shared across all lanes.
-        private val PRODUCTS = ByteArray(254 * 256).apply {
+        // Row j is multiplication by α^j. Shared across all lanes.
+        private val PRODUCTS = ByteArray(255 * 256).apply {
             val exp = PetalGf256.EXP
             val log = PetalGf256.LOG
-            for (root in 0 until 254) {
+            for (root in 0 until 255) {
                 for (x in 1..255) this[root * 256 + x] = exp[root + log[x]].toByte()
             }
         }

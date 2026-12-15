@@ -26,8 +26,9 @@
 // shutter or a stale frame can show a band from the frame before or after the
 // square.
 //
-// `readKana` reads the bands of a decoded capture. The square's pose, extended
-// beyond the square, places every tile; each band's pilots are found by a small
+// `readKana` reads the bands of a decoded capture. For narrow projected glyphs
+// it first tries to verify both words directly from a 6 × 6 grid per tile.
+// On the full read the square's pose places every tile. Pilots are found by a small
 // search around their places, and an affine correction fitted to their offsets
 // moves every tile of the band. The pilots also pick the blur of the glyph
 // templates and the levels that tell light tiles from dark ones. Each data tile
@@ -47,12 +48,15 @@ import { crc32c } from "./crc.js";
 import { PetalPose } from "./geometry.js";
 import { GLYPH_COUNT } from "./glyphs.js";
 import { sampleLuma } from "./image.js";
+import { solveGlyphWord } from "./kanaBinary.js";
+import { KANA_OPTICAL, KANA_PROFILES, KANA_REFINED, KANA_WEIGHTS } from "./kanaWeights.js";
 import {
   CANVAS,
   KANA_BANDS,
   KANA_BAND_DATA_TILES,
   KANA_COLUMNS,
   KANA_DATA_TILE_LIST,
+  KANA_GLYPH_BOX,
   KANA_PILOTS,
   KANA_PILOT_SYMBOLS,
   KANA_PILOT_TILE_LIST,
@@ -717,10 +721,9 @@ function applyPose(pose, x, y) {
  * Samples the tile whose top-left corner is `(x, y)` (square coordinates), moved by
  * `(shiftX, shiftY)`, at the grid points `offsets` into `out`: the pose maps the tile's centre `o`
  * and the points one unit to its right and below it (`o + u`, `o + v`), and grid point `(a, b)` from
- * the centre is sampled at `(o + b v) + a u`. The samples are left minus their mean; that mean goes
- * to `tileMean` and their energy (the sum of their squares) to `tileEnergy`.
+ * the centre is sampled at `(o + b v) + a u`. Returns the sum of the raw samples.
  */
-function sampleTile(image, pose, x, y, shiftX, shiftY, offsets, out) {
+function sampleGrid(image, pose, x, y, shiftX, shiftY, offsets, out) {
   const cx = x + HALF_TILE + shiftX;
   const cy = y + HALF_TILE + shiftY;
   applyPose(pose, cx, cy);
@@ -748,7 +751,13 @@ function sampleTile(image, pose, x, y, shiftX, shiftY, offsets, out) {
       index += 1;
     }
   }
-  const mean = sum / index;
+  return sum;
+}
+
+/** Centre the samples and keep the mean and energy for the template reader. */
+function sampleTile(image, pose, x, y, shiftX, shiftY, offsets, out) {
+  const index = offsets.length * offsets.length;
+  const mean = sampleGrid(image, pose, x, y, shiftX, shiftY, offsets, out) / index;
   let energy = 0;
   for (let k = 0; k < index; k += 1) {
     const value = out[k] - mean;
@@ -1332,7 +1341,7 @@ function softGlyph(scores, base, choice) {
 }
 
 const LATTICE_STRIDE = KANA_COLUMNS + 2;
-const LATTICE = new Uint8Array((KANA_ROWS + 2) * LATTICE_STRIDE);
+const LATTICE = new Int8Array((KANA_ROWS + 2) * LATTICE_STRIDE);
 const NEIGHBOUR_MASKS = new Uint8Array(KANA_DATA_TILES);
 let savedTiles;
 
@@ -1413,39 +1422,49 @@ function recoverGlyphs(band, header, signs, image, pose, saved, masks) {
       inner = templates.inner;
     }
   }
+  return softGlyphWord(band, header, signs, (i, light) => {
+    const scores = light ? LIGHT_SCORES : DARK_SCORES;
+    const base = i * GLYPH_COUNT;
+    if (inner) {
+      const samples = saved ? saved.samples[i] : FINE_SAMPLES;
+      let energy = saved ? saved.energy[i] : -1;
+      // The first attempt may have stopped early on high uncertainty.
+      if (energy < 0) {
+        const tile = KANA_DATA_TILE_LIST[band][i];
+        const x = TILE_X[tile];
+        const y = TILE_Y[tile];
+        shiftAt(x + HALF_TILE, y + HALF_TILE);
+        sampleTile(image, pose, x, y, SHIFT[0] / 2, SHIFT[1] / 2, offsets, samples);
+        energy = tileEnergy;
+        if (saved) saved.energy[i] = energy;
+      }
+      const templates = light ? inner.light : inner.dark;
+      if (blurred) {
+        const bias = masks ? inner.biases[light ? 1 : 0][masks[i]] : undefined;
+        blurredGlyph(samples, energy, templates, GLYPH_CHOICE, bias);
+      } else {
+        for (let g = 0; g < GLYPH_COUNT; g += 1) {
+          scores[base + g] = correlate(samples, energy, templates[g]);
+        }
+      }
+    }
+    if (!blurred) softGlyph(scores, base, GLYPH_CHOICE);
+  });
+}
+
+function verifiedLight(signs, i) {
+  return i >= KANA_POLARITY_WORD * 8 || ((signs[i >> 3] >> (7 - (i & 7))) & 1) !== 0;
+}
+
+/** Both readers use the same erasure ranking and exact verified frame check. */
+function softGlyphWord(band, header, signs, classify, retry, predictionLimit = 48) {
   GLYPHS.fill(0);
   GLYPH_CONFIDENCE.fill(1);
   let uncertainty = 0;
   for (let i = 0; i < KANA_DATA_TILES; i += 1) {
     const index = i >> 1;
     if (TILE_READ[i]) {
-      const light = i >= KANA_POLARITY_WORD * 8 || ((signs[i >> 3] >> (7 - (i & 7))) & 1) !== 0;
-      const scores = light ? LIGHT_SCORES : DARK_SCORES;
-      const base = i * GLYPH_COUNT;
-      if (inner) {
-        const samples = saved ? saved.samples[i] : FINE_SAMPLES;
-        let energy = saved ? saved.energy[i] : -1;
-        // The first attempt may have stopped early on high uncertainty.
-        if (energy < 0) {
-          const tile = KANA_DATA_TILE_LIST[band][i];
-          const x = TILE_X[tile];
-          const y = TILE_Y[tile];
-          shiftAt(x + HALF_TILE, y + HALF_TILE);
-          sampleTile(image, pose, x, y, SHIFT[0] / 2, SHIFT[1] / 2, offsets, samples);
-          energy = tileEnergy;
-          if (saved) saved.energy[i] = energy;
-        }
-        const templates = light ? inner.light : inner.dark;
-        if (blurred) {
-          const bias = masks ? inner.biases[light ? 1 : 0][masks[i]] : undefined;
-          blurredGlyph(samples, energy, templates, GLYPH_CHOICE, bias);
-        } else {
-          for (let g = 0; g < GLYPH_COUNT; g += 1) {
-            scores[base + g] = correlate(samples, energy, templates[g]);
-          }
-        }
-      }
-      if (!blurred) softGlyph(scores, base, GLYPH_CHOICE);
+      classify(i, verifiedLight(signs, i));
       GLYPHS[index] |= (i & 1) === 0 ? GLYPH_CHOICE.glyph << 4 : GLYPH_CHOICE.glyph;
       GLYPH_CONFIDENCE[index] *= GLYPH_CHOICE.confidence;
     } else {
@@ -1453,10 +1472,14 @@ function recoverGlyphs(band, header, signs, image, pose, saved, masks) {
     }
     if (i & 1) {
       uncertainty += 1 - GLYPH_CONFIDENCE[index];
-      if (uncertainty > 48) return null;
+      if (uncertainty > predictionLimit) return null;
     }
   }
-  return decodeKanaWord(KANA_SPECS[2 * band + 1], header, GLYPHS, GLYPH_CONFIDENCE, true);
+  // A complete prediction can guide the next fit even when too uncertain to decode.
+  const result = uncertainty <= 48
+    ? decodeKanaWord(KANA_SPECS[2 * band + 1], header, GLYPHS, GLYPH_CONFIDENCE, true)
+    : null;
+  return !result && retry ? retry() : result;
 }
 
 function isByteArray(value) {
@@ -1510,11 +1533,331 @@ export function recoverPolarity(band, header, read, means) {
   return decodeKanaWord(KANA_SPECS[2 * band], header, POLARITY, POLARITY_CONFIDENCE, true);
 }
 
+/** Measure the projected box along both axes, including lens distortion. */
+function compactScale(pose) {
+  const centre = CANVAS / 2;
+  const half = KANA_GLYPH_BOX / 2;
+  const [lx, ly] = pose.apply(centre - half, centre);
+  const [rx, ry] = pose.apply(centre + half, centre);
+  const [tx, ty] = pose.apply(centre, centre - half);
+  const [bx, by] = pose.apply(centre, centre + half);
+  const horizontal = (rx - lx) ** 2 + (ry - ly) ** 2;
+  const vertical = (bx - tx) ** 2 + (by - ty) ** 2;
+  return horizontal + vertical >= 50 && horizontal + vertical <= 112.5;
+}
+
+const COMPACT_TAPS = new Uint8Array(KANA_DATA_TILES * COARSE_POINTS);
+const PREDICTION_LIMIT = 56;
+const COMPACT_DIRECTIONS = [-1, 1, -LATTICE_STRIDE, LATTICE_STRIDE];
+const STRIP_WIDTH = 12;
+const STRIPS = Math.ceil(KANA_COLUMNS / STRIP_WIDTH);
+// The refined table starts with the same 36 taps, four mask rows and intercept.
+const SPILL_ROW = COARSE_POINTS + 5;
+const RESIDUAL_ROW = SPILL_ROW + 4 * GLYPH_COUNT;
+const SYMBOL_ROW = RESIDUAL_ROW + COARSE_POINTS;
+const MASK_ROW = SYMBOL_ROW + GLYPH_COUNT;
+const COMPACT_GROUPS = Array.from({ length: 2 * STRIPS }, () => ({
+  count: 0,
+  sums: new Int32Array(COARSE_POINTS),
+  correction: new Int32Array(GLYPH_COUNT),
+}));
+
+function addCompactRow(scores, weights, row, scale) {
+  const offset = row * GLYPH_COUNT;
+  for (let g = 0; g < GLYPH_COUNT; g += 1) scores[g] += scale * weights[offset + g];
+}
+
+/** Pool the first decisions by polarity and 12-column strip. Project the taps only once per group. */
+function refineCompact(band, header, signs, light, dark) {
+  const tiles = KANA_DATA_TILE_LIST[band];
+  LATTICE.fill(0);
+  for (const group of COMPACT_GROUPS) {
+    group.count = 0;
+    group.sums.fill(0);
+    group.correction.fill(0);
+  }
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if (!TILE_READ[i]) continue;
+    const tile = tiles[i];
+    const side = verifiedLight(signs, i) ? 1 : 0;
+    const weights = KANA_REFINED[side];
+    const group = COMPACT_GROUPS[side * STRIPS + Math.floor(TILE_COLUMN[tile] / STRIP_WIDTH)];
+    group.count += 1;
+    const pedestal = side ? light : dark;
+    for (let p = 0; p < COARSE_POINTS; p += 1) {
+      group.sums[p] += COMPACT_TAPS[i * COARSE_POINTS + p] - pedestal;
+    }
+    addCompactRow(group.correction, weights, SYMBOL_ROW + TILE_GLYPH[i], 1);
+    for (let bit = 0; bit < 4; bit += 1) {
+      if (NEIGHBOUR_MASKS[i] & (1 << bit)) addCompactRow(group.correction, weights, MASK_ROW + bit, 1);
+    }
+    // Signed (glyph + 1) leaves zero for pilots, missing tiles and the padded border.
+    LATTICE[latticeCell(tile)] = (side ? 1 : -1) * (TILE_GLYPH[i] + 1);
+  }
+  for (let index = 0; index < COMPACT_GROUPS.length; index += 1) {
+    const { count, sums, correction } = COMPACT_GROUPS[index];
+    if (!count) continue;
+    const weights = KANA_REFINED[Math.floor(index / STRIPS)];
+    for (let p = 0; p < COARSE_POINTS; p += 1) addCompactRow(correction, weights, RESIDUAL_ROW + p, sums[p]);
+    for (let g = 0; g < GLYPH_COUNT; g += 1) correction[g] = Math.trunc(correction[g] / count);
+  }
+  return softGlyphWord(band, header, signs, (i, filled) => {
+    const tile = tiles[i];
+    const side = filled ? 1 : 0;
+    const weights = KANA_REFINED[side];
+    const group = COMPACT_GROUPS[side * STRIPS + Math.floor(TILE_COLUMN[tile] / STRIP_WIDTH)];
+    compactScores(i, weights, filled ? light : dark);
+    for (let g = 0; g < GLYPH_COUNT; g += 1) SCORES[g] += group.correction[g];
+    const cell = latticeCell(tile);
+    for (let dir = 0; dir < 4; dir += 1) {
+      const neighbour = LATTICE[cell + COMPACT_DIRECTIONS[dir]];
+      if (!neighbour) continue;
+      const row = SPILL_ROW + dir * GLYPH_COUNT + Math.abs(neighbour) - 1;
+      addCompactRow(SCORES, weights, row, Math.sign(neighbour));
+    }
+    chooseCompactGlyph();
+    // The lattice still holds the first guesses. Freeze the new ones for a possible retry.
+    TILE_GLYPH[i] = GLYPH_CHOICE.glyph;
+    TILE_LEAD[i] = GLYPH_CHOICE.confidence;
+  }, () => opticalCompact(band, header, signs, light, dark), PREDICTION_LIMIT);
+}
+
+// Pool each 6 × 6 tile into nine 2 × 2 sums. A signed lattice entry marks a visible
+// neighbour, so cells with no current data never need to have their sums cleared.
+const POOL_OFFSETS = [0, 2, 4, 12, 14, 16, 24, 26, 28];
+const OPTICAL_POOL = new Int16Array(LATTICE.length * 9);
+const OPTICAL_RESIDUAL = new Int32Array(9);
+const OPTICAL_FEATURES = new Int32Array(6);
+const OPTICAL_PLANES = Array.from({ length: 2 }, () => ({
+  n: 0, x: 0, xx: 0, y: 0, yy: 0,
+  total: new Int32Array(9),
+  tx: new Int32Array(9),
+  ty: new Int32Array(9),
+}));
+
+/** Estimate the residual lighting across the band separately for light and dark ink. */
+function fitOpticalPlanes(tiles, signs, light, dark) {
+  LATTICE.fill(0);
+  for (const fit of OPTICAL_PLANES) {
+    fit.n = 0;
+    fit.x = 0;
+    fit.xx = 0;
+    fit.y = 0;
+    fit.yy = 0;
+    fit.total.fill(0);
+    fit.tx.fill(0);
+    fit.ty.fill(0);
+  }
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if (!TILE_READ[i]) continue;
+    const tile = tiles[i];
+    const cell = latticeCell(tile);
+    const side = verifiedLight(signs, i) ? 1 : 0;
+    const profiles = KANA_PROFILES[side];
+    const pedestal = side ? light : dark;
+    const glyph = TILE_GLYPH[i];
+    LATTICE[cell] = (side ? 1 : -1) * (glyph + 1);
+    const fit = OPTICAL_PLANES[side];
+    const x = TILE_COLUMN[tile] - 17;
+    const y = 2 * TILE_ROW[tile] - 9;
+    fit.n += 1;
+    fit.x += x;
+    fit.xx += x * x;
+    fit.y += y;
+    fit.yy += y * y;
+    for (let k = 0; k < 9; k += 1) {
+      const p = i * COARSE_POINTS + POOL_OFFSETS[k];
+      const sum = COMPACT_TAPS[p] + COMPACT_TAPS[p + 1]
+        + COMPACT_TAPS[p + 6] + COMPACT_TAPS[p + 7] - 4 * pedestal;
+      OPTICAL_POOL[cell * 9 + k] = sum;
+      let residual = 8 * sum - profiles[glyph * 9 + k];
+      for (let j = 0; j < 4; j += 1) {
+        if (NEIGHBOUR_MASKS[i] & (1 << j)) residual -= profiles[(GLYPH_COUNT + j) * 9 + k];
+      }
+      fit.total[k] += residual;
+      fit.tx[k] += x * residual;
+      fit.ty[k] += y * residual;
+    }
+  }
+  // Both polarities were required for the first read. Reuse the sums for the coefficients.
+  for (const { n, x, xx, y, yy, total, tx, ty } of OPTICAL_PLANES) {
+    const dx = n * xx - x * x;
+    const dy = n * yy - y * y;
+    for (let k = 0; k < 9; k += 1) {
+      tx[k] = dx ? Math.trunc((16 * (n * tx[k] - x * total[k])) / dx) : 0;
+      ty[k] = dy ? Math.trunc((16 * (n * ty[k] - y * total[k])) / dy) : 0;
+      total[k] = Math.trunc((16 * total[k] - x * tx[k] - y * ty[k]) / n);
+    }
+  }
+}
+
+function opticalFeature(value, divisor) {
+  return Math.min(32, Math.max(-32, Math.floor((value + divisor / 2) / divisor)));
+}
+
+/** Use the same verified frame and taps. Start with just the weak decisions. */
+function opticalCompact(band, header, signs, light, dark) {
+  const tiles = KANA_DATA_TILE_LIST[band];
+  fitOpticalPlanes(tiles, signs, light, dark);
+  // The full pilot reader's score buffer is free until the compact read ends.
+  const opticalScores = LIGHT_SCORES;
+  function score(i, filled) {
+    const tile = tiles[i];
+    const cell = latticeCell(tile);
+    const side = filled ? 1 : 0;
+    const weights = KANA_OPTICAL[side];
+    const pedestal = filled ? light : dark;
+    const x = TILE_COLUMN[tile] - 17;
+    const y = 2 * TILE_ROW[tile] - 9;
+    const { total, tx, ty } = OPTICAL_PLANES[side];
+    const r = OPTICAL_RESIDUAL;
+    let sum = 0;
+    // Optical rows 0–35 are the centred samples, 135–138 the mask, 203 the intercept.
+    compactScores(i, weights, pedestal, 135, 203);
+    for (let k = 0; k < 9; k += 1) {
+      r[k] = Math.max(-512, Math.min(512, (total[k] + x * tx[k] + y * ty[k] + 8) >> 4));
+      sum += r[k];
+      addCompactRow(SCORES, weights, 36 + k, r[k]);
+    }
+    const h = OPTICAL_FEATURES;
+    h[0] = opticalFeature(sum, 72);
+    h[1] = opticalFeature(r[6] + r[7] + r[8] - r[0] - r[1] - r[2], 36);
+    h[2] = opticalFeature(r[2] + r[5] + r[8] - r[0] - r[3] - r[6], 24);
+    h[3] = opticalFeature(9 * r[4] - sum, 72);
+    h[4] = opticalFeature(2 * (light - dark - 50), 1);
+    h[5] = opticalFeature(pedestal - (filled ? 182 : 133), 2);
+    for (let dir = 0; dir < 4; dir += 1) {
+      const adjacent = cell + COMPACT_DIRECTIONS[dir];
+      const neighbour = LATTICE[adjacent];
+      if (!neighbour) continue;
+      for (let k = 0; k < 9; k += 1) {
+        addCompactRow(SCORES, weights, 45 + dir * 9 + k, OPTICAL_POOL[adjacent * 9 + k]);
+      }
+      const row = 139 + dir * GLYPH_COUNT + Math.abs(neighbour) - 1;
+      addCompactRow(SCORES, weights, row, Math.sign(neighbour));
+    }
+    for (let p = 0; p < 9; p += 1) {
+      const z = OPTICAL_POOL[cell * 9 + p];
+      for (let k = 0; k < 6; k += 1) {
+        addCompactRow(SCORES, weights, 81 + p * 6 + k, (z * h[k] + 16) >> 5);
+      }
+    }
+    opticalScores.set(SCORES, i * GLYPH_COUNT);
+  }
+
+  function classify(i, filled) {
+    if (TILE_LEAD[i] >= 0.9) {
+      GLYPH_CHOICE.glyph = TILE_GLYPH[i];
+      GLYPH_CHOICE.confidence = TILE_LEAD[i];
+    } else {
+      score(i, filled);
+      chooseCompactGlyph();
+    }
+  }
+
+  function retry() {
+    // Only now score the confident tiles. A missing tile has no preference.
+    for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+      if (!TILE_READ[i]) opticalScores.fill(0, i * GLYPH_COUNT, (i + 1) * GLYPH_COUNT);
+      else if (TILE_LEAD[i] >= 0.9) score(i, verifiedLight(signs, i));
+    }
+    const spec = KANA_SPECS[2 * band + 1];
+    const candidate = solveGlyphWord(opticalScores, spec.whitening);
+    if (!candidate) return null;
+    const result = decodeStatus(spec, candidate.word, []);
+    if (typeof result === "number" || result.corrected !== 0) return null;
+    if (!checks(header.tag, header.frame, spec, result.data)) return null;
+    return Object.freeze({ data: result.data, corrected: candidate.corrected, erasures: 0, header });
+  }
+  return softGlyphWord(band, header, signs, classify, retry);
+}
+
+/** All products and sums are exact integers. */
+function compactScores(i, weights, pedestal, maskRow = COARSE_POINTS, interceptRow = COARSE_POINTS + 4) {
+  const intercept = interceptRow * GLYPH_COUNT;
+  for (let g = 0; g < GLYPH_COUNT; g += 1) SCORES[g] = weights[intercept + g];
+  const neighbours = NEIGHBOUR_MASKS[i];
+  for (let bit = 0; bit < 4; bit += 1) {
+    if ((neighbours & (1 << bit)) === 0) continue;
+    const row = (maskRow + bit) * GLYPH_COUNT;
+    for (let g = 0; g < GLYPH_COUNT; g += 1) SCORES[g] += weights[row + g];
+  }
+  for (let p = 0; p < COARSE_POINTS; p += 1) {
+    const sample = COMPACT_TAPS[i * COARSE_POINTS + p] - pedestal;
+    const row = p * GLYPH_COUNT;
+    for (let g = 0; g < GLYPH_COUNT; g += 1) SCORES[g] += sample * weights[row + g];
+  }
+}
+
+/** Keep the first maximum on ties. */
+function chooseCompactGlyph() {
+  let first = 0;
+  let second = -Infinity;
+  for (let g = 1; g < GLYPH_COUNT; g += 1) {
+    if (SCORES[g] > SCORES[first]) {
+      second = SCORES[first];
+      first = g;
+    } else if (SCORES[g] > second) {
+      second = SCORES[g];
+    }
+  }
+  const gap = SCORES[first] - second;
+  GLYPH_CHOICE.glyph = first;
+  GLYPH_CHOICE.confidence = gap * gap / (gap * gap + 65536);
+}
+
+/** A single unshifted sample grid can settle both words without fitting pilots. */
+function compactPair(image, pose, band, header) {
+  let missing = 0;
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    const tile = KANA_DATA_TILE_LIST[band][i];
+    TILE_READ[i] = tileInImage(image, pose, tile) ? 1 : 0;
+    if ((i & 1) && (!TILE_READ[i - 1] || !TILE_READ[i])) {
+      missing += 1;
+      if (missing > KANA_GLYPH_PARITY) return null;
+    }
+    if (!TILE_READ[i]) continue;
+    sampleGrid(image, pose, TILE_X[tile], TILE_Y[tile], 0, 0, COARSE_OFFSETS, COARSE_SAMPLES);
+    let sum = 0;
+    for (let p = 0; p < COARSE_POINTS; p += 1) {
+      const sample = Math.floor(COARSE_SAMPLES[p] + 0.5);
+      COMPACT_TAPS[i * COARSE_POINTS + p] = sample;
+      sum += sample;
+    }
+    TILE_MEAN[i] = sum;
+  }
+  const polarity = recoverPolarity(band, header, TILE_READ, TILE_MEAN);
+  if (!polarity) return null;
+  const signs = encodeKanaLane(KANA_LANES[2 * band], polarity.data);
+  const sums = [0, 0];
+  const counts = [0, 0];
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if (!TILE_READ[i]) continue;
+    const side = verifiedLight(signs, i) ? 1 : 0;
+    sums[side] += TILE_MEAN[i];
+    counts[side] += COARSE_POINTS;
+  }
+  if (!counts[0] || !counts[1]) return null;
+  const dark = Math.floor((sums[0] + counts[0] / 2) / counts[0]);
+  const light = Math.floor((sums[1] + counts[1] / 2) / counts[1]);
+  neighbourMasks(band, signs, NEIGHBOUR_MASKS);
+  const glyphs = softGlyphWord(band, polarity.header, signs, (i, filled) => {
+    compactScores(i, KANA_WEIGHTS[filled ? 1 : 0], filled ? light : dark);
+    chooseCompactGlyph();
+    TILE_GLYPH[i] = GLYPH_CHOICE.glyph; // RS erases bytes in the packed word.
+  }, () => refineCompact(band, polarity.header, signs, light, dark), PREDICTION_LIMIT);
+  return glyphs ? [polarity, glyphs] : null;
+}
+
 /**
  * Reads the kana lanes of the bands not flagged in `skip` (one flag per band, band 0 first) of a
  * capture whose square `frame` decoded under `header` (the stream tag and frame its lanes name).
  *
- * Every pilot in view is found by a coarse search around where the square's pose puts it, the
+ * For glyphs around 5–7.5 pixels wide a compact read first tries to verify both lanes together.
+ * If the compact glyph word reaches Reed-Solomon and fails, its predictions and samples
+ * correct local brightness and light from adjacent glyphs. If that word also reaches
+ * Reed-Solomon and fails, a fitted lighting model rescores just the uncertain glyphs.
+ * On the full read a coarse search finds pilots near their projected positions. The
  * pilots pick the band's blur, an affine shift field fitted to their offsets moves every tile and
  * their levels set the threshold between light and dark tiles; each data tile then takes the
  * polarity its level shows and the glyph whose template correlates best. Both Reed-Solomon and
@@ -1541,13 +1884,21 @@ export function readKana(image, frame, header, skip = NO_SKIP) {
     throw new TypeError("skip must hold one flag per band");
   }
   const results = [null, null, null, null];
-  if (!usable) {
+  if (!usable || (skip[0] && skip[1])) {
     return results;
   }
   const tag = header.tag;
   const shown = Object.freeze({ tag, frame: header.frame });
+  const compact = compactScale(frame.pose);
   for (let band = 0; band < KANA_BANDS; band += 1) {
     if (skip[band]) continue;
+    if (compact) {
+      const pair = compactPair(image, frame.pose, band, shown);
+      if (pair) {
+        [results[2 * band], results[2 * band + 1]] = pair;
+        continue;
+      }
+    }
     if (!observeInto(image, frame.pose, band)) continue;
     POLARITY.fill(0);
     POLARITY_CONFIDENCE.fill(Number.MAX_VALUE);

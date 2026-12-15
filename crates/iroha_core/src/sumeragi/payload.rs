@@ -701,10 +701,27 @@ pub fn encode(block: &SignedBlock) -> Result<Vec<u8>, PayloadError> {
         .resultless_proposal_wire_len()
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     let mut wire = Vec::with_capacity(len);
-    block
-        .write_resultless_proposal_wire(&mut wire)
+    write_reserved_proposal(block, len, &mut wire)
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     Ok(wire)
+}
+
+/// Fill a caller's exact reservation without allocating a second wire image.
+/// The length is only a storage hint. A miss goes through the ordinary writer
+/// so a stale hint cannot change the canonical bytes or the original errors.
+pub(super) fn write_reserved_proposal(
+    block: &SignedBlock,
+    len: usize,
+    wire: &mut Vec<u8>,
+) -> Result<(), norito::Error> {
+    if wire.is_empty() && len <= wire.capacity() {
+        wire.resize(len, 0);
+        if block.try_write_resultless_proposal_wire_into(wire) {
+            return Ok(());
+        }
+        wire.clear();
+    }
+    block.write_resultless_proposal_wire(wire)
 }
 
 /// Decode a non-empty payload: the canonical wire of an unsigned, resultless proposal without

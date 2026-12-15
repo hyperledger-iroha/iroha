@@ -1382,8 +1382,12 @@ impl GovernanceStartOutputBudgetV1 {
 }
 
 fn output_bytes(output: &ExecutionOutputV1) -> Result<u64, String> {
-    u64::try_from(norito::canonical_frame_len(output).map_err(|error| error.to_string())?)
-        .map_err(|_| "canonical output frame length exceeds u64".into())
+    u64::try_from(
+        output
+            .budget_frame_len()
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|_| "canonical output frame length exceeds u64".into())
 }
 
 fn same_origin(left: &ExecutionOutputV1, right: &ExecutionOutputV1) -> bool {

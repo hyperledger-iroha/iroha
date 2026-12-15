@@ -2779,6 +2779,72 @@ fn with_quantity_source_census_before_seal<T>(
 }
 
 #[test]
+fn parallel_quantity_seals_match_serial_order_credit_and_first_refusal() {
+    use super::source_census::{QuantitySourceEntrySeal, TAPE_MEASUREMENTS, seal_entries};
+    with_signed_quantity_block(|block, _, _, call| {
+        let archive = &block.fastpq_quantity_candidate;
+        let context = archive.entries[&call].context;
+        // Mix an actual transfer tape with distinct implicit zero-effect entries.
+        // Cross both the dispatch boundary and several nonaligned worker chunks.
+        let mut inputs: Vec<_> = (0_u32..515)
+            .map(|i| FastpqSourceExecutionEntryV1 {
+                entry_hash: Hash::new(i.to_le_bytes()),
+                ..context.entry
+            })
+            .collect();
+        inputs[129] = context.entry;
+        let budget = iroha_allocation::AllocationBudget::new(
+            inputs.len() * size_of::<QuantitySourceEntrySeal>(),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let run = |inputs: &[FastpqSourceExecutionEntryV1], pool| {
+            let mut out = ChargedBuffer::new(inputs.len(), &budget).unwrap();
+            let totals = seal_entries(archive, context.source, inputs, &mut out, pool);
+            (totals, out.as_slice().to_vec())
+        };
+        for n in [0, 1, 255, 256, 257, inputs.len()] {
+            let serial = run(&inputs[..n], None);
+            assert!(serial.0.is_ok());
+            assert_eq!(serial.1.len(), n);
+            // A fresh pool cannot run on this caller. Only the first seal
+            // should be measured here when the parallel replay succeeds.
+            let before = TAPE_MEASUREMENTS.get();
+            assert_eq!(run(&inputs[..n], Some(&pool)), serial);
+            assert_eq!(
+                TAPE_MEASUREMENTS.get() - before,
+                if n >= 256 { 1 } else { n }
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        inputs.swap(0, 129);
+        assert_eq!(run(&inputs, Some(&pool)), run(&inputs, None));
+        inputs.swap(0, 129);
+        let before = TAPE_MEASUREMENTS.get();
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        }
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        let before = TAPE_MEASUREMENTS.get();
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        });
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        inputs[93] = context.entry;
+        inputs[93].dataspace_id = DataSpaceId::new(93);
+        inputs[405] = inputs[93];
+        let serial = run(&inputs, None);
+        assert_eq!(serial.0, Err(QuantityCaptureIssue::InvalidFacts));
+        assert_eq!(serial.1.len(), 93);
+        assert_eq!(run(&inputs, Some(&pool)), serial);
+        assert_eq!(budget.reserved_bytes(), 0);
+    });
+}
+
+#[test]
 fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_with_native_bytes() {
     with_sealed_quantity_source_census(|block, source, alice, bob| {
         let super::source_census::QuantitySourceCensusState::Sealed(census) =

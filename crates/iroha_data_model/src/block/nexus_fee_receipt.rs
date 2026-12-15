@@ -1,8 +1,11 @@
 //! Source/charge shape checks for receipt-bearing canonical execution outputs.
 //! These checks do not authenticate execution, a fee policy, or finality.
 
-use super::{NexusFeeReceipt, NexusFeeSettlementV1};
+use std::sync::OnceLock;
+
+use super::{NexusFeeReceipt, NexusFeeScheduleInputs, NexusFeeSettlementV1};
 use crate::{
+    block::execution_output::ExecutionOutputV1,
     nexus::FeeDebitSource,
     transaction::{FeeChargeKind, TransactionEntrypoint, fee_metered_bytes},
 };
@@ -13,7 +16,85 @@ use iroha_primitives::numeric::{Numeric, Quantity};
 /// It includes the typed payer/program and every schedule field.
 pub const MAX_NEXUS_FEE_RECEIPT_BYTES: usize = 16 * 1024;
 
+// The standalone receipt and the enclosing Network row have distinct
+// canonical frames. Keep only successful counts, never bytes or a verdict.
+struct FlatFeeLengths {
+    receipt: OnceLock<usize>,
+    output: OnceLock<usize>,
+}
+
+fn measured_len(
+    value: &impl norito::NoritoSerialize,
+    slot: Option<&OnceLock<usize>>,
+) -> Result<usize, norito::Error> {
+    let Some(slot) = slot else {
+        return norito::canonical_frame_len(value);
+    };
+    if let Some(&bytes) = slot.get() {
+        return Ok(bytes);
+    }
+    let bytes = norito::canonical_frame_len(value)?;
+    // Another thread measuring this same shape may have published first.
+    let _ = slot.set(bytes);
+    Ok(bytes)
+}
+
 impl NexusFeeReceipt {
+    /// At an unmetered root a direct, integral flat fee has exactly one
+    /// variable width. Both quantities have the same signed mantissa width.
+    /// The other quantities are canonical zeros, the account and asset have
+    /// fixed byte lengths, and the IDs, counters and height are fixed-width.
+    /// This fixes every enclosing length prefix, including varint boundaries.
+    fn flat_fee_lengths(&self) -> Option<&'static FlatFeeLengths> {
+        if !norito::core::unmetered_encode_root() {
+            return None;
+        }
+        let Self {
+            version: _,
+            source_id: _,
+            dataspace_id: _,
+            lane_id: _,
+            block_height: _,
+            debit_source: FeeDebitSource::Account(_),
+            fee_asset_id: _,
+            program_revision: None,
+            lease_id: None,
+            fee_amount,
+            settlement: NexusFeeSettlementV1::Burn,
+            schedule:
+                NexusFeeScheduleInputs {
+                    tx_bytes_len: _,
+                    instruction_count: _,
+                    gas_used: _,
+                    base_fee,
+                    per_byte_fee,
+                    per_instruction_fee,
+                    per_gas_unit_fee,
+                },
+        } = self
+        else {
+            return None;
+        };
+        if fee_amount.scale() != 0
+            || base_fee.scale() != 0
+            || fee_amount.mantissa() != base_fee.mantissa()
+            || [per_byte_fee, per_instruction_fee, per_gas_unit_fee]
+                .iter()
+                .any(|rate| rate.scale() != 0 || !rate.is_zero())
+        {
+            return None;
+        }
+        // Cover the signed encodings of every positive u64, including its
+        // possible sign byte. Wider amounts take the ordinary traversal.
+        static WIDTHS: [FlatFeeLengths; 9] = [const {
+            FlatFeeLengths {
+                receipt: OnceLock::new(),
+                output: OnceLock::new(),
+            }
+        }; 9];
+        WIDTHS.get(fee_amount.mantissa().twos_byte_len().checked_sub(1)?)
+    }
+
     /// Bind public receipt structure to the exact network input and applying height.
     /// Consensus execution/finality must independently authenticate the charge.
     /// The metered byte count is the one execution bills, [`fee_metered_bytes`]
@@ -35,6 +116,7 @@ impl NexusFeeReceipt {
                 return Err("Nexus receipt source has no executed signed payload".into());
             }
         };
+        let flat = self.flat_fee_lengths();
         if self.version != Self::VERSION
             || self.source_id != *Hash::from(input.hash()).as_ref()
             || self.block_height != height
@@ -42,7 +124,8 @@ impl NexusFeeReceipt {
             || self.fee_amount.is_zero()
             || self.lease_id.is_some()
             || self.settlement != NexusFeeSettlementV1::Burn
-            || norito::canonical_frame_len(self).map_err(|error| error.to_string())?
+            || measured_len(self, flat.map(|lengths| &lengths.receipt))
+                .map_err(|error| error.to_string())?
                 > MAX_NEXUS_FEE_RECEIPT_BYTES
         {
             return Err("Nexus receipt source, direct settlement or size differs".into());
@@ -73,6 +156,12 @@ impl NexusFeeReceipt {
         {
             return Err("Nexus receipt differs from its original signed fee intent".into());
         }
+        // The shape check already established exact equality with the
+        // bounded integer base and three scale-zero rates of zero. All
+        // products and additions are exact for every u64 count.
+        if flat.is_some() {
+            return Ok(());
+        }
         let mut amount = self.schedule.base_fee.clone();
         for (unit, count) in [
             (&self.schedule.per_byte_fee, self.schedule.tx_bytes_len),
@@ -93,6 +182,35 @@ impl NexusFeeReceipt {
             return Err("Nexus receipt amount differs from actual schedule inputs".into());
         }
         Ok(())
+    }
+}
+
+impl ExecutionOutputV1 {
+    /// Count the complete canonical frame of an output for budget accounting.
+    /// Only a plain Network terminal or empty direct flat-fee success has a
+    /// reusable count. The input index is a fixed-width u32 in both cases.
+    pub(in crate::block) fn budget_frame_len(&self) -> Result<usize, norito::Error> {
+        static TERMINAL: OnceLock<usize> = OnceLock::new();
+        let slot = match self {
+            Self::Network(row)
+                if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                    && row.result.batch_transfer_outcomes().is_empty()
+                    && row.result.contract_events().is_empty()
+                    && row.completions.is_empty() =>
+            {
+                row.result
+                    .nexus_fee_receipt()
+                    .and_then(NexusFeeReceipt::flat_fee_lengths)
+                    .map(|lengths| &lengths.output)
+            }
+            Self::Network(_)
+                if norito::core::unmetered_encode_root() && self.is_output_limit_rejection() =>
+            {
+                Some(&TERMINAL)
+            }
+            _ => None,
+        };
+        measured_len(self, slot)
     }
 }
 
@@ -188,6 +306,141 @@ mod tests {
             result,
             completions: Vec::new(),
         })
+    }
+
+    #[test]
+    fn flat_fee_counts_match_every_signed_width_and_exact_budget() {
+        let (_, mut receipt) = fixture(false);
+        let mut outputs = Vec::new();
+        for width in 1..=9 {
+            let next = 1_u128 << (8 * width - 1);
+            for amount in [next - 1, next] {
+                receipt.fee_amount = Quantity::from(amount);
+                receipt.schedule.base_fee = receipt.fee_amount.clone();
+                receipt.schedule.tx_bytes_len = if amount == next { 0 } else { u64::MAX };
+                receipt.source_id = [if amount == next { 255 } else { 0 }; 32];
+                receipt.block_height = receipt.schedule.tx_bytes_len;
+                let lengths = receipt.flat_fee_lengths();
+                assert_eq!(lengths.is_some(), amount < (1_u128 << 71));
+                assert_eq!(
+                    measured_len(&receipt, lengths.map(|s| &s.receipt)).unwrap(),
+                    norito::encode_canonical(&receipt).unwrap().len()
+                );
+                let mut output = row(Some(receipt.clone()), None);
+                let ExecutionOutputV1::Network(network) = &mut output else {
+                    unreachable!()
+                };
+                network.input_index = if amount == next { 0 } else { u32::MAX };
+                outputs.push(output);
+            }
+        }
+        outputs.extend([
+            ExecutionOutputV1::network_output_limit_rejection(0),
+            ExecutionOutputV1::network_output_limit_rejection(u32::MAX),
+            row(None, Some(400)),
+            row(Some(fixture(true).1), None),
+            row(None, None),
+        ]);
+        let mut total = 0;
+        let mut largest = 0;
+        for output in &outputs {
+            let len = norito::encode_canonical(output).unwrap().len();
+            assert_eq!(output.budget_frame_len().unwrap(), len);
+            largest = largest.max(len as u64);
+            total += len as u64;
+        }
+        let mut limits = ExecutionOutputLimits {
+            max_outputs: outputs.len().try_into().unwrap(),
+            max_output_bytes: largest,
+            max_total_output_bytes: total,
+            max_executed_wire_bytes: total,
+        };
+        limits.validate_outputs(&outputs).unwrap();
+        limits.max_total_output_bytes -= 1;
+        assert_eq!(
+            limits.validate_outputs(&outputs).unwrap_err(),
+            "execution output aggregate exceeds applying byte policy"
+        );
+    }
+
+    #[test]
+    fn flat_fee_requires_the_actual_base_and_three_zero_integer_rates() {
+        let (input, mut direct) = fixture(false);
+        direct.schedule.gas_used = u64::MAX;
+        direct.schedule.instruction_count = u64::MAX;
+        direct.validate_for_network_input(&input, 42).unwrap();
+        assert!(direct.flat_fee_lengths().is_some());
+        for mut receipt in [fixture(true).1, direct.clone()] {
+            if receipt.program_revision.is_none() {
+                receipt.fee_amount = "0.2".parse().unwrap();
+                receipt.schedule.base_fee = receipt.fee_amount.clone();
+            }
+            assert!(receipt.flat_fee_lengths().is_none());
+        }
+        for rate in 0..3 {
+            let mut receipt = direct.clone();
+            let schedule = &mut receipt.schedule;
+            let unit = match rate {
+                0 => &mut schedule.per_byte_fee,
+                1 => &mut schedule.per_instruction_fee,
+                _ => &mut schedule.per_gas_unit_fee,
+            };
+            *unit = Quantity::from(1_u32);
+            assert!(receipt.flat_fee_lengths().is_none());
+            assert!(receipt.validate_for_network_input(&input, 42).is_err());
+        }
+        direct.schedule.base_fee = Quantity::from(1_u32);
+        assert!(direct.flat_fee_lengths().is_none());
+        assert!(direct.validate_for_network_input(&input, 42).is_err());
+    }
+
+    #[test]
+    fn warm_frame_counts_keep_bounded_work_and_active_decode_checks() {
+        use norito::core::{
+            EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work,
+            with_cumulative_encode_work,
+        };
+        let (_, receipt) = fixture(false);
+        let rows = [
+            ExecutionOutputV1::network_output_limit_rejection(0),
+            row(Some(receipt.clone()), None),
+        ];
+        for output in &rows {
+            let warm = output.budget_frame_len().unwrap();
+            let charge = |use_budget: bool| {
+                let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+                let len = with_cumulative_encode_work(&mut budget, || {
+                    with_bounded_encode_work(
+                        EncodeWorkLimits {
+                            max_frame_bytes: 1 << 20,
+                            max_byte_visits: usize::MAX,
+                            max_operations: usize::MAX,
+                            max_depth: 256,
+                        },
+                        || {
+                            assert!(receipt.flat_fee_lengths().is_none());
+                            if use_budget {
+                                output.budget_frame_len()
+                            } else {
+                                norito::canonical_frame_len(output)
+                            }
+                        },
+                    )
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(warm, len);
+                (
+                    budget.remaining_byte_visits(),
+                    budget.remaining_operations(),
+                )
+            };
+            assert_eq!(charge(true), charge(false));
+        }
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert!(receipt.flat_fee_lengths().is_none()),
+        );
     }
 
     #[test]

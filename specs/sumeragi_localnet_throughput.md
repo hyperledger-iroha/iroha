@@ -486,6 +486,14 @@ checking each pending baseline also determines whether its key adds a row.
 The census counts explicit journal rows during verification, distinguishing
 an explicitly empty entry from one with no stored row.
 
+For at least 256 entries at an unmetered root, the census can seal
+independent immutable tapes on the existing execution pool. The first
+seal initializes the prepaid backing. Workers replace the remaining
+positions in chunks of 64 and combine only checked nonnegative counts.
+A refused pass discards its rows and replays in source order to report
+the original first failure. Serial and parallel passes use the same
+inventory order and allocation credit.
+
 When a block's external execution contexts share the same lane, data space,
 routing digest and ordered route legs, the compact encoder can stage one
 canonical row in 256 bytes. It replaces the fixed-width entrypoint hash
@@ -507,16 +515,31 @@ including the signature and witness. Scratch misses and active accounting
 scopes use the streaming typed hash. Prepared inputs keep their original
 identity checks.
 
-Ordinary storage children keep both checkpoint borrows from the start.
-Inlining their constructors lets the compiler initialize the deferred
-checkpoints directly in the World journal. Only prepaid checkpoints need
-a link to displaced parent buffers.
-Opening a deferred checkpoint checks its cursor and generation. A first
-edit installs the touch set and cleanup guard before cloning a key.
-An untouched child has exclusive borrows of the two checked cursors.
-Applying it checks both failure flags and confirms that both checkpoints
-remain deferred before advancing the applied count. Edited children
-recheck both cursors and retain their cleanup and rollback guards.
+For a single network asset transfer with a direct Nexus limit, no gas
+limit, no attachments and empty metadata, equal compact leaf widths
+imply equal enclosing lengths. Each thread can reuse its last successful
+payload measurement for the same instruction form, registered wire ID
+length, scope, nonce and lifetime presence, and signed widths of both
+quantities. Registry replacement during measurement prevents caching.
+Every witness is still measured. Direct account burns with equal
+integer base and fee and three integer zero rates can also reuse
+measured receipt and output lengths by signed width. Payer, height,
+source, asset, fee cap and metered bytes remain checked. Nested or
+metered encodings perform the ordinary work.
+
+For an unmerged proposal, the encoder can write canonical fields and
+patch lengths and checksum in the reserved destination. A size mismatch,
+merged suffix or active codec budget uses the ordinary writer. This
+preserves the original custody and availability checks.
+
+The World journal opens 298 ordinary map children as two-pointer slots.
+Each checks both writer cursors and generations at entry and retains
+exclusive use of its block. First access creates the boxed ordinary
+journal with its cleanup and rollback guards. An untouched child still
+checks the parent and advances its applied count once on application.
+Sparse transfers move fewer bytes at entry. Reading every map pays for
+one allocation per map. Prepaid maps, cells, triggers and quantity
+journals retain their existing reservation and rollback paths.
 
 Native state keys use account text. The formatter converts each 50-byte ID
 in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a

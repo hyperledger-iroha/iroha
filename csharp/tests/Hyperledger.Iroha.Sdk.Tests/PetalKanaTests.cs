@@ -666,7 +666,13 @@ public sealed class PetalKanaTests
         foreach (var (frame, size, supersample, crc) in new[]
         {
             ((ushort)0, 512, 2, 0xA5FC_B896u),
-            ((ushort)1, 300, 3, 0xC9C5_E549u),
+            ((ushort)1, 256, 1, 0x9147_6180u),
+            ((ushort)1, 300, 3, 0xA222_ACF2u),
+            ((ushort)1, 320, 2, 0x9842_C877u),
+            ((ushort)0, 320, 2, 0x9725_81F8u),
+            ((ushort)6, 320, 3, 0x315A_B5E0u),
+            ((ushort)0, 438, 2, 0xBB2F_3584u),
+            ((ushort)0, 439, 2, 0x38D7_E7DAu),
             ((ushort)6, 777, 4, 0xB717_F523u),
         })
         {
@@ -685,6 +691,115 @@ public sealed class PetalKanaTests
         {
             var rgb = PetalRenderer.Render(cells, new PetalRenderOptions { Size = 768, Supersample = 2 });
             Assert.True(crc == PetalCrc32C.Compute(rgb.Data), $"turn test frame: {PetalCrc32C.Compute(rgb.Data):X8}, expected {crc:X8}");
+        }
+    }
+
+    [Fact]
+    public void CompactReadUsesDistortedGlyphSizeAndKeepsBothEndpoints()
+    {
+        static bool Eligible(double pixels, double distortion = 0)
+        {
+            var shift = pixels * PetalLayout.Center;
+            var transform = new PetalHomography(0, -pixels, shift, pixels, 0, -shift, 0, 0, PetalLayout.KanaGlyphBox);
+            return PetalKana.CanReadCompact(new PetalPose(transform, distortion, new PetalPoint(0, 0), 9));
+        }
+        Assert.False(Eligible(4.99));
+        Assert.True(Eligible(5));
+        Assert.True(Eligible(7.5));
+        Assert.False(Eligible(7.51));
+        Assert.False(Eligible(6, 0.3));
+    }
+
+    [Fact]
+    public void CompactScoresUseTheNeighbourMaskEvenAtZeroContrast()
+    {
+        var taps = Enumerable.Repeat((byte)127, 36).ToArray();
+        var dark = PetalKana.CompactGlyph(taps, 127, light: false, mask: 10);
+        Assert.Equal((byte)8, dark.Glyph);
+        Assert.Equal(114.0 * 114 / (114 * 114 + 65536), dark.Probability);
+        var light = PetalKana.CompactGlyph(taps, 127, light: true, mask: 15);
+        Assert.Equal((byte)6, light.Glyph);
+        Assert.Equal(81.0 / (81 + 65536), light.Probability);
+    }
+
+    [Fact]
+    public void CompactReadRecoversBothBandsFromBlurred320PixelCardAt480p()
+    {
+        // 60% fill at 259°, sigma 1.6 px. The pilot search alone reads only the polarity lanes.
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "petal", "narrow_320_480p.y");
+        var image = new PetalLuma(640, 480, File.ReadAllBytes(path));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var payload = Enumerable.Range(0, 900).Select(i => unchecked((byte)((uint)i * 2_654_435_761u >> 11))).ToArray();
+        var stream = new PetalStreamEncoder(payload, 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, 41_881);
+        var truth = stream.LaneData(header.Frame);
+        var next = header with { Frame = (ushort)(header.Frame + 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, next);
+        ReadOnlySpan<int> corrected = [0, 10, 0, 8];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = lanes[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(corrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(PetalKana.IsGlyph(lane) ? 7 : 0, result.Result.Erasures);
+        }
+        var skipped = PetalKana.ReadKana(image, decoded.Frame, header, [true, false]);
+        Assert.Null(skipped[0]);
+        Assert.Null(skipped[1]);
+        Assert.Equal(truth.Lane(PetalKanaLane.K1), skipped[3]?.Result.Data);
+        var wrong = header with { Tag = (byte)(header.Tag ^ 1) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
+    }
+
+    [Fact]
+    public void CompactRetryRecoversBothLegacyBandsWithoutReusingPredictions()
+    {
+        // At 60% fill the uncorrected guesses recover only P0 and P1 on this 480p capture.
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "petal", "narrow_320_legacy.y");
+        var image = new PetalLuma(640, 480, File.ReadAllBytes(path));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var stream = new PetalStreamEncoder(PetalTestSupport.Payload(15_411, 20_261_215), 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, 36_937);
+        var truth = stream.LaneData(header.Frame);
+        var adjacent = header with { Frame = (ushort)(header.Frame - 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, adjacent);
+        ReadOnlySpan<int> corrected = [0, 19, 0, 18];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = lanes[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(corrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(PetalKana.IsGlyph(lane) ? 7 : 0, result.Result.Erasures);
+        }
+        var wrong = header with { Frame = (ushort)(header.Frame + 2) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
+        var first = PetalKana.ReadKana(image, decoded.Frame, header, [false, true]);
+        Assert.Equal(truth.Lane(PetalKanaLane.K0), first[1]?.Result.Data);
+        Assert.Null(first[2]);
+        Assert.Null(first[3]);
+
+        // Dimming the same plane makes K0 require the optical correction.
+        var pixels = Array.ConvertAll(image.Data, v => (byte)(9 * v / 10));
+        var dim = new PetalLuma(640, 480, pixels);
+        var dimFrame = PetalDecoder.Decode(dim);
+        Assert.True(dimFrame.Success);
+        var recovered = PetalKana.ReadKana(dim, dimFrame.Frame, adjacent);
+        ReadOnlySpan<int> dimCorrected = [0, 24, 0, 19];
+        ReadOnlySpan<int> dimErasures = [0, 15, 0, 7];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = recovered[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(dimCorrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(dimErasures[(int)lane], result.Result.Erasures);
         }
     }
 

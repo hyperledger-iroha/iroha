@@ -1158,7 +1158,8 @@ class PetalImageDecodeTest {
         val encoder = PetalStreamEncoder(PetalTestSupport.payload(700, 2), 2)
         val expected = listOf(
             Triple(0, PetalRenderOptions(512, 2), 0xA5FC_B896.toInt()),
-            Triple(1, PetalRenderOptions(300, 3), 0xC9C5_E549.toInt()),
+            Triple(1, PetalRenderOptions(300, 3), 0xA222_ACF2.toInt()),
+            Triple(1, PetalRenderOptions(320, 2), 0x9842_C877.toInt()),
             Triple(6, PetalRenderOptions(777, 4), 0xB717_F523.toInt()),
         )
         for ((frame, options, crc) in expected) {
