@@ -8,10 +8,36 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Ports of the reference `image`, `geometry`, `locate`, `decode` and `render` tests plus robustness tests. */
 class PetalImageDecodeTest {
+    @Test
+    fun cameraCopiesReuseStorageWithoutAdvancingOrRetainingThePlane() {
+        val expected = byteArrayOf(1, 2, 3, 4, 5, 6)
+        val scratch = ByteArray(expected.size)
+        for ((rowStride, pixelStride) in listOf(3 to 1, 8 to 1, 7 to 2)) {
+            val source = ByteBuffer.allocateDirect(24)
+            val start = 3
+            for (i in expected.indices) source.put(start + i / 3 * rowStride + i % 3 * pixelStride, expected[i])
+            val view = source.asReadOnlyBuffer()
+            view.position(start)
+            val end = start + rowStride + 2 * pixelStride + 1
+            view.limit(end) // Last row has no trailing padding.
+            scratch.fill(0)
+            assertSame(scratch, PetalLuma.copyPlane(view, 3, 2, rowStride, pixelStride, scratch))
+            val owned = PetalLuma.fromPlane(view, 3, 2, rowStride, pixelStride)
+            assertEquals(start, view.position())
+            assertEquals(end, view.limit())
+            source.put(start, 0)
+            assertContentEquals(expected, scratch)
+            scratch.fill(0)
+            assertContentEquals(expected, owned.data())
+            assertEquals(3, PetalLuma.copyPlane(view, 3, 1, rowStride, pixelStride, scratch).size)
+        }
+    }
+
     @Test
     fun bilinearSamplingInterpolatesBetweenPixelCentres() {
         val image = assertNotNull(PetalLuma.fromRaw(2, 1, byteArrayOf(0, 100)))
@@ -1007,9 +1033,9 @@ class PetalImageDecodeTest {
         // stream (turned petals and katakana tiles included).
         val encoder = PetalStreamEncoder(PetalTestSupport.payload(700, 2), 2)
         val expected = listOf(
-            Triple(0, PetalRenderOptions(512, 2), 0xCE04_6763.toInt()),
-            Triple(1, PetalRenderOptions(300, 3), 0x45EE_D0F5),
-            Triple(6, PetalRenderOptions(777, 4), 0xE0E9_E9D9.toInt()),
+            Triple(0, PetalRenderOptions(512, 2), 0xA5FC_B896.toInt()),
+            Triple(1, PetalRenderOptions(300, 3), 0xC9C5_E549.toInt()),
+            Triple(6, PetalRenderOptions(777, 4), 0xB717_F523.toInt()),
         )
         for ((frame, options, crc) in expected) {
             val rgb = PetalRenderer.render(encoder.cells(frame), options)

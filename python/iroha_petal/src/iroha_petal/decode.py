@@ -18,7 +18,7 @@ homography sit far outside the field. Field lanes the finder levels leave
 unread are read again from *local levels*, every cell rescaled by its
 neighbourhood, so shadows, glare, banding and veiling light cancel.
 
-A camera sees each shown frame two to four times. :func:`field_evidence` keeps
+A camera can capture a recovery card several times. :func:`field_evidence` keeps
 what one capture shows of the petal field, and :func:`merge_fields` reads the
 field lanes from the average of several captures of one shown frame, which
 recovers lanes that noise, display banding or hand shake cost each capture

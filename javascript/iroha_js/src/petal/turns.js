@@ -8,7 +8,8 @@
 // toward its neighbours and the field lanes read as before; a camera that
 // resolves the petals' shapes also reads the sector's turn lane.
 //
-// The turn lane of a sector is one Reed-Solomon codeword, RS(90, 68),
+// The turn lane has a 90-byte core and up to 16 extra parity symbols on
+// complete groups of four more lit petals. The RS(90, 68) core is
 // XOR-whitened: four fountain atoms from the repair range (ids from
 // `TURN_ID_BASE`, see `turnFirstId`) and a CRC-32C check that binds them to the
 // stream tag, frame and sector of the field lane they ride on (`turnCheck`).
@@ -48,7 +49,7 @@ import {
   petalLitAlong,
 } from "./layout.js";
 import { PetalXorshift32 } from "./prng.js";
-import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE } from "./rs.js";
+import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE, gfExp, gfInv, gfMul, rsCorrect } from "./rs.js";
 import { PetalError, clamp, fmax, fmin, requireIndex, toBytes, totalCmp } from "./support.js";
 
 // Nothing at the top level of this module reads a binding of `lanes.js`, which imports this module
@@ -58,7 +59,7 @@ import { PetalError, clamp, fmax, fmin, requireIndex, toBytes, totalCmp } from "
 export const TURN_POSITIONS = 4;
 /** Bits one carrier shows. */
 export const TURN_BITS = 2;
-/** Carrier petals of a sector. */
+/** Core carrier petals of a sector. */
 export const TURN_CARRIERS = 360;
 /** Codeword length of a turn lane in bytes. */
 export const TURN_WORD = (TURN_CARRIERS * TURN_BITS) / 8;
@@ -66,6 +67,10 @@ export const TURN_WORD = (TURN_CARRIERS * TURN_BITS) / 8;
 export const TURN_PARITY = 22;
 /** Data bytes of a turn lane: the atoms, then their check. */
 export const TURN_DATA = TURN_WORD - TURN_PARITY;
+const TURN_EXTRA = 16;
+const FULL_PARITY = TURN_PARITY + TURN_EXTRA;
+const FULL_WORD = TURN_WORD + TURN_EXTRA;
+export const MAX_SECTOR_CARRIERS = FULL_WORD * 4;
 /** Atoms carried by each turn lane. */
 export const TURN_ATOMS = 4;
 /** Bytes of the check that closes a turn lane's data. */
@@ -190,19 +195,20 @@ export function carrierOrder(sector) {
 
 /**
  * Writes the carriers of `sector` under the lit map `petals` (one flag per field cell) to
- * `out` from `offset`; returns whether the sector has all `TURN_CARRIERS` of them.
+ * `out` from `offset`. Returns the number of carriers in complete groups
+ * of four, or zero if the sector cannot carry its core.
  */
-export function carriersInto(petals, sector, out, offset) {
+export function carriersInto(petals, sector, out, offset, limit = TURN_CARRIERS) {
   const order = carrierOrderTable()[sector];
   let count = 0;
-  for (let index = 0; index < order.length && count < TURN_CARRIERS; index += 1) {
+  for (let index = 0; index < order.length && count < limit; index += 1) {
     const cell = order[index];
     if (petals[cell]) {
       out[offset + count] = cell;
       count += 1;
     }
   }
-  return count === TURN_CARRIERS;
+  return count < TURN_CARRIERS ? 0 : count & ~3;
 }
 
 /**
@@ -310,14 +316,40 @@ export function turnPacket(header, sector, data) {
   return Object.freeze({ header: lane, firstId: turnFirstId(frame, sector), atoms: Object.freeze(atoms) });
 }
 
+// The first 90 positions of RS(106,68) scale to the core RS(90,68)
+// using the product over the 16 extra evaluation points. Keep both
+// multiplier tables, so the encoder and reader only multiply per symbol.
+const FULL_RS = new PetalReedSolomon(FULL_PARITY);
+const SCALE = new Uint8Array(TURN_WORD);
+const INVERSE = new Uint8Array(TURN_WORD);
+for (let i = 0; i < TURN_WORD; i += 1) {
+  const point = gfExp(FULL_WORD - 1 - i);
+  let product = 1;
+  for (let j = 0; j < TURN_EXTRA; j += 1) product = gfMul(product, point ^ gfExp(j));
+  SCALE[i] = product;
+  INVERSE[i] = gfInv(product);
+}
+
+/** Extend a whitened core into exactly the number of complete symbols visible. */
+export function extendTurnWord(sector, core, length) {
+  if (length === TURN_WORD) return core;
+  const mask = TURN_SPECS[sector].whitening;
+  const data = new Uint8Array(TURN_DATA);
+  for (let i = 0; i < TURN_DATA; i += 1) data[i] = gfMul(core[i] ^ mask[i], INVERSE[i]);
+  const word = FULL_RS.encode(data);
+  word.set(core);
+  for (let i = TURN_WORD; i < length; i += 1) word[i] ^= mask[i];
+  return word.subarray(0, length);
+}
+
 const TURN_RS = new PetalReedSolomon(TURN_PARITY);
 // "TRN0" ... "TRN3"
 const TURN_SPECS = Object.freeze(
   Array.from({ length: SECTORS }, (_, sector) => {
     const whiteningSeed = 0x54524e30 + sector;
     const rng = new PetalXorshift32(whiteningSeed);
-    const whitening = new Uint8Array(TURN_WORD);
-    for (let index = 0; index < TURN_WORD; index += 1) {
+    const whitening = new Uint8Array(FULL_WORD);
+    for (let index = 0; index < FULL_WORD; index += 1) {
       whitening[index] = rng.nextByte();
     }
     return Object.freeze({
@@ -339,7 +371,7 @@ const TURN_SPECS = Object.freeze(
  * xorshift32 seeded `0x54524E30 + sector` ("TRN0" ... "TRN3"); a copy.
  */
 export function turnWhitening(sector) {
-  return TURN_SPECS[requireSector(sector)].whitening.slice();
+  return TURN_SPECS[requireSector(sector)].whitening.slice(0, TURN_WORD);
 }
 
 /**
@@ -434,7 +466,7 @@ const WINDOW_LOW = Math.floor(GRID_POINTS / 10);
 /** ... and the 98th (the 166th smallest) becomes 1. */
 const WINDOW_HIGH = Math.floor((GRID_POINTS * 98) / 100);
 /** Carriers of a capture whose four sectors decoded. */
-const MAX_CARRIERS = SECTORS * TURN_CARRIERS;
+const MAX_CARRIERS = SECTORS * MAX_SECTOR_CARRIERS;
 /** The smallest samples of a window kept to find its `WINDOW_LOW`-th smallest ... */
 const LOW_KEEP = WINDOW_LOW + 1;
 /** ... and the largest kept to find its `WINDOW_HIGH`-th smallest. */
@@ -546,20 +578,23 @@ function tables() {
     }
     const cover = petalCoverage();
     const templates = TURN_BLURS.map((sigma) => blurredTemplate(cover, sigma));
-    const kernels = templates.map((table) =>
+    const models = templates.map((table) =>
       Array.from({ length: TURN_POSITIONS }, (_, k) => {
         const sin = TURN_SIN[k];
         const cos = TURN_COS[k];
-        const kernel = new Float64Array(GRID_POINTS);
+        const model = new Float64Array(GRID_POINTS);
         for (let index = 0; index < GRID_POINTS; index += 1) {
           const a = gridA[index];
           const b = gridB[index];
-          kernel[index] = gridW[index] * templateAt(table, a * cos + b * sin, -a * sin + b * cos);
+          model[index] = templateAt(table, a * cos + b * sin, -a * sin + b * cos);
         }
-        return kernel;
+        return model;
       }),
     );
-    readerTables = { gridA, gridB, gridW, templates, kernels };
+    // Keep the unweighted centre petal too. Its samples are identical for
+    // every carrier at this blur and turn, only the neighbours vary.
+    const kernels = models.map((turns) => turns.map((model) => model.map((v, i) => gridW[i] * v)));
+    readerTables = { gridW, templates, kernels, models };
   }
   return readerTables;
 }
@@ -656,6 +691,13 @@ function readerBuffers() {
     };
   }
   return buffers;
+}
+
+/** Build the shared geometry and workspace before timing a repeatable turn read. */
+export function prepareTurnReader() {
+  readerBuffers();
+  tables();
+  neighbours();
 }
 
 // Small scratch values of the reader's helpers.
@@ -989,8 +1031,8 @@ export function decideWindow(window, kernels) {
  *    neighbours' templates at their latest turns subtracted.
  *
  * @returns {{headers: Array<{tag: number, frame: number} | null>,
- *   ranges: Array<number | null>, count: number, fitted: number} | null}
- *   `ranges[s]` is the index of sector `s`'s first carrier (its carriers follow in order)
+ *   ranges: Array<{first: number, size: number} | null>, count: number, fitted: number} | null}
+ *   `ranges[s]` holds the first carrier index and count of sector `s`
  */
 function decideTurns(image, frame, need, limit) {
   const work = readerBuffers();
@@ -1016,16 +1058,17 @@ function decideTurns(image, frame, need, limit) {
   let needed = false;
   for (let sector = 0; sector < SECTORS; sector += 1) {
     if (headers[sector] === null) continue;
-    if (carriersInto(lit, sector, cells, count)) {
-      ranges[sector] = count;
-      count += TURN_CARRIERS;
+    const size = carriersInto(lit, sector, cells, count, MAX_SECTOR_CARRIERS);
+    if (size) {
+      ranges[sector] = { first: count, size };
+      count += size;
       needed ||= need[sector];
     }
   }
   if (!needed) {
     return null;
   }
-  const { gridA, gridB, gridW, templates, kernels } = tables();
+  const { gridW, templates, kernels, models } = tables();
   const near = neighbours();
   const pose = frame.pose;
   // the pose's smooth error, from the centroids of a sample of the carriers
@@ -1078,13 +1121,7 @@ function decideTurns(image, frame, need, limit) {
     let score = 0;
     for (let i = 0; i < count; i += SAMPLE_STEP) {
       const position = turnOf(i, blurKernels);
-      const sin = TURN_SIN[position];
-      const cos = TURN_COS[position];
-      for (let g = 0; g < GRID_POINTS; g += 1) {
-        const a = gridA[g];
-        const b = gridB[g];
-        model[g] = templateAt(table, a * cos + b * sin, -a * sin + b * cos);
-      }
+      model.set(models[candidate][position]);
       const cell = cells[i];
       for (let entry = near.start[cell]; entry < near.start[cell + 1]; entry += 1) {
         const other = near.cells[entry];
@@ -1141,35 +1178,49 @@ function decideTurns(image, frame, need, limit) {
 const NO_SKIP = Object.freeze([false, false, false, false]);
 const EVERY_SECTOR = Object.freeze([true, true, true, true]);
 
-/** The erasure schedule of a turn lane: 0, 1/8, 1/4, 1/3 and 1/2 of its parity (0, 2, 5, 7, 11). */
-const TURN_SCHEDULE = Object.freeze(
-  [0, TURN_PARITY >> 3, TURN_PARITY >> 2, Math.floor(TURN_PARITY / 3), TURN_PARITY >> 1].filter(
-    (erasures, index, steps) => index === 0 || steps[index - 1] !== erasures,
-  ),
-);
-
-/**
- * Tries Reed-Solomon with 0, 2, 5, 7 and 11 of the least confident bytes erased (ties keep byte
- * order) and accepts the first result whose check matches.
- */
-function decodeTurnWord(sector, header, word, confidence) {
-  const order = [];
-  for (let index = 0; index < word.length; index += 1) order.push(index);
-  // a stable sort, like the reference's
+/** Leave clean reads free of sorting. A punctured code only ranks observed bytes. */
+function tryTurnWord(word, confidence, parity, attempt) {
+  let result = attempt(word, []);
+  if (result !== null) return result;
+  const order = Array.from(word.keys());
   order.sort((a, b) => totalCmp(confidence[a], confidence[b]));
-  for (const erasures of TURN_SCHEDULE) {
-    const positions = order.slice(0, erasures);
-    const trial = Uint8Array.from(word);
+  const trial = Uint8Array.from(word);
+  for (const count of [parity >> 3, parity >> 2, Math.floor(parity / 3), parity >> 1]) {
+    const positions = order.slice(0, count);
     for (const position of positions) trial[position] = 0;
-    const result = decodeLaneCountedStatus(TURN_SPECS[sector], trial, positions);
-    if (typeof result === "number") {
-      continue;
-    }
-    if (checks(header, sector, result.data)) {
-      return Object.freeze({ data: result.data, corrected: result.corrected, erasures: positions.length });
-    }
+    result = attempt(trial, positions);
+    if (result !== null) return result;
   }
   return null;
+}
+
+/** The additional parity is used only if the core cannot be verified. */
+export function decodeTurnWord(sector, header, word, confidence) {
+  const spec = TURN_SPECS[sector];
+  const core = tryTurnWord(word.subarray(0, TURN_WORD), confidence, TURN_PARITY, (trial, positions) => {
+    const result = decodeLaneCountedStatus(spec, trial, positions);
+    if (typeof result === "number" || !checks(header, sector, result.data)) return null;
+    return Object.freeze({ data: result.data, corrected: result.corrected, erasures: positions.length });
+  });
+  if (core !== null || word.length === TURN_WORD) return core;
+  const observed = new Uint8Array(word.length);
+  for (let i = 0; i < word.length; i += 1) {
+    const value = word[i] ^ spec.whitening[i];
+    observed[i] = i < TURN_WORD ? gfMul(value, INVERSE[i]) : value;
+  }
+  // Every omitted symbol is an erasure, with no confidence rank or measured correction.
+  const missing = FULL_WORD - word.length;
+  const punctures = Array.from({ length: missing }, (_, i) => word.length + i);
+  return tryTurnWord(observed, confidence, word.length - TURN_DATA, (trial, positions) => {
+    const full = new Uint8Array(FULL_WORD);
+    full.set(trial);
+    const corrected = rsCorrect(FULL_PARITY, full, punctures.concat(positions));
+    if (corrected < 0) return null;
+    const data = full.slice(0, TURN_DATA);
+    for (let i = 0; i < TURN_DATA; i += 1) data[i] = gfMul(data[i], SCALE[i]);
+    if (!checks(header, sector, data)) return null;
+    return Object.freeze({ data, corrected: Math.max(0, corrected - missing), erasures: positions.length });
+  });
 }
 
 function isByteArray(value) {
@@ -1210,8 +1261,8 @@ function readable(image, frame) {
  * The carriers of every decoded sector are decided (so that each carrier's neighbours are
  * modelled at their own turns), but only the lanes of the sectors not in `skip` are decoded, and
  * none when the image is too blurred to show turns. A lane passes when its Reed-Solomon codeword
- * decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's confidence is the
- * smallest lead of its four carriers' turns), into data whose {@link turnCheck} matches its
+ * decodes, first on the core and then with available parity, using confidence-ranked erasures
+ * (the smallest lead of the byte's four turns), into data whose {@link turnCheck} matches its
  * sector's field lane header. Returns the lane data (atoms and check) per sector.
  *
  * @param {{width: number, height: number, data: Uint8Array | Uint8ClampedArray}} image the luma
@@ -1242,14 +1293,15 @@ export function readTurns(image, frame, skip = NO_SKIP) {
   }
   const { positions, leads } = readerBuffers();
   for (let sector = 0; sector < SECTORS; sector += 1) {
-    const first = reading.ranges[sector];
+    const range = reading.ranges[sector];
     const header = reading.headers[sector];
-    if (first === null || header === null || skipped[sector]) {
+    if (range === null || header === null || skipped[sector]) {
       continue;
     }
-    const word = new Uint8Array(TURN_WORD);
-    const confidence = new Float64Array(TURN_WORD).fill(Number.MAX_VALUE);
-    for (let j = 0; j < TURN_CARRIERS; j += 1) {
+    const { first, size } = range;
+    const word = new Uint8Array(size >> 2);
+    const confidence = new Float64Array(word.length).fill(Number.MAX_VALUE);
+    for (let j = 0; j < size; j += 1) {
       word[j >> 2] |= TURN_LABELS[positions[first + j]] << (6 - 2 * (j & 3));
       confidence[j >> 2] = fmin(confidence[j >> 2], leads[first + j]);
     }

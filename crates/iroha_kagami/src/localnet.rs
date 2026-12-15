@@ -54,6 +54,8 @@ pub(crate) enum LocalnetPerfProfileArg {
     Throughput10kNpos,
     #[value(name = "20k-transfers")]
     Transfer20k,
+    #[value(name = "20k-transfers-1s")]
+    Transfer20kOneSecond,
 }
 impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
     fn from(value: LocalnetPerfProfileArg) -> Self {
@@ -63,6 +65,9 @@ impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
             }
             LocalnetPerfProfileArg::Throughput10kNpos => LocalnetPerfProfile::Throughput10kNpos,
             LocalnetPerfProfileArg::Transfer20k => LocalnetPerfProfile::Transfer20k,
+            LocalnetPerfProfileArg::Transfer20kOneSecond => {
+                LocalnetPerfProfile::Transfer20kOneSecond
+            }
         }
     }
 }
@@ -328,6 +333,12 @@ mod tests {
             (
                 "20k-transfers",
                 LocalnetPerfProfile::Transfer20k,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "20k-transfers-1s",
+                LocalnetPerfProfile::Transfer20kOneSecond,
                 "permissioned",
                 SumeragiConsensusMode::Permissioned,
             ),

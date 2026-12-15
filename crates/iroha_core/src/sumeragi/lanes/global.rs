@@ -299,10 +299,11 @@ impl LaneTransactions for QueueLaneTransactions {
             .begin_pending_payload_selection(&self.state, generation)
             .ok_or(LaneSelectionError::Changed)?;
         // Inspect shared queue handles; only the selected inputs are copied below.
-        let Some(pending) = self
-            .queue
-            .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
-        else {
+        let max_inputs = super::merge::block_capacity(view.world());
+        let Some(pending) = self.queue.bounded_pending_inputs(
+            &view,
+            crate::sumeragi::payload::queue_scan_limit(max_inputs),
+        ) else {
             return Ok((Vec::new(), None));
         };
         let routing = RoutingSnapshot::of(&view)?;
@@ -312,7 +313,6 @@ impl LaneTransactions for QueueLaneTransactions {
         // A certified fresh lane frame is merged whole, so it must fit one global block: its
         // inputs and its executed bytes take at most the block's input slots (§4.2), judged
         // at the next global height. A frame that does not fit is merged without effect.
-        let max_inputs = super::merge::block_capacity(view.world());
         let next_height = u64::try_from(view.height())
             .unwrap_or(u64::MAX)
             .saturating_add(1);

@@ -479,6 +479,50 @@ public struct PetalDrawList: Equatable, Sendable {
         return cells
     }()
 
+    private static let finderShapes = PetalLayout.finderCenters.map { center in
+        var petals: [Circle] = []
+        var notches: [Circle] = []
+        for petal in 0..<PetalLayout.finderPetals {
+            let (s, c) = PetalNumeric.sinCos(PetalLayout.finderPetalAngle(petal))
+            petals.append(Circle(
+                center: PetalPoint(
+                    x: center.x + PetalLayout.finderPetalDistance * c,
+                    y: center.y + PetalLayout.finderPetalDistance * s
+                ),
+                radius: PetalLayout.finderPetalRadius
+            ))
+            notches.append(Circle(
+                center: PetalPoint(
+                    x: center.x + PetalLayout.finderOuter * c,
+                    y: center.y + PetalLayout.finderOuter * s
+                ),
+                radius: PetalLayout.finderNotchRadius
+            ))
+        }
+        return Finder(
+            core: Circle(center: center, radius: PetalLayout.finderCore),
+            petals: petals,
+            notches: notches,
+            stamens: FinderAccent.offsets.map { offset in
+                Circle(
+                    center: PetalPoint(x: center.x + offset.x, y: center.y + offset.y),
+                    radius: FinderAccent.radius
+                )
+            }
+        )
+    }
+
+    private static let dotCenters: [[PetalPoint]] = (0..<PetalLayout.ringCount).map { ring in
+        let slots = PetalLayout.ringSlots[ring]
+        return (0..<slots).map { slot in
+            let (s, c) = PetalNumeric.sinCos(2 * Double.pi * Double(slot) / Double(slots))
+            return PetalPoint(
+                x: PetalLayout.center + PetalLayout.ringRadii[ring] * c,
+                y: PetalLayout.center + PetalLayout.ringRadii[ring] * s
+            )
+        }
+    }
+
     /// Colours of the frame.
     public let palette: PetalPalette
     /// The four corner finders, clockwise from top-left.
@@ -496,38 +540,7 @@ public struct PetalDrawList: Equatable, Sendable {
     /// Builds the draw list of `cells`.
     public init(cells: PetalFrameCells, palette: PetalPalette = .standard) {
         self.palette = palette
-        finders = PetalLayout.finderCenters.map { center in
-            var petals: [Circle] = []
-            var notches: [Circle] = []
-            for petal in 0..<PetalLayout.finderPetals {
-                let (s, c) = PetalNumeric.sinCos(PetalLayout.finderPetalAngle(petal))
-                petals.append(Circle(
-                    center: PetalPoint(
-                        x: center.x + PetalLayout.finderPetalDistance * c,
-                        y: center.y + PetalLayout.finderPetalDistance * s
-                    ),
-                    radius: PetalLayout.finderPetalRadius
-                ))
-                notches.append(Circle(
-                    center: PetalPoint(
-                        x: center.x + PetalLayout.finderOuter * c,
-                        y: center.y + PetalLayout.finderOuter * s
-                    ),
-                    radius: PetalLayout.finderNotchRadius
-                ))
-            }
-            return Finder(
-                core: Circle(center: center, radius: PetalLayout.finderCore),
-                petals: petals,
-                notches: notches,
-                stamens: FinderAccent.offsets.map { offset in
-                    Circle(
-                        center: PetalPoint(x: center.x + offset.x, y: center.y + offset.y),
-                        radius: FinderAccent.radius
-                    )
-                }
-            )
-        }
+        finders = Self.finderShapes
         backdrop = Self.backdropCells
         var petals: [Petal] = []
         petals.reserveCapacity(PetalLayout.fieldCells / 2 + 64)
@@ -543,17 +556,13 @@ public struct PetalDrawList: Equatable, Sendable {
         }
         self.petals = petals
         var dots: [Dot] = []
-        let tau = 2 * Double.pi
+        dots.reserveCapacity(cells.dots.count)
         for ring in 0..<PetalLayout.ringCount {
-            let slots = PetalLayout.ringSlots[ring]
             let color = palette.gradient(ring, of: PetalLayout.ringCount - 1)
-            for slot in 0..<slots where cells.dots[PetalLayout.ringOffset(ring) + slot] {
-                let (s, c) = PetalNumeric.sinCos(tau * Double(slot) / Double(slots))
+            let offset = PetalLayout.ringOffset(ring)
+            for slot in Self.dotCenters[ring].indices where cells.dots[offset + slot] {
                 dots.append(Dot(
-                    center: PetalPoint(
-                        x: PetalLayout.center + PetalLayout.ringRadii[ring] * c,
-                        y: PetalLayout.center + PetalLayout.ringRadii[ring] * s
-                    ),
+                    center: Self.dotCenters[ring][slot],
                     radius: PetalLayout.dotRadius,
                     color: color
                 ))

@@ -112,7 +112,7 @@ public sealed record PetalRenderOptions
 /// with native 2D APIs, as long as geometry, turns, glyphs and polarity match.
 /// </para>
 /// </remarks>
-public static class PetalRenderer
+public static partial class PetalRenderer
 {
     /// <summary>Height in pixels of a card rendered <paramref name="size"/> pixels wide: <c>size · 1668 / 1024</c>, rounded.</summary>
     /// <param name="size">Card width in pixels.</param>
@@ -180,8 +180,17 @@ public static class PetalRenderer
         var unit = PetalLayout.Canvas / size;
         var data = new byte[checked(size * height * 3)];
         var n = (uint)(s * s);
-        for (var py = 0; py < height; py++)
+        // The same columns are sampled on every row. Keep the original calculation
+        // order so points on a glyph or petal edge get exactly the reference colour.
+        var xs = new double[checked(size * s)];
+        for (var i = 0; i < xs.Length; i++)
+            xs[i] = (i / s + (i % s + 0.5) / s) * unit;
+
+        void PaintRow(int py)
         {
+            Span<double> ys = stackalloc double[s];
+            for (var sy = 0; sy < s; sy++)
+                ys[sy] = (py + (sy + 0.5) / s) * unit - top;
             for (var px = 0; px < size; px++)
             {
                 uint r = 0;
@@ -191,8 +200,8 @@ public static class PetalRenderer
                 {
                     for (var sx = 0; sx < s; sx++)
                     {
-                        var x = (px + (sx + 0.5) / s) * unit;
-                        var y = (py + (sy + 0.5) / s) * unit - top;
+                        var x = xs[px * s + sx];
+                        var y = ys[sy];
                         var c = y >= 0.0 && y < PetalLayout.Canvas ? shader.Shade(x, y) : shader.Kana(x, y);
                         r += c.R;
                         g += c.G;
@@ -207,6 +216,14 @@ public static class PetalRenderer
             }
         }
 
+        // Workers share read-only inputs and own disjoint rows. Tiny renders
+        // stay serial to avoid scheduling overhead.
+        if ((long)size * height * s * s >= 256 * 1024 && Environment.ProcessorCount > 1)
+            Parallel.For(0, height, PaintRow);
+        else
+            for (var py = 0; py < height; py++)
+                PaintRow(py);
+
         return new PetalRgbImage(size, height, data);
     }
 
@@ -220,7 +237,15 @@ public static class PetalRenderer
         }
     }
 
-    private readonly struct Shader(PetalFrameCells cells, PetalPalette palette)
+    // Both the direct shader and animation preparation traverse the same samples.
+    // Return true to stop at a lit mark, false to continue down to the backdrop.
+    private interface IMarks
+    {
+        bool Dot(int slot, int ring);
+        bool Petal(int cell, double dx, double dy);
+    }
+
+    private readonly struct Shader(PetalFrameCells cells, PetalPalette palette) : IMarks
     {
         /// <summary>
         /// The colour of a katakana tile at the square-coordinate point <c>(x, y)</c> outside the
@@ -243,10 +268,29 @@ public static class PetalRenderer
 
         public PetalColor Shade(double x, double y)
         {
+            var marks = this;
+            return Trace(x, y, palette, ref marks);
+        }
+
+        public bool Dot(int slot, int ring) => cells.Dots[slot];
+
+        public bool Petal(int cell, double dx, double dy)
+        {
+            if (!cells.Petals[cell])
+                return false;
+            var (sin, cos) = Axis(cell, cells.Turns[cell]);
+            return PetalLayout.PetalLit(dx, dy, sin, cos);
+        }
+
+        internal static PetalColor Trace<T>(double x, double y, PetalPalette palette, ref T marks)
+            where T : struct, IMarks
+        {
             // finders
             foreach (var finder in PetalLayout.FinderCenterTable)
             {
                 var (fx, fy) = (x - finder.X, y - finder.Y);
+                if (Math.Abs(fy) > PetalLayout.FinderOuter || Math.Abs(fx) > PetalLayout.FinderOuter)
+                    continue;
                 var distance = Math.Sqrt(fx * fx + fy * fy);
                 if (distance > PetalLayout.FinderOuter)
                     continue;
@@ -266,9 +310,15 @@ public static class PetalRenderer
 
             var (dx, dy) = (x - PetalLayout.Center, y - PetalLayout.Center);
             var radius = Math.Sqrt(dx * dx + dy * dy);
-            var theta = Math.Atan2(dy, dx);
-            if (theta < 0.0)
-                theta += Math.Tau;
+            // The field and the rings occupy disjoint radii. Compute the angle
+            // only for samples in the field or in a ring's narrow radial band.
+            if (radius <= PetalLayout.BackdropRadius)
+            {
+                if (Field(x, y, radius, Angle(dx, dy), palette, ref marks) is { } colour)
+                    return colour;
+                return PetalLayout.InMask(x, y) ? palette.Backdrop : palette.Background;
+            }
+
             // ring dots
             for (var ring = 0; ring < PetalLayout.RingCount; ring++)
             {
@@ -276,29 +326,26 @@ public static class PetalRenderer
                 if (Math.Abs(radius - ringRadius) > PetalLayout.DotRadius)
                     continue;
                 var slots = PetalLayout.RingSlotTable[ring];
-                var slot = PetalMath.ToIndex(PetalMath.RoundHalfAwayFromZero(theta / Math.Tau * slots)) % slots;
-                if (!cells.Dots[PetalLayout.RingOffset(ring) + slot])
-                    continue;
-                var angle = Math.Tau * slot / slots;
-                var (px, py) = (ringRadius * Math.Cos(angle), ringRadius * Math.Sin(angle));
-                if (Math.Sqrt((dx - px) * (dx - px) + (dy - py) * (dy - py)) <= PetalLayout.DotRadius)
+                var slot = PetalMath.ToIndex(PetalMath.RoundHalfAwayFromZero(Angle(dx, dy) / Math.Tau * slots)) % slots;
+                var index = PetalLayout.RingOffset(ring) + slot;
+                var (px, py) = Axes.DotOffsets[index];
+                if (Math.Sqrt((dx - px) * (dx - px) + (dy - py) * (dy - py)) <= PetalLayout.DotRadius
+                    && marks.Dot(index, ring))
                     return palette.RingColor(ring);
-            }
-
-            // petals, then the faint 天 under them
-            if (radius <= PetalLayout.BackdropRadius)
-            {
-                if (Petal(x, y, radius, theta) is { } colour)
-                    return colour;
-                if (PetalLayout.InMask(x, y))
-                    return palette.Backdrop;
             }
 
             return palette.Background;
         }
 
+        private static double Angle(double dx, double dy)
+        {
+            var theta = Math.Atan2(dy, dx);
+            return theta < 0.0 ? theta + Math.Tau : theta;
+        }
+
         /// <summary>The colour of the lit petal that covers <c>(x, y)</c>, if any.</summary>
-        private PetalColor? Petal(double x, double y, double radius, double theta)
+        private static PetalColor? Field<T>(double x, double y, double radius, double theta, PetalPalette palette, ref T marks)
+            where T : struct, IMarks
         {
             const double reach = PetalLayout.PetalHalfLength;
             var nearest = PetalMath.RoundHalfAwayFromZero((radius - PetalLayout.BandInner) / PetalLayout.BandSpacing);
@@ -320,10 +367,7 @@ public static class PetalRenderer
                 for (var slot = around - 1; slot <= around + 1; slot++)
                 {
                     var cell = offsets[band] + (int)(((slot % count) + count) % count);
-                    if (!cells.Petals[cell])
-                        continue;
-                    var (sin, cos) = Axis(cell, cells.Turns[cell]);
-                    if (PetalLayout.PetalLit(x - xs[cell], y - ys[cell], sin, cos))
+                    if (marks.Petal(cell, x - xs[cell], y - ys[cell]))
                         return PetalLayout.CellLightTable[cell] ? palette.Light : palette.Pink;
                 }
             }
@@ -354,12 +398,25 @@ public static class PetalRenderer
     /// </summary>
     private static class Axes
     {
+        internal static readonly PetalPoint[] DotOffsets = new PetalPoint[PetalLayout.TotalSlots];
+
         internal static readonly double[] Sines = new double[PetalTurns.TurnPositions * PetalLayout.FieldCells];
 
         internal static readonly double[] Cosines = new double[PetalTurns.TurnPositions * PetalLayout.FieldCells];
 
         static Axes()
         {
+            for (var ring = 0; ring < PetalLayout.RingCount; ring++)
+            {
+                var radius = PetalLayout.RingRadiusTable[ring];
+                var slots = PetalLayout.RingSlotTable[ring];
+                for (var slot = 0; slot < slots; slot++)
+                {
+                    var angle = Math.Tau * slot / slots;
+                    DotOffsets[PetalLayout.RingOffset(ring) + slot] = new(radius * Math.Cos(angle), radius * Math.Sin(angle));
+                }
+            }
+
             for (var position = 0; position < PetalTurns.TurnPositions; position++)
             {
                 for (var cell = 0; cell < PetalLayout.FieldCells; cell++)

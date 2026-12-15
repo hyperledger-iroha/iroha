@@ -403,9 +403,9 @@ final class PetalImageTests: XCTestCase {
         // stream (turned petals and katakana tiles included)
         let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(700, seed: 2), kind: 2)
         for (frame, size, supersample, crc) in [
-            (UInt16(0), 512, 2, UInt32(0xCE04_6763)),
-            (1, 300, 3, 0x45EE_D0F5),
-            (6, 777, 4, 0xE0E9_E9D9),
+            (UInt16(0), 512, 2, UInt32(0xA5FC_B896)),
+            (1, 300, 3, 0xC9C5_E549),
+            (6, 777, 4, 0xB717_F523),
         ] {
             let image = try PetalRenderer.render(
                 encoder.cells(frame: frame),

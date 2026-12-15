@@ -34,7 +34,7 @@ import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.text
  * needs the local read for one field lane and `barrel-480p` the lens distortion
  * search, so they prove that all three are implemented faithfully; the sharp,
  * mirrored, covered and cut-off captures and both tracking pairs read every turn
- * lane, and the soft, blurred, veiled and distorted ones none. The four upright
+ * lane. The veiled capture recovers a single turn lane. The four upright
  * captures see both katakana bands: the sharp, older and soft 720p cameras read
  * all four kana lanes and the 480p one three.
  */
@@ -384,7 +384,7 @@ class PetalCaptureFixtureTest {
                 "3f053420721d9187", "3f09529c95202550", "3ff0000000000000",
             ),
             "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 2,
-            "P0:- K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286",
+            "P0:13/13 K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286",
         ),
         "legacy-540p-tilted" to ReferenceReading(
             listOf(
@@ -397,12 +397,12 @@ class PetalCaptureFixtureTest {
         ),
         "soft-480p-blur1.9" to ReferenceReading(
             listOf(
-                "bfc2217a4f3ae147", "bfd48024b18a1fbf", "40806627d1456321",
-                "3fd12a38758a882a", "bfc15066291bc88a", "4062880d36699f4e",
-                "bf1c53c664170ca3", "bf16504153d57a0a", "3ff0000000000000",
+                "bfc215044d3c15a0", "bfd473c2b716d0e7", "408062b44ce597c1",
+                "3fd121bbe8b8bd9e", "bfc1449a730742a1", "40628e3cad3c4895",
+                "bf1c314289982493", "bf1635527c3cb678", "3ff0000000000000",
             ),
-            "0000000000000000", 1, false, "D:0/0 0:3/0 1:7/0 2:11/0 3:8/0", "0:- 1:- 2:- 3:-", 5,
-            "P0:12/8 K0:- P1:- K1:-", "0:4/5/285 1:4/4/245",
+            "3f8eb851eb851eb8", 1, false, "D:0/0 0:2/0 1:8/0 2:11/0 3:10/0", "0:- 1:- 2:- 3:-", 5,
+            "P0:12/8 K0:- P1:15/13 K1:-", "0:4/5/285 1:4/4/242",
         ),
         "small-480p" to ReferenceReading(
             listOf(
@@ -428,8 +428,8 @@ class PetalCaptureFixtureTest {
                 "3fc7ba07bd7e3988", "3fd5d6f76bf82ae6", "4015385f25bc3b09",
                 "3f01fb2eb3ddf703", "3f06439e40742f88", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:12/2 3:-", 3,
-            "P0:- K0:- P1:12/8 K1:-", "0:2/5/207 1:2/6/250",
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:23/9 1:- 2:10/0 3:14/0", 3,
+            "P0:- K0:- P1:12/8 K1:28/23", "0:2/5/207 1:2/6/250",
         ),
         "veiled-720p" to ReferenceReading(
             listOf(
@@ -437,7 +437,7 @@ class PetalCaptureFixtureTest {
                 "bfdf4bfd0be64507", "bfc0ac05061c9428", "40861c34dd026cc5",
                 "3f18f916b4a7b13f", "3f1d6e12910a4cdc", "3ff0000000000000",
             ),
-            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
+            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:20/4 3:-", 3,
             "P0:6/0 K0:16/0 P1:0/0 K1:10/0", "0:2/6/283 1:2/8/298",
         ),
         "shadow-band-540p" to ReferenceReading(
@@ -446,7 +446,7 @@ class PetalCaptureFixtureTest {
                 "3fafee22fdd5c0f6", "3fdc6b07e1e64cda", "4025a58f3a79ac97",
                 "be78066918199379", "3e9ef3a63aef5ee6", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:- 0:1/0 1:13/5 2:11/0 3:10/0", "0:6/0 1:6/0 2:1/0 3:6/0", 2,
+            "0000000000000000", 0, false, "D:- 0:1/0 1:13/5 2:11/0 3:10/0", "0:7/0 1:5/0 2:1/0 3:8/0", 2,
             "P0:- K0:- P1:- K1:-", "0:1/3/44 1:1/3/44",
         ),
         "hidden-corner-540p" to ReferenceReading(
@@ -473,8 +473,8 @@ class PetalCaptureFixtureTest {
                 "3fbe336f235c712d", "3fd56612f44dc1a1", "402c1eb8fc8573b6",
                 "3e730691cad1459a", "3f0830afd429ed4e", "3ff0000000000000",
             ),
-            "bfbeb851eb851eb8", 0, false, "D:0/0 0:2/0 1:0/0 2:1/0 3:1/0", "0:- 1:- 2:- 3:-", 3,
-            "P0:- K0:- P1:- K1:-", "0:3/4/191 1:3/5/224",
+            "bfbeb851eb851eb8", 0, false, "D:0/0 0:2/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
+            "P0:- K0:- P1:15/13 K1:-", "0:3/4/191 1:3/5/224",
         ),
         "upright-720p" to ReferenceReading(
             listOf(
@@ -491,7 +491,7 @@ class PetalCaptureFixtureTest {
                 "bfe255640ecf3e13", "bf8145209dfbfa3c", "4085a0a9fba126fe",
                 "3f1b9b5650552013", "3f2041e993d8d7ab", "3ff0000000000000",
             ),
-            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:3/0 2:0/0 3:1/0", 2,
+            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:14/0 1:3/0 2:0/0 3:1/0", 2,
             "P0:0/0 K0:15/0 P1:0/0 K1:10/0", "0:2/8/298 1:2/8/298",
         ),
         "upright-soft-720p" to ReferenceReading(
@@ -522,7 +522,7 @@ class PetalCaptureFixtureTest {
                 "3e566318696b5bf5", "3f017f33525d588b", "3ff0000000000000",
             ),
             "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:1/0 3:1/0", 2,
-            "P0:- K0:- P1:- K1:-", "0:2/6/219 1:2/6/243",
+            "P0:14/13 K0:- P1:13/13 K1:31/29", "0:2/6/219 1:2/6/243",
         ),
         "thumb-arrives-540p" to ReferenceReading(
             listOf(
@@ -530,15 +530,15 @@ class PetalCaptureFixtureTest {
                 "3fc922185e86cef5", "3fd573017e92f9b4", "4016185c4f58b072",
                 "3e9aa596b29ff90a", "3f0370e79c43662d", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:1/0 1:1/0 2:0/0 3:0/0", 2,
-            "P0:- K0:- P1:- K1:-", "0:2/5/214 1:2/6/225",
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:1/0 1:0/0 2:0/0 3:0/0", 2,
+            "P0:- K0:- P1:13/13 K1:-", "0:2/5/214 1:2/6/225",
         ),
     )
 
     /** The four-capture merge of each merge set as the Rust reference reads it (`merge_fields`). */
     private val referenceMerges = mapOf(
-        "noisy-480p" to "0:7/0 1:8/0 2:10/0 3:7/0",
-        "mixed-frames-480p" to "0:4/0 1:7/0 2:11/0 3:11/0",
+        "noisy-480p" to "0:6/0 1:9/0 2:9/0 3:6/0",
+        "mixed-frames-480p" to "0:2/0 1:6/0 2:10/0 3:9/0",
     )
 
     /** The lanes a reference `ScanSession` merges from the noisy set, in the order it offers them. */
@@ -580,7 +580,12 @@ class PetalCaptureFixtureTest {
         assertEquals(expected.turnLanes, turnCounts(PetalTurns.readTurns(image, frame)), "$name: corrected/erasures per turn lane")
         val observed = assertNotNull(PetalTurns.observedTurns(image, frame), "$name: carriers")
         assertEquals(PetalTurns.TURN_BLURS[expected.fittedBlur], observed.blur, "$name: fitted blur")
-        assertEquals(PetalLayout.SECTORS * PetalTurns.TURN_CARRIERS, observed.carriers.size, "$name: carriers")
+        val carriers = frame.fields.withIndex().sumOf { (sector, field) ->
+            val word = PetalLanes.encodeLane(PetalLane.field(sector), assertNotNull(field).data)
+            val lit = word.sumOf { Integer.bitCount(it.toInt() and 0xFF) }
+            if (lit < 360) 0 else minOf(lit / 4, 106) * 4
+        }
+        assertEquals(carriers, observed.carriers.size, "$name: carriers")
         assertEquals(expected.kanaLanes, kanaCounts(PetalKana.readKana(image, frame, headerOf(frame))), "$name: corrected/erasures per kana lane")
         assertEquals(expected.kanaBands, bandReadings(image, frame), "$name: kana blur, pilots and tiles read per band")
     }
@@ -622,11 +627,7 @@ class PetalCaptureFixtureTest {
             PetalDecoder.readSectors(levels, 0, level, workspace)
             val levelLanes = PetalLane.FIELDS.filter { level[it.sector] != null }.joinToString("") { it.letter.toString() }
             // what the Rust reference's level read alone decodes under the decoded pose
-            val expected = when (name) {
-                "soft-480p-blur1.9" -> "013"
-                "shadow-band-540p" -> "012"
-                else -> "0123"
-            }
+            val expected = if (name == "shadow-band-540p") "012" else "0123"
             assertEquals(expected, levelLanes, "$name: lanes of the level read")
             // decode keeps every lane the level read has and takes the others from the local read
             for (lane in PetalLane.FIELDS) {

@@ -12,9 +12,12 @@ use iroha_petal::{
     kana::{KanaLane, read_kana},
     lanes::Lane,
     qualify::{CameraModel, StreamTrial, TrialOutcome, run_stream_trial},
-    render::{RenderOptions, render},
+    render::{RenderOptions, StreamRenderer},
     session::{ScanLimits, ScanPhase, ScanSession},
-    stream::{AssemblerLimits, DEFAULT_MAX_PAYLOAD_LEN, DLane, MAX_PAYLOAD_LEN, StreamEncoder},
+    stream::{
+        AssemblerLimits, DEFAULT_MAX_PAYLOAD_LEN, DLane, MAX_PAYLOAD_LEN, OPENING_FPS, Playback,
+        RECOVERY_FPS, StreamEncoder,
+    },
     turns::{observed_turns, read_turns},
 };
 use norito::derive::JsonSerialize;
@@ -134,9 +137,9 @@ pub struct EncodeArgs {
     /// below it) is 1668/1024 times as tall.
     #[arg(long, default_value_t = DEFAULT_SIZE)]
     size: u32,
-    /// Playback rate in frames per second (recommended 8–15; used for the GIF delay and the manifest).
-    #[arg(long, default_value_t = DEFAULT_FPS)]
-    fps: u16,
+    /// Force a fixed rate. Automatic playback uses up to 12 fps, then up to 10 fps.
+    #[arg(long)]
+    fps: Option<u16>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = EncodeFormat::Png)]
     format: EncodeFormat,
@@ -176,9 +179,9 @@ pub struct SimulateArgs {
     /// Camera model: modern, legacy, soft or worst.
     #[arg(long, default_value = "modern")]
     camera: String,
-    /// Frames per second shown on the simulated screen.
-    #[arg(long, default_value_t = DEFAULT_FPS)]
-    fps: u16,
+    /// Force a fixed rate. Automatic playback uses up to 12 fps, then up to 10 fps.
+    #[arg(long)]
+    fps: Option<u16>,
     /// Number of independent trials (random pose and phase each).
     #[arg(long, default_value_t = 4)]
     trials: u32,
@@ -209,8 +212,11 @@ struct EncodeReport {
     /// Card height in pixels.
     height: u32,
     fps: u16,
+    opening_frames: u32,
+    recovery_fps: u16,
     first_frame: u16,
     rendered_frames: u16,
+    frame_durations_ms: Vec<u32>,
     estimated_payload_bytes_per_second: u64,
     files: Vec<String>,
 }
@@ -223,6 +229,14 @@ struct DecodeReport {
     frames_read: u64,
     frames_located: u64,
     frames_readable: u64,
+    /// Zero-based index of the first capture that established a stream identity.
+    first_lock_at_frame: Option<u64>,
+    /// Captures that increased rank, counting a new stream from zero.
+    frames_advancing: u64,
+    /// Captures with a lock but no recent rank growth.
+    frames_stalled: u64,
+    merge_attempts: u64,
+    integrity_failures: u64,
     /// Frames read by following the previous pose instead of a full search.
     frames_tracked: u64,
     /// Frames read with one corner blossom hidden and inferred.
@@ -289,6 +303,8 @@ struct SimulateReport {
     camera: String,
     payload_bytes: u64,
     display_fps: u16,
+    opening_frames: u32,
+    recovery_fps: u16,
     trials: u64,
     completed: u64,
     wrong_payloads: u64,
@@ -334,7 +350,7 @@ impl EncodeArgs {
                 "--size must be between {MIN_SIZE} and {MAX_SIZE} pixels"
             ));
         }
-        if self.fps == 0 || self.fps > MAX_FPS {
+        if self.fps.is_some_and(|fps| !(1..=MAX_FPS).contains(&fps)) {
             return Err(eyre!("--fps must be between 1 and {MAX_FPS}"));
         }
         let payload = fs::read(&self.input)
@@ -349,8 +365,13 @@ impl EncodeArgs {
             .map_err(|error| eyre!("cannot stream this payload: {error}"))?;
         let meta = encoder.meta();
         let systematic = encoder.systematic_frames();
+        let playback = self
+            .fps
+            .map_or_else(|| encoder.playback(), |fps| Playback::fixed(f64::from(fps)));
         let requested = if self.frames == 0 {
-            encoder.recommended_loop_frames()
+            // Preserve the entire one-sector recovery budget even if the
+            // receiver cannot see a single frame of the opening pass.
+            encoder.recommended_loop_frames() + playback.opening_frames() as usize
         } else {
             usize::from(self.frames)
         };
@@ -373,11 +394,13 @@ impl EncodeArgs {
         };
         let height = iroha_petal::render::card_height_px(self.size as usize) as u32;
         let mut files = Vec::new();
+        let frame_durations_ms = playback_delays(playback, frames, self.format);
         // A robust export can run for hundreds of frames. Render lazily so a GIF
         // only holds one card in memory at a time.
+        let renderer = StreamRenderer::new(&options);
         let images = (0..frames).map(|index| {
             let frame = self.first_frame.wrapping_add(index);
-            render(&encoder.cells(frame), &options).data
+            renderer.render(&encoder.cells(frame)).data
         });
         match self.format {
             EncodeFormat::Png => {
@@ -393,12 +416,12 @@ impl EncodeArgs {
                     images,
                     self.size,
                     height,
-                    self.fps,
+                    &frame_durations_ms,
                 )?;
                 files.push("stream.gif".to_owned());
             }
         }
-        let seconds_per_pass = systematic as f64 / f64::from(self.fps);
+        let seconds_per_pass = playback.seconds_at(systematic as u32);
         let report = EncodeReport {
             schema: ENCODE_SCHEMA.to_owned(),
             input_path: self.input.display().to_string(),
@@ -412,9 +435,12 @@ impl EncodeArgs {
             format: self.format.to_string(),
             size: self.size,
             height,
-            fps: self.fps,
+            fps: self.fps.unwrap_or(OPENING_FPS),
+            opening_frames: playback.opening_frames(),
+            recovery_fps: self.fps.unwrap_or(RECOVERY_FPS),
             first_frame: self.first_frame,
             rendered_frames: frames,
+            frame_durations_ms,
             estimated_payload_bytes_per_second: (payload.len() as f64 / seconds_per_pass).round()
                 as u64,
             files,
@@ -491,6 +517,11 @@ impl DecodeArgs {
             frames_read: 0,
             frames_located: 0,
             frames_readable: 0,
+            first_lock_at_frame: None,
+            frames_advancing: 0,
+            frames_stalled: 0,
+            merge_attempts: 0,
+            integrity_failures: 0,
             frames_tracked: 0,
             frames_inferred: 0,
             lane_d_frames: 0,
@@ -510,7 +541,19 @@ impl DecodeArgs {
         for (index, path) in frames.iter().enumerate() {
             let luma = read_png_luma(path)?;
             let now_ms = index as u64 * 1_000 / u64::from(self.fps);
+            let previous = session.progress();
             let outcome = session.push(&luma, now_ms);
+            if outcome.progress.meta.is_some() {
+                report.first_lock_at_frame.get_or_insert(index as u64);
+            }
+            let starting_rank = if previous.meta == outcome.progress.meta {
+                previous.rank
+            } else {
+                0
+            };
+            report.frames_advancing += u64::from(outcome.progress.rank > starting_rank);
+            report.frames_stalled += u64::from(outcome.phase == ScanPhase::Stalled);
+            report.integrity_failures = u64::from(outcome.progress.integrity_failures);
             report.frames_read += 1;
             outcome.phase.name().clone_into(&mut report.phase);
             outcome.phase.guidance().clone_into(&mut report.guidance);
@@ -534,6 +577,7 @@ impl DecodeArgs {
         report.frames_inferred = u64::from(stats.inferred);
         report.lane_d_frames = u64::from(stats.lane_d);
         report.field_lanes = u64::from(stats.field_lanes);
+        report.merge_attempts = u64::from(stats.merges);
         report.merged_field_lanes = u64::from(stats.merged_lanes);
         report.turn_lanes = u64::from(stats.turn_lanes);
         report.kana_lanes = u64::from(stats.kana_lanes);
@@ -707,7 +751,7 @@ impl SimulateArgs {
                 "--trials must be between 1 and {MAX_SIMULATION_TRIALS}"
             ));
         }
-        if self.fps == 0 || self.fps > MAX_FPS {
+        if self.fps.is_some_and(|fps| !(1..=MAX_FPS).contains(&fps)) {
             return Err(eyre!("--fps must be between 1 and {MAX_FPS}"));
         }
         let camera = CameraModel::named(&self.camera).ok_or_else(|| {
@@ -743,7 +787,7 @@ impl SimulateArgs {
                             break;
                         }
                         let spec = StreamTrial {
-                            display_fps: f64::from(self.fps),
+                            display_fps: self.fps.map(f64::from),
                             horizon_s: f64::from(self.horizon_seconds),
                             ..StreamTrial::typical(camera, self.seed.wrapping_add(u64::from(trial)))
                         };
@@ -775,7 +819,16 @@ impl SimulateArgs {
             schema: SIMULATE_SCHEMA.to_owned(),
             camera: self.camera.clone(),
             payload_bytes: payload.len() as u64,
-            display_fps: self.fps,
+            display_fps: self.fps.unwrap_or(OPENING_FPS),
+            opening_frames: if self.fps.is_some() {
+                0
+            } else {
+                StreamEncoder::new(&payload, self.kind)
+                    .map_err(|err| eyre!("{err}"))?
+                    .playback()
+                    .opening_frames()
+            },
+            recovery_fps: self.fps.unwrap_or(RECOVERY_FPS),
             trials: outcomes.len() as u64,
             completed: times.len() as u64,
             wrong_payloads: outcomes
@@ -869,30 +922,35 @@ fn validate_gif_available() -> Result<()> {
     ))
 }
 
+// GIF stores centiseconds. Use the same rounded deadlines in the manifest
+// and encoder, so the delay sequence follows the phase shifts without drift.
+fn playback_delays(playback: Playback, frames: u16, format: EncodeFormat) -> Vec<u32> {
+    let unit = if format == EncodeFormat::Gif { 10 } else { 1 };
+    let boundary = |index| (playback.seconds_at(index) * (1000.0 / f64::from(unit))).round() as u32;
+    (0..u32::from(frames))
+        .map(|i| unit * (boundary(i + 1) - boundary(i)))
+        .collect()
+}
+
 #[cfg(feature = "offline-visual-codecs")]
 fn write_gif(
     path: &Path,
     frames: impl Iterator<Item = Vec<u8>>,
     width: u32,
     height: u32,
-    fps: u16,
+    delays: &[u32],
 ) -> Result<()> {
     use image::{
         Delay, Frame, RgbaImage,
         codecs::gif::{GifEncoder, Repeat},
     };
-    // GIF only stores centiseconds. Round boundaries, so 12 fps alternates
-    // 8 and 9 ticks instead of drifting to 12.5 fps.
-    let fps = u32::from(fps);
-    let boundary = |frame: u32| (100 * frame + fps / 2) / fps;
     let file = fs::File::create(path)
         .wrap_err_with(|| format!("failed to create GIF {}", path.display()))?;
     let mut encoder = GifEncoder::new(BufWriter::new(file));
     encoder
         .set_repeat(Repeat::Infinite)
         .wrap_err_with(|| format!("failed to set GIF repeat {}", path.display()))?;
-    for (index, rgb) in (0u32..).zip(frames) {
-        let delay_ms = 10 * (boundary(index + 1) - boundary(index));
+    for (&delay_ms, rgb) in delays.iter().zip(frames) {
         let rgba: Vec<u8> = rgb
             .as_chunks::<3>()
             .0
@@ -919,7 +977,7 @@ fn write_gif(
     _frames: impl Iterator<Item = Vec<u8>>,
     _width: u32,
     _height: u32,
-    _fps: u16,
+    _delays: &[u32],
 ) -> Result<()> {
     validate_gif_available()
 }
@@ -944,7 +1002,7 @@ mod tests {
             frames: 0,
             first_frame: 0,
             size: 512,
-            fps: 12,
+            fps: Some(12),
             format: EncodeFormat::Png,
         }
     }
@@ -976,6 +1034,9 @@ mod tests {
         assert!(decoded.completed_at_frame.is_some());
         assert_eq!(decoded.payload_bytes, Some(300));
         assert_eq!(decoded.phase, "complete");
+        assert_eq!(decoded.first_lock_at_frame, Some(0));
+        assert_eq!(decoded.frames_stalled, 0);
+        assert_eq!(decoded.integrity_failures, 0);
         assert_eq!(decoded.rank, decoded.source_atoms);
         assert_eq!(decoded.kind, Some(2));
         assert_eq!(fs::read(output).expect("payload out"), payload);
@@ -1005,6 +1066,41 @@ mod tests {
         assert!(report.completed_at_frame.is_none());
         assert!(report.rank > 0 && report.rank < report.source_atoms);
         assert_eq!(report.phase, "receiving");
+    }
+
+    #[test]
+    fn repeated_frames_report_a_stall_without_inflating_progress() {
+        let dir = tempdir().expect("tempdir");
+        let input = dir.path().join("payload.bin");
+        fs::write(&input, sample_payload(3_000)).expect("write payload");
+        let frames = dir.path().join("frames");
+        let mut args = encode_args(&input, &frames);
+        args.frames = 1;
+        args.first_frame = 1;
+        args.encode().expect("encode");
+        for index in 1..=3 {
+            fs::copy(
+                frames.join("frame_0000.png"),
+                frames.join(format!("frame_{index:04}.png")),
+            )
+            .unwrap();
+        }
+        let report = DecodeArgs {
+            input_dir: frames,
+            output: dir.path().join("out.bin"),
+            fps: 2,
+            max_payload: DEFAULT_MAX_PAYLOAD_LEN,
+        }
+        .decode()
+        .expect("decode");
+        assert_eq!(report.phase, "stalled");
+        assert_eq!(report.first_lock_at_frame, Some(0));
+        assert_eq!(report.frames_readable, 4);
+        assert_eq!(report.frames_advancing, 1);
+        assert_eq!(report.frames_stalled, 1);
+        assert_eq!(report.merge_attempts, 0);
+        assert_eq!(report.completed_at_frame, None);
+        assert!(!dir.path().join("out.bin").exists());
     }
 
     #[test]
@@ -1062,12 +1158,38 @@ mod tests {
     }
 
     #[test]
+    fn manifest_durations_follow_phase_shift_and_preserve_recovery_time() {
+        let playback = StreamEncoder::new(&sample_payload(12_182), 2)
+            .unwrap()
+            .playback();
+        for format in [EncodeFormat::Gif, EncodeFormat::Png] {
+            let delays = playback_delays(playback, 247, format);
+            assert_eq!(delays.len(), 247);
+            assert_eq!(delays[3], 100);
+            assert_eq!(delays[31], 100);
+            assert_eq!(delays[..16].iter().sum::<u32>(), 1400);
+            assert_eq!(delays[39..51].iter().sum::<u32>(), 1250);
+            assert_eq!(
+                delays.iter().sum::<u32>(),
+                if format == EncodeFormat::Gif {
+                    25_070
+                } else {
+                    25_067
+                }
+            );
+        }
+        let fixed = playback_delays(Playback::fixed(30.0), 30, EncodeFormat::Png);
+        assert_eq!(fixed.iter().sum::<u32>(), 1000);
+        assert!(fixed.iter().all(|&d| d == 33 || d == 34));
+    }
+
+    #[test]
     fn simulate_reports_a_completed_trial() {
         let report = SimulateArgs {
             input: None,
             bytes: 60,
             camera: "modern".to_owned(),
-            fps: 12,
+            fps: None,
             trials: 1,
             horizon_seconds: 30,
             seed: 3,
@@ -1076,6 +1198,14 @@ mod tests {
         .simulate()
         .expect("simulate");
         assert_eq!(report.schema, SIMULATE_SCHEMA);
+        assert_eq!(
+            (
+                report.display_fps,
+                report.opening_frames,
+                report.recovery_fps
+            ),
+            (12, 1, 10)
+        );
         assert_eq!(report.completed, 1);
         assert_eq!(report.wrong_payloads, 0);
         assert!(report.completion_seconds_mean.is_some());
@@ -1090,7 +1220,7 @@ mod tests {
         args.size = 100;
         assert!(args.encode().unwrap_err().to_string().contains("--size"));
         let mut args = encode_args(&input, &dir.path().join("out"));
-        args.fps = 0;
+        args.fps = Some(0);
         assert!(args.encode().unwrap_err().to_string().contains("--fps"));
         let empty = dir.path().join("empty.bin");
         fs::write(&empty, []).expect("write empty");
@@ -1103,7 +1233,7 @@ mod tests {
             input: None,
             bytes: 10,
             camera: "potato".to_owned(),
-            fps: 8,
+            fps: Some(8),
             trials: 1,
             horizon_seconds: 5,
             seed: 1,
@@ -1164,5 +1294,24 @@ mod tests {
         let delays: Vec<_> = frames.iter().map(|f| f.delay().numer_denom_ms()).collect();
         assert_eq!(&delays[..3], &[(80, 1), (90, 1), (80, 1)]);
         assert_eq!(delays.iter().take(12).map(|d| d.0).sum::<u32>(), 1000);
+
+        args.fps = None;
+        let report = args.encode().expect("automatic gif");
+        assert_eq!(
+            (report.fps, report.opening_frames, report.recovery_fps),
+            (12, 1, 10)
+        );
+        let bytes = fs::read(dir.path().join("out/stream.gif")).expect("gif");
+        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("read automatic GIF");
+        let frames = gif.into_frames().collect_frames().expect("read frames");
+        assert_eq!(frames.len(), 17);
+        assert!(
+            frames
+                .iter()
+                .zip(&report.frame_durations_ms)
+                .all(|(f, &delay)| f.delay().numer_denom_ms() == (delay, 1))
+        );
+        let delays: Vec<_> = frames.iter().map(|f| f.delay().numer_denom_ms()).collect();
+        assert_eq!(&delays[..4], &[(80, 1), (100, 1), (100, 1), (120, 1)]);
     }
 }

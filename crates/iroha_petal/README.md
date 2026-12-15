@@ -13,11 +13,34 @@ in the petals' turns (0°, 45°, 90° or 135°). Each band carries a polarity la
 and a glyph lane (one of sixteen katakana). See [the specification](../../specs/petal_stream.md)
 for the wire format, geometry, receiver rules and simulator measurements.
 
+The first 360 lit petals in each sector's shuffled order carry a 90-byte core.
+Each subsequent group of four adds a parity byte, up to 16 bytes per sector.
+`turns::carriers` returns the core positions. `turns::physical_carriers` includes
+the extra parity drawn by `FrameCells::set_turns`. The decoder tries the core
+first. A failed katakana read can use the band's verified polarity to score
+all sixteen symbols per tile again. Both retries require the bound lane CRC.
+
 Every frame carries a beacon in a rotating petal sector. The rings repeat it every fourth
 frame. Both copies bind the metadata to the header and physical lane with CRC-32C. The receiver
 buffers distinct atoms before lock. A single sector can acquire and finish a transfer.
-A live sender should continue advancing the frame counter. For a repeating recording use
-`StreamEncoder::recommended_loop_frames()` to budget fresh repair atoms.
+
+Use `StreamEncoder::playback()` to schedule consecutive cards against a monotonic clock.
+Opening cards run at up to 12 fps and recovery cards at up to 10 fps. Every fourth
+card across both passes gets an extra 1/60 s so a slow camera can avoid repeated
+transitions. At 12,182 bytes the 39 opening cards take 3.4 seconds. The receiver can
+finish earlier or skip cards and recover from later counters. `Playback::fixed(fps)`
+selects an exact rate throughout. For a finite animation, add `playback.opening_frames()` to the
+`encoder.recommended_loop_frames()` recovery budget. Live senders keep advancing the counter.
+
+Use `render::StreamRenderer` for repeated draws. It prepares geometry once for widths up
+to 1024 px divisible by 64. Large and irregular sizes use the direct software renderer.
+The two paths produce identical RGB pixels at the same size, supersampling and palette.
+
+Pass monotonic capture timestamps to `ScanSession::push`. A tracked camera with
+two slow capture intervals can spend more time reading the petal turns. Three
+steady intervals reduce the jitter reserve, with a 180 ms budget ceiling. A single
+dropped capture does not increase the budget. Keep only the latest capture while
+busy. After verification the scanner skips remaining band and turn reads.
 
 Use `ScanOutcome.phase` and `ScanPhase::guidance()` with `progress.rank / progress.source_atoms`
 after lock. A 1.5-second pause in rank growth triggers framing guidance. Only CRC-verified
@@ -42,8 +65,8 @@ cargo test -p iroha_petal                                   # unit tests + golde
 cargo run --release -p iroha_petal --example preview -- /tmp/petal.png   # sample card
 cargo run --release -p iroha_petal --example qualify -- 40  # per-frame decode matrix over camera conditions
 cargo run --release -p iroha_petal --example stress -- 24   # light, motion and hidden-corner stress
-cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12   # end to end, the largest KAGEMUSHA Payment at 12 fps
-cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12 modern --camera-fps 10 --readout-ms 20   # slow decoder, rolling shutter
+cargo run --release -p iroha_petal --example stream_sim -- 8 12182 auto # largest KAGEMUSHA Payment at automatic pacing
+cargo run --release -p iroha_petal --example stream_sim -- 5 12182 auto legacy,worst --camera-fps 10 --exposure-ms 33 --readout-ms 20 --phone a55   # slow decoder, rolling shutter
 cargo run --release -p iroha_petal --example decode_cost                 # single-threaded decode time
 cargo run -p iroha_petal --example gen_fixtures -- fixtures/petal/petal_stream_v6.json
 cargo run --release -p iroha_petal --example gen_captures -- fixtures/petal/petal_captures_v6.json

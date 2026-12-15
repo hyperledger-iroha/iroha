@@ -928,7 +928,8 @@ public sealed class PetalDecoderTests
     [Fact]
     public void TriesThatReadNothingBackOff()
     {
-        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(3000, 3), 2);
+        // Keep the stream active through all frames of the back-off test.
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 3), 2);
         // unturned petals: every field lane reads, no turn lane ever does
         PetalRgbImage Unturned(ushort frame)
         {
@@ -1032,7 +1033,9 @@ public sealed class PetalDecoderTests
     public void AbsoluteTimeoutForgetsSlowStreams()
     {
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_000, 3), 1);
-        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) });
+        // Compare reset and fresh sessions with identical turn-lane budgets, even on a busy host.
+        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) },
+            workCost: (_, _) => 0);
         session.Push(PetalTestSupport.RenderLuma(encoder, 0, 400, 1), 0);
         var rank = session.Progress.Rank;
         Assert.True(rank > 0);
@@ -1041,7 +1044,7 @@ public sealed class PetalDecoderTests
         // still progressing, but the stream started more than two seconds ago
         var outcome = session.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
         // A fresh session locks immediately on frame 2's field beacon.
-        var fresh = new PetalScanSession();
+        var fresh = new PetalScanSession(workCost: (_, _) => 0);
         fresh.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
         Assert.Equal(encoder.Meta, outcome.Progress.Meta);
         Assert.Equal(fresh.Progress.Rank, outcome.Progress.Rank);
@@ -1090,7 +1093,7 @@ public sealed class PetalDecoderTests
     }
 
     [Fact]
-    public void FramePlayerDefaultsToTwelveFramesPerSecondAdvancesAtItsRateAndWrapsTheFrameCounter()
+    public void FramePlayerUsesAnExplicitRateAndWrapsTheFrameCounter()
     {
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(100, 1), 1);
         Assert.Equal(12.0, PetalFramePlayer.DefaultFramesPerSecond);
@@ -1125,7 +1128,52 @@ public sealed class PetalDecoderTests
     }
 
     [Fact]
-    public void CameraAnalyzerReassemblesFromPaddedYPlanes()
+    public void FramePlayerExtendsEveryFourthCardAcrossBothPasses()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 12), 3);
+        Assert.Equal(39, encoder.SystematicFrames);
+        var player = new PetalFramePlayer(encoder);
+        static TimeSpan Boundary(long index)
+        {
+            var n = Math.Min(index, 39);
+            var ticks = 5 * n + 6 * (index - n) + index / 4;
+            return TimeSpan.FromTicks((ticks * TimeSpan.TicksPerSecond + 59) / 60);
+        }
+
+        var transition = Boundary(39);
+        Assert.Equal(TimeSpan.FromMilliseconds(3400), transition);
+        Assert.Equal(Boundary(1), player.FrameDuration);
+        Assert.Equal(0, player.FrameAt(TimeSpan.FromMilliseconds(-1)));
+        for (var i = 1; i <= 100; i++)
+        {
+            var before = Boundary(i) - TimeSpan.FromTicks(1);
+            Assert.Equal((ushort)(i - 1), player.FrameAt(before));
+            Assert.Equal((ushort)i, player.FrameAt(Boundary(i)));
+            Assert.Equal(60.0 / ((i > 39 ? 6 : 5) + (i % 4 == 0 ? 1 : 0)), player.FramesPerSecondAt(before));
+        }
+
+        Assert.Equal(39, player.FrameAt(transition));
+        Assert.Equal(60.0 / 7, player.FramesPerSecondAt(transition));
+        Assert.Equal(48, player.FrameAt(transition + TimeSpan.FromSeconds(1)));
+        Assert.Equal(0, player.FrameAt(Boundary(65_536)));
+        Assert.Equal(10.0, player.FramesPerSecondAt(Boundary(65_536)));
+        Assert.Equal(0, player.FrameAt(Boundary(65_536) + TimeSpan.FromMilliseconds(50)));
+        var nearWrap = new PetalFramePlayer(encoder, firstFrame: 65_535);
+        Assert.Equal(0, nearWrap.FrameAt(TimeSpan.FromMilliseconds(90)));
+        Assert.Equal(38, nearWrap.FrameAt(transition));
+        var fixedRate = new PetalFramePlayer(encoder, 30);
+        Assert.Equal(16, fixedRate.FrameAt(TimeSpan.FromMilliseconds(540)));
+        Assert.Equal(6, player.FrameAt(TimeSpan.FromMilliseconds(540)));
+        Assert.Equal(30.0, fixedRate.FramesPerSecondAt(TimeSpan.FromSeconds(3)));
+        Assert.Equal(90, fixedRate.FrameAt(TimeSpan.FromSeconds(3)));
+        Assert.Equal(36, new PetalFramePlayer(encoder, 12).FrameAt(TimeSpan.FromSeconds(3)));
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(10)]
+    [InlineData(30)]
+    public void CameraAnalyzerReassemblesFromPaddedYPlanes(int cameraFps)
     {
         var data = PetalTestSupport.Payload(700, 2);
         var encoder = new PetalStreamEncoder(data, 2);
@@ -1140,8 +1188,7 @@ public sealed class PetalDecoderTests
         var cache = new Dictionary<ushort, PetalLuma>();
         for (var tick = 0; tick < 200 && completed is null; tick++)
         {
-            // a 30 fps camera watching the default 12 fps display
-            var elapsed = TimeSpan.FromSeconds(tick / 30.0);
+            var elapsed = TimeSpan.FromSeconds((double)tick / cameraFps);
             var frame = player.FrameAt(elapsed);
             if (!cache.TryGetValue(frame, out var luma))
                 cache[frame] = luma = PetalTestSupport.RenderLuma(encoder, frame, side, 1);

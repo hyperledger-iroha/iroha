@@ -56,9 +56,8 @@ function prepareThreshold(image) {
     scratch.integralWide = grow(scratch.integralWide, cells, Float64Array);
     integral = scratch.integralWide;
   }
-  for (let index = 0; index < stride; index += 1) {
-    integral[index] = 0;
-  }
+  integral.fill(0, 0, stride);
+  const histogram = new Uint32Array(256);
   for (let y = 0; y < h; y += 1) {
     let row = 0;
     const base = (y + 1) * stride;
@@ -66,13 +65,11 @@ function prepareThreshold(image) {
     const source = y * w;
     integral[base] = 0;
     for (let x = 0; x < w; x += 1) {
-      row += data[source + x];
+      const grey = data[source + x];
+      histogram[grey] += 1;
+      row += grey;
       integral[base + x + 1] = integral[previous + x + 1] + row;
     }
-  }
-  const histogram = new Uint32Array(256);
-  for (let index = 0; index < w * h; index += 1) {
-    histogram[data[index]] += 1;
   }
   const total = w * h;
   const percentile = (p) => {
@@ -176,7 +173,7 @@ function labelTable(mask, w, h) {
         parent[count] = count;
         labels[i] = count;
         count += 1;
-      } else if (up === 0) {
+      } else if (up === 0 || up === left) {
         labels[i] = left;
       } else if (left === 0) {
         labels[i] = up;
@@ -192,12 +189,16 @@ function labelTable(mask, w, h) {
   }
   // Roots are the smallest label of their set, so ascending root order is the
   // reference's component order.
-  const compact = new Int32Array(count).fill(-1);
+  // Every non-root points to a smaller label, whose component is known by
+  // this point. Resolve once per label instead of once per foreground pixel.
+  const compact = new Uint32Array(count);
   let components = 0;
   for (let label = 1; label < count; label += 1) {
-    if (findRoot(parent, label) === label) {
+    if (parent[label] === label) {
       compact[label] = components;
       components += 1;
+    } else {
+      compact[label] = compact[parent[label]];
     }
   }
   const table = {
@@ -219,7 +220,7 @@ function labelTable(mask, w, h) {
     for (let x = 0; x < w; x += 1) {
       const label = labels[y * w + x];
       if (label === 0) continue;
-      const c = compact[findRoot(parent, label)];
+      const c = compact[label];
       if (area[c] === 0) {
         minX[c] = x;
         maxX[c] = x;

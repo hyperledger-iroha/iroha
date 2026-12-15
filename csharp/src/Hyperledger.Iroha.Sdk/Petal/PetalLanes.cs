@@ -39,7 +39,7 @@ public enum PetalLane
 /// <listheader><term>lane</term><description>cells / codeword / data / parity</description></listheader>
 /// <item><term>D</term><description>240 ring slots × 1 bit / 30 B / 19 B / 11 B</description></item>
 /// <item><term>F0–F3</term><description>840 field cells of one sector × 1 bit / 105 B / 83 B / 22 B</description></item>
-/// <item><term>T0–T3</term><description>360 lit petals of one sector × 2 bits / 90 B / 68 B / 22 B</description></item>
+/// <item><term>T0–T3</term><description>360–424 lit petals of one sector × 2 bits / 90–106 B / 68 B / 22–38 B</description></item>
 /// </list>
 /// <para>
 /// The katakana tiles of the bands above and below the square carry four more lanes (<c>P0</c>,
@@ -153,7 +153,7 @@ public static class PetalLanes
     /// <returns>19 for lane <c>D</c>, 83 for a field lane.</returns>
     public static int DataLength(PetalLane lane) => WordLength(lane) - ParityLength(lane);
 
-    /// <summary>Atoms carried by <paramref name="lane"/> (lane <c>D</c>: on frames without a beacon).</summary>
+    /// <summary>Maximum atom slots of <paramref name="lane"/>, including any slot used for a beacon.</summary>
     /// <param name="lane">The lane.</param>
     /// <returns>1 for lane <c>D</c>, 5 for a field lane.</returns>
     public static int Atoms(PetalLane lane) => IsField(lane) ? FieldAtoms : DAtoms;
@@ -356,8 +356,8 @@ public sealed class PetalFrameCells : IEquatable<PetalFrameCells>
     }
 
     /// <summary>
-    /// Turns the carriers of every sector to show its transmitted turn codeword (see
-    /// <see cref="PetalTurns"/>); a sector with too few lit petals stays unturned.
+    /// Turns each sector's carriers to show its core word and the extra parity
+    /// that fits. A sector with too few lit petals stays unturned.
     /// </summary>
     /// <remarks>The turns of every sector's codeword cells are rewritten; set the petals first.</remarks>
     /// <param name="words">The four turn codewords (90 bytes each), sector 0 first.</param>
@@ -373,16 +373,25 @@ public sealed class PetalFrameCells : IEquatable<PetalFrameCells>
                 throw new ArgumentException("A turn codeword must be 90 bytes.", nameof(words));
         }
 
-        Span<int> chosen = stackalloc int[PetalTurns.TurnCarriers];
+        Span<int> chosen = stackalloc int[PetalTurns.MaxSectorCarriers];
+        Span<byte> extra = stackalloc byte[PetalTurns.ExtraParity];
         for (var sector = 0; sector < PetalLayout.Sectors; sector++)
         {
             var word = words[sector];
             foreach (var cell in PetalTurns.CarrierOrderTable(sector))
                 Turns[cell] = 0;
-            if (!PetalTurns.TryCarriers(Petals, sector, chosen))
+            var count = PetalTurns.CollectCarriers(Petals, sector, chosen);
+            if (count == 0)
                 continue;
-            for (var index = 0; index < chosen.Length; index++)
+            for (var index = 0; index < PetalTurns.TurnCarriers; index++)
                 Turns[chosen[index]] = PetalTurns.CarrierPosition(word, index);
+            if (count > PetalTurns.TurnCarriers)
+            {
+                var spare = count - PetalTurns.TurnCarriers;
+                PetalTurns.EncodeExtension(sector, word, extra[..(spare / 4)]);
+                for (var i = 0; i < spare; i++)
+                    Turns[chosen[PetalTurns.TurnCarriers + i]] = PetalTurns.CarrierPosition(extra, i);
+            }
         }
     }
 
@@ -418,7 +427,7 @@ public sealed class PetalFrameCells : IEquatable<PetalFrameCells>
     /// <returns>149 bytes.</returns>
     public byte[] KanaGlyphWord(int band) => PetalKana.GlyphWord(Kana, band);
 
-    /// <summary>Packs the turns of the carriers of sector <paramref name="sector"/> into its turn codeword.</summary>
+    /// <summary>Packs the first 360 carriers of sector <paramref name="sector"/> into its core turn codeword.</summary>
     /// <param name="sector">Sector, 0 to 3.</param>
     /// <returns>90 bytes, or <see langword="null"/> when the sector has too few lit petals to carry one.</returns>
     public byte[]? TurnWord(int sector)
@@ -426,7 +435,7 @@ public sealed class PetalFrameCells : IEquatable<PetalFrameCells>
         if ((uint)sector >= PetalLayout.Sectors)
             throw new ArgumentOutOfRangeException(nameof(sector));
         Span<int> chosen = stackalloc int[PetalTurns.TurnCarriers];
-        if (!PetalTurns.TryCarriers(Petals, sector, chosen))
+        if (PetalTurns.CollectCarriers(Petals, sector, chosen) == 0)
             return null;
         var word = new byte[PetalTurns.TurnWordLength];
         for (var index = 0; index < chosen.Length; index++)

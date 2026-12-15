@@ -55,6 +55,9 @@ from iroha_petal.kana import (
     KanaKind,
     KanaLane,
     KanaSymbol,
+    _decode_kana_word,
+    _recover_glyphs,
+    _soft_glyph,
     coarse_template_probe,
     decode_kana_lane_counted,
     encode_kana_lane,
@@ -247,6 +250,32 @@ def kana_words(header: LaneHeader) -> list:
 
 
 class KanaLaneTest(unittest.TestCase):
+    def test_verified_polarity_recovers_glyphs_only_under_its_own_frame(self) -> None:
+        self.assertEqual(_soft_glyph([0.5] * 16), (0, 1 / 16))
+        header = LaneHeader(3, 65535)
+        signs, glyphs = kana_words(header)[:2]
+        damaged = bytearray(signs)
+        for i in range(13):
+            damaged[i] ^= 0x56
+        verified = _decode_kana_word(KanaLane.P0, LaneHeader(3, 0), bytes(damaged), [1.0] * 37)
+        self.assertEqual((verified.header, verified.result.erasures), (header, 13))
+        evidence = []
+        for i in range(KANA_DATA_TILES):
+            light = i >= 296 or (signs[i // 8] >> (7 - i % 8)) & 1
+            glyph = glyphs[i // 2] >> (4 if i % 2 == 0 else 0) & 15
+            scores = [0.0] * 16
+            scores[glyph] = 0.98
+            other = [0.0] * 16
+            other[glyph ^ 1] = 0.99
+            evidence.append((other, scores) if light else (scores, other))
+        evidence[:52] = [None] * 52
+        result = _recover_glyphs(KanaLane.K0, verified, evidence)
+        self.assertEqual(result.result.data, decode_kana_lane_counted(KanaLane.K0, glyphs)[0])
+        self.assertEqual(result.header, header)
+        wrong = replace(verified, header=LaneHeader(3, 0))
+        self.assertIsNone(_recover_glyphs(KanaLane.K0, wrong, evidence))
+        self.assertIsNone(_recover_glyphs(KanaLane.K0, verified, [None] * KANA_DATA_TILES))
+
     def test_lane_sizes_and_ids_are_consistent(self) -> None:
         self.assertEqual((KANA_GLYPH_WORD, KANA_POLARITY_WORD), (149, 37))
         self.assertEqual(len(kana_tiles()), KANA_TILE_COUNT)
@@ -575,6 +604,41 @@ class UprightSessionTest(unittest.TestCase):
         following = session.push(self.shoot(2, 3), 83)
         self.assertEqual((following.kana, following.turned), ("P0K0P1K1", ""))
         self.assertEqual(session.stats().spare_turns, 0)
+
+    def test_extra_parity_budget_requires_three_steady_intervals(self) -> None:
+        session = ScanSession()
+        budget = session._capture_budget
+        self.assertEqual(
+            [budget(t) for t in (0, 100, 200, 300, 403, 503, 650)],
+            [CAPTURE_BUDGET_MS, CAPTURE_BUDGET_MS, 90, 95, 92, 92, 90],
+        )
+        for t in (850, 1050, 1250, 1650):
+            self.assertLessEqual(budget(t), 180.0)
+        self.assertEqual(budget(1650), CAPTURE_BUDGET_MS)
+        session.reset()
+        self.assertEqual([budget(t) for t in (0, 100, 200)], [CAPTURE_BUDGET_MS] * 2 + [90])
+
+    def test_slow_capture_intervals_allow_more_turns_without_borrowing_twice(self) -> None:
+        self.data = payload(12_182, 3)
+        session = costed(lambda work: A55[work.kind] * work.count)
+        times = [0, 100, 200, 300, 400, 433, 633, 833, 1033]
+        for i, timestamp in enumerate(times):
+            result = session.push(self.shoot(i, i + 1), timestamp)
+            self.assertEqual(result.kana, "P0K0P1K1")
+            self.assertEqual(result.turned, "0123" if i in (2, 4, 7, 8) else "", i)
+        self.assertEqual(session.stats().spare_turns, 4)
+        session.reset()
+        self.assertIsNone(session._last_capture_ms)
+        self.assertFalse(session._tried_turns)
+
+    def test_verified_payload_skips_remaining_repair_lanes(self) -> None:
+        for size, bands in ((200, 0), (432, 2)):
+            self.data = payload(size, 3)
+            session = costed(lambda _work: 0.0)
+            result = session.push(self.shoot(0, 1), 0)
+            self.assertEqual(result.completed.payload, self.data)
+            self.assertEqual(session.stats().kana_tries, bands)
+            self.assertEqual(session.stats().turn_tries, 0)
 
     def test_the_last_turn_try_tells_whether_a_capture_has_time_to_spare(self) -> None:
         costs = {

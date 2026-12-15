@@ -152,7 +152,7 @@ public enum PetalDecodeError: Error, Equatable, LocalizedError, Sendable {
 /// of their pitch at the edge of a 480p frame, while the finders that fix the
 /// homography sit far outside the field.
 ///
-/// A camera sees each shown frame two to four times.
+/// A camera can capture a recovery card several times.
 /// ``fieldEvidence(_:frame:options:)`` keeps what one capture shows of the
 /// petal field, and ``mergeFields(_:skip:)`` reads the field lanes from the
 /// average of several captures of one shown frame, which recovers lanes that
@@ -311,9 +311,10 @@ public enum PetalDecoder {
         var corners = found.map { $0 ?? expected[0] }
         if let m = inferred { corners = refineInferredCorner(image, corners, inferred: m) }
         let points = corners.map { PetalPoint(x: $0.x, y: $0.y) }
-        guard let read = readFieldSearching(image, points, start: previous.pose.distortion, inferred: inferred) else {
+        guard let first = readFieldAt(image, points, distortion: previous.pose.distortion, inferred: inferred) else {
             return nil
         }
+        let read = readFieldSearching(image, points, first: first, inferred: inferred)
         let d = readLaneD(image, read.pose, read.reference)
         if d == nil && read.decoded == 0 { return nil }
         return PetalDecodedFrame(
@@ -485,13 +486,14 @@ public enum PetalDecoder {
             if candidate.gate < 0.2 { continue }
             if let d = readLaneD(image, candidate.pose, candidate.reference) {
                 let inferred = inferredCorner(candidate.rotation, candidate.mirrored)
-                let read = readFieldSearching(image, candidate.destination, start: 0.0, inferred: inferred)
+                let first = readField(image, candidate.pose, candidate.reference)
+                let read = readFieldSearching(image, candidate.destination, first: first, inferred: inferred)
                 return PetalDecodedFrame(
-                    pose: read?.pose ?? candidate.pose,
+                    pose: read.pose,
                     rotation: candidate.rotation,
                     mirrored: candidate.mirrored,
                     d: d,
-                    fields: read?.fields ?? noFields,
+                    fields: read.fields,
                     inferredCorner: inferred
                 )
             }
@@ -503,9 +505,7 @@ public enum PetalDecoder {
         //    pose reads nothing.
         for (index, candidate) in ranked.enumerated() {
             let inferred = inferredCorner(candidate.rotation, candidate.mirrored)
-            guard let plain = readFieldAt(image, candidate.destination, distortion: 0.0, inferred: inferred) else {
-                continue
-            }
+            let plain = readField(image, candidate.pose, candidate.reference)
             let confident = index == 0 && candidate.gate >= 0.2
             // the local read costs a sort per cell: only the best orientation gets it for free
             let read: FieldRead
@@ -514,8 +514,7 @@ public enum PetalDecoder {
             } else if plain.decoded == 0 && !confident {
                 read = index == 0 ? plain.finish() : plain
             } else {
-                read = readFieldSearching(image, candidate.destination, start: 0.0, inferred: inferred)
-                    ?? plain.finish()
+                read = readFieldSearching(image, candidate.destination, first: plain, inferred: inferred)
             }
             if read.decoded == 0 { continue }
             return PetalDecodedFrame(
@@ -1097,6 +1096,11 @@ public enum PetalDecoder {
     ) -> FieldRead? {
         guard let pose = fitPose(image, destination, distortion: distortion),
               let reference = referenceLevels(image, pose, inferred: inferred) else { return nil }
+        return readField(image, pose, reference)
+    }
+
+    /// Reuse the pose and finder levels already measured when ranking an orientation.
+    static func readField(_ image: PetalLumaView, _ pose: PetalPose, _ reference: Reference) -> FieldRead {
         let levels = fieldLevels(image, pose, reference)
         let (fields, separation) = readSectors(levels, skip: readAll)
         return FieldRead(
@@ -1109,9 +1113,8 @@ public enum PetalDecoder {
         )
     }
 
-    /// Reads the field through the finder centres `destination`, starting from
-    /// lens distortion `start`, and searches the distortion while some field
-    /// lane stays unread: `start` plus each of ``distortionSteps`` in turn, then
+    /// Starts from the existing field read and searches for lens distortion
+    /// while some lanes stay unread. Try each of ``distortionSteps`` in turn, then
     /// the best ±``distortionRefine``. The pose that decodes the most lanes wins
     /// (ties: the clearer separation); the search stops once every lane
     /// decodes. Lanes the winning pose still leaves unread are read again from
@@ -1119,10 +1122,11 @@ public enum PetalDecoder {
     static func readFieldSearching(
         _ image: PetalLumaView,
         _ destination: [PetalPoint],
-        start: Double,
+        first: FieldRead,
         inferred: Int?
-    ) -> FieldRead? {
-        guard var best = readFieldAt(image, destination, distortion: start, inferred: inferred) else { return nil }
+    ) -> FieldRead {
+        let start = first.pose.distortion
+        var best = first
         if best.decoded == PetalLayout.sectors { return best }
         for step in distortionSteps {
             if let read = readFieldAt(image, destination, distortion: start + step, inferred: inferred),

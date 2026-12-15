@@ -12,11 +12,12 @@ import java.util.Arrays
  * toward its neighbours and the field lanes read as before; a camera that resolves the petals'
  * shapes also reads the sector's turn lane.
  *
- * The turn lane of a sector (`T0`–`T3`) is one Reed–Solomon codeword, RS(90, 68), XOR-whitened:
+ * Each turn lane (`T0`–`T3`) starts with an XOR-whitened RS(90, 68) codeword containing
  * four fountain atoms from the repair range (ids from [TURN_ID_BASE], see [turnFirstId]) and a
  * CRC-32C check that binds them to the stream tag, frame and sector of the field lane they ride
  * on ([turnCheck]). Carrier `j` shows bits `2j` and `2j + 1` of the transmitted codeword (most
- * significant bit first) as a Gray-coded position ([turnPosition]). A sector with fewer than
+ * significant bit first) as a Gray-coded position ([turnPosition]). Every four additional lit
+ * petals carry one more Reed–Solomon parity byte, up to 16. A sector with fewer than
  * [TURN_CARRIERS] lit petals turns none (about one sector in 60,000).
  *
  * [readTurns] reads the turn lanes of a decoded capture: every carrier's neighbourhood is sampled
@@ -36,13 +37,13 @@ object PetalTurns {
     /** Bits one carrier shows. */
     const val TURN_BITS = 2
 
-    /** Carrier petals of a sector. */
+    /** Carrier petals of a sector's core word. */
     const val TURN_CARRIERS = 360
 
-    /** Codeword length of a turn lane in bytes. */
+    /** Length of a turn lane's core word in bytes. */
     const val TURN_WORD = TURN_CARRIERS * TURN_BITS / 8
 
-    /** Parity bytes of a turn lane. */
+    /** Parity bytes in the core word of a turn lane. */
     const val TURN_PARITY = 22
 
     /** Data bytes of a turn lane: the atoms, then their check. */
@@ -75,16 +76,32 @@ object PetalTurns {
 
     private val CODEC = PetalReedSolomon(TURN_PARITY)
 
+    /** Maximum number of extra parity bytes that can follow the core turn word. */
+    const val TURN_EXTRA = 16
+    internal const val MAX_WORD = TURN_WORD + TURN_EXTRA
+    internal const val MAX_CARRIERS = MAX_WORD * 4
+    private val EXTENDED_CODEC = PetalReedSolomon(TURN_PARITY + TURN_EXTRA)
+
+    // Dividing the core symbols by D(x) = ∏(x ⊕ α^j) over the 16 extra locations
+    // embeds RS(90,68) in RS(106,68) without changing any displayed core bits.
+    private val SCALE = IntArray(TURN_WORD) { i ->
+        val x = PetalGf256.exp(MAX_WORD - 1 - i)
+        var d = 1
+        for (j in 0 until TURN_EXTRA) d = PetalGf256.mul(d, x xor PetalGf256.exp(j))
+        d
+    }
+    private val INVERSE_SCALE = IntArray(TURN_WORD) { PetalGf256.inv(SCALE[it]) }
+
     init {
         check(TURN_DATA == TURN_ATOMS * ATOM_LEN + TURN_CHECK_LEN)
-        check(TURN_CARRIERS <= PetalLanes.FIELD_BITS)
+        check(MAX_CARRIERS <= PetalLanes.FIELD_BITS)
         check(1 shl TURN_BITS == TURN_POSITIONS)
         check(TURN_CARRIERS * TURN_BITS % 8 == 0)
         // Plain loops instead of constructor lambdas, as in `PetalLayout`'s initializer.
         for (sector in 0 until SECTORS) {
             val rng = PetalXorshift32(0x5452_4E30 + sector) // "TRN0" … "TRN3"
-            val whitening = ByteArray(TURN_WORD)
-            for (index in 0 until TURN_WORD) whitening[index] = rng.nextByte().toByte()
+            val whitening = ByteArray(MAX_WORD)
+            for (index in whitening.indices) whitening[index] = rng.nextByte().toByte()
             WHITENING[sector] = whitening
         }
         for (sector in 0 until SECTORS) {
@@ -137,14 +154,32 @@ object PetalTurns {
      */
     @JvmStatic
     fun carriers(petals: BooleanArray, sector: Int): IntArray? {
-        require(sector in 0 until SECTORS) { "sector index out of range" }
-        require(petals.size >= PetalLayout.FIELD_CELLS) { "a lit map has ${PetalLayout.FIELD_CELLS} flags" }
-        val chosen = IntArray(TURN_CARRIERS)
-        return if (fillCarriers(petals, sector, chosen, 0)) chosen else null
+        return orderedCarriers(petals, sector, TURN_CARRIERS)
     }
 
-    /** Writes the carriers of [sector] under [petals] into `out[offset until offset + 360]`; `false` when fewer are lit. */
-    internal fun fillCarriers(petals: BooleanArray, sector: Int, out: IntArray, offset: Int): Boolean {
+    /** All carrier cells in display order, including complete extra parity bytes when they fit. */
+    @JvmStatic
+    fun physicalCarriers(petals: BooleanArray, sector: Int): IntArray? = orderedCarriers(petals, sector, MAX_CARRIERS)
+
+    private fun orderedCarriers(petals: BooleanArray, sector: Int, limit: Int): IntArray? {
+        require(sector in 0 until SECTORS) { "sector index out of range" }
+        require(petals.size >= PetalLayout.FIELD_CELLS) { "a lit map has ${PetalLayout.FIELD_CELLS} flags" }
+        val chosen = IntArray(limit)
+        return when (val count = fillCarriers(petals, sector, chosen, 0, limit)) {
+            0 -> null
+            limit -> chosen
+            else -> chosen.copyOf(count)
+        }
+    }
+
+    /** Returns the number of carriers in complete bytes, zero if the core would be incomplete. */
+    internal fun fillCarriers(
+        petals: BooleanArray,
+        sector: Int,
+        out: IntArray,
+        offset: Int,
+        limit: Int = MAX_CARRIERS,
+    ): Int {
         var count = 0
         val base = sector * PetalLanes.FIELD_BITS
         for (index in base until base + PetalLanes.FIELD_BITS) {
@@ -152,9 +187,9 @@ object PetalTurns {
             if (!petals[cell]) continue
             out[offset + count] = cell
             count += 1
-            if (count == TURN_CARRIERS) return true
+            if (count == limit) break
         }
-        return false
+        return if (count < TURN_CARRIERS) 0 else count / 4 * 4
     }
 
     /** Fountain id of the first of the [TURN_ATOMS] atoms the turn lane of [sector] carries in [frame]: `2³¹ + 16 · frame + 4 · sector`. */
@@ -219,7 +254,7 @@ object PetalTurns {
     @JvmStatic
     fun turnWhitening(sector: Int): ByteArray {
         require(sector in 0 until SECTORS) { "sector index out of range" }
-        return WHITENING[sector]!!.copyOf()
+        return WHITENING[sector]!!.copyOf(TURN_WORD)
     }
 
     /** Encodes turn lane [data] (exactly [TURN_DATA] bytes) into the transmitted (whitened) codeword. */
@@ -230,6 +265,19 @@ object PetalTurns {
         val word = CODEC.encode(data)
         val whitening = WHITENING[sector]!!
         for (index in word.indices) word[index] = (word[index].toInt() xor whitening[index].toInt()).toByte()
+        return word
+    }
+
+    /** Appends whitened parity to [core]. Only the complete bytes that fit are displayed. */
+    internal fun extendedWord(sector: Int, core: ByteArray): ByteArray {
+        val mask = WHITENING[sector]!!
+        val scaled = ByteArray(TURN_DATA) { i ->
+            val raw = (core[i].toInt() xor mask[i].toInt()) and 0xFF
+            PetalGf256.mul(raw, INVERSE_SCALE[i]).toByte()
+        }
+        val word = EXTENDED_CODEC.encode(scaled)
+        System.arraycopy(core, 0, word, 0, TURN_WORD)
+        for (i in TURN_WORD until MAX_WORD) word[i] = (word[i].toInt() xor mask[i].toInt()).toByte()
         return word
     }
 
@@ -274,10 +322,10 @@ object PetalTurns {
         return PetalLaneResult(word.copyOf(TURN_DATA), corrected, erasureCount)
     }
 
-    /** The turn position carrier [index] (`0..359`) of the transmitted turn codeword [word] shows. */
+    /** The turn position carrier [index] of the core or extended turn codeword [word] shows. */
     @JvmStatic
     fun carrierPosition(word: ByteArray, index: Int): Int {
-        require(index in 0 until TURN_CARRIERS && word.size >= TURN_WORD) { "carrier index out of range" }
+        require(word.size >= TURN_WORD && index in 0 until minOf(word.size, MAX_WORD) * 4) { "carrier index out of range" }
         return turnPosition(((word[index / 4].toInt() and 0xFF) ushr (6 - 2 * (index % 4))) and 3)
     }
 
@@ -290,9 +338,11 @@ object PetalTurns {
      * none when the image is too blurred to show turns. A lane passes when its Reed–Solomon
      * codeword decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's
      * confidence is the smallest lead of its four carriers' turns), into data whose [turnCheck]
-     * matches its sector's field lane header. Returns the lane data (atoms and check) per sector:
+     * matches its sector's field lane header. If the core fails, try the extended word with
+     * missing parity marked as erasures. Correction and erasure counts exclude the missing
+     * suffix. Returns the lane data (atoms and check) per sector:
      * four entries, `null` where no turn lane was read. Each call allocates its own scratch
-     * buffers (about 2 MB); [PetalScanSession] reuses them.
+     * buffers (about 2.3 MB); [PetalScanSession] reuses them.
      */
     @JvmStatic
     @JvmOverloads
@@ -328,21 +378,58 @@ object PetalTurns {
     }
 
     /**
-     * Tries Reed–Solomon with 0, 2, 5, 7 and 11 of the least confident bytes of [word] erased (a
-     * stable ranking: ties keep byte order) and returns the first result whose check matches
-     * [header] and [sector]. [order] and [trial] are scratch (at least [TURN_WORD] entries).
+     * Tries the core first, then the available extension. An incomplete suffix of the
+     * extended word is a known erasure on every attempt and costs no confidence budget.
      */
     internal fun decodeTurnWord(
         sector: Int,
         header: PetalLaneHeader,
         word: ByteArray,
+        length: Int,
         confidence: DoubleArray,
         order: IntArray,
         trial: ByteArray,
         checkScratch: ByteArray,
     ): PetalLaneResult? {
-        // stable sort of byte positions by confidence (`sort_by` with `total_cmp`)
-        for (i in 0 until TURN_WORD) {
+        // Build a stable ranking, extending it only after the core fails.
+        rankBytes(order, confidence, 0, TURN_WORD)
+        for (erasures in CORE_SCHEDULE) {
+            System.arraycopy(word, 0, trial, 0, TURN_WORD)
+            for (index in 0 until erasures) trial[order[index]] = 0
+            val result = decodeOrNull(sector, trial, order, erasures) ?: continue
+            if (checkMatches(header, sector, result.dataView, checkScratch)) return result
+        }
+        if (length <= TURN_WORD) return null
+
+        rankBytes(order, confidence, TURN_WORD, length)
+        val mask = WHITENING[sector]!!
+        val scaled = ByteArray(MAX_WORD)
+        for (i in 0 until length) {
+            val raw = (word[i].toInt() xor mask[i].toInt()) and 0xFF
+            scaled[i] = (if (i < TURN_WORD) PetalGf256.mul(raw, INVERSE_SCALE[i]) else raw).toByte()
+        }
+        val missing = MAX_WORD - length
+        val nsym = length - TURN_DATA
+        val erased = IntArray(missing + nsym / 2)
+        for (i in 0 until missing) erased[i] = length + i
+        System.arraycopy(order, 0, erased, missing, nsym / 2)
+        for (count in intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)) {
+            val extended = scaled.copyOf()
+            for (i in 0 until count) extended[order[i]] = 0
+            val corrected = EXTENDED_CODEC.decodeInPlace(extended, erased, missing + count)
+            if (corrected < 0) continue
+            val data = ByteArray(TURN_DATA) { i -> PetalGf256.mul(extended[i].toInt() and 0xFF, SCALE[i]).toByte() }
+            if (checkMatches(header, sector, data, checkScratch)) {
+                return PetalLaneResult(data, maxOf(0, corrected - missing), count)
+            }
+        }
+        return null
+    }
+
+    private val CORE_SCHEDULE = intArrayOf(0, TURN_PARITY / 8, TURN_PARITY / 4, TURN_PARITY / 3, TURN_PARITY / 2)
+
+    private fun rankBytes(order: IntArray, confidence: DoubleArray, start: Int, end: Int) {
+        for (i in start until end) {
             val key = confidence[i]
             var j = i - 1
             while (j >= 0 && PetalNumerics.totalCompare(confidence[order[j]], key) > 0) {
@@ -351,18 +438,6 @@ object PetalTurns {
             }
             order[j + 1] = i
         }
-        val nsym = TURN_PARITY
-        val schedule = intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)
-        var previous = -1
-        for (erasures in schedule) {
-            if (erasures == previous) continue // `dedup` of consecutive repeats
-            previous = erasures
-            System.arraycopy(word, 0, trial, 0, TURN_WORD)
-            for (index in 0 until erasures) trial[order[index]] = 0
-            val result = decodeOrNull(sector, trial, order, erasures) ?: continue
-            if (checkMatches(header, sector, result.dataView, checkScratch)) return result
-        }
-        return null
     }
 }
 
@@ -633,13 +708,13 @@ internal object PetalTurnTables {
 
 /**
  * The turn reader with its scratch buffers (`decide_turns` and `read_turns` of the reference):
- * the windows of up to 1,440 carriers (1.9 MB) and a few small arrays, reused between captures.
+ * the windows of up to 1,696 carriers (2.3 MB) and a few small arrays, reused between captures.
  * Not thread-safe: one reader per decoding thread (a [PetalWorkspace] holds one).
  */
 internal class PetalTurnReader {
     private companion object {
         const val SECTORS = PetalLayout.SECTORS
-        const val CARRIERS = PetalTurns.TURN_CARRIERS
+        const val CARRIERS = PetalTurns.MAX_CARRIERS
         const val POINTS = PetalTurnTables.POINTS
         const val SIDE = PetalTurnTables.GRID_SIDE
         const val HALF = PetalTurnTables.GRID_HALF
@@ -666,6 +741,7 @@ internal class PetalTurnReader {
     private val lit = BooleanArray(PetalLayout.FIELD_CELLS)
     private val headers = arrayOfNulls<PetalLaneHeader>(SECTORS)
     private val rangeStart = IntArray(SECTORS)
+    private val rangeSize = IntArray(SECTORS)
     private val carrierCells = IntArray(SECTORS * CARRIERS)
     private var carrierCount = 0
     private val carrierOf = IntArray(PetalLayout.FIELD_CELLS)
@@ -678,7 +754,6 @@ internal class PetalTurnReader {
     private val scratch = DoubleArray(POINTS)
     private val positions = IntArray(SECTORS * CARRIERS)
     private val leads = DoubleArray(SECTORS * CARRIERS)
-    private val blurPositions = IntArray(SECTORS * CARRIERS)
     private var fitted = 0
 
     /** The lead of the last [decide]. */
@@ -706,9 +781,9 @@ internal class PetalTurnReader {
     private val fitY = DoubleArray(10)
 
     // codewords
-    private val word = ByteArray(PetalTurns.TURN_WORD)
-    private val confidence = DoubleArray(PetalTurns.TURN_WORD)
-    private val order = IntArray(PetalTurns.TURN_WORD)
+    private val word = ByteArray(PetalTurns.MAX_WORD)
+    private val confidence = DoubleArray(PetalTurns.MAX_WORD)
+    private val order = IntArray(PetalTurns.MAX_WORD)
     private val trial = ByteArray(PetalTurns.TURN_WORD)
     private val checkScratch = ByteArray(PetalTurns.TURN_DATA)
 
@@ -724,12 +799,14 @@ internal class PetalTurnReader {
             if (start < 0 || header == null || skip[sector]) continue
             Arrays.fill(word, 0.toByte())
             Arrays.fill(confidence, Double.MAX_VALUE)
-            for (j in 0 until CARRIERS) {
+            for (j in 0 until rangeSize[sector]) {
                 val label = PetalTurns.turnLabel(positions[start + j])
                 word[j / 4] = (word[j / 4].toInt() or (label shl (6 - 2 * (j % 4)))).toByte()
                 confidence[j / 4] = PetalNumerics.min(confidence[j / 4], leads[start + j])
             }
-            results[sector] = PetalTurns.decodeTurnWord(sector, header, word, confidence, order, trial, checkScratch)
+            results[sector] = PetalTurns.decodeTurnWord(
+                sector, header, word, rangeSize[sector] / 4, confidence, order, trial, checkScratch,
+            )
         }
     }
 
@@ -748,7 +825,7 @@ internal class PetalTurnReader {
      * from [rangeStart], and the fitted blur in [fitted].
      *
      * 1. The lit petals of the decoded sectors come from their field lanes, and the carriers of
-     *    each from [PetalTurns.carriers].
+     *    each from [PetalTurns.physicalCarriers].
      * 2. The pose's smooth error: for every carrier in steps of [SAMPLE_STEP], the window is
      *    sampled at its cell centre and normalised, and its centroid turned into a canvas offset;
      *    a cubic fitted to the offsets over the canvas moves every carrier's window, which is then
@@ -757,9 +834,9 @@ internal class PetalTurnReader {
      *    turn plus its lit neighbours at theirs (each decided on its own window, unturned when it
      *    carries nothing) is correlated with the window, weighted by the window Gaussian; the blur
      *    with the largest sum fits best.
-     * 4. The turns: with the next wider blur's kernels, every carrier takes the best turn of its
-     *    own window, then, carrier by carrier in order, the best turn of its window with its lit
-     *    neighbours' templates at their latest turns subtracted.
+     * 4. With the next wider blur's kernels, correct each carrier in order by subtracting
+     *    its lit neighbours at their latest turns. Compute an uncorrected turn only when
+     *    a preceding carrier needs it.
      */
     private fun decideTurns(image: PetalLuma, frame: PetalDecodedFrame, need: Int, limit: Boolean): Boolean {
         if (image.width <= 0 || image.height <= 0) return false
@@ -778,17 +855,19 @@ internal class PetalTurnReader {
         }
         // the carriers of every decoded sector, sector by sector in carrier order
         carrierCount = 0
-        var needed = false
+        var correctionEnd = 0
         for (sector in 0 until SECTORS) {
             rangeStart[sector] = -1
             if (headers[sector] == null) continue
-            if (PetalTurns.fillCarriers(lit, sector, carrierCells, carrierCount)) {
+            val size = PetalTurns.fillCarriers(lit, sector, carrierCells, carrierCount)
+            if (size > 0) {
                 rangeStart[sector] = carrierCount
-                carrierCount += CARRIERS
-                if (need and (1 shl sector) != 0) needed = true
+                rangeSize[sector] = size
+                carrierCount += size
+                if (need and (1 shl sector) != 0) correctionEnd = carrierCount
             }
         }
-        if (!needed) return false
+        if (correctionEnd == 0) return false
         val count = carrierCount
         if (windows.size < count * POINTS) windows = DoubleArray(SECTORS * CARRIERS * POINTS)
         val windows = windows
@@ -797,7 +876,7 @@ internal class PetalTurnReader {
         try {
             this.image = image
             this.pose = frame.pose
-            return decideCarriers(image, frame.pose, count, windows, limit)
+            return decideCarriers(image, frame.pose, count, correctionEnd, windows, limit)
         } finally {
             // the reader outlives the capture: let go of it
             this.image = null
@@ -806,7 +885,7 @@ internal class PetalTurnReader {
     }
 
     /** Steps 2 to 4 of [decideTurns] for its [count] carriers. */
-    private fun decideCarriers(image: PetalLuma, pose: PetalPose, count: Int, windows: DoubleArray, limit: Boolean): Boolean {
+    private fun decideCarriers(image: PetalLuma, pose: PetalPose, count: Int, correctionEnd: Int, windows: DoubleArray, limit: Boolean): Boolean {
         // the pose's smooth error, from the centroids of a sample of the carriers
         var sampled = 0
         for (index in 0 until count step SAMPLE_STEP) {
@@ -835,7 +914,7 @@ internal class PetalTurnReader {
         for (blur in PetalTurnTables.BLURS.indices) {
             val template = blur * PetalTurnTables.TEMPLATE_CELLS
             // a carrier's best turn under this blur, decided on its own window when first needed
-            Arrays.fill(blurPositions, 0, count, -1)
+            Arrays.fill(positions, 0, count, -1)
             var score = 0.0
             for (i in 0 until count step SAMPLE_STEP) {
                 val turn = turnOf(i, blur)
@@ -872,18 +951,18 @@ internal class PetalTurnReader {
         // the turns, decided with the next wider blur
         val blur = minOf(fitted + 1, PetalTurnTables.BLURS.size - 1)
         val template = blur * PetalTurnTables.TEMPLATE_CELLS
-        for (index in 0 until count) {
-            positions[index] = decide(windows, window(index), blur)
-            leads[index] = lead
-        }
-        for (index in 0 until count) {
-            System.arraycopy(windows, index * POINTS, scratch, 0, POINTS)
+        // Earlier neighbours already have their corrected positions. Later ones need
+        // only their own-window decision, memoised by turnOf until their turn to update.
+        // Nothing after the last requested sector can change a completed correction.
+        Arrays.fill(positions, 0, count, -1)
+        for (index in 0 until correctionEnd) {
+            System.arraycopy(windows, window(index), scratch, 0, POINTS)
             val cell = carrierCells[index]
             for (near in PetalTurnTables.NEAR_START[cell] until PetalTurnTables.NEAR_START[cell + 1]) {
                 val other = PetalTurnTables.NEAR_CELL[near].toInt()
                 if (!lit[other]) continue
                 val j = carrierOf[other]
-                val angle = if (j < 0) 0.0 else PetalTurns.turnAngle(positions[j])
+                val angle = if (j < 0) 0.0 else PetalTurns.turnAngle(turnOf(j, blur))
                 addNeighbour(scratch, 0, template, near, angle, -1.0)
             }
             positions[index] = decide(scratch, 0, blur)
@@ -906,12 +985,12 @@ internal class PetalTurnReader {
         return offset
     }
 
-    /** The best turn of carrier [index]'s own window under blur [blur] (memoised per blur in [blurPositions]). */
+    /** The latest position, initially the best turn of the carrier's own window under [blur]. */
     private fun turnOf(index: Int, blur: Int): Int {
-        val known = blurPositions[index]
+        val known = positions[index]
         if (known >= 0) return known
         val position = decide(windows, window(index), blur)
-        blurPositions[index] = position
+        positions[index] = position
         return position
     }
 

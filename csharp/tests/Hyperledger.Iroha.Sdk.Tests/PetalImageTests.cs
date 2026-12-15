@@ -333,6 +333,54 @@ public sealed class PetalImageTests
     }
 
     [Fact]
+    public void BitmapPlayerReusesOnlyGeometryAcrossCardsAndResizes()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 5), 1);
+        var palette = PetalPalette.Default with
+        {
+            Background = new(249, 22, 241),
+            Backdrop = new(196, 250, 23),
+            Pink = new(5, 2, 3),
+            Ice = new(3, 196, 7),
+        };
+        var player = new PetalFramePlayer(encoder, firstFrame: 65_535, palette: palette);
+        foreach (var (size, s) in new[] { (256, 1), (384, 2), (256, 3), (192, 4), (257, 2) })
+        {
+            var options = new PetalRenderOptions { Size = size, Supersample = s };
+            Assert.Equal(size != 257, PetalRenderer.Prepared.Supports(options));
+            foreach (var ms in new[] { 0, 40, 740, 0 })
+            {
+                var time = TimeSpan.FromMilliseconds(ms);
+                var expected = PetalRenderer.Render(encoder.Cells(player.FrameAt(time)), options with { Palette = palette });
+                var image = player.RenderAt(time, options);
+                Assert.True(expected.Data.AsSpan().SequenceEqual(image.Data), $"size {size}, samples {s}, time {ms}");
+                image.Data.AsSpan().Clear();
+            }
+        }
+
+        Assert.False(PetalRenderer.Prepared.Supports(new PetalRenderOptions { Size = 1088 }));
+    }
+
+    [Fact]
+    public void PreparedBitmapResolvesOverlapAndNoncanonicalTurnsWithTheReferenceShader()
+    {
+        var options = new PetalRenderOptions { Size = 192, Supersample = 4 };
+        var prepared = new PetalRenderer.Prepared(options);
+        var cells = Cells(5);
+        Array.Fill(cells.Petals, true);
+        Array.Fill(cells.Dots, true);
+        for (byte turn = 0; turn <= PetalTurns.TurnPositions; turn++)
+        {
+            Array.Fill(cells.Turns, turn);
+            var expected = PetalRenderer.Render(cells, options);
+            Assert.True(expected.Data.AsSpan().SequenceEqual(prepared.Render(cells).Data), $"turn {turn}");
+        }
+
+        cells.Kana[0] = new PetalKanaSymbol(16, false);
+        Assert.Throws<ArgumentException>(() => prepared.Render(cells));
+    }
+
+    [Fact]
     public void DrawListRasterizationMatchesTheRendererAndDecodes()
     {
         var payload = PetalTestSupport.Payload(600, 44);

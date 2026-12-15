@@ -125,6 +125,21 @@ final class PetalCoreGraphicsRendererTests: XCTestCase {
         XCTAssertNil(PetalCoreGraphicsRenderer.makeImage(PetalDrawList(cells: cells), size: 0))
     }
 
+    @MainActor
+    func testLiveViewsSelectAutomaticAndExplicitRates() throws {
+        let encoder = try PetalStreamEncoder(payload: [UInt8](repeating: 7, count: 12_182), kind: 2)
+        let automatic = PetalStreamView(encoder: encoder, startFrame: 65_530)
+        XCTAssertEqual(automatic.playback, encoder.playback)
+        XCTAssertEqual(automatic.playback.openingFrames, 39)
+        XCTAssertEqual(automatic.playback.seconds(at: 39), 3.4)
+        XCTAssertEqual(PetalStreamView.defaultFramesPerSecond, 12)
+        for rate in [8.0, 10.0, 12.0, 20.0, 30.0] {
+            let fixed = PetalStreamView(encoder: encoder, framesPerSecond: rate)
+            XCTAssertEqual(fixed.playback, .fixed(rate))
+            XCTAssertEqual(fixed.playback.openingFrames, 0)
+        }
+    }
+
     func testFrameScheduleAdvancesAndWraps() {
         XCTAssertEqual(PetalStreamView.frameNumber(elapsed: 0, framesPerSecond: 8), 0)
         XCTAssertEqual(PetalStreamView.frameNumber(elapsed: 0.124, framesPerSecond: 8), 0)

@@ -21,7 +21,7 @@
 //   stream tag, the frame and the lane.
 
 import { crc32c } from "./crc.js";
-import { PetalFountainDecoder, encodeAtom, splitPayload } from "./fountain.js";
+import { PetalFountainDecoder, encodeAtomsInto } from "./fountain.js";
 import { KANA_LANES, encodeKanaLane, kanaData, kanaFirstId, kanaLaneSpec } from "./kana.js";
 import {
   ATOM_LEN,
@@ -216,7 +216,8 @@ export class PetalStreamEncoder {
       throw new PetalError("payload_too_large");
     }
     this._meta = streamMeta(kind, bytes.length, crc32c(bytes));
-    this._source = splitPayload(bytes);
+    this._source = new Uint32Array((this._meta.sourceAtoms * ATOM_LEN) / Uint32Array.BYTES_PER_ELEMENT);
+    new Uint8Array(this._source.buffer).set(bytes);
   }
 
   /** Stream identity: `{kind, len, crc, tag, sourceAtoms}`. */
@@ -228,7 +229,7 @@ export class PetalStreamEncoder {
   systematicFrames() {
     let frames = 0;
     let atoms = 0;
-    while (atoms < this._source.length) {
+    while (atoms < this._meta.sourceAtoms) {
       atoms += atomsInFrame(frames % 65536);
       frames += 1;
     }
@@ -238,13 +239,11 @@ export class PetalStreamEncoder {
   /** A finite loop leaves 16 spare equations even with one sector, rounded up to a full beacon cycle. */
   recommendedLoopFrames() {
     const cycle = 16;
-    return Math.ceil((this._source.length + 16) / (cycle * (FIELD_ATOMS - 1))) * cycle;
+    return Math.ceil((this._meta.sourceAtoms + 16) / (cycle * (FIELD_ATOMS - 1))) * cycle;
   }
 
   _atoms(firstId, count, out, offset) {
-    for (let index = 0; index < count; index += 1) {
-      out.set(encodeAtom(this._source, this._meta.crc, firstId + index), offset + index * ATOM_LEN);
-    }
+    encodeAtomsInto(this._source, this._meta.crc, firstId, count, out, offset);
   }
 
   /**

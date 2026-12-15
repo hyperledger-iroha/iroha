@@ -104,6 +104,61 @@ final class PetalTurnsTests: XCTestCase {
         XCTAssertNil(PetalTurns.turnPacket(header, sector: 4, data: decoded))
     }
 
+    func testParityExtendsTheUnchangedCoreOnlyInWholeBytes() throws {
+        let data = (0..<PetalTurns.dataLength).map(UInt8.init)
+        let core = try PetalTurns.encodeTurnLane(sector: 0, data: data)
+        let extended = PetalTurns.extendedWord(sector: 0, core: core)
+        let parity = try Support.hex("61d402016991274bc76bd55e77e0b117")
+        XCTAssertEqual(extended, core + parity)
+        let order = PetalTurns.carrierOrder(0)
+        var petals = [Bool](repeating: false, count: PetalLayout.fieldCells)
+        for lit in 0...order.count {
+            if lit > 0 { petals[order[lit - 1]] = true }
+            let chosen = PetalTurns.physicalCarriers(petals, sector: 0) ?? []
+            let expected = lit < 360 ? 0 : min(lit / 4, 106) * 4
+            XCTAssertEqual(chosen, Array(order.prefix(expected)))
+        }
+    }
+
+    func testExtraParityCorrectsErrorsBeyondTheCoreAndRequiresTheHeader() throws {
+        let header = PetalLaneHeader(tag: 7, frame: 300)
+        let data = try PetalTurns.turnData(header, sector: 1, atoms: atoms(3))
+        let core = try PetalTurns.encodeTurnLane(sector: 1, data: data)
+        var word = PetalTurns.extendedWord(sector: 1, core: core)
+        var confidence = [Double](repeating: 1, count: word.count)
+        func read(_ length: Int, tag: UInt8 = 7) -> PetalLaneResult? {
+            PetalTurns.decodeTurnWord(
+                sector: 1, header: PetalLaneHeader(tag: tag, frame: 300),
+                word: Array(word.prefix(length)), confidence: Array(confidence.prefix(length))
+            )
+        }
+        for error in 1...20 {
+            word[29 + error] ^= 0xA7
+            if error < 12 { continue }
+            let needed = PetalTurns.wordLength + 2 * error - PetalTurns.parityLength
+            XCTAssertNil(read(needed - 1))
+            if needed <= word.count {
+                let result = try XCTUnwrap(read(needed))
+                XCTAssertEqual(result.data, data)
+                XCTAssertEqual(result.corrected, error)
+                XCTAssertEqual(result.erasures, 0)
+                XCTAssertNil(read(needed, tag: 8))
+            }
+        }
+        // Twenty bad bytes exceed even 38 parity symbols unless the ranking locates some.
+        for i in 30...33 { confidence[i] = 0 }
+        let result = try XCTUnwrap(read(word.count))
+        XCTAssertEqual(result.data, data)
+        XCTAssertEqual(result.erasures, 4)
+    }
+
+    private func carrierCount(_ cells: PetalFrameCells) -> Int {
+        (0..<PetalLayout.sectors).reduce(0) { total, sector in
+            let lit = PetalTurns.carrierOrder(sector).filter { cells.petals[$0] }.count
+            return total + (lit < 360 ? 0 : min(lit / 4, 106) * 4)
+        }
+    }
+
     func testCarriersShowTheCodewordTwoBitsAtATime() throws {
         let fields = try (0..<PetalLayout.sectors).map { sector -> [UInt8] in
             let data = (0..<UInt8(PetalLane.field(0).dataLength)).map { ($0 &* 13) ^ UInt8(sector) }
@@ -128,7 +183,12 @@ final class PetalTurnsTests: XCTestCase {
         // dark petals and lit petals beyond the carriers stay unturned
         var carried = 0
         for sector in 0..<PetalLayout.sectors {
-            carried += try XCTUnwrap(PetalTurns.carriers(cells.petals, sector: sector)).filter { cells.turns[$0] != 0 }.count
+            let chosen = try XCTUnwrap(PetalTurns.physicalCarriers(cells.petals, sector: sector))
+            let extended = PetalTurns.extendedWord(sector: sector, core: words[sector])
+            for (i, cell) in chosen.enumerated() {
+                XCTAssertEqual(cells.turns[cell], PetalTurns.carrierPosition(extended, index: i))
+                if cells.turns[cell] != 0 { carried += 1 }
+            }
         }
         let turned = cells.turns.filter { $0 != 0 }.count
         XCTAssertEqual(turned, carried)
@@ -218,6 +278,44 @@ final class PetalTurnsTests: XCTestCase {
         )
     }
 
+    func testBlurFitReusesOnlySampledCarriersAndTheirNeighbours() throws {
+        let encoder = try stream()
+        let workspace = PetalTurns.Workspace()
+        let tables = PetalTurns.Tables.shared
+        let points = PetalTurns.gridPoints
+        // Reuse the same storage with different numbers of decoded sectors.
+        for id in [UInt16(6), 7] {
+            let image = try Support.render(encoder, frame: id, size: 640, supersample: 2)
+            let decoded = try PetalDecoder.decode(image)
+            let capture = id == 6 ? decoded : frame(decoded, fields: [decoded.fields[0], nil, nil, nil])
+            let read = try XCTUnwrap(image.withView {
+                PetalTurns.decideTurns($0, frame: capture, need: [true, true, true, true], limit: false, workspace)
+            })
+            var sampled = Set<Int>()
+            for i in stride(from: 0, to: read.count, by: PetalTurns.sampleStep) {
+                sampled.insert(i)
+                let cell = workspace.cells[i]
+                for near in tables.nearStart[cell]..<tables.nearStart[cell + 1] {
+                    let other = Int(workspace.carrierOf[Int(tables.nearCell[near])])
+                    if other >= 0 { sampled.insert(other) }
+                }
+            }
+            XCTAssertLessThan(sampled.count, read.count)
+            for blur in PetalTurns.blurs.indices {
+                let kernels = tables.kernels + blur * PetalTurns.positions * points
+                for i in 0..<read.count {
+                    let cached = workspace.turnOf[blur * read.count + i]
+                    if sampled.contains(i) {
+                        let direct = PetalTurns.decide(workspace.windows + i * points, kernels)
+                        XCTAssertEqual(Int(cached), Int(direct.position))
+                    } else {
+                        XCTAssertEqual(cached, -1)
+                    }
+                }
+            }
+        }
+    }
+
     func testACleanRenderReadsEveryTurnLaneAndSkipsWhatItIsTold() throws {
         let encoder = try stream()
         let truth = encoder.laneData(frame: 6)
@@ -240,7 +338,7 @@ final class PetalTurnsTests: XCTestCase {
         // the reader sees the drawn turn of every carrier
         let observed = try XCTUnwrap(PetalTurns.observedTurns(image, frame: decoded))
         let cells = encoder.cells(frame: 6)
-        XCTAssertEqual(observed.carriers.count, PetalLayout.sectors * PetalTurns.carriersPerSector)
+        XCTAssertEqual(observed.carriers.count, carrierCount(cells))
         XCTAssertLessThan(observed.blur, PetalTurns.blurs[PetalTurns.blurLimit])
         for carrier in observed.carriers {
             XCTAssertEqual(carrier.position, cells.turns[carrier.cell], "cell \(carrier.cell)")
@@ -345,7 +443,7 @@ final class PetalTurnsTests: XCTestCase {
             XCTAssertEqual(PetalTurns.readTurns(image, frame: frame), [nil, nil, nil, nil], "\(elements)")
             XCTAssertEqual(
                 PetalTurns.observedTurns(image, frame: frame)?.carriers.count,
-                PetalLayout.sectors * PetalTurns.carriersPerSector,
+                carrierCount(encoder.cells(frame: 2)),
                 "\(elements)"
             )
         }

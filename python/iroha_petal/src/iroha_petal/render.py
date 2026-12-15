@@ -33,11 +33,11 @@ APIs as long as geometry, turns, glyphs and polarity match the reference.
 from __future__ import annotations
 
 import math
+from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
-from itertools import repeat
-from operator import add, floordiv
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from functools import lru_cache
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._numeric import round_half_away
 from .glyphs import GLYPH_COUNT, GLYPH_GRID, STROKE_WIDTH, STROKES, inked_flags
@@ -309,28 +309,36 @@ def _paint_backdrop(xs: Sequence[float], ys: Sequence[float], codes: bytearray) 
         codes[base + first : base + last + 1] = patterns[row][first : last + 1]
 
 
-def _paint_petals(
-    cells: FrameCells, xs: Sequence[float], ys: Sequence[float], codes: bytearray
-) -> None:
-    """Every lit petal over its ellipse along its turned axis; contested and tip samples
-    are shaded by the reference's petal search."""
+@lru_cache(maxsize=1)
+def _petal_masks(
+    xs: Tuple[float, ...], ys: Tuple[float, ...]
+) -> Callable[[int], Tuple[array, List[int]]]:
+    """Cache only geometry for the last animation grid.
+
+    Each axis identifies one petal at one of its four turn positions. Compact
+    offsets leave the final colour and any overlap resolution up to the frame.
+    """
     span = len(xs)
-    petals = cells.petals
-    turns = cells.turns
     a = PETAL_HALF_LENGTH
     b = PETAL_HALF_WIDTH
     a2 = a * a
     b2 = b * b
     notch = PETAL_NOTCH_DISTANCE
-    special: Set[int] = set()
-    for cell in range(FIELD_CELLS):
-        if not petals[cell]:
-            continue
+    # Bound storage by the size of the largest possible petal mask on this
+    # grid. Large export grids keep fewer orientations in memory.
+    diameter = math.ceil(2 * a * span / CANVAS) + 2
+    kind = "I" if span * len(ys) <= 2 ** (8 * array("I").itemsize) else "Q"
+    mask_bytes = diameter * diameter * array(kind).itemsize
+    capacity = min(len(_AXIS), (16 * 1024 * 1024) // mask_bytes)
+
+    @lru_cache(maxsize=capacity)
+    def mask(axis: int) -> Tuple[array, List[int]]:
+        samples = array(kind)
+        tips = []
+        cell = axis // TURN_POSITIONS
         cx, cy = cell_center(cell)
-        axis = cell * TURN_POSITIONS + turns[cell]
         cos = _AXIS_COS[axis]
         sin = _AXIS_SIN[axis]
-        code = _CELL_CODE[cell]
         # the ellipse's quadratic in dx for a row at dy: qa dx^2 + qb dx + qc <= 0; the
         # bounds only choose the samples to test, with a margin
         qa = cos * cos / a2 + sin * sin / b2
@@ -358,15 +366,34 @@ def _paint_petals(
                 tip = along - notch
                 if not tip * tip + across * across > _NOTCH_RADIUS_SQUARED:
                     continue
-                index = base + i
                 if along > _TIP or along < -_TIP:
-                    special.add(index)
-                    continue
-                current = codes[index]
-                if current == _LIGHT or current == _PINK:
-                    special.add(index)
+                    tips.append(base + i)
                 else:
-                    codes[index] = code
+                    samples.append(base + i)
+        return samples, tips
+
+    return mask
+
+
+def _paint_petals(
+    cells: FrameCells, xs: Tuple[float, ...], ys: Tuple[float, ...], codes: bytearray
+) -> None:
+    """Resolve tips and contested samples through the reference petal search."""
+    span = len(xs)
+    mask = _petal_masks(xs, ys)
+    special: Set[int] = set()
+    for cell, lit in enumerate(cells.petals):
+        if not lit:
+            continue
+        samples, tips = mask(cell * TURN_POSITIONS + cells.turns[cell])
+        code = _CELL_CODE[cell]
+        special.update(tips)
+        for index in samples:
+            current = codes[index]
+            if current == _LIGHT or current == _PINK:
+                special.add(index)
+            else:
+                codes[index] = code
     for index in special:
         j, i = divmod(index, span)
         x = xs[i]
@@ -380,8 +407,45 @@ def _paint_petals(
         codes[index] = resolved
 
 
+def _paint_fixed(xs: Sequence[float], ys: Sequence[float], codes: bytearray) -> None:
+    """Paint the backdrop and blossoms, which are identical across frame counters."""
+    span = len(xs)
+    _paint_backdrop(xs, ys, codes)
+    # finders: the disc of radius FINDER_OUTER belongs to the blossom
+    outer = FINDER_OUTER
+    stamens = finder_stamen_centers()
+    for fx, fy in FINDER_CENTERS:
+        cols = range(bisect_left(xs, fx - outer - 1.0), bisect_right(xs, fx + outer + 1.0))
+        for j in range(bisect_left(ys, fy - outer - 1.0), bisect_right(ys, fy + outer + 1.0)):
+            dy = ys[j] - fy
+            dy2 = dy * dy
+            base = j * span
+            for i in cols:
+                dx = xs[i] - fx
+                distance = math.sqrt(dx * dx + dy2)
+                if distance > outer or not finder_lit(dx, dy):
+                    continue
+                accent = distance <= FINDER_CORE or (
+                    abs(distance - FINDER_STAMEN_DISTANCE) <= FINDER_STAMEN_RADIUS
+                    and any(
+                        (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy)
+                        <= FINDER_STAMEN_RADIUS * FINDER_STAMEN_RADIUS
+                        for cx, cy in stamens
+                    )
+                )
+                codes[base + i] = _PINK if accent else _LIGHT
+
+
+@lru_cache(maxsize=1)
+def _fixed_layer(xs: Tuple[float, ...], ys: Tuple[float, ...]) -> bytes:
+    """Reuse only the last grid. The immutable result stores palette indices."""
+    codes = bytearray(len(xs) * len(ys))
+    _paint_fixed(xs, ys, codes)
+    return bytes(codes)
+
+
 def _paint_square(
-    cells: FrameCells, xs: Sequence[float], ys: Sequence[float], codes: bytearray
+    cells: FrameCells, xs: Tuple[float, ...], ys: Tuple[float, ...], codes: bytearray
 ) -> None:
     """The square's shapes over the samples of the rows ``ys`` and columns ``xs`` (both
     ascending; every shape lies within the square, so rows outside it are never touched)."""
@@ -389,7 +453,6 @@ def _paint_square(
     # parts of the canvas, so painting each over its own samples shades every sample as
     # the reference's priority order (finders, dots, petals, backdrop) does.
     span = len(xs)
-    _paint_backdrop(xs, ys, codes)
     _paint_petals(cells, xs, ys, codes)
     # ring dots: paint around every lit slot. Near a slot only that slot's dot can be drawn
     # (slots are 29 units apart, rings 35), and a sample well inside its disc passes every
@@ -427,29 +490,6 @@ def _paint_square(
                         continue
                     if distance <= inner or _ring_lit(dx, dy, dots):
                         codes[base + i] = _RING_BASE + ring
-    # finders: the disc of radius FINDER_OUTER belongs to the blossom
-    outer = FINDER_OUTER
-    stamens = finder_stamen_centers()
-    for fx, fy in FINDER_CENTERS:
-        cols = range(bisect_left(xs, fx - outer - 1.0), bisect_right(xs, fx + outer + 1.0))
-        for j in range(bisect_left(ys, fy - outer - 1.0), bisect_right(ys, fy + outer + 1.0)):
-            dy = ys[j] - fy
-            dy2 = dy * dy
-            base = j * span
-            for i in cols:
-                dx = xs[i] - fx
-                distance = math.sqrt(dx * dx + dy2)
-                if distance > outer or not finder_lit(dx, dy):
-                    continue
-                accent = distance <= FINDER_CORE or (
-                    abs(distance - FINDER_STAMEN_DISTANCE) <= FINDER_STAMEN_RADIUS
-                    and any(
-                        (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy)
-                        <= FINDER_STAMEN_RADIUS * FINDER_STAMEN_RADIUS
-                        for cx, cy in stamens
-                    )
-                )
-                codes[base + i] = _PINK if accent else _LIGHT
 
 
 #: Left edge of the tile lattice and the top of each band's lattice (square coordinates).
@@ -556,9 +596,14 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
         raise ValueError("render size must be positive and supersample within 1-4")
     unit = CANVAS / size
     span = size * s
-    xs = [(i // s + ((i % s) + 0.5) / s) * unit for i in range(span)]
-    ys = [(j // s + ((j % s) + 0.5) / s) * unit - top for j in range(height * s)]
-    codes = bytearray(span * len(ys))
+    xs = tuple((i // s + ((i % s) + 0.5) / s) * unit for i in range(span))
+    ys = tuple((j // s + ((j % s) + 0.5) / s) * unit - top for j in range(height * s))
+    # Keep the animation cache bounded even when a caller exports a very large card.
+    if span * len(ys) <= 16 * 1024 * 1024:
+        codes = bytearray(_fixed_layer(xs, ys))
+    else:
+        codes = bytearray(span * len(ys))
+        _paint_fixed(xs, ys, codes)
     _paint_square(cells, xs, ys, codes)
     if ys and (ys[0] < 0.0 or ys[-1] >= CANVAS):
         _paint_kana(cells, xs, ys, codes)
@@ -567,30 +612,45 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
     colours += tuple(palette._gradient(ring, RING_COUNT - 1) for ring in range(RING_COUNT))
     colours += tuple(palette._gradient(step, KANA_ROWS - 1) for step in range(KANA_ROWS))
     tables = [bytes(c[k] for c in colours) + bytes(256 - len(colours)) for k in range(3)]
-    n = s * s
-    half = n // 2
-    out = bytearray(size * height * 3)
-    stride = size * 3
+    return Rgb(size, height, _resolve_rgb(codes, tables, size, height, s))
+
+
+def _resolve_rgb(
+    codes: bytearray, tables: Sequence[bytes], size: int, height: int, s: int
+) -> bytearray:
+    """Average supersamples exactly, processing a whole row in integer arithmetic.
+
+    Pack each output pixel into s little-endian bytes per channel. A mask
+    selects one subsample per pixel so that no addition can carry between
+    pixels. After rounding, keep the low byte of each pixel.
+    """
+    stride = 3 * size
+    out = bytearray(height * stride)
+    if s == 1:
+        for k, table in enumerate(tables):
+            out[k::3] = codes.translate(table)
+        return out
+    span = size * s
+    mask = int.from_bytes((bytes([255]) + bytes(s - 1)) * size, "little")
+    bias = (mask // 255) * (s * s // 2)
     for py in range(height):
-        sums: List[Optional[list]] = [None, None, None]
-        for sy in range(s):
-            start = (py * s + sy) * span
-            line = codes[start : start + span]
-            for k in range(3):
-                values = line.translate(tables[k])
-                acc = list(values[0::s])
-                for sx in range(1, s):
-                    acc = list(map(add, acc, values[sx::s]))
-                previous = sums[k]
-                sums[k] = acc if previous is None else list(map(add, previous, acc))
+        base = py * s * span
+        lines = [codes[i : i + span] for i in range(base, base + s * span, span)]
         row = py * stride
-        for k in range(3):
-            total = sums[k]
-            assert total is not None
-            out[row + k : row + stride : 3] = bytes(
-                map(floordiv, map(add, total, repeat(half)), repeat(n))
-            )
-    return Rgb(size, height, out)
+        for k, table in enumerate(tables):
+            total = bias
+            for line in lines:
+                samples = int.from_bytes(line.translate(table), "little")
+                for shift in range(0, 8 * s, 8):
+                    total += (samples >> shift) & mask
+            if s == 3:
+                # 7282 * 9 = 65536 + 2. For a biased sum x <= 2299 the extra
+                # 2*x < 65536 cannot round x/9 up, and 7282*x fits in 24 bits.
+                total = (total * 7282) >> 16
+            else:
+                total >>= 2 if s == 2 else 4
+            out[row + k : row + stride : 3] = total.to_bytes(span, "little")[::s]
+    return out
 
 
 def render_frame(cells: FrameCells, options: Optional[RenderOptions] = None) -> Rgb:

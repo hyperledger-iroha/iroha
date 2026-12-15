@@ -147,6 +147,69 @@ object PetalStream {
     }
 }
 
+/**
+ * Live playback deadlines relative to the first displayed counter.
+ * Counter wrap does not restart the faster opening pass.
+ */
+class PetalPlayback private constructor(val openingFrames: Int, private val fixedFps: Double?) {
+    internal constructor(openingFrames: Int) : this(openingFrames, null)
+
+    /** Display rate for the individual card at [index], including every fourth longer hold. */
+    fun framesPerSecond(index: Long): Double {
+        fixedFps?.let { return it }
+        val ticks = if (index < openingFrames) 5 else 6
+        return 60.0 / (ticks + if (index % 4L == 3L) 1 else 0)
+    }
+
+    /** Elapsed seconds at the start of zero-based frame [index]. */
+    fun secondsAt(index: Long): Double {
+        val i = index.coerceAtLeast(0L)
+        fixedFps?.let { return i / it }
+        val n = minOf(i, openingFrames.toLong())
+        // An extra tick every fourth card shifts the camera sampling phase
+        // across the transition to recovery and through counter wrap.
+        return (5.0 * n + 6.0 * (i - n) + i / 4) / 60.0
+    }
+
+    /** Zero-based playback index at an elapsed time, before wrapping the counter. */
+    fun frameAt(seconds: Double): Long {
+        if (!seconds.isFinite() || seconds <= 0.0) return 0L
+        // Four cards occupy 21 opening ticks or 25 recovery ticks. Each
+        // opening card saved one tick against the recovery schedule.
+        val estimate = when {
+            fixedFps != null -> seconds * fixedFps
+            seconds < secondsAt(openingFrames.toLong()) -> seconds * 60.0 * 4 / 21
+            else -> (seconds * 60.0 + openingFrames) * 4 / 25
+        }
+        val index = estimate.coerceAtMost(1e15).toLong()
+        return when {
+            secondsAt(index) > seconds -> (index - 1).coerceAtLeast(0L)
+            secondsAt(index + 1) <= seconds -> index + 1
+            else -> index
+        }
+    }
+
+    /** The wire counter at a playback index, relative to any starting counter. */
+    @JvmOverloads
+    fun counterAt(index: Long, startFrame: Int = 0): Int =
+        (PetalStream.checkFrame(startFrame) + index.toInt()) and PetalStream.MAX_FRAME
+
+    companion object {
+        /** Peak opening rate, five refreshes on a 60 Hz screen. */
+        const val OPENING_FPS = 12.0
+
+        /** Peak recovery rate, six refreshes on a 60 Hz screen. */
+        const val RECOVERY_FPS = 10.0
+
+        /** Constant-rate playback for an explicit display rate. */
+        @JvmStatic
+        fun fixed(framesPerSecond: Double): PetalPlayback {
+            require(framesPerSecond.isFinite() && framesPerSecond > 0.0) { "display rate must be finite and positive" }
+            return PetalPlayback(0, framesPerSecond)
+        }
+    }
+}
+
 /** Identity of a stream, as carried by every beacon. */
 class PetalStreamMeta(
     /** Application payload kind (`0..255`). */
@@ -366,7 +429,7 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
     /** Stream identity. */
     val meta: PetalStreamMeta
 
-    private val source: ByteArray
+    private val source: LongArray
     private val k: Int
 
     init {
@@ -375,7 +438,7 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
         require(kind in 0..0xFF) { "payload kind must be a byte" }
         meta = PetalStreamMeta(kind, payload.size, PetalCrc32c.compute(payload))
         k = meta.sourceAtoms
-        source = payload.copyOf(k * PetalLanes.ATOM_LEN)
+        source = PetalFountain.packSource(payload)
     }
 
     /** Frames needed to send every source atom once (no losses, no repair). */
@@ -388,6 +451,9 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
         }
         frames
     }
+
+    /** Show one systematic pass at up to 12 fps, then send new counters at up to 10 fps. */
+    val playback = PetalPlayback(systematicFrames)
 
     /** The data bytes of every lane of [frame] (`0..65535`), turn and kana lanes included. */
     fun laneData(frame: Int): PetalFrameLanes {

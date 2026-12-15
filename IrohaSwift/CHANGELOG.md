@@ -9,6 +9,12 @@ All notable changes to `IrohaSwift` are documented in this file.
   including in mirrored captures. `PetalScanOutcome.phase` reports acquisition,
   progress, stalls and verified completion along with camera guidance. The
   card keeps its layout and adds pink blossom details and ice-blue accents.
+  Automatic playback opens at up to 12 fps and continues at up to 10 fps
+  for recovery. Every fourth card gets an extra 1/60 s across both passes
+  to help slow cameras avoid transitions. An explicit frame rate stays fixed.
+  Spare lit petals add up to 16 Reed–Solomon parity bytes per turn lane.
+  The band reader can recover uncertain katakana from all 16 template scores
+  using a verified polarity lane. Both paths retain the original CRC checks.
 
 - Account ID cutover (`specs/account_id_commitment.md` phase 3): `AccountAddress` wraps the
   50-byte `AccountIdBytes` (`idBytes`, `accountClass`, `singleKeyAlgorithm`). The embedded

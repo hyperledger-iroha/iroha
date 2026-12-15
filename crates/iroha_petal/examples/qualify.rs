@@ -30,7 +30,7 @@ use iroha_petal::decode::{DecodeOptions, decode};
 use iroha_petal::kana::{KanaLane, read_kana};
 use iroha_petal::locate::locate;
 use iroha_petal::qualify::CameraModel;
-use iroha_petal::render::{RenderOptions, render};
+use iroha_petal::render::{RenderOptions, StreamRenderer};
 use iroha_petal::sim::{CaptureConfig, capture, fit_to_frame, pixels_per_unit};
 use iroha_petal::stream::StreamEncoder;
 use iroha_petal::turns::read_turns;
@@ -176,6 +176,11 @@ fn main() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 11).to_le_bytes()[0])
         .collect();
     let encoder = StreamEncoder::new(&payload, 2).expect("payload");
+    let renderer = StreamRenderer::new(&RenderOptions {
+        size: 768,
+        supersample: 2,
+        ..RenderOptions::default()
+    });
     println!(
         "{:<34} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8}",
         "scenario", "any%", "D%", "F%", "T%", "K%", "B/frm", "kanaB", "ms/dec", "px/petal"
@@ -200,14 +205,7 @@ fn main() {
                                 .expect("trial fits u64")
                                 .wrapping_mul(0x9E37_79B9_7F4A_7C15));
                         let frame = rng.frame();
-                        let source = render(
-                            &encoder.cells(frame),
-                            &RenderOptions {
-                                size: 768,
-                                supersample: 2,
-                                ..RenderOptions::default()
-                            },
-                        );
+                        let source = renderer.render(&encoder.cells(frame));
                         let mut config = scenario.base;
                         config.seed = u64::try_from(trial)
                             .expect("trial fits u64")

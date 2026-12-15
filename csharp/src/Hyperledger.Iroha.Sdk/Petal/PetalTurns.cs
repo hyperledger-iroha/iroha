@@ -41,7 +41,8 @@ public sealed class PetalObservedTurns
 /// as before; a camera that resolves the petals' shapes also reads the sector's turn lane.
 /// </para>
 /// <para>
-/// The turn lane of a sector is one Reed–Solomon codeword, RS(90, 68), XOR-whitened: four
+/// The turn lane of a sector has an XOR-whitened RS(90, 68) core with up to 16 extra parity
+/// bytes carried by the next complete groups of four lit petals. The core contains four
 /// fountain atoms from the repair range (ids from <see cref="TurnIdBase"/>, see
 /// <see cref="TurnFirstId"/>) and a CRC-32C check that binds them to the stream tag, frame and
 /// sector of the field lane they ride on (<see cref="TurnCheck"/>). Carrier <c>j</c> shows bits
@@ -68,13 +69,13 @@ public static class PetalTurns
     /// <summary>Bits one carrier shows.</summary>
     public const int TurnBits = 2;
 
-    /// <summary>Carrier petals of a sector.</summary>
+    /// <summary>Carrier petals for a sector's core word.</summary>
     public const int TurnCarriers = 360;
 
-    /// <summary>Codeword length of a turn lane in bytes.</summary>
+    /// <summary>Length of the core turn codeword in bytes.</summary>
     public const int TurnWordLength = TurnCarriers * TurnBits / 8;
 
-    /// <summary>Parity bytes of a turn lane.</summary>
+    /// <summary>Parity bytes of the core turn codeword.</summary>
     public const int TurnParityLength = 22;
 
     /// <summary>Data bytes of a turn lane: the atoms, then their check.</summary>
@@ -139,14 +140,18 @@ public static class PetalTurns
     /// <summary>The warp and the blur are fitted on every this-many-th carrier.</summary>
     private const int SampleStep = 17;
 
-    /// <summary>Carriers of four sectors at most.</summary>
-    private const int MaxCarriers = PetalLayout.Sectors * TurnCarriers;
+    internal const int ExtraParity = 16;
+    private const int ExtendedWordLength = TurnWordLength + ExtraParity;
+    internal const int MaxSectorCarriers = 4 * ExtendedWordLength;
+    private const int MaxCarriers = PetalLayout.Sectors * MaxSectorCarriers;
 
     /// <summary>Carriers the warp and the blur are fitted on, at most.</summary>
     private const int MaxSampled = (MaxCarriers + SampleStep - 1) / SampleStep;
 
     private static readonly double[] BlurValues = [1.0, 1.4, 1.9, 2.5, 3.2, 4.0];
     private static readonly PetalReedSolomon TurnCode = new(TurnParityLength);
+    private static readonly PetalReedSolomon ExtendedCode = new(TurnParityLength + ExtraParity);
+    private static readonly (byte[] Scale, byte[] Inverse) Factors = BuildFactors();
     private static readonly int[] CarrierOrders = BuildCarrierOrders();
     private static readonly IReadOnlyList<int>[] CarrierOrderViews = BuildCarrierOrderViews();
     private static readonly byte[][] Whitenings = BuildWhitenings();
@@ -208,7 +213,7 @@ public static class PetalTurns
         if (petals.Length < PetalLayout.FieldCells)
             throw new ArgumentException("The lit map holds one flag per field cell.", nameof(petals));
         var chosen = new int[TurnCarriers];
-        return TryCarriers(petals, sector, chosen) ? chosen : null;
+        return CollectCarriers(petals, sector, chosen) == 0 ? null : chosen;
     }
 
     /// <summary>
@@ -285,7 +290,7 @@ public static class PetalTurns
     /// </summary>
     /// <param name="sector">Sector, 0 to 3.</param>
     /// <returns>A fresh copy of the 90-byte sequence.</returns>
-    public static byte[] TurnWhitening(int sector) => (byte[])WhiteningOf(sector).Clone();
+    public static byte[] TurnWhitening(int sector) => WhiteningOf(sector)[..TurnWordLength];
 
     /// <summary>Encodes turn lane data into the transmitted (whitened) codeword.</summary>
     /// <param name="sector">Sector, 0 to 3.</param>
@@ -341,7 +346,7 @@ public static class PetalTurns
 
     /// <summary>The turn position carrier <paramref name="index"/> of a transmitted turn codeword shows.</summary>
     /// <param name="word">The transmitted codeword.</param>
-    /// <param name="index">Carrier index, 0 to 359.</param>
+    /// <param name="index">Carrier index within the supplied word, four carriers per byte.</param>
     /// <returns>The turn position.</returns>
     public static byte CarrierPosition(ReadOnlySpan<byte> word, int index) =>
         TurnPosition((byte)((word[index / 4] >> (6 - 2 * (index % 4))) & 3));
@@ -372,8 +377,8 @@ public static class PetalTurns
     /// none when the image is too blurred to show turns. A lane passes when its Reed–Solomon
     /// codeword decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's
     /// confidence is the smallest lead of its four carriers' turns), into data whose
-    /// <see cref="TurnCheck"/> matches its sector's field lane header. Never throws on image
-    /// content.
+    /// <see cref="TurnCheck"/> matches its sector's field lane header. If the core fails, the
+    /// decoder uses any additional parity and repeats the check. Never throws on image content.
     /// </remarks>
     /// <param name="image">The luma plane <paramref name="frame"/> was decoded from.</param>
     /// <param name="frame">The decoded frame.</param>
@@ -395,8 +400,8 @@ public static class PetalTurns
         {
             if (reader.Decide(image, frame, need, limit: true) is null)
                 return results;
-            Span<byte> word = stackalloc byte[TurnWordLength];
-            Span<double> confidence = stackalloc double[TurnWordLength];
+            Span<byte> word = stackalloc byte[ExtendedWordLength];
+            Span<double> confidence = stackalloc double[ExtendedWordLength];
             for (var sector = 0; sector < PetalLayout.Sectors; sector++)
             {
                 var start = reader.RangeStarts[sector];
@@ -404,13 +409,15 @@ public static class PetalTurns
                     continue;
                 word.Clear();
                 confidence.Fill(double.MaxValue);
-                for (var j = 0; j < TurnCarriers; j++)
+                var count = reader.RangeLengths[sector];
+                for (var j = 0; j < count; j++)
                 {
                     word[j / 4] |= (byte)(TurnLabel(reader.Positions[start + j]) << (6 - 2 * (j % 4)));
                     confidence[j / 4] = PetalMath.Min(confidence[j / 4], reader.Leads[start + j]);
                 }
 
-                results[sector] = DecodeTurnWord(sector, reader.Headers[sector], word, confidence);
+                var length = count / 4;
+                results[sector] = DecodeTurnWord(sector, reader.Headers[sector], word[..length], confidence[..length]);
             }
         }
         finally
@@ -454,11 +461,10 @@ public static class PetalTurns
         CarrierOrders.AsSpan(sector * PetalLanes.FieldBits, PetalLanes.FieldBits);
 
     /// <summary>
-    /// Writes the carriers of <paramref name="sector"/> under <paramref name="petals"/> to
-    /// <paramref name="chosen"/> (at least <see cref="TurnCarriers"/> long); <see langword="false"/>
-    /// when fewer petals are lit.
+    /// Writes the core or full carrier list, according to the supplied buffer. Only complete
+    /// bytes can be used. Returns zero when the sector cannot carry the core.
     /// </summary>
-    internal static bool TryCarriers(ReadOnlySpan<bool> petals, int sector, Span<int> chosen)
+    internal static int CollectCarriers(ReadOnlySpan<bool> petals, int sector, Span<int> chosen)
     {
         var count = 0;
         foreach (var cell in CarrierOrderTable(sector))
@@ -466,11 +472,43 @@ public static class PetalTurns
             if (!petals[cell])
                 continue;
             chosen[count++] = cell;
-            if (count == TurnCarriers)
-                return true;
+            if (count == chosen.Length)
+                break;
         }
 
-        return false;
+        return count < TurnCarriers ? 0 : count - count % 4;
+    }
+
+    // The first 90 positions of the extended RS code map onto the core by multiplying
+    // each symbol by the product of its differences from the 16 new field points.
+    private static (byte[] Scale, byte[] Inverse) BuildFactors()
+    {
+        var scale = new byte[TurnWordLength];
+        var inverse = new byte[TurnWordLength];
+        for (var i = 0; i < scale.Length; i++)
+        {
+            var x = PetalReedSolomon.GfExp(ExtendedWordLength - 1 - i);
+            byte factor = 1;
+            for (var j = 0; j < ExtraParity; j++)
+                factor = PetalReedSolomon.GfMul(factor, (byte)(x ^ PetalReedSolomon.GfExp(j)));
+            scale[i] = factor;
+            inverse[i] = PetalReedSolomon.GfInv(factor);
+        }
+
+        return (scale, inverse);
+    }
+
+    /// <summary>Writes the available prefix of the extra parity, continuing the sector's whitening sequence.</summary>
+    internal static void EncodeExtension(int sector, ReadOnlySpan<byte> core, Span<byte> extra)
+    {
+        var whitening = WhiteningOf(sector);
+        Span<byte> data = stackalloc byte[TurnDataLength];
+        for (var i = 0; i < data.Length; i++)
+            data[i] = PetalReedSolomon.GfMul((byte)(core[i] ^ whitening[i]), Factors.Inverse[i]);
+        Span<byte> parity = stackalloc byte[TurnParityLength + ExtraParity];
+        ExtendedCode.EncodeParity(data, parity);
+        for (var i = 0; i < extra.Length; i++)
+            extra[i] = (byte)(parity[TurnParityLength + i] ^ whitening[TurnWordLength + i]);
     }
 
     /// <summary>Whether <paramref name="data"/> is turn lane data whose check matches <paramref name="header"/> and <paramref name="sector"/>.</summary>
@@ -480,32 +518,67 @@ public static class PetalTurns
         && BinaryPrimitives.ReadUInt32BigEndian(data[AtomBytes..]) == TurnCheck(header, sector, data[..AtomBytes]);
 
     /// <summary>
-    /// Tries Reed–Solomon with 0, 2, 5, 7 and 11 of the least confident bytes erased (ties keep byte
-    /// order, a stable sort like Rust's <c>sort_by</c>) and accepts the first result whose check
-    /// matches.
+    /// Decodes the core first. Only a failed core needs the extra parity. Both paths
+    /// require a valid sector check under the field lane's header.
     /// </summary>
-    private static PetalLaneResult? DecodeTurnWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
+    internal static PetalLaneResult? DecodeTurnWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
     {
-        const int nsym = TurnParityLength;
-        Span<int> order = stackalloc int[TurnWordLength];
-        for (var i = 0; i < order.Length; i++)
-            order[i] = i;
-        PetalMath.StableSortByKey(order, confidence);
-        Span<int> schedule = [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
-        Span<byte> trial = stackalloc byte[TurnWordLength];
-        var previous = -1;
+        var core = TryWord(sector, header, word[..TurnWordLength], confidence[..TurnWordLength]);
+        if (core is not null || word.Length == TurnWordLength)
+            return core;
+
+        var whitening = WhiteningOf(sector);
+        Span<byte> observed = stackalloc byte[word.Length];
+        for (var i = 0; i < observed.Length; i++)
+        {
+            var value = (byte)(word[i] ^ whitening[i]);
+            observed[i] = i < TurnWordLength ? PetalReedSolomon.GfMul(value, Factors.Inverse[i]) : value;
+        }
+
+        return TryWord(sector, header, observed, confidence);
+    }
+
+    private static PetalLaneResult? TryWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
+    {
+        var nsym = word.Length - TurnDataLength;
+        var core = word.Length == TurnWordLength;
+        var missing = core ? 0 : ExtendedWordLength - word.Length;
+        Span<int> order = stackalloc int[word.Length + missing];
+        // Unsent parity bytes are always erasures. They do not consume the
+        // confidence budget and do not contribute to reported corrections.
+        for (var i = 0; i < missing; i++)
+            order[i] = word.Length + i;
+        var ranked = order[missing..];
+        ReadOnlySpan<int> schedule = [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
+        Span<byte> trial = stackalloc byte[word.Length + missing];
+        var sorted = false;
         foreach (var erasures in schedule)
         {
-            // Rust `dedup` drops consecutive repeats.
-            if (erasures == previous)
-                continue;
-            previous = erasures;
-            var positions = order[..erasures];
+            if (erasures > 0 && !sorted)
+            {
+                for (var i = 0; i < ranked.Length; i++)
+                    ranked[i] = i;
+                PetalMath.StableSortByKey(ranked, confidence);
+                sorted = true;
+            }
+
+            var positions = order[..(missing + erasures)];
             word.CopyTo(trial);
             foreach (var position in positions)
                 trial[position] = 0;
-            if (TryDecodeTurnLane(sector, trial, positions, out var data, out var corrected) && Checks(header, sector, data))
-                return new PetalLaneResult(data, corrected, positions.Length);
+            if (core)
+            {
+                if (TryDecodeTurnLane(sector, trial, positions, out var data, out var corrected) && Checks(header, sector, data))
+                    return new PetalLaneResult(data, corrected, erasures);
+                continue;
+            }
+
+            if (!ExtendedCode.TryDecode(trial, positions, out var count))
+                continue;
+            for (var i = 0; i < TurnDataLength; i++)
+                trial[i] = PetalReedSolomon.GfMul(trial[i], Factors.Scale[i]);
+            if (Checks(header, sector, trial[..TurnDataLength]))
+                return new PetalLaneResult(trial[..TurnDataLength].ToArray(), Math.Max(0, count - missing), erasures);
         }
 
         return null;
@@ -555,7 +628,7 @@ public static class PetalTurns
         for (var sector = 0; sector < whitenings.Length; sector++)
         {
             var rng = new PetalXorshift32(0x5452_4E30u + (uint)sector); // "TRN0" … "TRN3"
-            var sequence = new byte[TurnWordLength];
+            var sequence = new byte[ExtendedWordLength];
             for (var i = 0; i < sequence.Length; i++)
                 sequence[i] = rng.NextByte();
             whitenings[sector] = sequence;
@@ -1065,9 +1138,8 @@ public static class PetalTurns
     }
 
     /// <summary>
-    /// The working memory of the reader, reused across captures so that a read allocates next to
-    /// nothing: the windows of up to 1,440 carriers (about 2 MB) and the per-cell maps. One idle
-    /// reader is kept; a reader is used by one thread at a time.
+    /// Each reader reuses the windows of up to 1,696 carriers (about 2.3 MB) and the per-cell maps.
+    /// The pool keeps one idle reader. A reader serves one thread at a time.
     /// </summary>
     private sealed class Reader
     {
@@ -1098,6 +1170,9 @@ public static class PetalTurns
         /// <summary>Where each sector's carriers start in <see cref="Cells"/>, −1 for a sector without carriers.</summary>
         public int[] RangeStarts { get; } = new int[PetalLayout.Sectors];
 
+        /// <summary>How many carriers were used in each sector, including additional parity.</summary>
+        public int[] RangeLengths { get; } = new int[PetalLayout.Sectors];
+
         /// <summary>The cell of every carrier, sector by sector in carrier order.</summary>
         public int[] Cells { get; } = new int[MaxCarriers];
 
@@ -1121,7 +1196,7 @@ public static class PetalTurns
         /// </summary>
         /// <remarks>
         /// <list type="number">
-        /// <item>The lit petals of the decoded sectors come from their field lanes, and the carriers of each from <see cref="Carriers"/>.</item>
+        /// <item>The lit petals of the decoded sectors come from their field lanes. Fit both core carriers and any extra parity carriers.</item>
         /// <item>The pose's smooth error: for every carrier in steps of <see cref="SampleStep"/>, the window is sampled at its cell centre and normalised, and its centroid turned into a canvas offset; a cubic fitted to the offsets over the canvas moves every carrier's window, which is then sampled and normalised.</item>
         /// <item>The blur: for every carrier in steps of <see cref="SampleStep"/>, the model of the petal at its best turn plus its lit neighbours (within <see cref="NeighbourDistance"/>) at theirs (each decided on its own window, unturned when it carries nothing) is correlated with the window, weighted by the window Gaussian; the blur with the largest sum fits best.</item>
         /// <item>The turns: with the next wider blur's kernels, every carrier takes the best turn of its own window, then, carrier by carrier in order, the best turn of its window with its lit neighbours' templates at their latest turns subtracted.</item>
@@ -1152,10 +1227,12 @@ public static class PetalTurns
             for (var sector = 0; sector < PetalLayout.Sectors; sector++)
             {
                 RangeStarts[sector] = -1;
-                if (!decoded[sector] || !TryCarriers(lit, sector, Cells.AsSpan(count, TurnCarriers)))
+                var length = decoded[sector] ? CollectCarriers(lit, sector, Cells.AsSpan(count, MaxSectorCarriers)) : 0;
+                RangeLengths[sector] = length;
+                if (length == 0)
                     continue;
                 RangeStarts[sector] = count;
-                count += TurnCarriers;
+                count += length;
                 needed |= need[sector];
             }
 

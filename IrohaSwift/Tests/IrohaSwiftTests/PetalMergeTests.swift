@@ -288,6 +288,7 @@ final class PetalMergeTests: XCTestCase {
             if counter == 1 {
                 XCTAssertNil(result)
                 XCTAssertEqual(session.progress, before.progress)
+                XCTAssertEqual(session.held.map { $0.shown.frame }, [0])
             } else {
                 XCTAssertEqual(result, "0123")
                 XCTAssertEqual(session.progress.meta, next.meta)

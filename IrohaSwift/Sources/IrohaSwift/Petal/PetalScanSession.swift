@@ -130,7 +130,7 @@ public struct PetalScanOutcome: Equatable, Sendable {
 /// ``PetalScanLimits/idleTimeoutMilliseconds`` without progress or
 /// ``PetalScanLimits/absoluteTimeoutMilliseconds`` after it started.
 ///
-/// A camera sees each shown frame two to four times, and noise, display
+/// A camera can capture a recovery card several times, and noise, display
 /// banding or hand shake can cost every one of those captures a field lane.
 /// When a capture reads some lane but not every field lane, the session keeps
 /// its ``PetalFieldEvidence`` under the shown frame its decoded lane headers
@@ -156,18 +156,15 @@ public struct PetalScanOutcome: Equatable, Sendable {
 /// camera that does not see the bands, or too blurred for their glyphs and
 /// polarity).
 ///
-/// The bands go first. A capture whose bands read a kana lane tries the turn
-/// lanes too only when it has time to spare: when the work it has done
-/// (finding or following the code, a merge, the bands) and what the session's
-/// last turn try took fit together in ``captureBudgetMilliseconds``, a 30 fps
-/// camera's frame time (before the first turn try, twice the work done stands
-/// in for it). Otherwise the turn lanes of that shown frame wait for its next
-/// capture. On a slow phone core a turn try costs five tracked decodes and a
-/// band try one, so reading both on one capture overran the time a frame is
-/// shown at 12 fps and the session missed the next shown frames; a fast
-/// decoder reads both at once, which matters when its camera gives it few
-/// frames a second. A band try that reads nothing (bands out of view, too
-/// blurred, or a torn capture) leaves the turn lanes to the same capture.
+/// The session always attempts the merge for accepted captures. Once a
+/// payload verifies it skips optional reads. Otherwise the bands go first.
+/// If they read nothing the turn lanes get a chance on the same capture.
+/// After a successful band read the session estimates turn cost from its
+/// last try or twice the current work. Tracked captures can use 90% of the
+/// shorter of two consecutive intervals. Three steady intervals can raise
+/// that allowance to 95%, capped at 180 ms and with the 30 fps budget as
+/// a floor. A longer try can use up to 1½ budgets
+/// when the previous capture skipped turns and the pair fits two budgets.
 ///
 /// The session times its work on the monotonic clock; the `workCost` given
 /// to ``init(limits:workCost:)`` puts a model's costs in place of the measured
@@ -191,9 +188,7 @@ public struct PetalScanSession: Sendable {
     public static let kanaMemory = mergeWindow * PetalLayout.kanaBands
     /// Most captures passed over after tries that read no kana lane.
     public static let kanaBackoff = 8
-    /// The time a capture's work may take, turn lanes included, for a capture
-    /// whose bands read a lane to try the turn lanes too: a 30 fps camera's
-    /// frame time, so a decoder that keeps to it misses no camera frame.
+    /// Baseline turn budget for a full search, fast captures or uncertain timing.
     public static let captureBudgetMilliseconds = 1000.0 / 30.0
 
     /// The session limits.
@@ -238,6 +233,10 @@ public struct PetalScanSession: Sendable {
     private let workCost: @Sendable (PetalWork, Double) -> Double
     /// What the last turn try cost, in milliseconds.
     private var turnCostMilliseconds: Double?
+    private var lastCaptureMilliseconds: UInt64?
+    private var previousGapMilliseconds: UInt64 = 0
+    private var olderGapMilliseconds: UInt64 = 0
+    private var previousTriedTurns = false
 
     /// Creates a session whose work costs what `workCost` says, given the part
     /// of a capture and the milliseconds it took: by default the measured time.
@@ -264,6 +263,10 @@ public struct PetalScanSession: Sendable {
         startedMilliseconds = nil
         progressMilliseconds = 0
         lastPose = nil
+        lastCaptureMilliseconds = nil
+        previousGapMilliseconds = 0
+        olderGapMilliseconds = 0
+        previousTriedTurns = false
         held.removeAll()
         forgetTurns()
     }
@@ -285,6 +288,8 @@ public struct PetalScanSession: Sendable {
             || Self.elapsed(now, since: start) > limits.absoluteTimeoutMilliseconds {
             reset()
         }
+        let triesBefore = stats.turnTries
+        defer { previousTriedTurns = stats.turnTries != triesBefore }
         let previous = assembler.progress
         stats.frames &+= 1
         let pushStarted = DispatchTime.now().uptimeNanoseconds
@@ -292,6 +297,7 @@ public struct PetalScanSession: Sendable {
         if let pose = lastPose, Self.elapsed(now, since: pose.at) <= Self.trackWindowMilliseconds {
             tracked = PetalDecoder.track(image, previous: pose.frame, options: limits.decode)
         }
+        let budget = observeCapture(at: now, tracked: tracked != nil)
         if tracked != nil { stats.tracked &+= 1 }
         let result = tracked.map { Result.success($0) } ?? PetalDecoder.decodeResult(image, options: limits.decode)
         let error: PetalDecodeError?
@@ -311,20 +317,17 @@ public struct PetalScanSession: Sendable {
             var partStarted = DispatchTime.now().uptimeNanoseconds
             guard let recovered = merge(image, frame: frame) else { break }
             merged = recovered
+            guard !assembler.progress.complete else { break }
             if stats.merges != mergesBefore { spent += cost(.merge, since: partStarted) }
             let bandsBefore = stats.kanaTries
             partStarted = DispatchTime.now().uptimeNanoseconds
             kana = self.kana(image, frame: frame)
+            guard !assembler.progress.complete else { break }
             let bands = Int(stats.kanaTries &- bandsBefore)
             if bands > 0 { spent += cost(.bands(bands), since: partStarted) }
-            // a capture whose bands read a lane tries the turn lanes only with
-            // time to spare (see the type's documentation)
-            if kana.isEmpty {
+            if kana.isEmpty || hasTurnBudget(spent: spent, budget: budget) {
                 turned = turn(image, frame: frame)
-            } else if spent + (turnCostMilliseconds ?? 2 * spent) <= Self.captureBudgetMilliseconds {
-                let triesBefore = stats.turnTries
-                turned = turn(image, frame: frame)
-                if stats.turnTries != triesBefore { stats.spareTurns &+= 1 }
+                if !kana.isEmpty, stats.turnTries != triesBefore { stats.spareTurns &+= 1 }
             }
         case .failure(let failure):
             error = failure
@@ -358,6 +361,32 @@ public struct PetalScanSession: Sendable {
             progress: progress,
             completed: assembler.takeCompleted()
         )
+    }
+
+    /// One missed frame cannot raise the budget. Three steady gaps leave a little
+    /// more time for turns. Subtract the full observed spread to allow for jitter.
+    mutating func observeCapture(at now: UInt64, tracked: Bool) -> Double {
+        let elapsed = lastCaptureMilliseconds.map { Self.elapsed(now, since: $0) } ?? 0
+        let gap = elapsed <= Self.trackWindowMilliseconds ? min(elapsed, 200) : 0
+        let shorter = min(gap, previousGapMilliseconds)
+        let shortest = min(shorter, olderGapMilliseconds)
+        let spread = max(gap, previousGapMilliseconds, olderGapMilliseconds) - shortest
+        lastCaptureMilliseconds = now
+        olderGapMilliseconds = previousGapMilliseconds
+        previousGapMilliseconds = gap
+        guard tracked else { return Self.captureBudgetMilliseconds }
+        let steady = min(180.0, 0.95 * Double(shortest) - Double(spread))
+        return max(Self.captureBudgetMilliseconds, 0.90 * Double(shorter), steady)
+    }
+
+    private func hasTurnBudget(spent: Double, budget: Double) -> Bool {
+        let baseline = Self.captureBudgetMilliseconds
+        let turns = turnCostMilliseconds ?? 2 * spent
+        if spent + turns <= budget { return true }
+        // Charge a longer read against a pair of captures, reserving the
+        // same base cost for the next capture and never borrowing twice.
+        return budget > baseline && !previousTriedTurns
+            && spent + turns <= 1.5 * budget && 2 * spent + turns <= 2 * budget
     }
 
     private static func elapsed(_ now: UInt64, since start: UInt64) -> UInt64 {
@@ -521,7 +550,10 @@ public struct PetalScanSession: Sendable {
         }
         if !held[index].done.contains(false) { held[index].evidence.removeAll() }
         let previousMeta = assembler.progress.meta
-        guard assembler.push(ring: nil, packets: packets) else { return nil }
+        guard assembler.push(ring: nil, packets: packets) else {
+            held.remove(at: index)
+            return nil
+        }
         if let previousMeta, assembler.progress.meta != previousMeta {
             held.removeAll()
             forgetTurns()

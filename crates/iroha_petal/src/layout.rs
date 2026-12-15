@@ -375,7 +375,10 @@ pub fn finder_lit(dx: f64, dy: f64) -> bool {
 /// [`PETAL_HALF_WIDTH`], minus the notch at its tip.
 #[must_use]
 pub fn petal_lit(dx: f64, dy: f64, angle: f64) -> bool {
-    let (sin, cos) = angle.sin_cos();
+    petal_lit_at(dx, dy, angle.sin_cos())
+}
+
+pub(crate) fn petal_lit_at(dx: f64, dy: f64, (sin, cos): (f64, f64)) -> bool {
     let along = dx * cos + dy * sin;
     let across = -dx * sin + dy * cos;
     let (a, b) = (f64::from(PETAL_HALF_LENGTH), f64::from(PETAL_HALF_WIDTH));

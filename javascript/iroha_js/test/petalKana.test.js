@@ -443,6 +443,39 @@ test("a clean card reads all four kana lanes and skips what it is told", () => {
   assert.deepEqual(readKana(image, decoded, { tag: (header.tag + 1) & 0xff, frame: 5 }), [null, null, null, null]);
 });
 
+test("a cropped glyph word uses verified polarity and rejects a neighbouring word", () => {
+  const encoder = kanaStream();
+  const header = { tag: encoder.meta.tag, frame: 4 };
+  for (const shown of [4, 5]) {
+    const cells = encoder.cells(4);
+    const words = encoder.words(4).kana.slice();
+    words[1] = encoder.words(shown).kana[1];
+    cells.setKana(words);
+    const image = lumaOf(renderPetalFrame(cells, { size: 1024, supersample: 1 }));
+    const decoded = decodePetalFrame(image);
+    // Hide 54 tiles but leave the pilots intact. The 27 uncertain K bytes
+    // exceed the hard reader's 16 erasures, while P loses only seven bytes.
+    const tiles = kanaTiles();
+    for (const index of kanaDataTiles(0).slice(0, 54)) {
+      const tile = tiles[index];
+      const x = Math.floor(tile.x) - 1;
+      const y = Math.floor(tile.y + PETAL_LAYOUT.squareTop) - 1;
+      for (let row = y; row < y + 28; row += 1) {
+        const start = row * image.width + x;
+        image.data.fill(0, start, start + 28);
+      }
+    }
+    const [p, k] = readKana(image, decoded, header, [false, true]);
+    assert.deepEqual(p.data, encoder.laneData(4).kana[0]);
+    if (shown === 4) {
+      assert.deepEqual(k.data, encoder.laneData(4).kana[1]);
+      assert.equal(k.erasures, 23); // 23 erasures + 4 wrong bytes cost 31 parity symbols.
+    } else {
+      assert.equal(k, null, "the soft pass must match the verified polarity frame exactly");
+    }
+  }
+});
+
 test("a band of the frame before or after the square is read under its own frame", () => {
   const encoder = kanaStream();
   const header = { tag: encoder.meta.tag, frame: 8 };
@@ -528,23 +561,23 @@ function headerOf(frame) {
  */
 const REFERENCE_KANA = Object.freeze({
   "clean-512": ["P0:0/0 K0:0/0 P1:0/0 K1:0/0", "0:0/8/298 1:0/8/298"],
-  "modern-720p-rotated": ["P0:- K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286"],
+  "modern-720p-rotated": ["P0:13/13 K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286"],
   "legacy-540p-tilted": ["P0:- K0:- P1:8/0 K1:-", "0:3/5/188 1:3/6/255"],
-  "soft-480p-blur1.9": ["P0:12/8 K0:- P1:- K1:-", "0:4/5/285 1:4/4/245"],
+  "soft-480p-blur1.9": ["P0:12/8 K0:- P1:15/13 K1:-", "0:4/5/285 1:4/4/242"],
   "small-480p": ["P0:2/0 K0:- P1:0/0 K1:-", "0:4/6/294 1:4/6/294"],
   "selfie-mirrored-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/145 1:2/4/110"],
-  "overexposed-540p": ["P0:- K0:- P1:12/8 K1:-", "0:2/5/207 1:2/6/250"],
+  "overexposed-540p": ["P0:- K0:- P1:12/8 K1:28/23", "0:2/5/207 1:2/6/250"],
   "veiled-720p": ["P0:6/0 K0:16/0 P1:0/0 K1:10/0", "0:2/6/283 1:2/8/298"],
   "shadow-band-540p": ["P0:- K0:- P1:- K1:-", "0:1/3/44 1:1/3/44"],
   "hidden-corner-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/146 1:2/5/184"],
   "cut-corner-720p": ["P0:1/0 K0:1/0 P1:- K1:-", "0:1/7/296 1:1/4/179"],
-  "barrel-480p": ["P0:- K0:- P1:- K1:-", "0:3/4/191 1:3/5/224"],
+  "barrel-480p": ["P0:- K0:- P1:15/13 K1:-", "0:3/4/191 1:3/5/224"],
   "upright-720p": ["P0:0/0 K0:0/0 P1:0/0 K1:0/0", "0:1/8/298 1:1/8/298"],
   "upright-legacy-720p": ["P0:0/0 K0:15/0 P1:0/0 K1:10/0", "0:2/8/298 1:2/8/298"],
   "upright-soft-720p": ["P0:0/0 K0:0/0 P1:2/0 K1:6/0", "0:3/8/298 1:3/6/290"],
   "upright-480p": ["P0:12/8 K0:- P1:0/0 K1:0/0", "0:3/5/205 1:3/8/298"],
-  "steady-hand-540p": ["P0:- K0:- P1:- K1:-", "0:2/6/219 1:2/6/243"],
-  "thumb-arrives-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/214 1:2/6/225"],
+  "steady-hand-540p": ["P0:14/13 K0:- P1:13/13 K1:31/29", "0:2/6/219 1:2/6/243"],
+  "thumb-arrives-540p": ["P0:- K0:- P1:13/13 K1:-", "0:2/5/214 1:2/6/225"],
 });
 
 function assertReading(name, image, frame, entry) {

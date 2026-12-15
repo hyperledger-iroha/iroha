@@ -1094,21 +1094,28 @@ pub mod network {
     }
 
     /// Poll twice per batch of fresh paid transfers so repair traffic has equal headroom.
-    /// The 20k profile keeps its 500-entry wire batch and 100 ms resend horizon.
+    /// Both transfer profiles use a 500-entry wire batch and a resend horizon of at least 100 ms.
     #[must_use]
-    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64) -> (u64, u32) {
-        benchmark_transaction_gossip(
-            cadence_ms / 2,
-            iroha_data_model::parameter::system::BlockParameters::TRANSFER_BENCHMARK_INPUTS,
-        )
+    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64, inputs: NonZeroU32) -> (u64, u32) {
+        benchmark_transaction_gossip(cadence_ms / 2, inputs)
     }
 
     #[cfg(test)]
     #[test]
     fn paid_transfer_gossip_budgets_fresh_and_repair_polls() {
-        assert_eq!(benchmark_paid_transfer_gossip(100), (10, 10));
-        assert_eq!(benchmark_paid_transfer_gossip(0), (1, 100));
-        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX), (100, 1));
+        use iroha_data_model::parameter::system::BlockParameters;
+
+        let short = BlockParameters::TRANSFER_BENCHMARK_INPUTS;
+        assert_eq!(benchmark_paid_transfer_gossip(100, short), (10, 10));
+        assert_eq!(benchmark_paid_transfer_gossip(0, short), (1, 100));
+        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX, short), (100, 1));
+        assert_eq!(
+            benchmark_paid_transfer_gossip(
+                BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+                BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
+            ),
+            (12, 9)
+        );
     }
 
     #[cfg(test)]

@@ -7,7 +7,22 @@ and one-second p95 targets. Both have explicit Kagami localnet profiles.
 
 ## Perf Profiles (Kagami Localnet)
 
-For a new four-validator permissioned transfer benchmark, generate a localnet with
+For one-second blocks, generate a four-validator permissioned network with
+`kagami localnet generate --peers 4 --perf-profile 20k-transfers-1s --out-dir ./transfer-1s`.
+Genesis signs a 1,000 ms cadence, a 20,000-transaction limit and a matching
+FASTPQ source policy with one pipeline trigger per event. At exactly one commit
+per second every slot must produce a successful transfer to sustain 20,000 TPS.
+The 50 µs/transfer allowance is the **whole** second divided by 20,000. If
+other serial stages cost `d` ms per block, execution has at most
+`(1,000 − d) / 20` µs per transfer. The proposer can have a shorter execution
+budget. The four-validator defaults use a 2,000 ms base view timeout and
+a 4,000 ms execution ceiling. The fresh proposal hint is the smaller of
+the ceiling and one quarter of the base timeout, or 500 ms. A full block
+therefore has **25 µs per transfer** before the local sizing rule reduces
+the next estimate. Check the proposal and executed wire sizes separately, including
+the 32 MiB block limit for authenticated finality proofs.
+
+For short blocks, generate a four-validator permissioned network with
 `kagami localnet generate --peers 4 --perf-profile 20k-transfers --out-dir ./transfer-localnet`.
 Genesis signs a 100 ms cadence and all three capacity limits. The block count and
 FASTPQ source policy each allow 2,048 independently signed network inputs. The
@@ -38,13 +53,19 @@ scheduled in those windows that reached authenticated finality by the drain.
 
 The `10k-permissioned` and `10k-npos` presets use the same reservation formula
 with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
-Both benchmark envelopes fit within the proposer's 4,096-candidate queue scan.
+The proposer scans 4,096 queue candidates for small blocks. For larger
+blocks the scan grows with usable input slots up to 32,768. The global
+proposer applies the local execution hint and reserves merged transactions
+before sizing the window. The lease has the same hard ceiling. Routing,
+expiry, byte budgets and the committed input policies still govern selection.
 Transaction gossip can select 500 queue entries per poll. Kagami and the
-payment harness both take the 20k profile's setting from
-`benchmark_paid_transfer_gossip`. It fits the five batches of a full block
+payment harness take both transfer profiles' settings from
+`benchmark_paid_transfer_gossip`. It fits the five batches of a short block
 into half the 100 ms cadence, leaving equal headroom for repair, so it polls
 every 10 ms and resends after 10 polls. That is 50,000 candidate slots per
-second before frame caps, retries and fanout. The 10k profiles poll every
+second before frame caps, retries and fanout. The one-second profile needs
+40 batches. It polls every 12 ms and resends after nine polls.
+The 10k profiles poll every
 33 ms (three batches) and resend after four polls. Resends wait at least
 100 ms and target selection reshuffles every 100 ms. These limits describe
 queue selection; neither the timer nor the candidate slots measure remote
@@ -53,7 +74,8 @@ backpressure and the share of new entries in each batch. An earlier pilot
 measured a 23.77 ms median interval between empty dispatches at a 20 ms
 setting, so the delivered poll rate can fall short of the configured one.
 The payment harness submits through one asynchronous stream per validator
-with up to 100 requests of 51 transfers in flight per validator.
+with up to 100 requests in flight per validator. The short-block qualification
+uses 51 transfers per request and the one-second diagnostic uses 50.
 The seven-validator `Log` harness uses this 10k profile and measures approved
 transactions. The four-validator transfer harness below measures authenticated
 payments and reconciles fee receipts and balances. The ordinary localnet
@@ -246,6 +268,12 @@ compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
 
+Preparation covers up to 32,768 eligible inputs within a separate 16 MiB
+process-wide scratch pool. A plan requests at most the available number of
+complete rows. Its backing still needs an exact allocation charge. Under
+contention, uncovered calls use the same scalar calculation at execution
+and sealing. Neither the plan nor its allocation can authorize a transfer.
+
 The planner sorts the eligible prefixes as pairs of words. In each contiguous
 group, the first and last prefix determine the common path in a compressed
 radix tree. The planner absorbs that path once and passes its sponge state
@@ -352,9 +380,14 @@ checks each recorded read in order, including absences.
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
 need 12 parent allocations. When the larger allocation is refused, it requests
-the exact capacity required. Publishing one child inserts its row at the
-sorted position. The resulting key order and complete effect commitments are
-independent of allocation size. The optional tape counts the standalone frames
+the exact capacity required. A mutable journal maintains three sorted runs.
+New rows enter a short tail. After roughly `t` insertions it merges into
+the middle run, which merges into the prefix after roughly `t²` insertions.
+With spare backing, amortized row movement scales as `O(t + n/t²)` for `n`
+rows. The implementation rounds the cube root up to a power of two with
+a minimum of 16. Exact-capacity merges use rotations or an in-place sort.
+Freezing restores a single key order on the original backing, independent
+of allocation size. The optional tape counts the standalone frames
 of newly appended effects and retains the measured byte total of its immutable
 prefix. It measures the full statement separately.
 
@@ -366,6 +399,11 @@ Private roots check the fee definition's ownership and the debit's data space.
 Balance, supply and scope checks borrow the stored definition in the current
 overlay. They still reject conflicting home assignments and follow changes
 and rollbacks without copying display metadata or resolving an alias.
+
+Funding checks hold the two possible fee components inline. Charges against
+the same scoped asset share one checked total. Distinct balances are checked
+in asset order to preserve the first refusal. Queue quotes and gas rejection
+tails still materialize the required reservation maps.
 
 For the four nonnegative Nexus fee terms, settlement can align the rates
 to their greatest decimal scale and evaluate the dot product with counts
@@ -662,6 +700,13 @@ and the one-second p95 limit. Each offers 204/s and requires 200/s, one
 percent of the qualification rates. Passing these diagnostics leaves the
 20,000 TPS target unverified.
 
+For one-second blocks use `disjoint_pairs_one_second_full_load_diagnostic`
+and `shared_recipient_one_second_full_load_diagnostic` with release binaries.
+Each offers exactly 20,000/s, requires 100,000 authenticated successes in
+each of six five-second windows after warmup and keeps the one-second p95
+limit. Inspect measured intervals between consecutive committed heights
+separately from latency starting at each scheduled arrival.
+
 These diagnostic runs enable JSON logging for the driver audit. The
 `shared_recipient_full_load_phase_diagnostic` test enables the same audit
 at the shared-recipient qualification load. For each validator, join locally
@@ -702,17 +747,19 @@ measures observed client-to-authenticated-result performance of that entire setu
 `integration_tests/examples/transfer_pipeline_bench.rs` measures the CPU one validator spends
 in each phase of a block of independently signed, fee-paying transfers, and the serial
 throughput ceiling that implies. It runs one validator's Core path in a single process on
-`CertifiedTestChain`. There is no network, gossip, vote exchange or Core round. CPU time is
-therefore comparable across host load; wall time is not.
+`CertifiedTestChain`. There is no network, gossip, vote exchange or Core round.
+Report CPU and elapsed time separately. Host contention can increase both.
 
-The original signed genesis carries the `20k-transfers` block parameters (2,048 network inputs,
-100 ms cadence) and the paid benchmark's root fee policy: a base fee of one unit of the
+The signed genesis uses `20k-transfers` (2,048 network inputs, 100 ms cadence)
+by default. With `--one-second` it uses `20k-transfers-1s` (20,000 inputs,
+1,000 ms cadence) and defaults to measuring a full 20,000-input block.
+Cadence advances ledger time without pacing the host. Both profiles charge one unit of the
 canonical fee asset, burned, with zero byte, instruction and gas rates. It registers and funds
 128 payer/payee pairs derived from the seeds `transfer_throughput.rs` uses. The `disjoint`
 workload has payer *i* pay payee *i*; the `shared` workload has all 128 payers pay payee 0.
 Each block holds N signed `Transfer::asset_quantity` of one principal unit, each with a
 one-unit Nexus fee limit. Payers rotate round-robin with increasing nonces. N defaults to
-1, 64, 512 and 2,048, and every size runs for both workloads.
+1, 64, 512 and 2,048 for short blocks, and every size runs for both workloads.
 
 For every block the benchmark runs these phases in order:
 
@@ -763,16 +810,22 @@ Build in release together with `iroha3d`, so feature unification matches the nod
 ```bash
 cargo build --release -p irohad --bin iroha3d -p integration_tests --example transfer_pipeline_bench
 target/release/examples/transfer_pipeline_bench --json bench.jsonl
+target/release/examples/transfer_pipeline_bench --one-second --warmup 20000 --reps 3 --json full.jsonl
 ```
 
 Output is a table per block and a `JSON {...}` line per block (`"kind":"block"`), then a
 summary table and a `"kind":"summary"` line. The summary gives the median per phase, size
 and workload, least-squares fixed (ms per block) and marginal (µs per transfer) costs, V, D and
-the ceilings. `--json PATH` appends the JSON lines to a file. `--help` lists the other flags.
+the ceilings. A single distinct size gives no slope or intercept. Compare
+`execute` and the derived `block_path` by elapsed time per transfer and by
+process CPU separately. `proposal_bytes` counts the resultless proposal and
+`wire_bytes` counts the executed block. The benchmark verifies the authenticated
+finality block size bound. `wire_hash` hashes the complete canonical block after
+timing for comparison between runs with identical inputs. `--json PATH` appends the JSON lines to a file. `--help` lists the other flags.
 No environment variable affects the result.
 
 `--sample-dir DIR` runs `/usr/bin/sample` at a 10 ms interval during each selected phase of
-the 2,048-input blocks and writes one call graph per phase. Sampling suspends the process, so
+the blocks at the profile's input limit by default and writes one call graph per phase. Sampling suspends the process, so
 sampled runs are for attribution only. `scripts/transfer_pipeline_profile.py DIR` drops idle
 stacks and attributes the remaining leaf samples to the deepest matching pipeline frame (fee
 charging, transfer execution, quantity capture, events, Kura, ...) and to the leaf's mechanism

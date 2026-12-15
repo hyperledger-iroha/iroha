@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.offline.petal
 
+import java.nio.ByteBuffer
+
 /**
  * Rateless fountain code over GF(2).
  *
@@ -82,14 +84,27 @@ object PetalFountain {
             require(atom.size == ATOM) { "atoms are ${PetalLanes.ATOM_LEN} bytes" }
             atom.copyInto(flat, index * ATOM)
         }
-        return ByteArray(ATOM).also { encodeAtomInto(flat, source.size, crc, id, IntArray(maskLength(source.size)), it, 0) }
+        return ByteArray(ATOM).also {
+            encodeAtomInto(packSource(flat), source.size, crc, id, IntArray(maskLength(source.size)), it, 0)
+        }
+    }
+
+    /** Two big-endian words per atom, with the final short atom padded with zeros. */
+    internal fun packSource(payload: ByteArray): LongArray {
+        val words = LongArray(((payload.size + ATOM - 1) / ATOM) * 2)
+        val buffer = ByteBuffer.wrap(payload).asLongBuffer()
+        buffer.get(words, 0, buffer.remaining())
+        for (i in payload.size - payload.size % 8 until payload.size) {
+            words[i / 8] = words[i / 8] or ((payload[i].toLong() and 0xFF) shl (56 - 8 * (i % 8)))
+        }
+        return words
     }
 
     /** Writes the mask of atom [id] over [k] sources into [mask] (`maskLength(k)` words). */
     internal fun fillMask(mask: IntArray, k: Int, crc: Int, id: Int) {
-        java.util.Arrays.fill(mask, 0)
         val unsignedId = id.toLong() and 0xFFFF_FFFFL
         if (unsignedId < k) {
+            java.util.Arrays.fill(mask, 0)
             mask[id / 32] = 1 shl (id % 32)
             return
         }
@@ -103,20 +118,29 @@ object PetalFountain {
         }
     }
 
-    /**
-     * XORs the sources selected by atom [id] into `out[offset until offset + 16]`
-     * (which must start zeroed). [source] holds [k] atoms back to back and
-     * [mask] is scratch space of `maskLength(k)` words.
-     */
-    internal fun encodeAtomInto(source: ByteArray, k: Int, crc: Int, id: Int, mask: IntArray, out: ByteArray, offset: Int) {
-        fillMask(mask, k, crc, id)
-        for (index in 0 until k) {
-            if (((mask[index / 32] ushr (index % 32)) and 1) == 1) {
-                val base = index * ATOM
-                for (byte in 0 until ATOM) {
-                    out[offset + byte] = (out[offset + byte].toInt() xor source[base + byte].toInt()).toByte()
+    /** Writes one systematic atom or XORs the set bits of its repair mask, two words at a time. */
+    internal fun encodeAtomInto(source: LongArray, k: Int, crc: Int, id: Int, mask: IntArray, out: ByteArray, offset: Int) {
+        var high = 0L
+        var low = 0L
+        if (id in 0 until k) {
+            high = source[2 * id]
+            low = source[2 * id + 1]
+        } else {
+            fillMask(mask, k, crc, id)
+            for (word in mask.indices) {
+                var bits = mask[word]
+                while (bits != 0) {
+                    val index = 2 * (word * 32 + Integer.numberOfTrailingZeros(bits))
+                    high = high xor source[index]
+                    low = low xor source[index + 1]
+                    bits = bits and (bits - 1)
                 }
             }
+        }
+        for (byte in 0 until 8) {
+            val shift = 56 - byte * 8
+            out[offset + byte] = (high ushr shift).toByte()
+            out[offset + 8 + byte] = (low ushr shift).toByte()
         }
     }
 }

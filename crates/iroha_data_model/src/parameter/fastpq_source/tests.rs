@@ -235,6 +235,7 @@ fn throughput_benchmarks_fit_signed_inputs_and_reserve_every_internal_pool() {
     for inputs in [
         BlockParameters::LOG_BENCHMARK_INPUTS,
         BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+        BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
     ] {
         let block = BlockParameters::throughput_benchmark(inputs).unwrap();
         let source = block.fastpq_source;

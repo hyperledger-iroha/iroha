@@ -12,12 +12,12 @@ use iroha_data_model::{
 use rayon::{ThreadPool, prelude::*};
 use std::sync::LazyLock;
 
-// This optional scratch has its own process-wide bound. Competing attempts or an
-// allocator refusal simply hash inline. Scratch never consumes State execution credits.
-const MAX_PAYMENTS: usize = 2048;
+// Cover a full large proposal. The separate process-wide scratch pool fits two
+// concurrent 20,000-payment plans without consuming State execution credits.
+const MAX_PAYMENTS: usize = 32_768;
 const MAX_WORDS: usize = 40;
 static PREPARATION_BUDGET: LazyLock<AllocationBudget> =
-    LazyLock::new(|| AllocationBudget::new(4 * MAX_PAYMENTS * size_of::<PaymentDigest>()));
+    LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024));
 
 struct PaymentDigest {
     call: Hash,
@@ -142,15 +142,23 @@ impl PreparedTransferDigests {
         pool: Option<&ThreadPool>,
         budget: &AllocationBudget,
     ) -> Self {
-        let mut payments = payments.take(MAX_PAYMENTS).peekable();
+        let mut payments = payments.peekable();
         if payments.peek().is_none() {
             return Self::default();
         }
+        // Size a partial plan under contention. This observation is only a hint:
+        // ChargedBuffer still admits the entire backing before allocation. A race
+        // or a missed row takes the ordinary exact scalar path at both consumers.
+        let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
         let capacity = payments
             .size_hint()
             .1
             .unwrap_or(MAX_PAYMENTS)
-            .min(MAX_PAYMENTS);
+            .min(MAX_PAYMENTS)
+            .min(available / size_of::<PaymentDigest>());
+        if capacity == 0 {
+            return Self::default();
+        }
         let Ok(mut rows) = ChargedBuffer::new(capacity, budget) else {
             return Self::default();
         };
@@ -158,7 +166,7 @@ impl PreparedTransferDigests {
         if scratch.try_reserve_exact(MAX_WORDS).is_err() {
             return Self::default();
         }
-        for (call, transfer) in payments {
+        for (call, transfer) in payments.take(capacity) {
             scratch.clear();
             append_transfer_fields(
                 &mut scratch,
@@ -450,6 +458,64 @@ mod tests {
                 hints.lookup(&calls[1], scratch.pack(&delta, &calls[0])),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn full_block_preparation_covers_the_tail_and_releases_its_charge() {
+        let (payment, delta) = payment();
+        let count = 20_000_usize;
+        let row_bytes = size_of::<PaymentDigest>();
+        assert!(2 * count * row_bytes <= PREPARATION_BUDGET.limit_bytes());
+        let budget = AllocationBudget::new(count * row_bytes);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let call = |index: usize| Hash::new(index.to_le_bytes());
+        let hints = PreparedTransferDigests::prepare(
+            (0..count).map(|index| (call(index), &payment)),
+            Some(&pool),
+            &budget,
+        );
+        assert_eq!(budget.reserved_bytes(), count * row_bytes);
+        let mut scratch = PoseidonDigestScratch::default();
+        for index in [0, 2_047, 2_048, 4_096, count - 1] {
+            let hash = call(index);
+            assert_eq!(
+                hints.lookup(&hash, scratch.pack(&delta, &hash)),
+                Some(poseidon_preimage_digest(&delta, &hash))
+            );
+        }
+        drop(hints);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn partial_plan_under_contention_hashes_unprepared_calls_inline() {
+        let (payment, delta) = payment();
+        let calls = [
+            Hash::new(b"first"),
+            Hash::new(b"second"),
+            Hash::new(b"third"),
+        ];
+        let budget = AllocationBudget::new(3 * size_of::<PaymentDigest>());
+        let competing = ChargedBuffer::<PaymentDigest>::new(1, &budget).unwrap();
+        let hints = PreparedTransferDigests::prepare(
+            calls.into_iter().map(|hash| (hash, &payment)),
+            None,
+            &budget,
+        );
+        assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+        drop(competing);
+        let mut scratch = PoseidonDigestScratch::default();
+        for (index, hash) in calls.iter().enumerate() {
+            let expected = poseidon_preimage_digest(&delta, hash);
+            assert_eq!(
+                hints.lookup(hash, scratch.pack(&delta, hash)),
+                (index < 2).then_some(expected)
+            );
+            assert_eq!(hints.digest(&delta, hash, &mut scratch), expected);
         }
     }
 

@@ -13,7 +13,7 @@ lane       cells                                    codeword  data   parity
 =========  =======================================  ========  =====  ======
 D          240 ring slots x 1 bit                   30 B      19 B   11 B
 F0 ... F3  840 field cells of one sector x 1 bit    105 B     83 B   22 B
-T0 ... T3  360 lit petals of one sector x 2 bits    90 B      68 B   22 B
+T0 ... T3  360–424 lit petals x 2 bits              90–106 B  68 B   22–38 B
 =========  =======================================  ========  =====  ======
 
 The katakana tiles of the bands above and below the square carry four more
@@ -334,7 +334,13 @@ class FrameCells:
         Raises :class:`ValueError` when a codeword has the wrong length.
         """
         # imported here: the turns module builds on this one
-        from .turns import TURN_WORD, carrier_order, carrier_position, carriers
+        from .turns import (
+            TURN_WORD,
+            _extra_parity,
+            carrier_order,
+            carrier_position,
+            physical_carriers,
+        )
 
         if len(words) != SECTORS or any(len(word) != TURN_WORD for word in words):
             raise ValueError("a frame has four turn codewords of 90 bytes")
@@ -342,11 +348,12 @@ class FrameCells:
         for sector, word in enumerate(words):
             for cell in carrier_order(sector):
                 turns[cell] = 0
-            chosen = carriers(self.petals, sector)
+            chosen = physical_carriers(self.petals, sector)
             if chosen is None:
                 continue
+            physical = word + _extra_parity(sector, word) if len(chosen) > 4 * TURN_WORD else word
             for index, cell in enumerate(chosen):
-                turns[cell] = carrier_position(word, index)
+                turns[cell] = carrier_position(physical, index)
         return FrameCells(self.dots, self.petals, tuple(turns), self.kana)
 
     def with_kana(self, words: Sequence[bytes]) -> "FrameCells":
@@ -369,7 +376,7 @@ class FrameCells:
         return FrameCells(self.dots, self.petals, self.turns, tuple(symbols))
 
     def turn_word(self, sector: int) -> Optional[bytes]:
-        """Pack the turns of the carriers of sector ``sector`` into its turn codeword, or
+        """Pack the turns of the carriers of sector ``sector`` into its core word, or
         ``None`` when the sector has too few lit petals to carry one."""
         from .turns import TURN_WORD, carriers, turn_label
 

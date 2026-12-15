@@ -30,8 +30,8 @@ const counts = (fields) =>
 const NO_FIELDS = Object.freeze([null, null, null, null]);
 /** The four-capture merge of each set as the reference reads it (`merge_fields`). */
 const REFERENCE_MERGES = Object.freeze({
-  "noisy-480p": "0:7/0 1:8/0 2:10/0 3:7/0",
-  "mixed-frames-480p": "0:4/0 1:7/0 2:11/0 3:11/0",
+  "noisy-480p": "0:6/0 1:9/0 2:9/0 3:6/0",
+  "mixed-frames-480p": "0:2/0 1:6/0 2:10/0 3:9/0",
 });
 /** The lanes a reference scan session merges from the noisy set, in the order it offers them. */
 const REFERENCE_SESSION_MERGES = Object.freeze({ "noisy-480p": "0132" });
