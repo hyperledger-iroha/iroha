@@ -125,6 +125,30 @@ namespace iroha {
         );
   };
 
+  TEST_F(ChainValidatorStorageTest, ReplayedBlockMustMatchPersistentBlock) {
+    auto genesis = generateAndApplyFirstBlock();
+    auto stored = completeBlock(
+        baseBlock({}, 2, genesis->hash()).signAndAddSignature(keys.at(0)));
+    auto other = completeBlock(baseBlock({dummyTx(3)}, 2, genesis->hash())
+                                   .signAndAddSignature(keys.at(0)));
+    ASSERT_TRUE(block_storage_->insert(stored));
+
+    auto wrong = createMutableStorage();
+    ASSERT_TRUE(wrong->apply(other));
+    IROHA_ASSERT_RESULT_ERROR(storage->commit(std::move(wrong)));
+    ASSERT_EQ((*storage->getLedgerState())->top_block_info.height, 1);
+
+    auto replay = createMutableStorage();
+    ASSERT_TRUE(replay->apply(stored));
+    IROHA_ASSERT_RESULT_VALUE(storage->commit(std::move(replay)));
+    ASSERT_EQ((*storage->getLedgerState())->top_block_info.top_hash,
+              stored->hash());
+
+    auto repeated = createMutableStorage();
+    ASSERT_TRUE(repeated->apply(stored));
+    IROHA_ASSERT_RESULT_ERROR(storage->commit(std::move(repeated)));
+  }
+
   /**
    * @given initialized storage
    * block 1 - initial block with 4 peers

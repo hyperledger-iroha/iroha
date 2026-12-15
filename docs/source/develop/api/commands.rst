@@ -558,6 +558,10 @@ Possible Stateful Validation Errors
     "3", "Domain already exists", "Domain with such name already exists", "Choose another domain name"
     "4", "No default role found", "Role, which is provided as a default one for the domain, is not found", "Make sure the role you provided exists or create it"
 
+On older RocksDB nodes the duplicate-domain and missing-default-role codes
+were reversed (4 and 3). The revised 1.6.1 candidate agrees with PostgreSQL
+(3 and 4 respectively).
+
 Create role
 -----------
 
@@ -1049,6 +1053,10 @@ Possible Stateful Validation Errors
     "6", "Not enough balance", "Source account's balance is too low to perform the operation", "Add asset to account or choose lower value to subtract"
     "7", "Too much asset to transfer", "Resulting asset quantity of destination account would exceed the allowed maximum", "Make sure that the final destination value is less than 2^256 / 10^asset_precision"
     "8", "Too long description", "Too long description", "Ensure that description length matches the criteria above (or just shorten it)"
+
+Earlier RocksDB nodes returned the internal field-size code 1009 here.
+The revised 1.6.1 candidate reports ``TransferAsset`` and code 8 on both
+backends; the PostgreSQL code is unchanged.
 
 .. [#f1] https://www.ietf.org/rfc/rfc1035.txt
 .. [#f2] https://www.ietf.org/rfc/rfc1123.txt

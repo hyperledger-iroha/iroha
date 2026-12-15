@@ -97,13 +97,24 @@ QueryResponse GrpcClient::send(const iroha::protocol::Query& query)
     return queryResponse;
 }
 
+grpc::Status GrpcClient::getTxStatus(const std::string& tx_hash,
+                                     ToriiResponse* response)
+{
+    return getTxStatus(tx_hash, response,
+                       std::chrono::system_clock::time_point::max());
+}
+
 grpc::Status GrpcClient::getTxStatus(
         const std::string& tx_hash,
-        ToriiResponse* response)
+        ToriiResponse* response,
+        std::chrono::system_clock::time_point deadline)
 {
     TxStatusRequest statusRequest;
     statusRequest.set_tx_hash(tx_hash);
     grpc::ClientContext context;
+    if (deadline != std::chrono::system_clock::time_point::max()) {
+        context.set_deadline(deadline);
+    }
     return command_stub_->Status(
                 &context,
                 statusRequest,

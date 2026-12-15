@@ -25,7 +25,7 @@ namespace iroha_cli {
      * (submission status plus the fetched transaction status)
      * @param response
      */
-    void handle(CliClient::Response<iroha::protocol::ToriiResponse> response);
+    void handle(CliClient::SubmissionResult response);
     /**
      * Handle Iroha GRPC QueryResponse
      * @param response

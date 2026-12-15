@@ -83,6 +83,12 @@ RocksDbCommandExecutor::RocksDbCommandExecutor(
 
 RocksDbCommandExecutor::~RocksDbCommandExecutor() = default;
 
+void RocksDbCommandExecutor::setReceiptStaging(
+    std::weak_ptr<const BlockStorage> staging) {
+  if (vm_caller_)
+    specific_query_executor_->setReceiptStaging(std::move(staging));
+}
+
 void RocksDbCommandExecutor::skipChanges() {
   RocksDbCommon common(db_context_);
   common.skip();
@@ -96,6 +102,62 @@ std::shared_ptr<RocksDBContext> RocksDbCommandExecutor::getSession() {
   return db_context_;
 }
 
+namespace {
+/**
+ * Bare command name ("CreateDomain", ...) - the same names the
+ * PostgreSQL executor reports and the SDK error decoder keys on.
+ * command.toString() renders a full field dump and must not be used
+ * as the command name in error reports.
+ */
+template <typename CommandType>
+std::string_view commandTypeName(const CommandType &) {
+  using T = std::decay_t<CommandType>;
+  namespace scm = shared_model::interface;
+  if constexpr (std::is_same_v<T, scm::AddAssetQuantity>)
+    return "AddAssetQuantity";
+  else if constexpr (std::is_same_v<T, scm::AddPeer>)
+    return "AddPeer";
+  else if constexpr (std::is_same_v<T, scm::AddSignatory>)
+    return "AddSignatory";
+  else if constexpr (std::is_same_v<T, scm::AppendRole>)
+    return "AppendRole";
+  else if constexpr (std::is_same_v<T, scm::CallEngine>)
+    return "CallEngine";
+  else if constexpr (std::is_same_v<T, scm::CompareAndSetAccountDetail>)
+    return "CompareAndSetAccountDetail";
+  else if constexpr (std::is_same_v<T, scm::CreateAccount>)
+    return "CreateAccount";
+  else if constexpr (std::is_same_v<T, scm::CreateAsset>)
+    return "CreateAsset";
+  else if constexpr (std::is_same_v<T, scm::CreateDomain>)
+    return "CreateDomain";
+  else if constexpr (std::is_same_v<T, scm::CreateRole>)
+    return "CreateRole";
+  else if constexpr (std::is_same_v<T, scm::DetachRole>)
+    return "DetachRole";
+  else if constexpr (std::is_same_v<T, scm::GrantPermission>)
+    return "GrantPermission";
+  else if constexpr (std::is_same_v<T, scm::RemovePeer>)
+    return "RemovePeer";
+  else if constexpr (std::is_same_v<T, scm::RemoveSignatory>)
+    return "RemoveSignatory";
+  else if constexpr (std::is_same_v<T, scm::RevokePermission>)
+    return "RevokePermission";
+  else if constexpr (std::is_same_v<T, scm::SetAccountDetail>)
+    return "SetAccountDetail";
+  else if constexpr (std::is_same_v<T, scm::SetQuorum>)
+    return "SetQuorum";
+  else if constexpr (std::is_same_v<T, scm::SetSettingValue>)
+    return "SetSettingValue";
+  else if constexpr (std::is_same_v<T, scm::SubtractAssetQuantity>)
+    return "SubtractAssetQuantity";
+  else if constexpr (std::is_same_v<T, scm::TransferAsset>)
+    return "TransferAsset";
+  else
+    static_assert(!sizeof(T*), "unhandled command type");
+}
+}  // namespace
+
 CommandResult RocksDbCommandExecutor::execute(
     const shared_model::interface::Command &cmd,
     const shared_model::interface::types::AccountIdType &creator_account_id,
@@ -105,6 +167,7 @@ CommandResult RocksDbCommandExecutor::execute(
   return iroha::visit(
       [this, &creator_account_id, &tx_hash, cmd_index, do_validation](
           const auto &command) -> CommandResult {
+        const std::string_view cmd_name = commandTypeName(command);
         // TODO(iceseer): remove try-catch when commands will be implemented
         try {
           RolePermissionSet creator_permissions;
@@ -118,7 +181,7 @@ CommandResult RocksDbCommandExecutor::execute(
                     accountPermissions(common, account_name, domain_id);
                 expected::hasError(result))
               return expected::makeError(
-                  CommandError{command.toString(),
+                  CommandError{cmd_name,
                                result.assumeError().code,
                                result.assumeError().description});
             else
@@ -134,7 +197,7 @@ CommandResult RocksDbCommandExecutor::execute(
                                     creator_permissions);
               expected::hasError(result))
             return expected::makeError(
-                CommandError{command.toString(),
+                CommandError{cmd_name,
                              result.assumeError().code,
                              std::format("Command: {}. {}",
                                          command.toString(),
@@ -143,7 +206,7 @@ CommandResult RocksDbCommandExecutor::execute(
           return {};
         } catch (std::exception &e) {
           return expected::makeError(CommandError{
-              command.toString(), command_error::kInternalError, e.what()});
+              cmd_name, command_error::kInternalError, e.what()});
         }
       },
       cmd.get());
@@ -623,13 +686,29 @@ RocksDbCommandExecutor::ExecutionResult RocksDbCommandExecutor::operator()(
     RDB_ERROR_CHECK(
         checkPermissions(creator_permissions, {Role::kCreateDomain}));
 
-    // check if domain already exists
-    RDB_ERROR_CHECK(forDomain<kDbOperation::kCheck, kDbEntry::kMustNotExist>(
-        common, domain_id));
+    // check if domain already exists - map to the documented
+    // create_domain::kAlreadyExists (3), not the generic storage code
+    if (auto result = forDomain<kDbOperation::kCheck, kDbEntry::kMustNotExist>(
+            common, domain_id);
+        expected::hasError(result)) {
+      if (result.assumeError().code == DbErrorCode::kMustNotExist) {
+        return makeError<void>(command_error::create_domain::kAlreadyExists,
+                               "Domain already exists.");
+      }
+      return result.assumeError();
+    }
 
-    // check if role exists
-    RDB_ERROR_CHECK(forRole<kDbOperation::kCheck, kDbEntry::kMustExist>(
-        common, default_role));
+    // check if role exists - map to documented
+    // create_domain::kNoDefaultRole (4)
+    if (auto result = forRole<kDbOperation::kCheck, kDbEntry::kMustExist>(
+            common, default_role);
+        expected::hasError(result)) {
+      if (result.assumeError().code == DbErrorCode::kNotFound) {
+        return makeError<void>(command_error::create_domain::kNoDefaultRole,
+                               "Default role does not exist.");
+      }
+      return result.assumeError();
+    }
   }
 
   uint64_t domains_count = 0ull;

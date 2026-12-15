@@ -433,6 +433,7 @@ Irohad::RunResult Irohad::initStorage(
           pool_wrapper,
           PgConnectionInit::init(
               startup_wsv_data_policy, *pg_opt_, log_manager_));
+      IROHA_EXPECTED_ERROR_CHECK(PgConnectionInit::ensureBurrowTopicOrder(*pool_wrapper));
       pool_wrapper_ = std::move(pool_wrapper);
     } break;
 

@@ -4,7 +4,6 @@
  */
 
 #include "ametsuchi/impl/postgres_specific_query_executor.hpp"
-#include "common/visitor.hpp"
 
 #include <soci/boost-optional.h>
 #include <soci/boost-tuple.h>
@@ -19,7 +18,9 @@
 #include <unordered_map>
 
 #include "ametsuchi/block_storage.hpp"
+#include "ametsuchi/impl/account_detail_json.hpp"
 #include "ametsuchi/impl/executor_common.hpp"
+#include "ametsuchi/impl/postgres_block_storage.hpp"
 #include "ametsuchi/impl/soci_std_optional.hpp"
 #include "ametsuchi/impl/soci_utils.hpp"
 #include "backend/plain/account_detail_record_id.hpp"
@@ -28,6 +29,8 @@
 #include "common/bind.hpp"
 #include "common/byteutils.hpp"
 #include "common/range_tools.hpp"
+#include "common/std_format.hpp"
+#include "common/visitor.hpp"
 #include "cryptography/hash.hpp"
 #include "interfaces/common_objects/amount.hpp"
 #include "interfaces/iroha_internal/block.hpp"
@@ -52,7 +55,6 @@
 #include "interfaces/transaction.hpp"
 #include "logger/logger.hpp"
 #include "pending_txs_storage/pending_txs_storage.hpp"
-#include "common/std_format.hpp"
 
 using namespace shared_model::interface::permissions;
 
@@ -298,6 +300,13 @@ namespace iroha {
           qry.get());
     }
 
+    boost::optional<std::unique_ptr<shared_model::interface::Block>>
+    PostgresSpecificQueryExecutor::fetchQueryBlock(
+        const BlockStorage &store,
+        shared_model::interface::types::HeightType height) const {
+      return fetchBlockWithSession(store, sql_, height);
+    }
+
     template <typename RangeGen, typename Pred, typename OutputIterator>
     iroha::expected::Result<void, std::string>
     PostgresSpecificQueryExecutor::getTransactionsFromBlockObject(
@@ -333,21 +342,30 @@ namespace iroha {
     iroha::expected::Result<void, std::string>
     PostgresSpecificQueryExecutor::forEachFetchedBlock(
         const IndexMap &index, Extract &&extract) {
-      std::vector<shared_model::interface::types::HeightType> heights;
-      heights.reserve(index.size());
-      for (auto const &entry : index) {
-        heights.push_back(entry.first);
-      }
-      auto blocks = block_store_.fetchBlocks(heights);
-      for (auto const &entry : index) {
-        auto it = blocks.find(entry.first);
-        if (it == blocks.end()) {
-          return iroha::expected::makeError(
-              std::format("Failed to retrieve block with id {}", entry.first));
+      // Chunk the fetch so a large history range does not retain every
+      // decoded block in memory at once; index order is preserved.
+      for (auto chunk_begin = index.begin(); chunk_begin != index.end();) {
+        std::vector<shared_model::interface::types::HeightType> heights;
+        std::vector<typename IndexMap::const_iterator> entries;
+        for (size_t i = 0; i < kBlockFetchBatchSize && chunk_begin != index.end();
+             ++i, ++chunk_begin) {
+          heights.push_back(chunk_begin->first);
+          entries.push_back(chunk_begin);
         }
-        if (auto e = iroha::expected::resultToOptionalError(
-                extract(*it->second, entry))) {
-          return iroha::expected::makeError(e.value());
+        const auto pg =
+            dynamic_cast<const PostgresBlockStorage *>(&block_store_);
+        auto blocks = pg ? pg->fetchBlocks(sql_, heights)
+                         : block_store_.fetchBlocks(heights);
+        for (auto const &entry_it : entries) {
+          auto it = blocks.find(entry_it->first);
+          if (it == blocks.end()) {
+            return iroha::expected::makeError(std::format(
+                "Failed to retrieve block with id {}", entry_it->first));
+          }
+          if (auto e = iroha::expected::resultToOptionalError(
+                  extract(*it->second, *entry_it))) {
+            return iroha::expected::makeError(e.value());
+          }
         }
       }
       return {};
@@ -643,7 +661,12 @@ namespace iroha {
         boost::split(
             roles, roles_str_no_brackets, [](char c) { return c == ','; });
         return query_response_factory_->createAccountResponse(
-            account_id, domain_id, quorum, data, std::move(roles), query_hash);
+            account_id,
+            domain_id,
+            quorum,
+            publicPostgresDetails(std::move(data)),
+            std::move(roles),
+            query_hash);
       };
 
       return executeQuery<QueryTuple, PermissionTuple>(
@@ -698,7 +721,7 @@ namespace iroha {
         return "could not retrieve block with given height: "
             + std::to_string(height);
       };
-      auto block = block_store_.fetch(q.height());
+      auto block = fetchQueryBlock(block_store_, q.height());
       if (not block) {
         // for some reason, block with such height was not retrieved
         return logAndReturnErrorResponse(QueryErrorType::kStatefulFailed,
@@ -1286,7 +1309,7 @@ namespace iroha {
                           return std::nullopt;
                         }()};
                     return query_response_factory_->createAccountDetailResponse(
-                        json.value(),
+                        publicPostgresDetails(std::move(json.value())),
                         total_number.value_or(0),
                         next_record_id |
                             [](const auto &next_record_id) {
@@ -1569,19 +1592,19 @@ namespace iroha {
           R"(
             with
               target as (
-                select distinct creator_id as t
+                select distinct creator_id as t, height
                 from tx_positions
-                where hash=lower(:tx_hash)
+                where hash=lower(:tx_hash) and asset_id is null
               ),
               {}
             select
               engine_calls.cmd_index,
-              target.t caller,
+              target.height,
               engine_calls.callee,
               engine_calls.created_address,
               engine_calls.engine_response,
               burrow_tx_logs.log_idx,
-              burrow_tx_logs.address,
+              lower(burrow_tx_logs.address),
               burrow_tx_logs.data,
               burrow_tx_logs_topics.topic,
               has_perms.perm
@@ -1591,7 +1614,9 @@ namespace iroha {
               left join burrow_tx_logs on engine_calls.call_id = burrow_tx_logs.call_id
               left join burrow_tx_logs_topics on burrow_tx_logs.log_idx = burrow_tx_logs_topics.log_idx
               right outer join has_perms on true
-            order by engine_calls.cmd_index asc
+            order by engine_calls.cmd_index asc,
+                     burrow_tx_logs.log_idx asc,
+                     burrow_tx_logs_topics.topic_index asc
             )",
           hasQueryPermissionInternal(creator_id,
                                      Role::kGetMyEngineReceipts,
@@ -1600,7 +1625,7 @@ namespace iroha {
 
       using QueryTuple =
           QueryType<shared_model::interface::types::CommandIndexType,
-                    shared_model::interface::types::AccountIdType,
+                    shared_model::interface::types::HeightType,
                     shared_model::interface::types::EvmDataHexString,
                     shared_model::interface::types::EvmAddressHexString,
                     shared_model::interface::types::EvmDataHexString,
@@ -1627,6 +1652,7 @@ namespace iroha {
             RecordsCollection records;
             RecordPtr record;
             EngineLogPtr log;
+            std::unique_ptr<shared_model::interface::Transaction> tx;
             std::optional<uint32_t> prev_log_ix;
             std::optional<shared_model::interface::types::CommandIndexType>
                 prev_cmd_ix;
@@ -1647,14 +1673,17 @@ namespace iroha {
             for (const auto &row : range) {
               iroha::ametsuchi::apply(
                   row,
-                  [&store_record,
+                  [this,
+                   &q,
+                   &tx,
+                   &store_record,
                    &store_log,
                    &record,
                    &log,
                    &records,
                    &prev_log_ix,
                    &prev_cmd_ix](auto &cmd_index,
-                                 auto &caller,
+                                 auto &height,
                                  auto &payload_callee,
                                  auto &payload_cantract_address,
                                  auto &engine_response,
@@ -1662,7 +1691,7 @@ namespace iroha {
                                  auto &log_address,
                                  auto &log_data,
                                  auto &log_topic) {
-                    if (!cmd_index || !caller)
+                    if (!cmd_index || !height)
                       return;
 
                     using namespace shared_model::interface::types;
@@ -1689,11 +1718,16 @@ namespace iroha {
 
                     if (new_cmd) {
                       store_record(records, std::move(record));
-
+                      if (!tx)
+                        tx = receiptTransaction(
+                            block_store_,
+                            *height,
+                            shared_model::crypto::Hash::fromHexString(
+                                q.txHash()));
                       record =
                           std::make_unique<shared_model::plain::EngineReceipt>(
                               *cmd_index,
-                              *caller,
+                              receiptCaller(*tx, *cmd_index),
                               payload_callee,
                               payload_cantract_address,
                               engine_response);

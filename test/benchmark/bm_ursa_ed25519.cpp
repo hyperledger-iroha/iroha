@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+extern "C" {
 #include "ursa_crypto.h"
+}
 
 #include <cstdlib>
 #include <vector>

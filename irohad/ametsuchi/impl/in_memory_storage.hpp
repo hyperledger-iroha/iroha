@@ -6,6 +6,8 @@
 #ifndef IROHA_IN_MEMORY_FRAME_HPP
 #define IROHA_IN_MEMORY_FRAME_HPP
 
+#include <cassert>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -75,7 +77,7 @@ namespace iroha::ametsuchi {
 
     template <typename FuncT>
     void forEach(FuncT &&func) const {
-      data_.template foreach (
+      data_.foreach(
           [func(std::forward<FuncT>(func))](ValueHandle /*h*/,
                                             Entry const &value) mutable {
             func(value.first, value.second);

@@ -37,7 +37,7 @@
 #include "framework/integration_framework/integration_test_framework.hpp"
 #include "framework/test_logger.hpp"
 #include "interfaces/permissions.hpp"
-#include "model/Query.hpp"
+#include "iroha-lib/model/Query.hpp"
 #include "model/Tx.hpp"
 #include "model/converters/json_common.hpp"
 #include "model/converters/json_query_factory.hpp"
@@ -403,6 +403,40 @@ TEST_F(IrohaCliTest, InteractiveTransactionAndQuery)
         << "CLI output:\n" << result.output;
     EXPECT_NE(result.output.find(kAdminAccountId), std::string::npos)
         << "CLI output:\n" << result.output;
+}
+
+TEST_F(IrohaCliTest, SubmitOfflineSavedTransactionAndQuery)
+{
+    TempWorkDir dir;
+    std::ofstream(dir.path() / "admin@test.pub") << kAdminKeypair.publicKey();
+    std::ofstream(dir.path() / "admin@test.priv") << kAdminKeypair.privateKey().hex();
+    std::ofstream(dir.path() / "keep.json") << "existing file";
+    const auto saved = runCli(dir.path().string(),
+        {"--interactive", "--account_name=admin@test", "--key_path=."}, 30,
+        "tx\n"
+        "grant_perm admin@test invalid_grant\n"
+        "revoke_perm admin@test invalid_revoke\n"
+        "crt_role offline 1 1 0 0 0 0 0 0\n"
+        "save tx.json\n"
+        "qry\n"
+        "get_tx abcd\n"
+        "save keep.json\n"
+        "get_role_perm offline\n"
+        "save qry.json\n");
+    ASSERT_EQ(saved.exit_code, 0) << saved.output;
+    EXPECT_NE(saved.output.find("Unknown permission 'invalid_grant'"), std::string::npos);
+    EXPECT_NE(saved.output.find("Unknown permission 'invalid_revoke'"), std::string::npos);
+    EXPECT_NE(saved.output.find("Invalid transaction hash 'abcd'"), std::string::npos);
+    std::ifstream kept(dir.path() / "keep.json");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(kept), {}), "existing file");
+    const auto submitted = runCli(dir.path().string(),
+        {"--interactive=false", "--json_transaction=tx.json", "--json_query=qry.json",
+         "--torii_port=" + std::to_string(itf_->toriiPort())});
+    ASSERT_EQ(submitted.exit_code, 0) << submitted.output;
+    EXPECT_NE(submitted.output.find("successfully committed"), std::string::npos)
+        << submitted.output;
+    EXPECT_NE(submitted.output.find("can_get_my_account"), std::string::npos)
+        << submitted.output;
 }
 
 }  // namespace

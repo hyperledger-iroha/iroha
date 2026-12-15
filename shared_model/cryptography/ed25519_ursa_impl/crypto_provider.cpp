@@ -7,7 +7,10 @@
 
 #include "common/hexutils.hpp"
 #include "multihash/multihash.hpp"
+// The umbrella header lacks C linkage guards for its two deallocators.
+extern "C" {
 #include "ursa_crypto.h"
+}
 
 using namespace std::literals;
 using namespace shared_model::interface::types;
@@ -30,7 +33,7 @@ namespace shared_model {
   namespace crypto {
     std::string CryptoProviderEd25519Ursa::sign(const Blob &blob,
                                                 const Keypair &keypair) {
-      ByteBuffer signature;
+      ByteBuffer signature{};
 
       const ByteBuffer kMessage = {(int64_t)blob.blob().size(),
                                    const_cast<uint8_t *>(blob.blob().data())};
@@ -39,7 +42,7 @@ namespace shared_model {
           (int64_t)keypair.privateKey().blob().size(),
           const_cast<uint8_t *>(keypair.privateKey().blob().data())};
 
-      ExternError err;
+      ExternError err{};
 
       if (!ursa_ed25519_sign(&kMessage, &kPrivateKey, &signature, &err)) {
         // handle error
@@ -57,7 +60,7 @@ namespace shared_model {
     bool CryptoProviderEd25519Ursa::verify(ByteRange signed_data,
                                            ByteRange source,
                                            ByteRange public_key) {
-      ExternError err;
+      ExternError err{};
 
       const ByteBuffer kMessage = irohaToUrsaBuffer(source);
       const ByteBuffer kSignature = irohaToUrsaBuffer(signed_data);
@@ -65,7 +68,9 @@ namespace shared_model {
 
       if (!ursa_ed25519_verify(&kMessage, &kSignature, &kPublicKey, &err)) {
         // handle error
-        ursa_string_free(err.message);
+        // A signature mismatch can return false without allocating an error.
+        if (err.message)
+          ursa_string_free(err.message);
         return false;
       } else {
         return true;
@@ -73,9 +78,9 @@ namespace shared_model {
     }
 
     Keypair CryptoProviderEd25519Ursa::generateKeypair() {
-      ByteBuffer public_key;
-      ByteBuffer private_key;
-      ExternError err;
+      ByteBuffer public_key{};
+      ByteBuffer private_key{};
+      ExternError err{};
 
       if (!ursa_ed25519_keypair_new(&public_key, &private_key, &err)) {
         // handle error
@@ -97,13 +102,13 @@ namespace shared_model {
     }
 
     Keypair CryptoProviderEd25519Ursa::generateKeypair(const Seed &seed) {
-      ByteBuffer public_key;
-      ByteBuffer private_key;
+      ByteBuffer public_key{};
+      ByteBuffer private_key{};
 
       const ByteBuffer kSeed = {(int64_t)seed.blob().size(),
                                 const_cast<uint8_t *>(seed.blob().data())};
 
-      ExternError err;
+      ExternError err{};
 
       if (!ursa_ed25519_keypair_from_seed(
               &kSeed, &public_key, &private_key, &err)) {
@@ -127,12 +132,12 @@ namespace shared_model {
 
     Keypair CryptoProviderEd25519Ursa::generateKeypair(
         const PrivateKey &private_key) {
-      ByteBuffer public_key;
+      ByteBuffer public_key{};
       ByteBuffer ursa_private_key{
           (int64_t)private_key.blob().size(),
           const_cast<uint8_t *>(private_key.blob().data())};
 
-      ExternError err;
+      ExternError err{};
 
       if (!ursa_ed25519_get_public_key(&ursa_private_key, &public_key, &err)) {
         // handle error

@@ -5,7 +5,7 @@
 
 #include "ametsuchi/impl/postgres_block_query.hpp"
 
-
+#include "ametsuchi/impl/postgres_block_storage.hpp"
 #include "ametsuchi/impl/soci_utils.hpp"
 #include "common/byteutils.hpp"
 #include "common/cloneable.hpp"
@@ -24,6 +24,12 @@ namespace iroha::ametsuchi {
       : BlockQueryBase(block_storage, std::move(log)),
         psql_(std::move(sql)),
         sql_(*psql_) {}
+
+  boost::optional<std::unique_ptr<shared_model::interface::Block>>
+  PostgresBlockQuery::fetchBlock(
+      shared_model::interface::types::HeightType height) const {
+    return fetchBlockWithSession(block_storage_, sql_, height);
+  }
 
   std::optional<int32_t> PostgresBlockQuery::getTxStatus(
       const shared_model::crypto::Hash &hash) {

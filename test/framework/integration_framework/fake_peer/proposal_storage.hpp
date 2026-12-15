@@ -6,7 +6,6 @@
 #ifndef INTEGRATION_FRAMEWORK_FAKE_PEER_PROPOSAL_STORAGE_HPP_
 #define INTEGRATION_FRAMEWORK_FAKE_PEER_PROPOSAL_STORAGE_HPP_
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -14,6 +13,7 @@
 #include <unordered_set>
 
 #include "backend/protobuf/proposal.hpp"
+#include "cache/single_pointer_cache.hpp"
 #include "consensus/round.hpp"
 #include "framework/integration_framework/fake_peer/types.hpp"
 #include "interfaces/iroha_internal/unsafe_proposal_factory.hpp"
@@ -79,7 +79,7 @@ namespace integration_framework {
       std::unique_ptr<shared_model::interface::UnsafeProposalFactory>
           proposal_factory_;
 
-      std::atomic<std::shared_ptr<DefaultProvider>> default_provider_;
+      iroha::cache::SinglePointerCache<DefaultProvider> default_provider_;
       std::map<Round, std::shared_ptr<const Proposal>> proposals_map_;
       mutable std::shared_timed_mutex proposals_map_mutex_;
 

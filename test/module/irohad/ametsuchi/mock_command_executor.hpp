@@ -23,6 +23,7 @@ namespace iroha {
                         bool));
 
       MOCK_METHOD0(skipChanges, void());
+      MOCK_METHOD1(setReceiptStaging, void(std::weak_ptr<const BlockStorage>));
       MOCK_METHOD0(dbSession, DatabaseTransaction &());
     };
 

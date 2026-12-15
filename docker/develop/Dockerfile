@@ -3,6 +3,7 @@ FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1
 # number of concurrent threads during build
 # usage: docker build --build-arg PARALLELISM=8 -t name/name .
 ARG PARALLELISM=1
+ARG DEBIAN_FRONTEND=noninteractive
 
 ENV IROHA_HOME /opt/iroha
 ENV IROHA_BUILD /opt/iroha/build
@@ -35,7 +36,7 @@ RUN set -e; \
         # code coverage
         lcov \
         # Python3
-        python3-pip python-is-python3 \
+        python3-pip python3-venv python-is-python3 \
         # other
         curl file gdb gdbserver ccache python3-dev libssl-dev bison flex \
         gcovr cppcheck doxygen rsync graphviz graphviz-dev unzip vim zip pkg-config; \
@@ -63,19 +64,21 @@ RUN export PATH="$PATH:$(go env GOPATH)/bin" # according to: https://grpc.io/doc
 
 ## pip3 contains fresher versions of packages than apt
 ## hash-locked requirements (OpenSSF Scorecard Pinned-Dependencies)
-COPY requirements-hashes.txt /tmp/requirements-hashes.txt
-RUN pip3 install --no-cache-dir --require-hashes -r /tmp/requirements-hashes.txt
+COPY docker/develop/requirements-hashes.txt /tmp/requirements-hashes.txt
+ENV PATH="/opt/iroha-venv/bin:${PATH}"
+RUN python3 -m venv /opt/iroha-venv && \
+    pip install --no-cache-dir --require-hashes -r /tmp/requirements-hashes.txt
 
 # install dependencies
 COPY vcpkg /tmp/vcpkg-vars
+ARG VCPKG_BINARY_SOURCES
 RUN set -xe; \
     case "$(uname -m)" in  arm*|s390*|ppc64*)  export VCPKG_FORCE_SYSTEM_BINARIES=1 ;; esac; \
     /tmp/vcpkg-vars/build_iroha_deps.sh /tmp/vcpkg /tmp/vcpkg-vars; \
-    /tmp/vcpkg/vcpkg export $(/tmp/vcpkg/vcpkg list | cut -d':' -f1 | tr '\n' ' ') --raw --output=dependencies; \
-    mv /tmp/vcpkg/dependencies /opt/dependencies; \
+    /tmp/vcpkg/vcpkg export --x-all-installed --raw --output-dir=/opt --output=dependencies; \
     chmod +x /opt/dependencies/installed/*/tools/protobuf/protoc*; \
     unset VCPKG_FORCE_SYSTEM_BINARIES; \
-    rm -rf /tmp/vcpkg*
+    rm -rf /tmp/vcpkg /tmp/vcpkg-vars /root/.cache/vcpkg/archives
     ##NOTE Newer packages like libpq may require newer cmake version, and will fail with no sanity error message when VCPKG_FORCE_SYSTEM_BINARIES=1;
     ##NOTE But vcpkg on platforms arm,s390,ppc64 require VCPKG_FORCE_SYSTEM_BINARIES=1
 

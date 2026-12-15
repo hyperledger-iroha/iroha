@@ -4,6 +4,7 @@
  */
 
 #include "ametsuchi/impl/postgres_wsv_command.hpp"
+#include "ametsuchi/impl/account_detail_json.hpp"
 
 #include <numeric>
 
@@ -372,7 +373,7 @@ namespace iroha {
       std::string json = "{" + creator_account_id + "}";
       std::string empty_json = "{}";
       std::string filled_json = "{" + creator_account_id + ", " + key + "}";
-      std::string value = "\"" + val + "\"";
+      std::string value = postgresDetailValue(val);
       st.exchange(soci::use(creator_account_id));
       st.exchange(soci::use(json));
       st.exchange(soci::use(empty_json));

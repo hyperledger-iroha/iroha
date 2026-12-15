@@ -16,16 +16,16 @@ SET(CPACK_PACKAGE_CONTACT             "Bogdan Vaneev <bogdan@soramitsu.co.jp>")
 SET(CPACK_COMPONENTS_GROUPING         ONE_PER_GROUP)
 
 if(NOT IROHA_VERSION)
-  ## Derive the package version from `git describe --tags --always`:
+  ## Derive the package version from a reachable Iroha 1 release tag:
   ##   on a tag        -> "1.6.0"        -> 1.6.0
   ##   N commits later -> "1.6.0-29-gabc" -> 1.6.0.29.gabc
   ## '-' is replaced by '.' because it is not allowed in the upstream
-  ## part of Debian/RPM versions. Falls back to the commit hash when
-  ## git metadata is unavailable (e.g. source tarball builds).
+  ## part of Debian/RPM versions. A bare Git SHA is not a Debian version:
+  ## it may start with a letter, or sort above a real release.
   find_package(Git QUIET)
   if(GIT_FOUND)
     execute_process(
-      COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+      COMMAND ${GIT_EXECUTABLE} describe --tags --match "1.*" --match "v1.*" --dirty
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
       OUTPUT_VARIABLE GIT_DESCRIBE
       OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -36,10 +36,16 @@ if(NOT IROHA_VERSION)
     string(REPLACE "-" "." IROHA_VERSION "${IROHA_VERSION}")
     message(STATUS "IROHA_VERSION derived from git describe: '${IROHA_VERSION}'")
   else()
-    message(WARNING "IROHA_VERSION is not specified and git describe failed, using commit hash as version")
-    get_git_revision(GIT_SHA1)
-    remove_line_terminators(${GIT_SHA1} GIT_SHA1)
-    set(IROHA_VERSION "0x${GIT_SHA1}")
+    set(IROHA_VERSION "0.snapshot")
+    if(GIT_FOUND)
+      execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(revision MATCHES "^[0-9a-f]+$")
+        set(IROHA_VERSION "0.git.${revision}")
+      endif()
+    endif()
+    message(WARNING "No reachable Iroha 1 release tag; using ${IROHA_VERSION}. Set IROHA_VERSION explicitly for source releases.")
   endif()
 endif()
 

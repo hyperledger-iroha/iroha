@@ -45,10 +45,11 @@ name: Iroha1
 ## TODO make these different workflows - reduce number of conditionals inside jobs like 'step_detect_commented_pr'
 on:
   push:
-    branches: [iroha1-main, support/1.*, edge]
-    tags: '**'
+    branches: [iroha1-main, support/1.*, edge, release/1.*]
+    tags: ['1.*'] ## Iroha 1 release tags only - the repo also carries
+    ## unrelated v2.x tags that must not trigger this build
   pull_request:
-    branches: [iroha1-main, support/1.*, edge] ## target branches
+    branches: [iroha1-main, support/1.*, edge, release/1.*] ## target branches
   workflow_dispatch:
     ## NOTE: Able to run via cmdline: gh workflow run Iroha1
     inputs:
@@ -91,8 +92,8 @@ jobs:
   ## This job allows to skip the workflow completely for pull_requests from forks
   check_if_pull_request_comes_from_the_same_repo:
     runs-on: ubuntu-24.04 #ubuntu-latest
-    name: Pull requests from forks should use other workflow
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
+    name: Publish only from trusted refs
+    if: github.event_name != 'pull_request'
     steps:
       - name: Show context
         env:
@@ -214,9 +215,12 @@ jobs:
                                     echo "/build ubuntu burrow release" >>/tmp/comment_body
                                   fi
                                 fi ;;
-            push)               commit_message_body_build_spec >/tmp/comment_body || {
-                                  echo "/build ubuntu debug release gcc-14"
-                                } >/tmp/comment_body ;;
+            push)               if ! commit_message_body_build_spec > /tmp/comment_body; then
+                                  echo "/build ubuntu debug release gcc-14" > /tmp/comment_body
+                                  if [[ "$GITHUB_REF" == refs/heads/release/1.* || "$GITHUB_REF" == refs/tags/1.* ]]; then
+                                    echo "/build ubuntu release gcc-14 burrow ursa" >> /tmp/comment_body
+                                  fi
+                                fi ;;
             workflow_dispatch)  echo >/tmp/comment_body "${{github.event.inputs.build_spec}}" ;;
             *)                  echo >&2 "::error::Unexpected event"; false ;;
           esac
@@ -225,6 +229,12 @@ jobs:
         run: |
           set -x
           cat /tmp/comment_body
+          ## Published artifacts must come from tested builds: reject any
+          ## build spec that disables test compilation/CTest on tag refs.
+          if [[ "$GITHUB_REF" == refs/tags/* ]] && grep -Eq 'skip[-_]testing' /tmp/comment_body; then
+            echo "::error::skip_testing is not allowed for tag builds - published artifacts require passing tests"
+            exit 1
+          fi
           cat /tmp/comment_body | .github/chatops-gen-matrix.sh
           echo "matrix_ubuntu=$(cat matrix_ubuntu)" >> "$GITHUB_OUTPUT"
           echo "matrix_ubuntu_release=$(cat matrix_ubuntu_release)" >> "$GITHUB_OUTPUT"
@@ -362,7 +372,7 @@ jobs:
           ##  - git tag when tag is pushed
           ##  - schedule, see the docs
 
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}/iroha-builder
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - # - &step_docker_cache
@@ -407,7 +417,7 @@ jobs:
       - name: Check if dockertaghash exists in remote registry
         id: dockertag_already
         run: |
-          image="ghcr.io/${{ github.repository }}:$dockertag"
+          image="ghcr.io/${{ github.repository }}/iroha-builder:$dockertag"
           echo "container=$image" >> "$GITHUB_OUTPUT"
           docker pull "$image"
     outputs:
@@ -604,6 +614,12 @@ jobs:
       - timeout-minutes: 40
         if: env.skip_testing == ''
         name: CTest
+        env:
+          PUBLISHABLE: >-
+            ${{ startsWith(github.ref, 'refs/tags/') ||
+
+                contains(fromJSON(needs.generate_matrixes.outputs.matrix_dockerimage_release).include.*.buildspec, matrix.buildspec) ||
+                contains(fromJSON(needs.generate_matrixes.outputs.matrix_dockerimage_debug).include.*.buildspec, matrix.buildspec) }}
         run: |
           echo ::group::'boilerplate'
           set -euo pipefail
@@ -678,15 +694,18 @@ jobs:
           CTEST_integration_args='--repeat until-pass:10'  ## FIXME remove this hack
           CTEST_system_args='--repeat until-pass:10'       ## FIXME remove this hack
 
+          declare -A CTEST_RC=()
           for cathegory in ${CTEST_CATHEGORIES[@]} ;do
             echo >&2 ::group::"$cathegory tests"
             set -x
             timeout_name=CTEST_${cathegory}_timeout;   timeout=${!timeout_name:-$CTEST_DEFAULT_timeout}
             parallel_name=CTEST_${cathegory}_parallel; parallel=${!parallel_name:-}
             args_name=CTEST_${cathegory}_args; args=${!args_name:-}
+            ctest_rc=0
             ctest -R "^${cathegory}_" ${parallel:+--parallel $parallel} --output-on-failure --no-tests=error --timeout $timeout ${args:-} \
               | tee ctest_$cathegory.out \
-              || true
+              || ctest_rc=$?
+            CTEST_RC[$cathegory]=$ctest_rc
             set +x
             echo >&2 ::endgroup::
           done
@@ -701,7 +720,30 @@ jobs:
             if o=$(grep_failed_tests $f | only_allowed_to_fail | list_to_line) ;then
               echo "::warning::The following $t tests FAILED and ALLOWED TO FAIL: $o"
             fi
+            ## A non-zero ctest exit without a "tests FAILED" section means the
+            ## run did not complete (crash, timeout, --no-tests=error, ...).
+            ## Such a category cannot count towards a passing test receipt.
+            if [ "${CTEST_RC[$t]:-0}" -ne 0 ] && ! grep -q 'The following tests FAILED:' "$f"; then
+              echo "::error::CTest category '$t' exited abnormally (rc=${CTEST_RC[$t]}) with no FAILED section - results incomplete"
+              tests_passed=false
+            fi
+            if [[ "$PUBLISHABLE" == true && "${CTEST_RC[$t]}" != 0 ]]; then
+              echo "::error::Artifact publication requires a passing $t category, including normally allowed failures"
+              tests_passed=false
+            fi
           done
+          {
+            echo "sha=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "buildspec=${{ matrix.buildspec }}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "ctest=$(ctest --version | head -1)"
+            for t in ${CTEST_CATHEGORIES[@]} ;do
+              echo "category_${t}_rc=${CTEST_RC[$t]:-0}"
+            done
+            echo "result=$tests_passed"
+          } > test-receipt.txt
+          cat test-receipt.txt
           $tests_passed
       - name: Free disk space before CPack
         run: |
@@ -717,6 +759,18 @@ jobs:
           df -h
       - name: CPack (linux only)
         run: cd build; cpack; ## cmake --build build --target package
+      - name: Link an external Debian SDK consumer and upgrade RC to final
+        if: env.BuildType == 'Release' && env.skip_testing == ''
+        run: |
+          test/packaging/make-upgrade-debs.sh build build/upgrade-test
+          test/packaging/check-debs.sh build build/upgrade-test \
+            vcpkg-build/installed/x64-linux "${features:-normal}"
+      - name: Bind tested Debian artifacts to the CTest receipt
+        if: env.skip_testing == ''
+        working-directory: build
+        run: |
+          grep -Fxq 'result=true' test-receipt.txt
+          sha256sum -- *.deb > SHA256SUMS
       - # - &step_compare_ccache_stats
         #   run: ccache --show-stats | diff --side-by-side /tmp/ccache-stats - ||true
         name: Show free space and disk usage
@@ -730,6 +784,9 @@ jobs:
           build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
           test $build_type = dbg -o $build_type = rel
           uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
+          ## Keep skip_testing builds in distinct artifacts so they can
+          ## never be mistaken for tested ones downstream.
+          test "${skip_testing:-}" = skip_testing && uses="${uses:+${uses}-}skip_testing"
           _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
           echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
           echo >>$GITHUB_ENV  _uses_suffix=$_uses
@@ -749,6 +806,8 @@ jobs:
           name: iroha-deb${{env.ARTIFACT_SUFFIX}}
           path: |
             build/*.deb
+            build/test-receipt.txt
+            build/SHA256SUMS
       - if: ${{ false }} ## Maybe test in another job
         name: Upload artifact tests
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -757,6 +816,15 @@ jobs:
           path: |
             build/test_bin/**
             build/test_data/**
+      - name: Upload test receipt artifact
+        ## Non-empty receipt is the publishable evidence that CTest ran
+        ## and passed for this exact source and configuration.
+        if: env.skip_testing == ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: iroha-test-receipt${{env.ARTIFACT_SUFFIX}}
+          path: build/test-receipt.txt
+          if-no-files-found: error
   ## Just because release is built 2..3 times faster make it a different job
   build-UR:
     needs:
@@ -935,6 +1003,12 @@ jobs:
       - timeout-minutes: 40
         if: env.skip_testing == ''
         name: CTest
+        env:
+          PUBLISHABLE: >-
+            ${{ startsWith(github.ref, 'refs/tags/') ||
+
+                contains(fromJSON(needs.generate_matrixes.outputs.matrix_dockerimage_release).include.*.buildspec, matrix.buildspec) ||
+                contains(fromJSON(needs.generate_matrixes.outputs.matrix_dockerimage_debug).include.*.buildspec, matrix.buildspec) }}
         run: |
           echo ::group::'boilerplate'
           set -euo pipefail
@@ -1009,15 +1083,18 @@ jobs:
           CTEST_integration_args='--repeat until-pass:10'  ## FIXME remove this hack
           CTEST_system_args='--repeat until-pass:10'       ## FIXME remove this hack
 
+          declare -A CTEST_RC=()
           for cathegory in ${CTEST_CATHEGORIES[@]} ;do
             echo >&2 ::group::"$cathegory tests"
             set -x
             timeout_name=CTEST_${cathegory}_timeout;   timeout=${!timeout_name:-$CTEST_DEFAULT_timeout}
             parallel_name=CTEST_${cathegory}_parallel; parallel=${!parallel_name:-}
             args_name=CTEST_${cathegory}_args; args=${!args_name:-}
+            ctest_rc=0
             ctest -R "^${cathegory}_" ${parallel:+--parallel $parallel} --output-on-failure --no-tests=error --timeout $timeout ${args:-} \
               | tee ctest_$cathegory.out \
-              || true
+              || ctest_rc=$?
+            CTEST_RC[$cathegory]=$ctest_rc
             set +x
             echo >&2 ::endgroup::
           done
@@ -1032,7 +1109,30 @@ jobs:
             if o=$(grep_failed_tests $f | only_allowed_to_fail | list_to_line) ;then
               echo "::warning::The following $t tests FAILED and ALLOWED TO FAIL: $o"
             fi
+            ## A non-zero ctest exit without a "tests FAILED" section means the
+            ## run did not complete (crash, timeout, --no-tests=error, ...).
+            ## Such a category cannot count towards a passing test receipt.
+            if [ "${CTEST_RC[$t]:-0}" -ne 0 ] && ! grep -q 'The following tests FAILED:' "$f"; then
+              echo "::error::CTest category '$t' exited abnormally (rc=${CTEST_RC[$t]}) with no FAILED section - results incomplete"
+              tests_passed=false
+            fi
+            if [[ "$PUBLISHABLE" == true && "${CTEST_RC[$t]}" != 0 ]]; then
+              echo "::error::Artifact publication requires a passing $t category, including normally allowed failures"
+              tests_passed=false
+            fi
           done
+          {
+            echo "sha=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "buildspec=${{ matrix.buildspec }}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "ctest=$(ctest --version | head -1)"
+            for t in ${CTEST_CATHEGORIES[@]} ;do
+              echo "category_${t}_rc=${CTEST_RC[$t]:-0}"
+            done
+            echo "result=$tests_passed"
+          } > test-receipt.txt
+          cat test-receipt.txt
           $tests_passed
       - name: Free disk space before CPack
         run: |
@@ -1048,6 +1148,18 @@ jobs:
           df -h
       - name: CPack (linux only)
         run: cd build; cpack; ## cmake --build build --target package
+      - name: Link an external Debian SDK consumer and upgrade RC to final
+        if: env.BuildType == 'Release' && env.skip_testing == ''
+        run: |
+          test/packaging/make-upgrade-debs.sh build build/upgrade-test
+          test/packaging/check-debs.sh build build/upgrade-test \
+            vcpkg-build/installed/x64-linux "${features:-normal}"
+      - name: Bind tested Debian artifacts to the CTest receipt
+        if: env.skip_testing == ''
+        working-directory: build
+        run: |
+          grep -Fxq 'result=true' test-receipt.txt
+          sha256sum -- *.deb > SHA256SUMS
       - # - &step_compare_ccache_stats
         #   run: ccache --show-stats | diff --side-by-side /tmp/ccache-stats - ||true
         name: Show free space and disk usage
@@ -1061,6 +1173,9 @@ jobs:
           build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
           test $build_type = dbg -o $build_type = rel
           uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
+          ## Keep skip_testing builds in distinct artifacts so they can
+          ## never be mistaken for tested ones downstream.
+          test "${skip_testing:-}" = skip_testing && uses="${uses:+${uses}-}skip_testing"
           _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
           echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
           echo >>$GITHUB_ENV  _uses_suffix=$_uses
@@ -1080,6 +1195,8 @@ jobs:
           name: iroha-deb${{env.ARTIFACT_SUFFIX}}
           path: |
             build/*.deb
+            build/test-receipt.txt
+            build/SHA256SUMS
       - if: ${{ false }} ## Maybe test in another job
         name: Upload artifact tests
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -1088,6 +1205,15 @@ jobs:
           path: |
             build/test_bin/**
             build/test_data/**
+      - name: Upload test receipt artifact
+        ## Non-empty receipt is the publishable evidence that CTest ran
+        ## and passed for this exact source and configuration.
+        if: env.skip_testing == ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: iroha-test-receipt${{env.ARTIFACT_SUFFIX}}
+          path: build/test-receipt.txt
+          if-no-files-found: error
     name: Build Ubuntu (Release)
     strategy:
       fail-fast: false
@@ -1207,12 +1333,22 @@ jobs:
           ./packaging/appimage/make-appimage.sh "$irohad_bin"    irohad    dist/irohad-x86_64.AppImage
           ./packaging/appimage/make-appimage.sh "$cli_bin"      iroha-cli dist/iroha-cli-x86_64.AppImage
           ./packaging/appimage/make-appimage.sh "$shepherd_bin" shepherd  dist/shepherd-x86_64.AppImage
-          ls -lh dist/
+          cd dist
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          ./irohad-x86_64.AppImage --version
+          ./shepherd-x86_64.AppImage --version
+          ./iroha-cli-x86_64.AppImage --new_account --account_name=smoke --interactive=false
+          test -s smoke.pub && test -s smoke.priv
+          sha256sum -- *.AppImage > SHA256SUMS
+          printf 'sha=%s\ntest=packaged-binaries\nresult=true\n' "$GITHUB_SHA" > test-receipt.txt
       - name: Upload AppImage artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: iroha-appimage
-          path: dist/*.AppImage
+          path: |
+            dist/*.AppImage
+            dist/test-receipt.txt
+            dist/SHA256SUMS
   ## Build Windows binaries (irohad, iroha-cli) and package them together
   ## with iroha-lib (public headers + compiled static libraries) into a
   ## ZIP that is attached to GitHub Releases.
@@ -1229,6 +1365,9 @@ jobs:
         run: echo "ref=${{ github.ref }} sha=${{ github.sha }}"
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Cache vcpkg-build
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -1249,18 +1388,35 @@ jobs:
         ## NOTE: /MT runtime is set in the top-level CMakeLists.txt for
         ## MSVC to match the static vcpkg triplet.
         run: >-
-          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_BUILD_TYPE=Release -DTESTING=OFF -DBENCHMARKING=OFF -DPACKAGE_DEB=OFF
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg-build/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_BUILD_TYPE=Release -DTESTING=ON -DBENCHMARKING=OFF -DPACKAGE_DEB=OFF
       - name: CMake build
         shell: bash
-        run: cmake --build build --config Release --parallel
+        run: |
+          cmake --build build --config Release --parallel --target iroha_lib_test
+          ctest --test-dir build -C Release -R '^module_iroha_lib_test$' --no-tests=error --output-on-failure
       - name: Package Windows ZIP (irohad, iroha-cli, iroha-lib)
         shell: bash
-        run: cmake --build build --config Release --target iroha_dist
+        run: |
+          cmake --build build --config Release --parallel --target iroha_dist
+          cd build/dist
+          archives=(*.zip)
+          test "${#archives[@]}" -eq 1
+          test -s "${archives[0]}"
+          mkdir smoke
+          (cd smoke && cmake -E tar xf "../${archives[0]}")
+          smoke/*/bin/irohad.exe --version
+          smoke/*/bin/iroha-cli.exe --new_account --account_name=smoke --interactive=false
+          test -s smoke.pub && test -s smoke.priv
+          sha256sum -- *.zip > SHA256SUMS
+          printf 'sha=%s\ntest=module_iroha_lib_test,packaged-binaries\nresult=true\n' "$GITHUB_SHA" > test-receipt.txt
       - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: iroha-windows-rel
-          path: build/dist/*.zip
+          path: |
+            build/dist/*.zip
+            build/dist/test-receipt.txt
+            build/dist/SHA256SUMS
   ## On git tags, attach the Release-leg artifacts (deb package,
   ## AppImages, Windows ZIP, standalone binaries) to a GitHub Release.
   ## The build-UR legs already ran the full CTest suite, so a release
@@ -1270,6 +1426,7 @@ jobs:
   release:
     name: GitHub Release
     needs:
+      - generate_matrixes
       - build-UR
       - appimage
       - build-windows
@@ -1285,17 +1442,9 @@ jobs:
         startsWith(github.ref, 'refs/tags/')
       }}
     steps:
-      - name: Show context
-        env:
-          JSON_github: ${{ toJSON(github) }}
-          JSON_needs: ${{ toJson(needs) }}
-        run: |
-          echo "::group::GitHub context"
-          printf '%s\n' "$JSON_github"
-          echo "::endgroup::"
-          echo "::group::GitHub needs"
-          printf '%s\n' "$JSON_needs"
-          echo "::endgroup::"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       ## NOTE: one download step per pattern — the multi-line `pattern`
       ## form silently matched nothing (release 1.6.1-rc1 shipped with
       ## zero assets because of this).
@@ -1303,26 +1452,38 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: iroha-deb-ubuntu-gcc14-rel*
-          merge-multiple: true
-          path: dist
+          path: incoming
       - name: Download AppImage artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: iroha-appimage*
-          merge-multiple: true
-          path: dist
+          name: iroha-appimage
+          path: incoming/iroha-appimage
       ## NOTE: no bare irohad/iroha-cli binaries — the debs and AppImages
       ## built on the same runner carry the same glibc floor, and raw
       ## binaries only confuse users about the supported install paths.
       - name: Download Windows ZIP artifact (optional)
-        continue-on-error: true
+        if: needs.build-windows.result == 'success'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: iroha-windows-rel*
-          merge-multiple: true
-          path: dist
-      - name: List release artifacts
-        run: ls -lhR dist || true
+          name: iroha-windows-rel
+          path: incoming/iroha-windows-rel
+      - name: Verify every planned asset group before release
+        env:
+          MATRIX: ${{ needs.generate_matrixes.outputs.matrix_dockerimage_release }}
+          WINDOWS: ${{ needs.build-windows.result }}
+        run: |
+          set -euo pipefail
+          groups=(iroha-appimage)
+          variants=$(jq -er '.include[].buildspec | split(" ")[3]' <<< "$MATRIX")
+          for v in $variants; do
+            case "$v" in
+              normal) groups+=(iroha-deb-ubuntu-gcc14-rel) ;;
+              burrow|ursa) groups+=("iroha-deb-ubuntu-gcc14-rel-$v") ;;
+              *) exit 1 ;;
+            esac
+          done
+          if [[ $WINDOWS == success ]]; then groups+=(iroha-windows-rel); fi
+          bash .github/stage-tested-artifacts.sh incoming dist "$GITHUB_SHA" "${groups[@]}"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -1350,7 +1511,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ) }}
-    if: ${{ false && ( fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ).include[0] ) }}
+    if: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_release ).include[0] }}
     env:
       DOCKERHUB_ORG: hyperledger ## Must be hyperledger, also can use iroha1, cannot use ${{ secrets.DOCKERHUB_ORG }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -1422,6 +1583,9 @@ jobs:
           build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
           test $build_type = dbg -o $build_type = rel
           uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
+          ## Keep skip_testing builds in distinct artifacts so they can
+          ## never be mistaken for tested ones downstream.
+          test "${skip_testing:-}" = skip_testing && uses="${uses:+${uses}-}skip_testing"
           _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
           echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
           echo >>$GITHUB_ENV  _uses_suffix=$_uses
@@ -1475,7 +1639,7 @@ jobs:
             suffix=${{env._compiler_suffix}}${{env._debug_suffix}},onlatest=true
           #maybetodo flavor: prefix=${{ env.USES_PREFIX }}  ## In case creating repository hyperledger/iroha-burrow denied, Use tag prefix hyperledger/iroha:burrow-xxxx
 
-          images: ghcr.io/${{ github.repository }}${{ env._uses_suffix }}
+          images: ghcr.io/${{ github.repository }}/iroha${{ env._uses_suffix }}
       - name: Login to DockerHub
         if: ${{ env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != '' }}
         id: docker_login
@@ -1499,6 +1663,10 @@ jobs:
       #     path: /tmp/.buildx-cache
       #     key:           ${{ runner.os }}-buildx-release-${{env.dockertag}}
       #     restore-keys:  ${{ runner.os }}-buildx-release
+      ## Build without pushing so the image can be smoke-tested before any
+      ## tag is published. Both metas' tags are loaded onto the same image;
+      ## the actual push happens in the "Push images to registries" step
+      ## after the smoke test passes.
       - # - &step_docker_cache
         #   name: Cache Docker layers
         #   uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -1515,7 +1683,14 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           context: docker/release/
-          push: ${{ steps.docker_login.outcome == 'success' }}
+          push: false
+          load: true
+          ## buildx embeds OCI attestations (provenance/SBOM) by default;
+          ## the loaded image index then references blobs that plain
+          ## 'docker push' cannot send -> "unknown blob". Disabled here:
+          ## the image is pushed via docker push after the smoke test.
+          provenance: false
+          sbom: false
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         id: build_and_push_ghcr
         name: Build and push to GHCR
@@ -1526,10 +1701,71 @@ jobs:
         with:
           cache-from: type=local,src=/tmp/.buildx-cache
           cache-to: type=local,dest=/tmp/.buildx-cache-new
-          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
           tags: ${{ steps.meta_ghcr.outputs.tags }}
           labels: ${{ steps.meta_ghcr.outputs.labels }}
           context: docker/release/
+          push: false
+          load: true
+          ## buildx embeds OCI attestations (provenance/SBOM) by default;
+          ## the loaded image index then references blobs that plain
+          ## 'docker push' cannot send -> "unknown blob". Disabled here:
+          ## the image is pushed via docker push after the smoke test.
+          provenance: false
+          sbom: false
+      - name: Smoke test runtime image
+        env:
+          DOCKERHUB_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$DOCKERHUB_TAGS" | sed -n '1p' | xargs)"
+          test -n "$IMAGE"
+          echo "Smoke-testing image: $IMAGE"
+          keys=example
+          if [[ $features == ursa ]]; then keys=example/ursa-keys; fi
+          bash docker/release/test-runtime-image.sh "$IMAGE" "$keys"
+      ## Publish via buildx, not 'docker push': pushing the --load'ed
+      ## image with the docker CLI fails on the ~860MB deb layer with
+      ## "unknown blob" against GHCR. This second build is a cache hit
+      ## in the same buildx builder, so it only re-exports and pushes.
+      - name: Push DockerHub image
+        if: ${{ steps.docker_login.outcome == 'success' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          context: docker/release/
+          push: true
+          load: false
+          provenance: false
+          sbom: false
+      - name: Push GHCR image
+        id: push_runtime_ghcr
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new
+          tags: ${{ steps.meta_ghcr.outputs.tags }}
+          labels: ${{ steps.meta_ghcr.outputs.labels }}
+          context: docker/release/
+          push: true
+          load: false
+          provenance: false
+          sbom: false
+      - name: Pull and boot the published GHCR runtime tag
+        if: steps.push_runtime_ghcr.outcome == 'success' && env.BuildType == 'Release' && env.features == ''
+        env:
+          TAG: ${{ steps.meta_ghcr.outputs.version }}
+          DIGEST: ${{ steps.push_runtime_ghcr.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}/iroha"
+          docker pull "$repo:$TAG"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$repo:$TAG" |
+            grep -Fx "$repo@$DIGEST"
+          bash docker/release/test-runtime-image.sh "$repo:$TAG"
     # - *step_docker_move_cache
   docker-D:
     runs-on: ubuntu-24.04 #ubuntu-latest
@@ -1607,6 +1843,9 @@ jobs:
           build_type=$(echo $BuildType | tr A-Z a-z | sed -E -es,debug,dbg, -es,release,rel, )
           test $build_type = dbg -o $build_type = rel
           uses=$(echo "$features" | tr ' ' - | tr A-Z a-z)
+          ## Keep skip_testing builds in distinct artifacts so they can
+          ## never be mistaken for tested ones downstream.
+          test "${skip_testing:-}" = skip_testing && uses="${uses:+${uses}-}skip_testing"
           _os=${OS:+-$OS}  _cc=${cc:+-$cc}  _build_type=${build_type:+-$build_type}  _uses=${uses:+-$uses}
           echo >>$GITHUB_ENV  ARTIFACT_SUFFIX=$_os$_cc$_build_type$_uses
           echo >>$GITHUB_ENV  _uses_suffix=$_uses
@@ -1660,7 +1899,7 @@ jobs:
             suffix=${{env._compiler_suffix}}${{env._debug_suffix}},onlatest=true
           #maybetodo flavor: prefix=${{ env.USES_PREFIX }}  ## In case creating repository hyperledger/iroha-burrow denied, Use tag prefix hyperledger/iroha:burrow-xxxx
 
-          images: ghcr.io/${{ github.repository }}${{ env._uses_suffix }}
+          images: ghcr.io/${{ github.repository }}/iroha${{ env._uses_suffix }}
       - name: Login to DockerHub
         if: ${{ env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != '' }}
         id: docker_login
@@ -1684,6 +1923,10 @@ jobs:
       #     path: /tmp/.buildx-cache
       #     key:           ${{ runner.os }}-buildx-release-${{env.dockertag}}
       #     restore-keys:  ${{ runner.os }}-buildx-release
+      ## Build without pushing so the image can be smoke-tested before any
+      ## tag is published. Both metas' tags are loaded onto the same image;
+      ## the actual push happens in the "Push images to registries" step
+      ## after the smoke test passes.
       - # - &step_docker_cache
         #   name: Cache Docker layers
         #   uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -1700,7 +1943,14 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           context: docker/release/
-          push: ${{ steps.docker_login.outcome == 'success' }}
+          push: false
+          load: true
+          ## buildx embeds OCI attestations (provenance/SBOM) by default;
+          ## the loaded image index then references blobs that plain
+          ## 'docker push' cannot send -> "unknown blob". Disabled here:
+          ## the image is pushed via docker push after the smoke test.
+          provenance: false
+          sbom: false
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         id: build_and_push_ghcr
         name: Build and push to GHCR
@@ -1711,10 +1961,71 @@ jobs:
         with:
           cache-from: type=local,src=/tmp/.buildx-cache
           cache-to: type=local,dest=/tmp/.buildx-cache-new
-          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
           tags: ${{ steps.meta_ghcr.outputs.tags }}
           labels: ${{ steps.meta_ghcr.outputs.labels }}
           context: docker/release/
+          push: false
+          load: true
+          ## buildx embeds OCI attestations (provenance/SBOM) by default;
+          ## the loaded image index then references blobs that plain
+          ## 'docker push' cannot send -> "unknown blob". Disabled here:
+          ## the image is pushed via docker push after the smoke test.
+          provenance: false
+          sbom: false
+      - name: Smoke test runtime image
+        env:
+          DOCKERHUB_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$DOCKERHUB_TAGS" | sed -n '1p' | xargs)"
+          test -n "$IMAGE"
+          echo "Smoke-testing image: $IMAGE"
+          keys=example
+          if [[ $features == ursa ]]; then keys=example/ursa-keys; fi
+          bash docker/release/test-runtime-image.sh "$IMAGE" "$keys"
+      ## Publish via buildx, not 'docker push': pushing the --load'ed
+      ## image with the docker CLI fails on the ~860MB deb layer with
+      ## "unknown blob" against GHCR. This second build is a cache hit
+      ## in the same buildx builder, so it only re-exports and pushes.
+      - name: Push DockerHub image
+        if: ${{ steps.docker_login.outcome == 'success' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          context: docker/release/
+          push: true
+          load: false
+          provenance: false
+          sbom: false
+      - name: Push GHCR image
+        id: push_runtime_ghcr
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new
+          tags: ${{ steps.meta_ghcr.outputs.tags }}
+          labels: ${{ steps.meta_ghcr.outputs.labels }}
+          context: docker/release/
+          push: true
+          load: false
+          provenance: false
+          sbom: false
+      - name: Pull and boot the published GHCR runtime tag
+        if: steps.push_runtime_ghcr.outcome == 'success' && env.BuildType == 'Release' && env.features == ''
+        env:
+          TAG: ${{ steps.meta_ghcr.outputs.version }}
+          DIGEST: ${{ steps.push_runtime_ghcr.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}/iroha"
+          docker pull "$repo:$TAG"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$repo:$TAG" |
+            grep -Fx "$repo@$DIGEST"
+          bash docker/release/test-runtime-image.sh "$repo:$TAG"
     # - *step_docker_move_cache
 
     needs:
@@ -1725,4 +2036,4 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ) }}
-    if: ${{ false && ( fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ).include[0] ) }}
+    if: ${{ fromJSON( needs.generate_matrixes.outputs.matrix_dockerimage_debug ).include[0] }}

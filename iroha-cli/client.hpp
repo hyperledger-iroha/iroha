@@ -27,6 +27,12 @@ namespace iroha_cli {
       T answer;
     };
 
+    struct SubmissionResult {
+      grpc::Status status;
+      std::string tx_hash;
+      std::optional<iroha::protocol::ToriiResponse> last_status;
+    };
+
     CliClient(std::string target_ip, int port,
               const std::optional<iroha_lib::TlsOptions>& tls = std::nullopt);
 
@@ -36,7 +42,7 @@ namespace iroha_cli {
      * @param tx signed transaction in protobuf transport format
      * @return gRPC status of the submission and the transaction status
      */
-    CliClient::Response<iroha::protocol::ToriiResponse> sendTx(
+    SubmissionResult sendTx(
         const iroha::protocol::Transaction &tx);
 
     /**

@@ -79,6 +79,9 @@ Now we need to send our transaction to Iroha peer (``2. Send to Iroha peer (send
 Enter peer address (in our case ``localhost``) and port (``50051``).
 Now your transaction is submitted and you can see your transaction hash.
 You can use it to check transaction's status.
+If submission succeeds but every status request fails, the CLI prints the
+hash and reports that it received no verdict. This is a local polling
+outcome, not a ledger rejection; use the hash to query again later.
 
 Go back to the terminal where ``irohad`` is running.
 You can see logs of your transaction.
@@ -185,6 +188,11 @@ shell:
   iroha-cli -account_name admin@test \
             -peer_ip 127.0.0.1 -torii_port 50051 \
             -json_transaction tx.json -interactive=false
+
+Interactive ``save`` writes signed protobuf JSON. Pass the file directly to
+``-json_transaction`` or ``-json_query``: the client submits its signed
+payload without converting it through the old model. Older flat CLI JSON
+files are still accepted.
 
 When the node's Torii endpoint has TLS enabled (see
 :doc:`../configure/torii-tls`), point ``-tls_root_cert`` at the PEM

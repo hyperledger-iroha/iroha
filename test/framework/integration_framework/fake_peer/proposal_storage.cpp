@@ -120,14 +120,14 @@ namespace integration_framework {
 
     ProposalStorage &ProposalStorage::setDefaultProvider(
         DefaultProvider provider) {
-      default_provider_.store(
+      default_provider_.insert(
           std::make_shared<DefaultProvider>(std::move(provider)));
       return *this;
     }
 
     OrderingProposalRequestResult ProposalStorage::getDefaultProposal(
         const Round &round) const {
-      auto default_provider = default_provider_.load();
+      auto default_provider = default_provider_.get();
       if (default_provider) {
         return default_provider->operator()(round);
       }

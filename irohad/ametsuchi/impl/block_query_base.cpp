@@ -16,9 +16,15 @@ namespace iroha::ametsuchi {
                                  logger::LoggerPtr log)
       : block_storage_(block_storage), log_(std::move(log)) {}
 
+  boost::optional<std::unique_ptr<shared_model::interface::Block>>
+  BlockQueryBase::fetchBlock(
+      shared_model::interface::types::HeightType height) const {
+    return block_storage_.fetch(height);
+  }
+
   BlockQuery::BlockResult BlockQueryBase::getBlock(
       shared_model::interface::types::HeightType height) {
-    auto block = block_storage_.fetch(height);
+    auto block = fetchBlock(height);
     if (not block) {
       return expected::makeError(GetBlockError{
           GetBlockError::Code::kNoBlock,

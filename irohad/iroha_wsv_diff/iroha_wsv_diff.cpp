@@ -4,10 +4,11 @@
  */
 
 #include <gflags/gflags.h>
-#include <format>
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "ametsuchi/impl/account_detail_json.hpp"
 #include "ametsuchi/impl/pool_wrapper.hpp"
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "common/result_try.hpp"
@@ -672,14 +674,31 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
   std::map<const Account *, size_t> assets_counts, details_count;
   unsigned peers_count = 0;        // Just to assert integrity
   unsigned sync_peers_count = 0;   // Just to assert integrity
-  /// CallEngine state collected during enumeration. call_id ->
-  /// (tx_hash, cmd_index); deploys/responses are joined by call_id
-  /// after the scan because RocksDB stores them under different keys.
+  /// CallEngine state collected during enumeration. Backend-local ids
+  /// (call_id, log_idx, ix) are resolved to logical
+  /// (tx_hash, cmd_index, ordinal) identities after the scan so that
+  /// equivalent histories compare equal regardless of id allocation.
+  struct EngineLogEntry {
+    uint64_t log_idx;
+    std::string address;
+    std::string data;
+  };
+  struct EngineTopicEntry {
+    size_t ix;
+    std::string topic;
+  };
   std::map<std::string, std::pair<std::string, std::string>>
-      engine_calls;
+      engine_calls;  // call_id -> (tx_hash, cmd_index)
   std::map<std::string, std::string> engine_deploys;
   std::map<std::string, std::string> engine_responses;
+  std::map<std::string, std::vector<EngineLogEntry>> engine_call_logs;
+  std::map<std::string, std::vector<EngineTopicEntry>> engine_call_topics;
   std::set<std::string> engine_simple_entries;
+  /// number of Ee/<tx_hash>/<cmd_index>/ entries seen; compared against
+  /// engine_calls.size() to detect duplicate backend-local call ids
+  size_t engine_call_entries = 0;
+  /// set when collected evidence cannot be resolved completely
+  bool engine_incomplete = false;
   auto status = rdbc.enumerate(
       [&](auto const &it, size_t key_sz) {
         auto key =
@@ -844,7 +863,8 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
                     jso = &((*jso)[std::string(subkey)]);
                   } while (key.size());
                   std::string unquoted_val(val);
-                  unquote(unquoted_val);
+                  if (val.find('\0') == string_view::npos)
+                    unquote(unquoted_val);
                   *jso = unquoted_val;
                   assert(key.empty());
                 } else if (key_starts_with_and_drop(RDB_GRANTABLE_PER)) {
@@ -933,6 +953,7 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
             if (has_params()) {
               auto const tx_hash = get_unquoted_key(key);
               auto const cmd_index = get_unquoted_key(key);
+              ++engine_call_entries;
               engine_calls[std::string(val)] = {std::string(tx_hash),
                                                 std::string(cmd_index)};
             }
@@ -964,21 +985,29 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
           } else if (key_starts_with_and_drop(RDB_LOGS)) {
             if (has_params()) {
               auto const call_id = get_unquoted_key(key);
-              auto const ix = get_unquoted_key(key);
-              (void)ix;  // timestamp-based suffix, not needed for comparison
-              // value format: "<log_idx>#<address>#<data>"
+              // Legacy keys end in a timestamp. Only the ID in the value
+              // records emission order on both old and new stores.
               auto const sep1 = val.find('#');
               auto const sep2 =
                   sep1 == string_view::npos ? sep1 : val.find('#', sep1 + 1);
               if (sep1 != string_view::npos && sep2 != string_view::npos) {
-                engine_simple_entries.insert(
-                    "log|" + std::string(call_id) + "|"
-                    + std::string(val.substr(0, sep1)) + "|"
-                    + std::string(val.substr(sep1 + 1, sep2 - sep1 - 1))
-                    + "|" + std::string(val.substr(sep2 + 1)));
+                uint64_t log_idx;
+                const auto end = val.data() + sep1;
+                const auto [ptr, ec] =
+                    std::from_chars(val.data(), end, log_idx);
+                if (ec != std::errc{} || ptr != end) {
+                  std::cerr << "Invalid CallEngine log ID: " << val << '\n';
+                  engine_incomplete = true;
+                  return false;
+                }
+                engine_call_logs[std::string(call_id)].push_back(
+                    {log_idx,
+                     std::string(val.substr(sep1 + 1, sep2 - sep1 - 1)),
+                     std::string(val.substr(sep2 + 1))});
               } else {
                 std::cout << "Unexpected CallEngine log value '" << val
                           << "'" << std::endl;
+                engine_incomplete = true;
               }
             }
             // else: next-log-ix counter, nothing to compare
@@ -986,12 +1015,12 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
             if (has_params()) {
               auto const log_idx = get_unquoted_key(key);
               auto const ix = get_unquoted_key(key);
-              (void)ix;
-              engine_simple_entries.insert("topic|" + std::string(log_idx)
-                                           + "|" + std::string(val));
+              engine_call_topics[std::string(log_idx)].push_back(
+                  {std::stoull(std::string(ix)), std::string(val)});
             }
           } else {
             std::cout << "Unexpected CallEngine key '" << key << "'" << std::endl;
+            engine_incomplete = true;
           }
           key = {};
         } else {
@@ -1025,10 +1054,34 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
   assert(peers_count == peers.size());
   assert(sync_peers_count == sync_peers.size());
 
-  // Compose canonical CallEngine tuples. Format must match
-  // Wsv::from_postgres exactly:
-  //   call|<call_id>|<tx_hash>|<cmd_index>|<callee>|<created_address>|
+  // Resolve backend-local ids to logical identities. Canonical tuple
+  // formats (must match Wsv::from_postgres exactly):
+  //   call|<tx_hash>|<cmd_index>|<callee>|<created_address>|
   //   <engine_response>
+  //   log|<tx_hash>|<cmd_index>|<ordinal>|<address>|<data>
+  //   topic|<tx_hash>|<cmd_index>|<log_ordinal>|<topic_ordinal>|<topic>
+  // ordinals are positions within the owning call/log, preserving log
+  // and topic order and multiplicity.
+  std::map<std::string, std::string> call_logical;  // call_id -> tx|cmd
+  for (auto const &[call_id, hash_and_index] : engine_calls) {
+    call_logical[call_id] =
+        hash_and_index.first + "|" + hash_and_index.second;
+  }
+  if (engine_call_entries != engine_calls.size()) {
+    // two command identities share one backend-local call id: evidence
+    // about at least one of them was lost
+    engine_incomplete = true;
+  }
+  for (auto const &[call_id, _] : engine_deploys) {
+    if (not call_logical.count(call_id))
+      engine_incomplete = true;
+  }
+  for (auto const &[call_id, _] : engine_responses) {
+    if (not call_logical.count(call_id))
+      engine_incomplete = true;
+  }
+  std::map<std::string, std::string> log_logical;  // log_idx -> tx|cmd|ord
+
   for (auto &[call_id, hash_and_index] : engine_calls) {
     auto &[tx_hash, cmd_index] = hash_and_index;
     std::string callee, created_address, engine_response;
@@ -1044,14 +1097,48 @@ bool Wsv::from_rocksdb(RocksDbCommon &rdbc) {
       if (sep != std::string::npos)
         engine_response = it->second.substr(sep + 1);
     }
-    engine_entries.insert("call|" + call_id + "|" + tx_hash + "|" + cmd_index
-                          + "|" + callee + "|" + created_address + "|"
-                          + engine_response);
+    engine_entries.insert("call|" + tx_hash + "|" + cmd_index + "|" + callee
+                          + "|" + created_address + "|" + engine_response);
+  }
+
+  const auto by_ix = [](const auto &lhs, const auto &rhs) {
+    return lhs.ix < rhs.ix;
+  };
+  for (auto &[call_id, logs] : engine_call_logs) {
+    auto const call_it = call_logical.find(call_id);
+    if (call_it == call_logical.end()) {
+      // a log without its call means the snapshot is incomplete
+      engine_incomplete = true;
+      continue;
+    }
+    std::ranges::sort(logs, {}, &EngineLogEntry::log_idx);
+    size_t ordinal = 0;
+    for (auto const &[log_idx, address, data] : logs) {
+      auto const prefix = call_it->second + "|" + std::to_string(ordinal++);
+      if (!log_logical.emplace(std::to_string(log_idx), prefix).second)
+        engine_incomplete = true;
+      engine_entries.insert("log|" + prefix + "|" + address + "|" + data);
+    }
+  }
+  for (auto &[log_idx, topics] : engine_call_topics) {
+    auto const log_it = log_logical.find(log_idx);
+    if (log_it == log_logical.end()) {
+      engine_incomplete = true;
+      continue;
+    }
+    std::sort(topics.begin(), topics.end(), by_ix);
+    size_t ordinal = 0;
+    for (auto const &[ix, topic] : topics) {
+      if (ix != ordinal)
+        engine_incomplete = true;
+      engine_entries.insert("topic|" + log_it->second + "|"
+                            + std::to_string(ordinal++) + "|" + topic);
+    }
   }
   engine_entries.insert(engine_simple_entries.begin(),
                         engine_simple_entries.end());
 
-  return status.ok();
+  return status.ok() && !engine_incomplete;
 }
 
 bool Wsv::from_postgres(soci::session &sql) {
@@ -1128,7 +1215,8 @@ bool Wsv::from_postgres(soci::session &sql) {
     Account acc_to_insert;
     acc_to_insert.name = std::move(account_id);
     acc_to_insert.quorum = std::move(quorum);
-    acc_to_insert.details_json = json::parse(data);
+    acc_to_insert.details_json =
+        json::parse(publicPostgresDetails(std::move(data)));
     auto const inserted [[maybe_unused]] =
         dom.accounts.insert(acc_to_insert).second;
     assert(inserted && "Account was not inserted");
@@ -1197,9 +1285,31 @@ bool Wsv::from_postgres(soci::session &sql) {
   }
 
   // CallEngine/Burrow state. Tuple formats must match
-  // Wsv::from_rocksdb exactly. Older schemas may not have these
-  // tables; in that case the engine state is simply absent.
+  // Wsv::from_rocksdb exactly. Older schemas may not have the engine
+  // tables at all; in that case the engine state is legitimately
+  // absent. Any other read failure means the snapshot is incomplete
+  // and must fail the comparison instead of silently comparing an
+  // empty engine state.
+  int engine_tables = 0;
+  sql << "SELECT count(*) FROM pg_catalog.pg_tables "
+         "WHERE schemaname = current_schema() AND tablename IN "
+         "('engine_calls','burrow_tx_logs','burrow_tx_logs_topics',"
+         "'burrow_account_data','burrow_account_key_value')",
+      into(engine_tables);
+  if (engine_tables == 0 && version.ma == "1"
+      && (version.mi == "0" || version.mi == "1")) {
+    return true;
+  }
+  if (engine_tables != 5) {
+    std::cerr << "Incomplete PostgreSQL Burrow schema: found " << engine_tables
+              << " of 5 tables\n";
+    return false;
+  }
+
   try {
+    std::map<int, std::string> call_logical;     // call_id -> tx|cmd
+    std::map<long long, std::string> log_logical;  // log_idx -> tx|cmd|ord
+
     rs = (sql.prepare
           << "SELECT call_id, tx_hash, cmd_index, coalesce(callee, ''), "
              "coalesce(created_address, ''), coalesce(engine_response, '') "
@@ -1210,33 +1320,80 @@ bool Wsv::from_postgres(soci::session &sql) {
       long long cmd_index;
       r >> call_id >> tx_hash >> cmd_index >> callee >> created_address
         >> engine_response;
-      engine_entries.insert("call|" + std::to_string(call_id) + "|" + tx_hash
-                            + "|" + std::to_string(cmd_index) + "|" + callee
+      auto const cmd_str = std::to_string(cmd_index);
+      call_logical[call_id] = tx_hash + "|" + cmd_str;
+      engine_entries.insert("call|" + tx_hash + "|" + cmd_str + "|" + callee
                             + "|" + created_address + "|" + engine_response);
     }
 
+    // logs grouped per call; log_idx order is emission order
+    struct PgLog {
+      long long log_idx;
+      std::string address;
+      std::string data;
+    };
+    std::map<int, std::vector<PgLog>> logs_by_call;
     rs = (sql.prepare
-          << "SELECT call_id, log_idx, address, data FROM burrow_tx_logs");
+          << "SELECT call_id, log_idx, lower(address), data FROM burrow_tx_logs "
+             "ORDER BY log_idx");
     for (auto &r : rs) {
-      int call_id, log_idx;
-      std::string address, data;
-      r >> call_id >> log_idx >> address >> data;
-      engine_entries.insert("log|" + std::to_string(call_id) + "|"
-                            + std::to_string(log_idx) + "|" + address + "|"
-                            + data);
+      int call_id;
+      PgLog log;
+      r >> call_id >> log.log_idx >> log.address >> log.data;
+      logs_by_call[call_id].push_back(std::move(log));
+    }
+    for (auto &[call_id, logs] : logs_by_call) {
+      auto const call_it = call_logical.find(call_id);
+      if (call_it == call_logical.end()) {
+        std::cout << "CallEngine log references unknown call_id " << call_id
+                  << std::endl;
+        return false;
+      }
+      size_t ordinal = 0;
+      for (auto const &log : logs) {
+        auto const prefix = call_it->second + "|" + std::to_string(ordinal++);
+        log_logical[log.log_idx] = prefix;
+        engine_entries.insert("log|" + prefix + "|" + log.address + "|"
+                              + log.data);
+      }
     }
 
-    rs = (sql.prepare
-          << "SELECT log_idx, topic FROM burrow_tx_logs_topics");
+    int has_positions = 0;
+    sql << "SELECT count(*) FROM information_schema.columns "
+           "WHERE table_name='burrow_tx_logs_topics' AND table_schema=current_schema() "
+           "AND column_name='topic_index'", into(has_positions);
+    // On a legacy snapshot at most one topic per log has provable order.
+    const std::string topic_query =
+        std::string("SELECT log_idx, topic, ") + (has_positions ? "topic_index" : "0")
+        + " FROM burrow_tx_logs_topics ORDER BY 1, 3";
+    rs = (sql.prepare << topic_query);
+    std::map<long long, std::vector<std::string>> topics_by_log;
     for (auto &r : rs) {
-      int log_idx;
+      long long log_idx;
       std::string topic;
-      r >> log_idx >> topic;
-      engine_entries.insert("topic|" + std::to_string(log_idx) + "|" + topic);
+      int position;
+      r >> log_idx >> topic >> position;
+      auto &topics = topics_by_log[log_idx];
+      if (position < 0 || static_cast<size_t>(position) != topics.size()) {
+        std::cerr << "Missing or ambiguous Burrow topic position for log " << log_idx << '\n';
+        return false;
+      }
+      topics.push_back(std::move(topic));
+    }
+    for (auto &[log_idx, topics] : topics_by_log) {
+      auto const log_it = log_logical.find(log_idx);
+      if (log_it == log_logical.end()) {
+        std::cout << "CallEngine topic references unknown log_idx " << log_idx
+                  << std::endl;
+        return false;
+      }
+      for (size_t i = 0; i < topics.size(); ++i) {
+        engine_entries.insert("topic|" + log_it->second + "|"
+                              + std::to_string(i) + "|" + topics[i]);
+      }
     }
 
-    rs = (sql.prepare
-          << "SELECT address, data FROM burrow_account_data");
+    rs = (sql.prepare << "SELECT address, data FROM burrow_account_data");
     for (auto &r : rs) {
       std::string address, data;
       r >> address >> data;
@@ -1251,12 +1408,13 @@ bool Wsv::from_postgres(soci::session &sql) {
       engine_entries.insert("kv|" + address + "|" + key + "|" + value);
     }
   } catch (std::exception const &e) {
-    std::cout << "WARNING: could not read CallEngine/Burrow tables from "
+    std::cout << "ERROR: could not read CallEngine/Burrow tables from "
                  "postgres ("
               << e.what()
-              << "). Any CallEngine state found in rocksdb will be "
-                 "reported as a difference."
+              << "). The postgres snapshot is incomplete; the comparison "
+                 "cannot be trusted."
               << std::endl;
+    return false;
   }
 
   return true;
@@ -1269,7 +1427,11 @@ int wsv_check() try {
   auto start_rd = std::chrono::system_clock::now();
   RocksDbCommon rdbc(db_context_);
   Wsv wsv_rocks;
-  wsv_rocks.from_rocksdb(rdbc);
+  if (not wsv_rocks.from_rocksdb(rdbc)) {
+    cerr << "ERROR: rocksdb WSV read incomplete; comparison aborted"
+         << endl;
+    return 1;
+  }
   cout << "in "
        << duration_cast<milliseconds>(system_clock::now() - start_rd).count()
        << "ms" << endl;
@@ -1281,7 +1443,11 @@ int wsv_check() try {
   auto start_pg = std::chrono::system_clock::now();
   soci::session sql(*pg_pool_wrapper_->connection_pool_);
   Wsv wsv_postgres;
-  wsv_postgres.from_postgres(sql);
+  if (not wsv_postgres.from_postgres(sql)) {
+    cerr << "ERROR: postgres WSV read incomplete; comparison aborted"
+         << endl;
+    return 1;
+  }
   cout << "in "
        << duration_cast<milliseconds>(system_clock::now() - start_pg).count()
        << "ms" << endl;

@@ -139,6 +139,11 @@ namespace iroha {
           const shared_model::interface::types::HashType &query_hash);
 
      private:
+      boost::optional<std::unique_ptr<shared_model::interface::Block>>
+      fetchQueryBlock(
+          const BlockStorage &store,
+          shared_model::interface::types::HeightType height) const override;
+
       /**
        * Extract transactions from an already fetched block using range from
        * range_gen and filtered by predicate pred, storing them in dest_it.

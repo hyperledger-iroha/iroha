@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "cryptography/ed25519_sha3_impl/internal/sha3_hash.hpp"
-#include "model/Query.hpp"
+#include "cryptography/crypto_provider/crypto_verifier.hpp"
+#include "cryptography/blob.hpp"
+#include "iroha-lib/model/Query.hpp"
 #include "model/Tx.hpp"
 #include "model/TxBatch.hpp"
 #include "model/utils/Utils.h"
@@ -196,24 +198,46 @@ class TxBatchModelTest : public ::testing::Test {
  protected:
   void SetUp() override { keypair_ = generateRandomKeypair(); }
 
-  Transaction makeSignedTx(const std::string& creator, int seed) {
+  Transaction makeUnsignedTx(const std::string& creator, int seed) {
     Tx tx(creator, keypair_, 1000 + seed, 1);
     tx.transferAsset(creator, "bob@test", "coin#test", "tip",
                      std::to_string(seed));
-    return tx.signAndAddSignature();
+    return tx.getTransaction();
   }
 
   iroha::keypair_t keypair_;
 };
 
-TEST_F(TxBatchModelTest, AtomicBatchSetsMetaOnEveryTx) {
+TEST_F(TxBatchModelTest, LegacyCallerCanSignAndSubmitTheInputVector) {
   std::vector<Transaction> txs{
-      makeSignedTx(kAccountId, 1), makeSignedTx(kAccountId, 2)};
+      makeUnsignedTx(kAccountId, 1), makeUnsignedTx(kAccountId, 2)};
+  TxBatch{}.batch(txs);
+  for (auto &tx : txs) {
+    ASSERT_TRUE(tx.payload().has_batch());
+    ASSERT_EQ(tx.payload().batch().type(),
+              Transaction_Payload_BatchMeta_BatchType_ATOMIC);
+    ASSERT_EQ(tx.payload().batch().reduced_hashes_size(), 2);
+    addSignature(tx, keypair_);
+    const auto &sig = tx.signatures(0);
+    using namespace shared_model::interface::types;
+    ASSERT_TRUE(
+        iroha::expected::hasValue(shared_model::crypto::CryptoVerifier::verify(
+            SignedHexStringView{sig.signature()},
+            shared_model::crypto::Blob{tx.payload().SerializeAsString()},
+            PublicKeyHexStringView{sig.public_key()})));
+  }
+}
+
+TEST_F(TxBatchModelTest, BatchCopySetsAtomicMetaOnlyOnCopies) {
+  const std::vector<Transaction> txs{makeUnsignedTx(kAccountId, 1),
+                                     makeUnsignedTx(kAccountId, 2)};
 
   TxBatch batch;
-  const auto tx_list = batch.batch(txs, /*atomic=*/true);
+  const auto tx_list = batch.batchCopy(txs, /*atomic=*/true);
 
   ASSERT_EQ(tx_list.transactions_size(), 2);
+  for (const auto &tx : txs)
+    EXPECT_FALSE(tx.payload().has_batch());
   for (const auto &tx : tx_list.transactions()) {
     ASSERT_TRUE(tx.payload().has_batch());
     EXPECT_EQ(tx.payload().batch().type(),
@@ -224,7 +248,7 @@ TEST_F(TxBatchModelTest, AtomicBatchSetsMetaOnEveryTx) {
 
 TEST_F(TxBatchModelTest, ReducedHashesMatchTransactionContents) {
   std::vector<Transaction> txs{
-      makeSignedTx(kAccountId, 1), makeSignedTx(kAccountId, 2)};
+      makeUnsignedTx(kAccountId, 1), makeUnsignedTx(kAccountId, 2)};
 
   TxBatch batch;
   const auto tx_list = batch.batch(txs, /*atomic=*/true);
@@ -242,15 +266,48 @@ TEST_F(TxBatchModelTest, ReducedHashesMatchTransactionContents) {
 }
 
 TEST_F(TxBatchModelTest, OrderedBatchSetsOrderedMetaType) {
-  std::vector<Transaction> txs{makeSignedTx(kAccountId, 1)};
+  std::vector<Transaction> txs{makeUnsignedTx(kAccountId, 1)};
 
   TxBatch batch;
   const auto tx_list = batch.batch(txs, /*atomic=*/false);
 
   ASSERT_EQ(tx_list.transactions_size(), 1);
+  ASSERT_TRUE(txs[0].payload().has_batch());
+  EXPECT_EQ(txs[0].payload().batch().SerializeAsString(),
+            tx_list.transactions(0).payload().batch().SerializeAsString());
   ASSERT_TRUE(tx_list.transactions(0).payload().has_batch());
   EXPECT_EQ(tx_list.transactions(0).payload().batch().type(),
             Transaction_Payload_BatchMeta_BatchType_ORDERED);
+}
+
+TEST_F(TxBatchModelTest, RejectsAlreadySignedTransaction) {
+  std::vector<Transaction> txs{makeUnsignedTx(kAccountId, 1),
+                               makeUnsignedTx(kAccountId, 2)};
+  addSignature(txs[1], keypair_);
+  const auto signed_bytes = txs[1].SerializeAsString();
+  EXPECT_THROW(TxBatch{}.batch(txs), std::invalid_argument);
+  EXPECT_THROW((void)TxBatch{}.batchCopy(txs), std::invalid_argument);
+  EXPECT_FALSE(txs[0].payload().has_batch());
+  EXPECT_EQ(txs[1].SerializeAsString(), signed_bytes);
+}
+
+TEST_F(TxBatchModelTest, SignaturesCoverTheReturnedBatchMetadata) {
+  auto list = TxBatch{}.batchCopy(
+      {makeUnsignedTx(kAccountId, 1), makeUnsignedTx(kAccountId, 2)});
+  for (auto &tx : *list.mutable_transactions()) {
+    addSignature(tx, keypair_);
+    const auto &sig = tx.signatures(0);
+    auto verify = [&] {
+      using namespace shared_model::interface::types;
+      return shared_model::crypto::CryptoVerifier::verify(
+          SignedHexStringView{sig.signature()},
+          shared_model::crypto::Blob{tx.payload().SerializeAsString()},
+          PublicKeyHexStringView{sig.public_key()});
+    };
+    ASSERT_TRUE(iroha::expected::hasValue(verify()));
+    tx.mutable_payload()->clear_batch();
+    EXPECT_TRUE(iroha::expected::hasError(verify()));
+  }
 }
 
 }  // namespace

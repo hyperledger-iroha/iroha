@@ -16,14 +16,14 @@ target_link_libraries(iroha_cli_test
     )
 
 # Path of the iroha-cli executable, resolved at generate time.
-file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/iroha_cli_paths.h
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/iroha_cli_paths.h
     CONTENT [==[
 #pragma once
 #define IROHA_CLI_BIN "$<TARGET_FILE:iroha-cli>"
 ]==]
 )
 target_include_directories(iroha_cli_test PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR})
+    ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>)
 
 # make sure the CLI is built before the test runs
 add_dependencies(iroha_cli_test iroha-cli)

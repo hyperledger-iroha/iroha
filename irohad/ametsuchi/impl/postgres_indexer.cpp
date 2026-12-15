@@ -22,7 +22,8 @@ void PostgresIndexer::txHashStatus(const HashType &tx_hash, bool is_committed) {
 void PostgresIndexer::committedTxHash(
     const TxPosition &position,
     shared_model::interface::types::TimestampType const ts,
-    const HashType &committed_tx_hash) {
+    const HashType &committed_tx_hash,
+    const AccountIdType &) {
   txHashStatus(committed_tx_hash, true);
 }
 

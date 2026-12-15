@@ -20,7 +20,6 @@
 #include "framework/test_logger.hpp"
 #include "logger/logger_manager.hpp"
 #include "main/impl/pg_connection_init.hpp"
-#include "module/irohad/ametsuchi/mock_block_storage.hpp"
 #include "module/irohad/ametsuchi/mock_vm_caller.hpp"
 #include "module/irohad/ametsuchi/truncate_postgres_wsv.hpp"
 #include "module/irohad/pending_txs_storage/pending_txs_storage_mock.hpp"
@@ -41,6 +40,7 @@ namespace {
                                                   // - tx data indexer
 
   ExecutorItfTarget createPostgresExecutorItfTarget(TestDbManager &db_manager,
+                                                    BlockStorage &block_storage,
                                                     VmCaller &);
 }  // namespace
 
@@ -54,7 +54,7 @@ PostgresExecutorTestParam::PostgresExecutorTestParam() {
   db_manager_ = std::move(db_manager_result).assumeValue();
 
   executor_itf_target_ =
-      createPostgresExecutorItfTarget(*db_manager_, *vm_caller_);
+      createPostgresExecutorItfTarget(*db_manager_, block_storage_, *vm_caller_);
   burrow_storage_session_ = db_manager_->getSession();
 
   block_indexer_session_ = db_manager_->getSession();
@@ -66,6 +66,7 @@ PostgresExecutorTestParam::PostgresExecutorTestParam() {
 PostgresExecutorTestParam::~PostgresExecutorTestParam() = default;
 
 void PostgresExecutorTestParam::clearBackendState() {
+  block_storage_.clear();
   auto session = db_manager_->getSession();
   assert(session);
   iroha::ametsuchi::truncateWsv(*session);
@@ -111,7 +112,7 @@ namespace {
    public:
     PostgresSpecificQueryExecutorWrapper(
         std::unique_ptr<soci::session> &&session,
-        std::unique_ptr<BlockStorage> block_storage,
+        BlockStorage &block_storage,
         std::shared_ptr<PendingTransactionStorage> pending_txs_storage,
         std::shared_ptr<shared_model::interface::QueryResponseFactory>
             response_factory,
@@ -120,24 +121,21 @@ namespace {
         logger::LoggerPtr log)
         : SessionHolder(std::move(session)),
           PostgresSpecificQueryExecutor(*SessionHolder::session,
-                                        *block_storage,
+                                        block_storage,
                                         std::move(pending_txs_storage),
                                         std::move(response_factory),
                                         std::move(perm_converter),
-                                        std::move(log)),
-          block_storage_(std::move(block_storage)) {}
-
-   private:
-    std::unique_ptr<BlockStorage> block_storage_;
+                                        std::move(log)) {}
   };
 
   ExecutorItfTarget createPostgresExecutorItfTarget(TestDbManager &db_manager,
+                                                    BlockStorage &block_storage,
                                                     VmCaller &vm_caller) {
     ExecutorItfTarget target;
     auto postgres_query_executor =
         std::make_shared<PostgresSpecificQueryExecutorWrapper>(
             db_manager.getSession(),
-            std::make_unique<MockBlockStorage>(),
+            block_storage,
             std::make_shared<MockPendingTransactionStorage>(),
             std::make_shared<shared_model::proto::ProtoQueryResponseFactory>(),
             std::make_shared<shared_model::proto::ProtoPermissionToString>(),

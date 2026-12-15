@@ -138,16 +138,22 @@ std::optional<iroha::consensus::GateObject> YacGateImpl::handleCommit(
     return std::nullopt;
   }
 
-  if (hash.vote_round.block_round != current_hash_.vote_round.block_round
-      || hash.vote_round.block_round
-             != current_ledger_state_->top_block_info.height + 1) {
+  // Classify by the applied ledger height, not the gate round: during
+  // startup the internal server accepts votes before the first round
+  // switch runs, so current_hash_ is still default-initialized and a
+  // commit for the next height would be misclassified as catch-up.
+  // current_hash_.vote_round.block_round always equals
+  // current_ledger_state_->top_block_info.height + 1 once a round is
+  // active (asserted in vote()).
+  if (hash.vote_round.block_round
+      != current_ledger_state_->top_block_info.height + 1) {
     // The node is behind the network: this commit certifies a block
     // for a round the node never joined. Ask the synchronizer to
     // download the missing blocks instead of asserting.
-    log_->info("Commit for block round {} is ahead of current round {}, "
+    log_->info("Commit for block round {} is ahead of applied height {}, "
                "waiting for sync",
                hash.vote_round.block_round,
-               current_hash_.vote_round.block_round);
+               current_ledger_state_->top_block_info.height);
     current_block_ = std::nullopt;
     auto public_keys = getPublicKeys(msg.votes);
     auto model_hash = hash_provider_->toModelHash(hash);
@@ -198,15 +204,15 @@ std::optional<iroha::consensus::GateObject> YacGateImpl::handleReject(
     return std::nullopt;
   }
 
-  if (hash.vote_round.block_round != current_hash_.vote_round.block_round
-      || hash.vote_round.block_round
-             != current_ledger_state_->top_block_info.height + 1) {
-    // Same as in handleCommit: the node is behind, the round belongs
-    // to the future — trigger synchronization for the committed prefix.
-    log_->info("Reject for block round {} is ahead of current round {}, "
+  // Same as in handleCommit: classify by applied height so that
+  // messages arriving before the first round switch are not mistaken
+  // for future rounds.
+  if (hash.vote_round.block_round
+      != current_ledger_state_->top_block_info.height + 1) {
+    log_->info("Reject for block round {} is ahead of applied height {}, "
                "waiting for sync",
                hash.vote_round.block_round,
-               current_hash_.vote_round.block_round);
+               current_ledger_state_->top_block_info.height);
     current_block_ = std::nullopt;
     return Future(hash.vote_round,
                   current_ledger_state_,

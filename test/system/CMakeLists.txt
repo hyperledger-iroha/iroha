@@ -26,6 +26,12 @@ target_link_libraries(irohad_test
         irohad_utility_client
         )
 add_dependencies(irohad_test irohad)
+
+# Explicitly built by the isolated Docker acceptance test (not a ctest).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(upgrade_probe EXCLUDE_FROM_ALL upgrade/probe.cpp)
+  target_link_libraries(upgrade_probe PRIVATE iroha_lib loader_grpc yac_grpc)
+endif()
 add_definitions(-DPATHIROHAD="${PROJECT_BINARY_DIR}/bin")
 add_definitions(-DPATHTESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/irohad_test_data")
 

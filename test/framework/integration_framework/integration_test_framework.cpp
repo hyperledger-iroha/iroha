@@ -848,6 +848,10 @@ size_t IntegrationTestFramework::toriiPort() const {
   return torii_port_;
 }
 
+uint16_t IntegrationTestFramework::healthcheckPort() const {
+  return config_.healthcheck_port.value();
+}
+
 size_t IntegrationTestFramework::toriiTlsPort() const {
   return torii_tls_port_;
 }

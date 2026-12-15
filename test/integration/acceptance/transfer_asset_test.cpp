@@ -16,6 +16,7 @@
 #include "framework/integration_framework/integration_test_framework.hpp"
 #include "instantiate_test_suite.hpp"
 #include "integration/acceptance/acceptance_fixture.hpp"
+#include "integration/acceptance/torii_error_check.hpp"
 #include "interfaces/permissions.hpp"
 #include "interfaces/query_responses/account_asset_response.hpp"
 #include "module/shared_model/builders/protobuf/test_block_builder.hpp"
@@ -321,7 +322,7 @@ TEST_P(TransferAsset, LongDescStateful) {
       kUserId,
       kAssetId,
       std::string(max_descr_size_setting + 1, 'a'),
-      kAmount));
+      kAmount), kAdminKeypair);
 
   IntegrationTestFramework itf(1, GetParam());
   itf.setInitialState(
@@ -354,11 +355,8 @@ TEST_P(TransferAsset, LongDescStateful) {
                      .finish()})
              .createdTime(iroha::time::now())
              .height(1)
-             .build())
-      .sendTx(send_ast_tx)
-      .checkStatus(send_ast_tx.hash(), CHECK_STATELESS_VALID)
-      .checkStatus(send_ast_tx.hash(), CHECK_ENOUGH_SIGNATURES)
-      .checkStatus(send_ast_tx.hash(), CHECK_STATEFUL_INVALID);
+             .build());
+  expectToriiCommandError(itf.toriiPort(), send_ast_tx, "TransferAsset", 8);
 }
 
 /**

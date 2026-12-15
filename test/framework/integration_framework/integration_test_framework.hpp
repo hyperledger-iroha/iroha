@@ -412,6 +412,8 @@ namespace integration_framework {
      */
     size_t toriiPort() const;
 
+    uint16_t healthcheckPort() const;
+
     /**
      * Port of the TLS-enabled Torii endpoint. Valid only when the
      * framework was created with torii_tls_key_path.

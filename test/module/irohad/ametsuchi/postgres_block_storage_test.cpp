@@ -4,10 +4,20 @@
  */
 
 #include "ametsuchi/impl/postgres_block_storage.hpp"
-#include "ametsuchi/impl/postgres_block_storage_factory.hpp"
 
+#include <soci/soci.h>
+
+#include <array>
+#include <chrono>
+#include <future>
+
+#include "ametsuchi/impl/in_memory_block_storage.hpp"
 #include "ametsuchi/impl/k_times_reconnection_strategy.hpp"
+#include "ametsuchi/impl/postgres_block_query.hpp"
+#include "ametsuchi/impl/postgres_block_storage_factory.hpp"
 #include "ametsuchi/impl/postgres_options.hpp"
+#include "ametsuchi/impl/postgres_specific_query_executor.hpp"
+#include "ametsuchi/impl/storage_base.hpp"
 #include "backend/protobuf/proto_transport_factory.hpp"
 #include "common/result.hpp"
 #include "framework/config_helper.hpp"
@@ -85,6 +95,20 @@ class PostgresBlockStorageTest : public ::testing::Test {
     IROHA_ASSERT_RESULT_VALUE(PgConnectionInit::dropWorkingDatabase(options_));
   }
 
+  template <typename Read>
+  void withoutSpareConnection(Read read) {
+    std::vector<std::unique_ptr<soci::session>> other_queries;
+    for (int i = 1; i < pool_size_; ++i)
+      other_queries.emplace_back(
+          std::make_unique<soci::session>(*pool_wrapper_->connection_pool_));
+    auto result = std::async(std::launch::async, std::move(read));
+    const auto status = result.wait_for(std::chrono::seconds(5));
+    // Let a regressing reader finish instead of hanging the suite.
+    other_queries.clear();
+    EXPECT_EQ(status, std::future_status::ready);
+    result.get();
+  }
+
   std::shared_ptr<shared_model::proto::ProtoBlockFactory> block_factory_;
   std::shared_ptr<MockBlock> mock_block_ =
       std::make_shared<NiceMock<MockBlock>>();
@@ -142,6 +166,60 @@ TEST_F(PostgresBlockStorageTest, FetchExisting) {
   ASSERT_EQ(block.blob(), block_var->blob());
 }
 
+TEST_F(PostgresBlockStorageTest, ReceiptReadsNeedNoSparePoolConnection) {
+  class ReceiptReader : public PostgresSpecificQueryExecutor {
+   public:
+    using PostgresSpecificQueryExecutor::PostgresSpecificQueryExecutor;
+    using SpecificQueryExecutor::receiptTransaction;
+  };
+  const auto tx = TestTransactionBuilder().creatorAccountId(creator_).build();
+  const auto block =
+      TestBlockBuilder().height(height_).transactions(std::array{tx}).build();
+  ASSERT_TRUE(block_storage_->insert(clone(block)));
+  auto staged =
+      std::shared_ptr<BlockStorage>(PostgresBlockStorageFactory(
+                                        pool_wrapper_,
+                                        block_factory_,
+                                        [] { return "receipt_stage"; },
+                                        storage_logger_)
+                                        .create()
+                                        .assumeValue());
+  ASSERT_TRUE(staged->insert(clone(TestBlockBuilder()
+                                       .height(height_ + 1)
+                                       .transactions(std::array{tx})
+                                       .build())));
+
+  soci::session sql(*pool_wrapper_->connection_pool_);
+  ReceiptReader query(
+      sql, *block_storage_, nullptr, nullptr, nullptr, storage_logger_);
+  query.setReceiptStaging(staged);
+  withoutSpareConnection([&] {
+    for (auto height : {height_, height_ + 1}) {
+      auto resolved =
+          query.receiptTransaction(*block_storage_, height, tx.hash());
+      EXPECT_EQ(resolved->hash(), tx.hash());
+    }
+  });
+}
+
+TEST_F(PostgresBlockStorageTest, BlockLoaderQueryNeedsNoSparePoolConnection) {
+  auto block = TestBlockBuilder().height(height_).build();
+  ASSERT_TRUE(block_storage_->insert(clone(block)));
+  PostgresBlockQuery query(
+      std::make_unique<soci::session>(*pool_wrapper_->connection_pool_),
+      *block_storage_,
+      storage_logger_);
+  withoutSpareConnection([&] {
+    auto found = query.getBlock(height_);
+    IROHA_ASSERT_RESULT_VALUE(found);
+    EXPECT_EQ(found.assumeValue()->blob(), block.blob());
+    auto missing = query.getBlock(height_ + 1);
+    IROHA_ASSERT_RESULT_ERROR(missing);
+    EXPECT_EQ(missing.assumeError().code,
+              BlockQuery::GetBlockError::Code::kNoBlock);
+  });
+}
+
 /**
  * @given initialized block storage, blocks with height_ and height_+1 inserted
  * @when fetchBlocks is called with existing and nonexistent heights
@@ -169,6 +247,36 @@ TEST_F(PostgresBlockStorageTest, FetchBlocks) {
   ASSERT_TRUE(fetched.count(height_ + 2));
   ASSERT_EQ(block.blob(), fetched.at(height_)->blob());
   ASSERT_EQ(third_block.blob(), fetched.at(height_ + 2)->blob());
+}
+
+/**
+ * @given initialized block storage whose backing table was dropped
+ * @when fetchBlocks is called
+ * @then an empty map is returned and no exception escapes - the failure
+ * happens while SOCI builds the rowset, i.e. before row iteration
+ */
+TEST_F(PostgresBlockStorageTest, FetchBlocksDbError) {
+  {
+    soci::session sql(*pool_wrapper_->connection_pool_);
+    soci::statement st = (sql.prepare << "DROP TABLE " << test_table_);
+    st.execute(true);
+  }
+
+  std::map<shared_model::interface::types::HeightType,
+           std::unique_ptr<shared_model::interface::Block>>
+      fetched;
+  ASSERT_NO_THROW(fetched = block_storage_->fetchBlocks({height_}));
+  ASSERT_TRUE(fetched.empty());
+
+  InMemoryBlockStorage staged;
+  for (auto h : {height_, height_ + 1}) {
+    ASSERT_TRUE(staged.insert(clone(TestBlockBuilder().height(h).build())));
+  }
+  std::vector<decltype(height_)> delivered;
+  IROHA_ASSERT_RESULT_VALUE(notifyCommittedBlocks(
+      *block_storage_, staged, height_ - 1, height_ + 1,
+      [&](auto block) { delivered.emplace_back(block->height()); }));
+  EXPECT_THAT(delivered, testing::ElementsAre(height_, height_ + 1));
 }
 
 /**

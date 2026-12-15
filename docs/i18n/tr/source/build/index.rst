@@ -125,17 +125,14 @@ gösterir.
 GHCR'daki Topluluk-Forku İmajları
 """""""""""""""""""""""""""""""""
 
-``baziorek/iroha1-cpp`` forkunun CI'si ayrıca imajları
-``ghcr.io/baziorek/iroha1-cpp`` altında **GitHub
-Container Registry**'ye yayınlar. Şu anda yalnızca
-**builder** imajı yayınlanır (workflow'da
-``docker/release`` runtime imaj işleri devre dışı),
-dal adlarıyla eşleşen taglerle — örn.
-``iroha1-main`` — ve release tagleri:
+**GitHub Container Registry** üzerinde düğüm imajı
+``ghcr.io/baziorek/iroha1-cpp/iroha``, derleme imajı ise
+``ghcr.io/baziorek/iroha1-cpp/iroha-builder`` adıyla yayımlanır.
+Düzeltme dalı için örnek:
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp:iroha1-main
+  docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
 Aşağıdaki ``hyperledger/iroha-builder`` ile aynı
 şekilde kullanın, ancak mevcut fork kaynaklarından

@@ -11,9 +11,8 @@
 #include "ametsuchi/impl/rocksdb_common.hpp"
 #include "common/obj_utils.hpp"
 #include "common/result.hpp"
-#include "common/to_lower.hpp"
-#include "datetime/time.hpp"
 #include "common/std_format.hpp"
+#include "common/to_lower.hpp"
 
 using namespace iroha::ametsuchi;
 using namespace iroha::expected;
@@ -159,8 +158,9 @@ Result<void, std::string> RocksdbBurrowStorage::storeLog(
   common_.valueBuffer() += address_lc;
   common_.valueBuffer() += '#';
   common_.valueBuffer() += data;
-  RDB_ERROR_CHECK_TO_STR(forCallEngineLogs<kDbOperation::kPut>(
-      common_, *call_id_cache_, iroha::time::nowUs()));
+  RDB_ERROR_CHECK_TO_STR(
+      forCallEngineLogs<kDbOperation::kPut, kDbEntry::kMustNotExist>(
+          common_, *call_id_cache_, log_idx));
 
   for (uint64_t ix = 0; ix < topics.size(); ++ix) {
     auto const &topic = topics[ix];

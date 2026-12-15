@@ -17,6 +17,7 @@
 #include "framework/common_constants.hpp"
 #include "framework/crypto_literals.hpp"
 #include "framework/integration_framework/integration_test_framework.hpp"
+#include "framework/integration_framework/port_guard.hpp"
 #include "main/startup_params.hpp"
 
 using namespace common_constants;
@@ -107,12 +108,16 @@ TEST(HealthcheckTest, GrpcHealthcheckResponds) {
  * @then the server responds with a JSON status document
  */
 TEST(HealthcheckTest, HttpHealthcheckResponds) {
+  PortGuard other;
+  const auto reserved = other.getPort(kHealthcheckHttpPort);
+  other.unbind(reserved);
   IntegrationTestFramework framework(1, iroha::StorageType::kRocksDb);
   framework.setInitialState(kAdminKeypair);
+  ASSERT_NE(framework.healthcheckPort(), reserved);
 
   std::string body;
   for (int i = 0; i < 50; ++i) {
-    body = httpHealthcheck(kHealthcheckHttpPort);
+    body = httpHealthcheck(framework.healthcheckPort());
     if (body.find("\"status\"") != std::string::npos
         && body.find("error") == std::string::npos) {
       break;

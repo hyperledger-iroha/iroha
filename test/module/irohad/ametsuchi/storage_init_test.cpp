@@ -18,6 +18,7 @@
 #include "backend/protobuf/proto_query_response_factory.hpp"
 #include "common/result.hpp"
 #include "framework/config_helper.hpp"
+#include "framework/result_gtest_checkers.hpp"
 #include "framework/test_logger.hpp"
 #include "logger/logger_manager.hpp"
 #include "main/impl/pg_connection_init.hpp"
@@ -167,4 +168,51 @@ TEST_F(StorageInitTest, CreateStorageWithInvalidPgOpt) {
 
   pool.match([](const auto &) { FAIL() << "storage created, but should not"; },
              [](const auto &) { SUCCEED(); });
+}
+
+TEST_F(StorageInitTest, ReusePreservesSingleTopics) {
+  const PostgresOptions options(pgopt_, dbname_, storage_log_manager_->getLogger());
+  auto initialized = PgConnectionInit::init(
+      iroha::StartupWsvDataPolicy::kDrop, options, storage_log_manager_);
+  IROHA_ASSERT_RESULT_VALUE(initialized);
+  auto &pool = *initialized.assumeValue();
+  soci::session sql(*soci::factory_postgresql(), pgopt_);
+  sql << "ALTER TABLE burrow_tx_logs_topics DROP COLUMN topic_index";
+  sql << "INSERT INTO burrow_tx_logs(log_idx) VALUES (9), (10), (11)";
+  sql << "INSERT INTO burrow_tx_logs_topics(log_idx, topic) "
+         "VALUES (10,'aa'), (9,'ff')";
+  IROHA_ASSERT_RESULT_VALUE(PgConnectionInit::ensureBurrowTopicOrder(pool));
+  sql << "INSERT INTO burrow_tx_logs_topics(log_idx, topic_index, topic) "
+         "VALUES (9,1,'ff')";
+  IROHA_ASSERT_RESULT_VALUE(PgConnectionInit::ensureBurrowTopicOrder(pool));
+  std::string topics;
+  sql << "SELECT string_agg(concat_ws(':',log_idx,topic_index,topic), ',' "
+         "ORDER BY log_idx, topic_index) FROM burrow_tx_logs_topics",
+      soci::into(topics);
+  EXPECT_EQ(topics, "9:0:ff,9:1:ff,10:0:aa");
+}
+
+TEST_F(StorageInitTest, ReuseRejectsUnpositionedMultiTopicLogWithoutMutation) {
+  const PostgresOptions options(pgopt_, dbname_, storage_log_manager_->getLogger());
+  auto initialized = PgConnectionInit::init(
+      iroha::StartupWsvDataPolicy::kDrop, options, storage_log_manager_);
+  IROHA_ASSERT_RESULT_VALUE(initialized);
+  soci::session sql(*soci::factory_postgresql(), pgopt_);
+  sql << "ALTER TABLE burrow_tx_logs_topics DROP COLUMN topic_index";
+  sql << "INSERT INTO burrow_tx_logs(log_idx) VALUES (9), (10)";
+  sql << "INSERT INTO burrow_tx_logs_topics(log_idx, topic) "
+         "VALUES (9,'ff'), (10,'bb'), (9,'aa')";
+  auto result = PgConnectionInit::ensureBurrowTopicOrder(*initialized.assumeValue());
+  IROHA_ASSERT_RESULT_ERROR(result);
+  EXPECT_NE(result.assumeError().find("Replay canonical blocks on a copy"),
+            std::string::npos);
+  int positions;
+  sql << "SELECT count(*) FROM information_schema.columns "
+         "WHERE table_schema=current_schema() AND table_name='burrow_tx_logs_topics' "
+         "AND column_name='topic_index'", soci::into(positions);
+  EXPECT_EQ(positions, 0);
+  std::string topics;
+  sql << "SELECT string_agg(concat_ws(':',log_idx,topic), ',' ORDER BY log_idx,topic) "
+         "FROM burrow_tx_logs_topics", soci::into(topics);
+  EXPECT_EQ(topics, "9:aa,9:ff,10:bb");
 }

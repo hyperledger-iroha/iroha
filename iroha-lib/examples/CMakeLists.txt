@@ -1,5 +1,5 @@
 if (APPLE)
-    message("iroha-lib does not support MacOS currently!")
+    message(STATUS "Standalone iroha-lib examples are not built on macOS")
 else()
     ###### iroha-lib examples:
     # Shared header-only helpers (common.hpp / scenario.hpp /

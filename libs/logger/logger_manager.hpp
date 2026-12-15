@@ -8,7 +8,6 @@
 
 #include "logger/logger_manager_fwd.hpp"
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,7 +55,8 @@ namespace logger {
     const std::string node_tag_;
     const std::string full_tag_;
     const ConstLoggerConfigPtr config_;
-    std::atomic<std::shared_ptr<Logger>> logger_;
+    std::once_flag init_logger_;
+    LoggerPtr logger_;
     std::unordered_map<std::string, LoggerManagerTreePtr> children_;
     std::mutex children_mutex_;
   };

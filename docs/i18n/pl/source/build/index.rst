@@ -119,17 +119,13 @@ lub ``main`` — teraz wskazują na kompilacje Iroha 2
 Obrazy community-forka na GHCR
 """"""""""""""""""""""""""""""
 
-CI forka ``baziorek/iroha1-cpp`` publikuje dodatkowo
-obrazy w **GitHub Container Registry** pod
-``ghcr.io/baziorek/iroha1-cpp``. Obecnie publikowany
-jest tylko obraz **builder** (zadania obrazu runtime
-``docker/release`` są wyłączone w workflow), z tagami
-dopasowanymi do nazw gałęzi — np. ``iroha1-main`` —
-oraz tagów release:
+W **GitHub Container Registry** obraz węzła to
+``ghcr.io/baziorek/iroha1-cpp/iroha``, a obraz do kompilacji to
+``ghcr.io/baziorek/iroha1-cpp/iroha-builder``. Przykład dla gałęzi z poprawkami:
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp:iroha1-main
+  docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
 Używaj go dokładnie jak ``hyperledger/iroha-builder``
 poniżej, ale pamiętaj, że jest zbudowany z bieżących

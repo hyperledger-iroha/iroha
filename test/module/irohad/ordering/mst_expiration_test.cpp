@@ -4,8 +4,9 @@
  */
 
 #include <chrono>
+#include <condition_variable>
 #include <memory>
-#include <thread>
+#include <mutex>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -48,23 +49,35 @@ namespace {
   /// repeat tasks (including the BatchesCache expiration check that runs
   /// every 10 seconds) actually fire, unlike with sync_subscription.
   struct ExpiredBatchesCollector {
-    std::vector<BatchPtr> batches;
+    struct State {
+      std::mutex mutex;
+      std::condition_variable received;
+      size_t count = 0;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
     std::shared_ptr<iroha::BaseSubscriber<
         bool,
         std::shared_ptr<shared_model::interface::TransactionBatch>>>
         subscriber;
 
-    explicit ExpiredBatchesCollector(
-        std::vector<BatchPtr> &target) {
+    ExpiredBatchesCollector() {
       subscriber = iroha::SubscriberCreator<
           bool,
           std::shared_ptr<shared_model::interface::TransactionBatch>>::
           template create<iroha::EventTypes::kOnMstExpiredBatches>(
               iroha::SubscriptionEngineHandlers::kNotifications,
-              [&target](
-                  auto &,
-                  std::shared_ptr<shared_model::interface::TransactionBatch>
-                      batch) { target.push_back(std::move(batch)); });
+              [state = state](auto &, BatchPtr) {
+                std::lock_guard lock(state->mutex);
+                ++state->count;
+                state->received.notify_one();
+              });
+    }
+
+    void expectOne() {
+      std::unique_lock lock(state->mutex);
+      ASSERT_TRUE(state->received.wait_for(
+          lock, std::chrono::seconds(25), [&] { return state->count != 0; }));
+      EXPECT_EQ(state->count, 1u);
     }
 
     ~ExpiredBatchesCollector() {
@@ -72,11 +85,6 @@ namespace {
         subscriber->unsubscribe();
     }
   };
-
-  void waitForExpiry(std::vector<BatchPtr> &expired) {
-    for (size_t i = 0; i < 250 && expired.empty(); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
 
   /// Holds the global subscription alive for the test duration and
   /// disposes the async dispatcher (joining its worker threads) on
@@ -98,16 +106,13 @@ namespace {
  */
 TEST(MstExpirationTest, BatchesCacheHonorsCustomExpirationRange) {
   SubscriptionGuard guard;
-  std::vector<BatchPtr> expired;
-  ExpiredBatchesCollector collector(expired);
+  ExpiredBatchesCollector collector;
 
   auto cache = std::make_shared<iroha::ordering::BatchesCache>(
       std::chrono::minutes(0));
   cache->insert(signOnce(makeUnsignedBatch()));
 
-  waitForExpiry(expired);
-
-  ASSERT_EQ(expired.size(), 1u);
+  collector.expectOne();
 }
 
 /**
@@ -119,8 +124,7 @@ TEST(MstExpirationTest, BatchesCacheHonorsCustomExpirationRange) {
  */
 TEST(MstExpirationTest, OrderingServiceForwardsExpirationTime) {
   SubscriptionGuard guard;
-  std::vector<BatchPtr> expired;
-  ExpiredBatchesCollector collector(expired);
+  ExpiredBatchesCollector collector;
 
   auto tx_cache =
       std::make_unique<NiceMock<iroha::ametsuchi::MockTxPresenceCache>>();
@@ -149,9 +153,7 @@ TEST(MstExpirationTest, OrderingServiceForwardsExpirationTime) {
 
   service->onBatches({signOnce(makeUnsignedBatch())});
 
-  waitForExpiry(expired);
-
-  ASSERT_EQ(expired.size(), 1u);
+  collector.expectOne();
 }
 
 /**
@@ -162,8 +164,7 @@ TEST(MstExpirationTest, OrderingServiceForwardsExpirationTime) {
  */
 TEST(MstExpirationTest, OrderingServiceHonorsMstDisabled) {
   SubscriptionGuard guard;
-  std::vector<BatchPtr> expired;
-  ExpiredBatchesCollector collector(expired);
+  ExpiredBatchesCollector collector;
 
   auto tx_cache =
       std::make_unique<NiceMock<iroha::ametsuchi::MockTxPresenceCache>>();
@@ -193,7 +194,5 @@ TEST(MstExpirationTest, OrderingServiceHonorsMstDisabled) {
 
   service->onBatches({signOnce(makeUnsignedBatch())});
 
-  waitForExpiry(expired);
-
-  ASSERT_EQ(expired.size(), 1u);
+  collector.expectOne();
 }

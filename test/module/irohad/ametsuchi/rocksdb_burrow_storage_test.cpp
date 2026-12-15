@@ -206,6 +206,12 @@ TEST_F(RocksdbBurrowStorageTest, Store2LogsWithNoTopics) {
 
   // then
   checkLogs({log1, log2});
+  for (uint64_t id = 0; id < 2; ++id) {
+    auto log = forCallEngineLogs(*common_, callId(), id);
+    IROHA_ASSERT_RESULT_VALUE(log);
+    ASSERT_TRUE(log.assumeValue());
+    EXPECT_EQ(parseLogValue(*log.assumeValue()).data, id == 0 ? data1 : data2);
+  }
 }
 
 TEST_F(RocksdbBurrowStorageTest, StoreLogWith3Topics) {

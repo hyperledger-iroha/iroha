@@ -77,12 +77,12 @@ Iroha イメージ
 GHCR のコミュニティフォークイメージ
 """"""""""""""""""""""""""""""""""""""
 
-``baziorek/iroha1-cpp`` フォークの CI は、イメージを追加で **GitHub Container Registry** の ``ghcr.io/baziorek/iroha1-cpp`` に公開しています。
-現在は **builder** イメージのみが公開されています（ワークフローでランタイムの ``docker/release`` イメージジョブは無効になっています）。タグはブランチ名に一致します — 例えば ``iroha1-main`` — およびリリースタグです:
+**GitHub Container Registry** では、ノード用の ``ghcr.io/baziorek/iroha1-cpp/iroha`` と
+ビルド用の ``ghcr.io/baziorek/iroha1-cpp/iroha-builder`` が別々に公開されています。修正ブランチの例:
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp:iroha1-main
+  docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
 以下の ``hyperledger/iroha-builder`` とまったく同じように使用できますが、現在のフォークソースからビルドされているため、そのツールチェーンはリポジトリが今日必要とするものと一致していることに注意してください。
 

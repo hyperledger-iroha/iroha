@@ -177,15 +177,11 @@ inline void sendTransactionAndPrintStatus(
 
 inline void sendBatchAndPrintStatus(
         GrpcClient& client,
-        const std::vector<Transaction>& transactions)
+        const TxList& tx_list)
 {
-    TxList tx_list;
-    for (const auto& tx : transactions) {
-        *tx_list.add_transactions() = tx;
-    }
     client.send(tx_list);
 
-    for (const auto& tx : transactions) {
+    for (const auto& tx : tx_list.transactions()) {
         const auto hash = getTransactionHash(tx);
         std::cout << "Transaction hash = " << hash
                   << ", creator = " << tx.payload().reduced_payload().creator_account_id()

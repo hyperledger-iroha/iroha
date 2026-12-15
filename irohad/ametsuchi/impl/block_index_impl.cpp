@@ -78,7 +78,7 @@ void BlockIndexImpl::index(const shared_model::interface::Block &block) {
     const TxPosition position{height, static_cast<size_t>(tx.index())};
 
     indexer_->committedTxHash(
-        position, tx.value().createdTime(), tx.value().hash());
+        position, tx.value().createdTime(), tx.value().hash(), creator_id);
     makeAccountAssetIndex(creator_id,
                           tx.value().hash(),
                           tx.value().createdTime(),

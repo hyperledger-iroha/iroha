@@ -89,7 +89,7 @@ void addKeyAndSetQuorum(
 
 void addKeysAndSetQuorum();
 
-std::vector<Transaction> fetchPendingTransactions(
+TxList fetchPendingTransactions(
         const iroha::keypair_t& keypair,
         const std::string& account_id);
 
@@ -180,7 +180,7 @@ void addKeysAndSetQuorum()
     addKeyAndSetQuorum(kBobAccount, bob_keys[0], bob_keys[1]);
 }
 
-std::vector<Transaction> fetchPendingTransactions(
+TxList fetchPendingTransactions(
         const iroha::keypair_t& keypair,
         const std::string& account_id)
 {
@@ -195,10 +195,9 @@ std::vector<Transaction> fetchPendingTransactions(
                     + response.error_response().message());
     }
 
-    std::vector<Transaction> transactions;
-    for (const auto& tx : response.transactions_response().transactions()) {
-        transactions.push_back(tx);
-    }
+    TxList transactions;
+    *transactions.mutable_transactions() =
+        response.transactions_response().transactions();
     return transactions;
 }
 
@@ -212,18 +211,14 @@ void aliceCreatesExchangeBatch()
     bob_tx_builder.transferAsset(kBobAccount, kAliceAccount, kDoge,
                                  "", kExchangeDoge);
 
-    std::vector<Transaction> transactions{
-        alice_tx_builder.getTransaction(),
-        bob_tx_builder.getTransaction()};
-
     // atomic batch meta must be set before signing (it is part of the payload)
-    TxBatch tx_batch;
-    tx_batch.batch(transactions, true);
+    auto transactions = TxBatch{}.batchCopy(
+        {alice_tx_builder.getTransaction(), bob_tx_builder.getTransaction()});
 
     // alice signs with all her keys (quorum = 2); bob's tx is left unsigned
     // - it will be signed by bob when he accepts the exchange
     for (const auto& key : alice_keys) {
-        addSignature(transactions[0], key);
+        addSignature(*transactions.mutable_transactions(0), key);
     }
 
     sendBatchAndPrintStatus(*client, transactions);
@@ -233,7 +228,7 @@ void bobAcceptsExchangeRequest()
 {
     auto transactions = fetchPendingTransactions(bob_keys[0], kBobAccount);
 
-    for (auto& tx : transactions) {
+    for (auto& tx : *transactions.mutable_transactions()) {
         if (tx.payload().reduced_payload().creator_account_id() == kAliceAccount) {
             // signatures of the initiator are cleared so that the batch
             // reaches the MST engine with only bob's signatures
@@ -256,7 +251,7 @@ void bobDeclinesExchangeRequest()
 
     auto transactions = fetchPendingTransactions(bob_keys[0], kBobAccount);
 
-    for (auto& tx : transactions) {
+    for (auto& tx : *transactions.mutable_transactions()) {
         if (tx.payload().reduced_payload().creator_account_id() == kAliceAccount) {
             tx.mutable_signatures()->Clear();
         } else {

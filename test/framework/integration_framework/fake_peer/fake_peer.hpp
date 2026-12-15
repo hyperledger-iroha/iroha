@@ -6,12 +6,12 @@
 #ifndef INTEGRATION_FRAMEWORK_FAKE_PEER_HPP_
 #define INTEGRATION_FRAMEWORK_FAKE_PEER_HPP_
 
-#include <atomic>
 #include <boost/core/noncopyable.hpp>
 #include <memory>
 #include <rxcpp/rx-observable-fwd.hpp>
 #include <string>
 
+#include "cache/single_pointer_cache.hpp"
 #include "common/result_fwd.hpp"
 #include "consensus/yac/transport/impl/consensus_service_impl.hpp"
 #include "framework/integration_framework/fake_peer/proposal_storage.hpp"
@@ -253,7 +253,7 @@ namespace integration_framework::fake_peer {
 
     std::shared_ptr<iroha::consensus::yac::YacCryptoProvider> yac_crypto_;
 
-    std::atomic<std::shared_ptr<Behaviour>> behaviour_;
+    iroha::cache::SinglePointerCache<Behaviour> behaviour_;
     std::shared_ptr<BlockStorage> block_storage_;
     ProposalStorage proposal_storage_;
   };

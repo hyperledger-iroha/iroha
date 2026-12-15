@@ -122,12 +122,10 @@ węzeł Irohy w kontenerze Docker:
 
 .. note:: Obraz ``hyperledger/iroha:1.6.0`` to ostatni oficjalny build
   upstream Irohy 1. **Nie używaj** tagu ``:latest`` — to nieaktualny
-  obraz z 2022. Ten fork nie publikuje własnego obrazu runtime Dockera;
-  dla builda forka użyj pakietów release'owych (deb/rpm/AppImage) lub
-  buduj ze źródeł (zobacz :ref:`build-guide`). CI forka publikuje natomiast
-  obraz **buildera** pod adresem
-  ``ghcr.io/baziorek/iroha1-cpp:iroha1-main`` do kompilacji Irohy w
-  Dockerze — zobacz :ref:`build-guide`.
+  obraz z 2022. Aby uruchomić kandydata z poprawkami, użyj obrazu
+  ``ghcr.io/baziorek/iroha1-cpp/iroha:release-1.6.1-correctionsAfterReview``.
+  Jest to tag gałęzi, a nie stabilne wydanie. Do kompilacji służy odrębny
+  obraz ``ghcr.io/baziorek/iroha1-cpp/iroha-builder`` — zobacz :ref:`build-guide`.
 
 .. note:: Jeśli używasz Irohy z RocksDB, dodaj ``--entrypoint irohad``
   do parametrów, żeby pominąć sprawdzanie kontenera PostgreSQL.

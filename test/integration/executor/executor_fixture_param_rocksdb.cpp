@@ -22,7 +22,6 @@
 #include "framework/result_gtest_checkers.hpp"
 #include "framework/test_logger.hpp"
 #include "logger/logger_manager.hpp"
-#include "module/irohad/ametsuchi/mock_block_storage.hpp"
 #include "module/irohad/ametsuchi/mock_vm_caller.hpp"
 #include "module/irohad/pending_txs_storage/pending_txs_storage_mock.hpp"
 #include "module/shared_model/interface_mocks.hpp"
@@ -38,7 +37,9 @@ namespace fs = std::filesystem;
 namespace {
   std::pair<ExecutorItfTarget, std::shared_ptr<RocksDBContext>>
   createRocksDBExecutorItfTarget(
-      std::shared_ptr<iroha::ametsuchi::RocksDBPort> db_port, VmCaller &);
+      std::shared_ptr<iroha::ametsuchi::RocksDBPort> db_port,
+      BlockStorage &block_storage,
+      VmCaller &);
 }  // namespace
 
 RocksDBExecutorTestParam::RocksDBExecutorTestParam() {
@@ -47,20 +48,20 @@ RocksDBExecutorTestParam::RocksDBExecutorTestParam() {
   db_port_->initialize(db_name_);
 
   auto const &[executor_itf_target, db] =
-      createRocksDBExecutorItfTarget(db_port_, *vm_caller_);
+      createRocksDBExecutorItfTarget(db_port_, block_storage_, *vm_caller_);
   executor_itf_target_ = executor_itf_target;
   db_context_ = db;
   common_ = std::make_unique<iroha::ametsuchi::RocksDbCommon>(db_context_);
 
   block_indexer_ = std::make_shared<BlockIndexImpl>(
-      std::make_unique<RocksDBIndexer>(
-          std::make_shared<RocksDBContext>(db_port_)),
+      std::make_unique<RocksDBIndexer>(db_context_),
       getTestLogger("RocksDBIndexer"));
 }
 
 RocksDBExecutorTestParam::~RocksDBExecutorTestParam() = default;
 
 void RocksDBExecutorTestParam::clearBackendState() {
+  block_storage_.clear();
   db_port_.reset();
   executor_itf_target_.query_executor.reset();
   executor_itf_target_.command_executor.reset();
@@ -72,14 +73,13 @@ void RocksDBExecutorTestParam::clearBackendState() {
   db_port_->initialize(db_name_);
 
   auto const &[executor_itf_target, db] =
-      createRocksDBExecutorItfTarget(db_port_, *vm_caller_);
+      createRocksDBExecutorItfTarget(db_port_, block_storage_, *vm_caller_);
   executor_itf_target_ = executor_itf_target;
   db_context_ = db;
   common_ = std::make_unique<iroha::ametsuchi::RocksDbCommon>(db_context_);
 
   block_indexer_ = std::make_shared<BlockIndexImpl>(
-      std::make_unique<RocksDBIndexer>(
-          std::make_shared<RocksDBContext>(db_port_)),
+      std::make_unique<RocksDBIndexer>(db_context_),
       getTestLogger("RocksDBIndexer"));
 }
 
@@ -110,37 +110,16 @@ executor_testing::getExecutorTestParamRocksDB() {
 }
 
 namespace {
-  class RocksDBSpecificQueryExecutorWrapper
-      : public RocksDbSpecificQueryExecutor {
-   public:
-    RocksDBSpecificQueryExecutorWrapper(
-        std::shared_ptr<iroha::ametsuchi::RocksDBContext> db_context,
-        std::unique_ptr<BlockStorage> block_storage,
-        std::shared_ptr<PendingTransactionStorage> pending_txs_storage,
-        std::shared_ptr<shared_model::interface::QueryResponseFactory>
-            response_factory,
-        std::shared_ptr<shared_model::interface::PermissionToString>
-            perm_converter)
-        : RocksDbSpecificQueryExecutor(db_context,
-                                       *block_storage,
-                                       std::move(pending_txs_storage),
-                                       std::move(response_factory),
-                                       std::move(perm_converter)),
-          block_storage_(std::move(block_storage)) {}
-
-   private:
-    std::unique_ptr<BlockStorage> block_storage_;
-  };
-
   std::pair<ExecutorItfTarget, std::shared_ptr<RocksDBContext>>
   createRocksDBExecutorItfTarget(
       std::shared_ptr<iroha::ametsuchi::RocksDBPort> db_port,
+      BlockStorage &block_storage,
       VmCaller &vm_caller) {
     ExecutorItfTarget target;
     auto db_context = std::make_shared<RocksDBContext>(db_port);
-    auto query_executor = std::make_shared<RocksDBSpecificQueryExecutorWrapper>(
+    auto query_executor = std::make_shared<RocksDbSpecificQueryExecutor>(
         db_context,
-        std::make_unique<MockBlockStorage>(),
+        block_storage,
         std::make_shared<MockPendingTransactionStorage>(),
         std::make_shared<shared_model::proto::ProtoQueryResponseFactory>(),
         std::make_shared<shared_model::proto::ProtoPermissionToString>());

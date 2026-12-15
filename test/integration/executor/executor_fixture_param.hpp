@@ -9,6 +9,7 @@
 #include "framework/executor_itf/executor_itf_param.hpp"
 
 #include <gtest/gtest.h>
+#include "ametsuchi/impl/in_memory_block_storage.hpp"
 #include "interfaces/common_objects/types.hpp"
 #include "main/subscription.hpp"
 
@@ -52,6 +53,7 @@ namespace executor_testing {
     /// Implementations must define this to provide backend description.
     virtual std::string toString() const = 0;
 
+    iroha::ametsuchi::InMemoryBlockStorage block_storage_;
     std::unique_ptr<iroha::ametsuchi::MockVmCaller> vm_caller_;
     std::shared_ptr<iroha::Subscription> subscription_manager_;
   };

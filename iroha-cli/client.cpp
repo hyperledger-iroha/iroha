@@ -17,9 +17,9 @@ namespace iroha_cli {
                        const std::optional<iroha_lib::TlsOptions> &tls)
       : client_(std::move(target_ip), port, tls) {}
 
-  CliClient::Response<iroha::protocol::ToriiResponse> CliClient::sendTx(
+  CliClient::SubmissionResult CliClient::sendTx(
       const iroha::protocol::Transaction &tx) {
-    CliClient::Response<iroha::protocol::ToriiResponse> response;
+    SubmissionResult response;
     response.status = client_.send(tx);
     if (not response.status.ok()) {
       return response;
@@ -36,15 +36,34 @@ namespace iroha_cli {
         iroha::protocol::TxStatus::STATELESS_VALIDATION_FAILED,
         iroha::protocol::TxStatus::STATEFUL_VALIDATION_FAILED};
 
-    const auto tx_hash = iroha::hash(tx).to_hexstring();
+    response.tx_hash = iroha::hash(tx).to_hexstring();
+
+    // Bound the whole wait: each status RPC gets its own deadline and the
+    // poll loop stops at an overall deadline, so 25 attempts cannot turn
+    // into an unbounded hang on a sick endpoint.
+    const auto poll_deadline =
+        std::chrono::system_clock::now() + std::chrono::seconds(30);
+    const auto rpc_deadline = std::chrono::seconds(5);
+
     for (int attempt = 0; attempt < 25; ++attempt) {
-      const auto status = client_.getTxStatus(tx_hash, &response.answer);
-      if (status.ok()
-          && final_statuses.count(response.answer.tx_status()) != 0) {
+      const auto now = std::chrono::system_clock::now();
+      if (now >= poll_deadline) {
         break;
+      }
+      const auto deadline = std::min(now + rpc_deadline, poll_deadline);
+
+      iroha::protocol::ToriiResponse poll_answer;
+      const auto status =
+          client_.getTxStatus(response.tx_hash, &poll_answer, deadline);
+      if (status.ok()) {
+        response.last_status = std::move(poll_answer);
+        if (final_statuses.count(response.last_status->tx_status()) != 0) {
+          break;
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+
     return response;
   }
 

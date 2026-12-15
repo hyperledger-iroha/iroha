@@ -87,20 +87,20 @@ Community-fork images on GHCR
 The ``baziorek/iroha1-cpp`` fork's CI publishes images to
 **GitHub Container Registry**:
 
-- ``ghcr.io/baziorek/iroha1-cpp`` — the **runtime** image (same
+- ``ghcr.io/baziorek/iroha1-cpp/iroha`` — the **runtime** image (same
   ``docker/release`` Dockerfile as the release packages; a drop-in
   replacement for ``hyperledger/iroha``). See
   :ref:`fork-docker-image` for usage.
-- ``ghcr.io/baziorek/iroha1-cpp-builder`` — the **builder** image with
+- ``ghcr.io/baziorek/iroha1-cpp/iroha-builder`` — the **builder** image with
   the full toolchain, used exactly like ``hyperledger/iroha-builder``
   below but built from the current fork sources.
 
-Tags match branch names and release tags (e.g. ``main``, ``1.6.1-rc1``;
-the runtime image also has ``latest``):
+Use a tag published in the corresponding namespace. For example, to pull
+the builder for the corrections candidate:
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp-builder:main
+  docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
 
 Iroha Builder
@@ -197,7 +197,7 @@ to install all environment dependencies with Homebrew:
 .. code-block:: shell
 
   xcode-select --install
-  brew install cmake go pkg-config coreutils ninja git gcc@9
+  brew install cmake pkgconf autoconf automake libtool ninja git
 
 .. hint:: To install the Homebrew itself please run
 

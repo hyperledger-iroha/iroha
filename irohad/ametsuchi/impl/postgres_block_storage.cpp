@@ -17,6 +17,15 @@ using namespace iroha::ametsuchi;
 
 using shared_model::interface::types::HeightType;
 
+boost::optional<std::unique_ptr<shared_model::interface::Block>>
+iroha::ametsuchi::fetchBlockWithSession(const BlockStorage &store,
+                                        soci::session &sql,
+                                        HeightType height) {
+  if (auto pg = dynamic_cast<const PostgresBlockStorage *>(&store))
+    return pg->fetch(sql, height);
+  return store.fetch(height);
+}
+
 iroha::expected::Result<std::unique_ptr<PostgresBlockStorage>, std::string>
 PostgresBlockStorage::create(
     std::shared_ptr<PoolWrapper> pool_wrapper,
@@ -133,8 +142,18 @@ PostgresBlockStorage::parseBlock(
 
 boost::optional<std::unique_ptr<shared_model::interface::Block>>
 PostgresBlockStorage::fetch(
-    shared_model::interface::types::HeightType height) const {
+    shared_model::interface::types::HeightType height) const try {
   soci::session sql(*pool_wrapper_->connection_pool_);
+  return fetch(sql, height);
+} catch (const std::exception &e) {
+  log_->error("Failed to fetch block {}: {}", height, e.what());
+  return boost::none;
+}
+
+boost::optional<std::unique_ptr<shared_model::interface::Block>>
+PostgresBlockStorage::fetch(
+    soci::session &sql,
+    shared_model::interface::types::HeightType height) const {
   using QueryTuple = boost::tuple<boost::optional<std::string>>;
   QueryTuple row;
   try {
@@ -156,6 +175,21 @@ std::map<shared_model::interface::types::HeightType,
          std::unique_ptr<shared_model::interface::Block>>
 PostgresBlockStorage::fetchBlocks(
     const std::vector<shared_model::interface::types::HeightType> &heights)
+    const try {
+  if (heights.empty())
+    return {};
+  soci::session sql(*pool_wrapper_->connection_pool_);
+  return fetchBlocks(sql, heights);
+} catch (const std::exception &e) {
+  log_->error("Failed to fetch blocks: {}", e.what());
+  return {};
+}
+
+std::map<shared_model::interface::types::HeightType,
+         std::unique_ptr<shared_model::interface::Block>>
+PostgresBlockStorage::fetchBlocks(
+    soci::session &sql,
+    const std::vector<shared_model::interface::types::HeightType> &heights)
     const {
   std::map<shared_model::interface::types::HeightType,
            std::unique_ptr<shared_model::interface::Block>>
@@ -173,14 +207,14 @@ PostgresBlockStorage::fetchBlocks(
     heights_list += std::to_string(heights[i]);
   }
 
-  soci::session sql(*pool_wrapper_->connection_pool_);
-  using QueryTuple =
-      boost::tuple<shared_model::interface::types::HeightType, std::string>;
-  soci::rowset<QueryTuple> rowset(
-      sql.prepare << "SELECT height, block_data FROM " << table_name_
-                  << " WHERE height IN (" << heights_list << ")");
-
+  // SOCI executes the SELECT while constructing the rowset.
   try {
+    using QueryTuple =
+        boost::tuple<shared_model::interface::types::HeightType, std::string>;
+    soci::rowset<QueryTuple> rowset(
+        sql.prepare << "SELECT height, block_data FROM " << table_name_
+                    << " WHERE height IN (" << heights_list << ")");
+
     for (auto &row : rowset) {
       auto height = boost::get<0>(row);
       if (auto block = parseBlock(height, boost::get<1>(row))) {
@@ -222,7 +256,6 @@ iroha::expected::Result<void, std::string> PostgresBlockStorage::forEach(
   return block_height_range_ |
              [this,
               &function](auto range) -> expected::Result<void, std::string> {
-    soci::session sql(*pool_wrapper_->connection_pool_);
     while (range.min <= range.max) {
       auto maybe_block = this->fetch(range.min);
       if (maybe_block) {

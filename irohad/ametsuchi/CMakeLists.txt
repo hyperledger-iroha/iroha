@@ -124,6 +124,7 @@ target_link_libraries(proto_specific_query_executor
     )
 
 add_library(ametsuchi
+    impl/account_detail_json.cpp
     impl/storage_base.cpp
     impl/storage_impl.cpp
     impl/rocksdb_storage_impl.cpp
@@ -141,6 +142,7 @@ add_library(ametsuchi
     impl/rocksdb_settings_query.cpp
     impl/rocksdb_block_query.cpp
     impl/executor_common.cpp
+    impl/receipt_transaction.cpp
     impl/command_executor.cpp
     impl/postgres_command_executor.cpp
     impl/wsv_restorer_impl.cpp
@@ -222,7 +224,9 @@ if(USE_BURROW)
     target_link_libraries(default_vm_call INTERFACE burrow_vm_caller)
 endif()
 
+find_package(nlohmann_json CONFIG REQUIRED)
 target_link_libraries(ametsuchi
+    nlohmann_json::nlohmann_json
     default_vm_call
     pg_connection_init
     rdb_connection_init

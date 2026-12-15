@@ -33,16 +33,19 @@ namespace iroha::ametsuchi {
       std::unique_ptr<BlockStorage> block_storage,
       logger::LoggerManagerTreePtr log_manager)
       : ledger_state_(std::move(ledger_state)),
+        initial_height_(ledger_state_ ? (*ledger_state_)->top_block_info.height
+                                      : 0),
         db_tx_(command_executor->dbSession()),
         wsv_command_(std::move(wsv_command)),
         peer_query_(std::move(peer_query)),
         block_index_(std::move(block_index)),
         transaction_executor_(
-            std::make_unique<TransactionExecutor>(std::move(command_executor))),
+            std::make_unique<TransactionExecutor>(command_executor)),
         block_storage_(std::move(block_storage)),
         committed(false),
         log_(log_manager->getLogger()) {
     db_tx_.begin();
+    command_executor->setReceiptStaging(block_storage_);
   }
 
   bool MutableStorageImpl::applyBlockIf(
@@ -136,6 +139,14 @@ namespace iroha::ametsuchi {
     return ledger_state_;
   }
 
+  std::optional<iroha::TopBlockInfo> MutableStorageImpl::getTopBlockInfo()
+      const {
+    if (not ledger_state_) {
+      return std::nullopt;
+    }
+    return (*ledger_state_)->top_block_info;
+  }
+
   expected::Result<MutableStorage::CommitResult, std::string>
   MutableStorageImpl::commit(BlockStorage &block_storage) && {
     if (committed) {
@@ -145,9 +156,25 @@ namespace iroha::ametsuchi {
     if (not ledger_state_) {
       return "Tried to commit mutable storage with no blocks applied.";
     }
-    return block_storage_->forEach([&block_storage](auto const &block)
+    return block_storage_->forEach([this, &block_storage](auto const &block)
                                        -> expected::Result<void, std::string> {
       if (not block_storage.insert(block)) {
+        // A previous attempt can persist the block and then fail its WSV
+        // commit. Only the exact ledger block makes this append idempotent.
+        if (block->height() <= initial_height_) {
+          return std::format("Block {} was already applied", block->height());
+        }
+        try {
+          auto stored = block_storage.fetch(block->height());
+          if (stored && *stored && (*stored)->height() == block->height()
+              && (*stored)->hash() == block->hash()) {
+            return {};
+          }
+        } catch (const std::exception &e) {
+          return std::format("Could not verify existing block {}: {}",
+                             block->height(),
+                             e.what());
+        }
         return std::format("Failed to insert block {}", *block);
       }
       return {};

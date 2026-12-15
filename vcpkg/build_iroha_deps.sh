@@ -3,7 +3,7 @@ set -xeuo pipefail
 shopt -s nullglob
 
 vcpkg_path="${1:-$(pwd)/vcpkg-build}"
-script_dir=$(dirname $(realpath ${BASH_SOURCE[0]}))
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 VCPKG_REF=${VCPKG_REF:-$(head -1 "$script_dir/VCPKG_COMMIT_SHA")}
 VCPKG_REF=${VCPKG_REF:-2021.05.12}
 
@@ -25,7 +25,6 @@ done
 
 # MANIFEST_ROOT=$(realpath $script_dir/..)
 # MANIFEST_ROOT=$(git -C $script_dir rev-parse --show-toplevel)
-BINARYCACHE_PATH=$(realpath $vcpkg_path)/binarycache
 INSTALL_ROOT=$vcpkg_path/installed
 
 ## Address error message "Environment variable VCPKG_FORCE_SYSTEM_BINARIES must be set on arm, s390x, and ppc64le platforms"
@@ -91,10 +90,13 @@ bootstrap
 case usual-mode in
    usual-mode)
       ## The old lamp way to install without manifests
-      ## NOTE: mapfile+array is required - specs like soci[boost,postgresql]
-      ## contain glob characters and must not be pathname-expanded
-      ## (nullglob above would silently drop them).
-      mapfile -t deps_list < <(tr -d '\r' < "$script_dir/VCPKG_DEPS_LIST")
+      # Stock macOS Bash has no mapfile. Keep each feature spec a single
+      # argument, including brackets, CRLF input and an unterminated last line.
+      deps_list=()
+      while IFS= read -r dep || [[ -n "$dep" ]]; do
+         dep=${dep%$'\r'}
+         [[ -z "$dep" ]] || deps_list+=("$dep")
+      done < "$script_dir/VCPKG_DEPS_LIST"
       ## Retry: a transient download error (e.g. HTTP 504 for a port patch
       ## from github.com) fails the whole install; already built ports are
       ## kept, so a retry only redoes the failed and remaining ones.

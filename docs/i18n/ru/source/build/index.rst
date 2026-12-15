@@ -84,15 +84,13 @@ Docker
 Образы форка на GHCR
 """""""""""""""""""""
 
-CI форка ``baziorek/iroha1-cpp`` дополнительно публикует образы в
-**GitHub Container Registry** под ``ghcr.io/baziorek/iroha1-cpp``.
-В настоящее время публикуется только образ **builder** (задачи runtime-
-образов ``docker/release`` отключены в workflow) с тегами,
-совпадающими с именами веток — например, ``iroha1-main`` — и релизными тегами:
+В **GitHub Container Registry** образ узла публикуется как
+``ghcr.io/baziorek/iroha1-cpp/iroha``, а образ для сборки — как
+``ghcr.io/baziorek/iroha1-cpp/iroha-builder``. Пример для ветки с исправлениями:
 
 .. code-block:: shell
 
-  docker pull ghcr.io/baziorek/iroha1-cpp:iroha1-main
+  docker pull ghcr.io/baziorek/iroha1-cpp/iroha-builder:release-1.6.1-correctionsAfterReview
 
 Используйте его точно так же, как ``hyperledger/iroha-builder`` ниже, но учтите, что он
 собран из текущих исходников форка, поэтому его набор инструментов соответствует тому, что нужно

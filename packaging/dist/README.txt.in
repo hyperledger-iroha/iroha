@@ -28,10 +28,10 @@ iroha-lib/
 
 Notes
 -----
-* Built with the platform toolchain shipped in this archive; consumers
-  must use a compatible compiler.
+* Consumers must use a compiler and third-party dependency versions
+  compatible with those used to build the SDK.
 * iroha-lib additionally requires the third-party dependencies
-  (protobuf, gRPC, Boost, spdlog, rapidjson, gflags, fmt, OpenSSL) -
+  (protobuf, gRPC, Boost, iroha-ed25519, spdlog, rapidjson, gflags, fmt, OpenSSL) -
   install them with vcpkg or provide your own builds.
 * TLS support: pass --tls_root_cert to iroha-cli / use TlsOptions in
   iroha-lib for one-way TLS to torii.

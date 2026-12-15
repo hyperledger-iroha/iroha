@@ -18,6 +18,7 @@
 #include <rocksdb/table.h>
 #include <rocksdb/utilities/transaction.h>
 #include <rocksdb/utilities/transaction_db.h>
+#include "ametsuchi/impl/account_detail_json.hpp"
 #include "ametsuchi/impl/database_cache/cache.hpp"
 #include "ametsuchi/impl/executor_common.hpp"
 #include "common/disable_warnings.h"
@@ -2416,6 +2417,7 @@ namespace iroha::ametsuchi {
                               : std::numeric_limits<uint64_t>::max();
     bool found = !pagination || !pagination->first;
     bool have_entries = false;
+    bool has_nul = false;
 
     // TODO(iceseer): find first entry by log(N)
     total = 0ull;
@@ -2462,9 +2464,8 @@ namespace iroha::ametsuchi {
 
           result += '\"';
           result += cur_key;
-          result += "\": \"";
-          result += value.ToStringView();
-          result += '\"';
+          result += "\": ";
+          has_nul |= appendRocksDetailValue(result, value.ToStringView());
 
           return true;
         },
@@ -2481,6 +2482,9 @@ namespace iroha::ametsuchi {
                                     "Invalid pagination.");
 
     result += result.size() == 1ull ? "}" : "}}";
+    if (has_nul) {
+      canonicalizeRocksDetails(result);
+    }
     return result;
   }
 

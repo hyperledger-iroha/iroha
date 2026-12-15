@@ -7,6 +7,7 @@
 #define IROHA_MUTABLE_STORAGE_HPP
 
 #include <functional>
+#include <optional>
 
 #include "ametsuchi/block_storage.hpp"
 #include "ametsuchi/ledger_state.hpp"
@@ -44,7 +45,7 @@ namespace iroha {
 
       struct CommitResult {
         std::shared_ptr<const LedgerState> ledger_state;
-        std::unique_ptr<BlockStorage> block_storage;
+        std::shared_ptr<BlockStorage> block_storage;
       };
 
       /**
@@ -70,6 +71,16 @@ namespace iroha {
       /// and the global WSV.
       virtual expected::Result<MutableStorage::CommitResult, std::string>
       commit(BlockStorage &block_storage) && = 0;
+
+      /**
+       * Top block info of the ledger state this storage snapshot is based
+       * on; advances with each applied block. This is the applied
+       * world-state tip, which can lag behind the block store: persistent
+       * blocks are inserted before the world-state transaction commits.
+       * @return top block info, or std::nullopt if the backing store has
+       * no committed blocks yet
+       */
+      virtual std::optional<iroha::TopBlockInfo> getTopBlockInfo() const = 0;
 
       virtual ~MutableStorage() = default;
     };

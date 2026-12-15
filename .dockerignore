@@ -1,0 +1,5 @@
+# Legacy builders do not read docker/develop/Dockerfile.dockerignore.
+.git
+build
+build-*
+vcpkg-build*

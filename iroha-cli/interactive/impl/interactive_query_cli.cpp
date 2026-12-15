@@ -13,9 +13,8 @@
 #include "datetime/time.hpp"
 #include "grpc_response_handler.hpp"
 #include "interactive/interactive_query_cli.hpp"
+#include "interactive/proto_json_io.hpp"
 #include "logger/logger.hpp"
-#include "model/converters/json_query_factory.hpp"
-#include "model/converters/pb_query_factory.hpp"
 #include "model/queries/get_asset_info.hpp"
 #include "model/queries/get_roles.hpp"
 
@@ -157,7 +156,9 @@ namespace iroha_cli {
 
       auto res = handleParse<std::shared_ptr<iroha_lib::Query>>(
           this, line, query_handlers_, query_params_map_);
-      if (not res) {
+      // Parsers signal failure with a null shared_ptr inside an engaged
+      // optional - reject it before assigning query_.
+      if (not res || not res.value()) {
         // Continue parsing
         return true;
       }
@@ -204,14 +205,21 @@ namespace iroha_cli {
     InteractiveQueryCli::parseGetTransactions(QueryParams params) {
       // Parser definition: hash1 hash2 ...
       // NOTE: lib QueryGenerator expects raw (non-hex) hash strings and
-      // hex-encodes them itself.
+      // hex-encodes them itself. A transaction hash is 32 bytes, so each
+      // argument must be exactly 64 hex characters - reject invalid input
+      // here instead of silently dropping it from the query.
       std::vector<std::string> tx_hashes;
-      std::for_each(
-          params.begin(), params.end(), [&tx_hashes](auto const &hex_hash) {
-            if (auto raw = iroha::hexstringToBytestring(hex_hash)) {
-              tx_hashes.push_back(*raw);
-            }
-          });
+      for (auto const &hex_hash : params) {
+        if (auto raw = iroha::hexstringToBytestring(hex_hash);
+            raw && raw->size() == 32) {
+          tx_hashes.push_back(*raw);
+        } else {
+          std::cout << "Invalid transaction hash '" << hex_hash
+                    << "' - expected 64 hexadecimal characters"
+                    << std::endl;
+          return nullptr;
+        }
+      }
       auto query = makeQuery();
       query->getTransactions(creator_, tx_hashes);
       return query;
@@ -282,6 +290,19 @@ namespace iroha_cli {
     bool InteractiveQueryCli::parseSaveFile(QueryParams params) {
       const auto signed_query = query_->signAndAddSignature();
 
+      // Serialize the signed protobuf query directly to JSON BEFORE
+      // touching the destination file - opening the ofstream truncates
+      // an existing file, so a failed conversion must not reach that
+      // point. The proto JSON mapping preserves the exact signed
+      // payload (the legacy model converters can drop query pagination
+      // or reorder fields), and the round-trip check rejects any
+      // representation that would not verify the signature.
+      auto json_string = serializeSignedProtoToJson(signed_query);
+      if (iroha::expected::hasError(json_string)) {
+        std::cout << json_string.assumeError() << std::endl;
+        return true;
+      }
+
       auto path = params[0];
       std::ofstream output_file(path);
       if (not output_file) {
@@ -290,19 +311,7 @@ namespace iroha_cli {
         return true;
       }
 
-      // Convert proto query back to the model one for JSON output
-      auto model_query =
-          iroha::model::converters::PbQueryFactory(pb_qry_factory_log_)
-              .deserialize(signed_query);
-      if (not model_query) {
-        std::cout << "Cannot serialize query" << std::endl;
-        return true;
-      }
-
-      iroha::model::converters::JsonQueryFactory json_factory(
-          json_qry_factory_log_);
-      auto json_string = json_factory.serialize(*model_query);
-      output_file << json_string;
+      output_file << json_string.assumeValue();
       std::cout << "Successfully saved!" << std::endl;
       printEnd();
       // Stop parsing

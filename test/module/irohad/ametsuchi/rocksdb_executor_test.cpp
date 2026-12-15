@@ -965,7 +965,7 @@ namespace iroha::ametsuchi {
         execute(*mock_command_factory->constructCreateDomain(domain2_id, role));
 
     std::vector<std::string> query_args{domain2_id};
-    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 4, query_args);
+    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 3, query_args);
   }
 
   /**
@@ -979,7 +979,7 @@ namespace iroha::ametsuchi {
         *mock_command_factory->constructCreateDomain(domain2_id, another_role));
 
     std::vector<std::string> query_args{another_role};
-    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 3, query_args);
+    CHECK_ERROR_CODE_AND_MESSAGE(cmd_result, 4, query_args);
   }
 
   /**

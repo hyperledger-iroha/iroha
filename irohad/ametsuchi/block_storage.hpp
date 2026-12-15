@@ -19,6 +19,10 @@
 namespace iroha {
   namespace ametsuchi {
 
+    /// Upper bound on blocks decoded into memory by a single batched
+    /// fetchBlocks call; callers fetching larger ranges must chunk them.
+    inline constexpr size_t kBlockFetchBatchSize = 100;
+
     /**
      * Append-only block storage interface
      */

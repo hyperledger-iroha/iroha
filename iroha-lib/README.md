@@ -16,8 +16,17 @@ of the full Iroha build.
 
 ## Installation
 
-`iroha-lib` is a set of **static** libraries — there is no packaged install;
-you build it from sources and link against it.
+`iroha-lib` is a set of **static** libraries. On Linux the `iroha_lib_sdk`
+Debian component provides the public headers, generated schema and a merged
+`/usr/lib/libiroha_all.a`. Use third-party dependencies matching the build's
+vcpkg versions and ABI; the archive includes Iroha objects, not those external
+libraries. The Burrow variant also embeds the generated Go `VmCall` c-archive;
+consumers do not need a separate Go build. For a minimal out-of-tree CMake
+consumer that generates a keypair, signs a transfer, and verifies the signature
+after a protobuf round trip, see
+[`test/packaging/sdk-consumer`](../test/packaging/sdk-consumer).
+Pass `-DSDK_PREFIX=/usr` when configuring this example against an installed package.
+You can also build from source:
 
 ### Standalone build (recommended for client applications)
 
@@ -122,7 +131,7 @@ stream->Cancel();  // stop the stream
 
 `Query::getPendingTransactions(account_id)` fetches transactions waiting for more signatures (requires `mst_support` in the node config). To countersign, fetch the pending transaction, clear its signatures (`tx.mutable_signatures()->Clear()`), sign it with another signatory's key via `Utils::addSignature`, and send it again — see `BatchExample.cpp` and `MstExample.cpp`.
 
-`TxBatch::batch(transactions, atomic)` attaches shared `BatchMeta` (type + SHA3-256 reduced hashes of every transaction's reduced payload) to each transaction; call it **before** signing, because the meta is part of the signed payload.
+`TxBatch::batch(transactions, atomic)` attaches `BatchMeta` (type and ordered SHA3-256 reduced hashes) **in place** to every transaction in a mutable vector and returns a `TxList` with the same metadata. Existing callers may ignore the return value, then sign and submit the input transactions. To leave the input unchanged, use `batchCopy()` and sign its result. Both APIs reject already-signed input before modifying any input transaction: the metadata is part of the signed payload.
 
 ### Key files
 
@@ -179,21 +188,16 @@ iroha_lib::Tx(
 
 ### Create batch
 
-You can send transactions in batches. To create a batch, you need a list of defined transactions. The batch will only work if all the transactions in it pass validation. If at least one transaction doesn't pass validation, the whole batch is rejected.
+By default the batch is atomic: if one transaction fails validation, the whole batch is rejected. Pass `atomic = false` for an ordered batch.
 
-Below is an example of creating a batch for two transactions:
+For a const vector or a temporary list, pass unsigned transactions to `batchCopy()`
+and sign the returned copies:
 
 ``` c++
-iroha_lib::TxBatch tx_batch;
-
-std::vector<iroha::protocol::Transaction> transactions({tx_a, tx_b});
-
-iroha_lib::GrpcClient(
-	peer_ip,
-	torii_port)
-	.send(
-		tx_batch
-	.batch(transactions));
+auto batch = iroha_lib::TxBatch{}.batchCopy({tx_a, tx_b});
+addSignature(*batch.mutable_transactions(0), keypair_a);
+addSignature(*batch.mutable_transactions(1), keypair_b);
+iroha_lib::GrpcClient(peer_ip, torii_port).send(batch);
 ```
 
 

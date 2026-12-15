@@ -173,6 +173,6 @@ echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/'                          | json_
 echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /release/'             | json_include >matrix_ubuntu_release
 echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /debug/'               | json_include >matrix_ubuntu_debug
 echo "$MATRIX" | awk -v IGNORECASE=1 '/macos/'                           | json_include >matrix_macos
-echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /release/ && /gcc-14/' | json_include >matrix_dockerimage_release
-echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /debug/   && /gcc-14/' | json_include >matrix_dockerimage_debug
-echo "$MATRIX" | awk '$1=="ubuntu" && $2=="gcc-14" && $3=="Release" && $4=="normal"' | json_include >matrix_appimage
+echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /release/ && /gcc-14/ && $5 !~ /skip_testing/' | json_include >matrix_dockerimage_release
+echo "$MATRIX" | awk -v IGNORECASE=1 '/ubuntu/ && /debug/   && /gcc-14/ && $5 !~ /skip_testing/' | json_include >matrix_dockerimage_debug
+echo "$MATRIX" | awk '$1=="ubuntu" && $2=="gcc-14" && $3=="Release" && $4=="normal" && $5 !~ /skip_testing/' | json_include >matrix_appimage

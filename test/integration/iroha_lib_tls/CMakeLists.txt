@@ -16,14 +16,14 @@ target_link_libraries(iroha_lib_tls_test
 set(IROHA_TLS_KEY_PATH "${CMAKE_SOURCE_DIR}/test/system/tls/correct")
 
 # Paths resolved at generate time.
-file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/iroha_lib_tls_paths.h
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/iroha_lib_tls_paths.h
     CONTENT [==[
 #pragma once
 #define IROHA_EXAMPLE_TLS "$<TARGET_FILE:irohalib_TlsExample_example>"
 ]==]
 )
 target_include_directories(iroha_lib_tls_test PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR})
+    ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>)
 target_compile_definitions(iroha_lib_tls_test PRIVATE
     IROHA_TLS_KEY_PATH="${IROHA_TLS_KEY_PATH}"
     IROHA_TLS_CERT_PATH="${IROHA_TLS_KEY_PATH}.crt"

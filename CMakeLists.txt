@@ -264,6 +264,10 @@ endfunction()
 set(_iroha_static_libs "")
 _iroha_collect_static_libs(${CMAKE_SOURCE_DIR} _iroha_static_libs)
 list(REMOVE_DUPLICATES _iroha_static_libs)
+if(USE_BURROW)
+    # The Go c-archive is IMPORTED, so BUILDSYSTEM_TARGETS does not list it.
+    list(APPEND _iroha_static_libs burrow_vm_caller_generated)
+endif()
 
 if(MSVC)
     set(_iroha_all_name "iroha_lib_all.lib")
@@ -292,10 +296,20 @@ else()
 endif()
 set(_iroha_all_output "${CMAKE_BINARY_DIR}/lib/${_iroha_all_name}")
 
+# Explicit input list: the archive artifact of every collected static
+# library target, resolved per build configuration via $<TARGET_FILE:>.
+# Filesystem globbing is deliberately avoided — it would pick up the
+# previous merged output and objects from other configurations.
+set(_iroha_all_inputs "")
+foreach(_tgt IN LISTS _iroha_static_libs)
+    list(APPEND _iroha_all_inputs "$<TARGET_FILE:${_tgt}>")
+endforeach()
+list(REMOVE_DUPLICATES _iroha_all_inputs)
+
 add_custom_command(
     OUTPUT "${_iroha_all_output}"
     COMMAND ${CMAKE_COMMAND}
-        -DBUILD_DIR=${CMAKE_BINARY_DIR}
+        "-DINPUT_LIBS=${_iroha_all_inputs}"
         -DOUTPUT_FILE=${_iroha_all_output}
         -DMERGE_MODE=${_iroha_merge_mode}
         -DMERGE_TOOL=${_iroha_merge_tool}
@@ -303,11 +317,14 @@ add_custom_command(
         -DCONFIG=$<CONFIG>
         -DDEFAULT_CONFIG=${CMAKE_BUILD_TYPE}
         -P ${CMAKE_SOURCE_DIR}/cmake/merge-static-libs.cmake
-    DEPENDS ${_iroha_static_libs}
+    DEPENDS ${_iroha_static_libs} "${CMAKE_SOURCE_DIR}/cmake/merge-static-libs.cmake"
     COMMENT "Merging Iroha static libraries into ${_iroha_all_name}"
     VERBATIM
 )
 add_custom_target(iroha_lib_all ALL DEPENDS "${_iroha_all_output}")
+if(USE_BURROW)
+    add_dependencies(iroha_lib_all generate_burrow_vm_caller_lib_and_header)
+endif()
 
 # ---- iroha-lib SDK install rules ----
 # `cmake --install <build> --prefix <dir>` produces:
@@ -379,7 +396,7 @@ else()
     set(IROHA_ALL_LIB "libiroha_all.a")
 endif()
 
-set(_iroha_dist_stage_name "iroha-${_iroha_dist_version}-${_iroha_dist_platform}")
+set(_iroha_dist_stage_name "iroha-${_iroha_dist_version}-${IROHA_DIST_PLATFORM}")
 configure_file(
     ${CMAKE_SOURCE_DIR}/packaging/dist/README.txt.in
     ${CMAKE_BINARY_DIR}/dist/README.txt

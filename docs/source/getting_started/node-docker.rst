@@ -132,18 +132,16 @@ Fork image on GHCR
 ^^^^^^^^^^^^^^^^^^
 
 This fork also publishes its own runtime image on GitHub Container
-Registry: ``ghcr.io/baziorek/iroha1-cpp``
-(`packages page <https://github.com/users/baziorek/packages/container/package/iroha1-cpp>`_).
+Registry: ``ghcr.io/baziorek/iroha1-cpp/iroha``
+(`runtime package and tags <https://github.com/users/baziorek/packages/container/package/iroha1-cpp%2Firoha>`_).
 It is built from the same ``docker/release`` Dockerfile as the release
 packages and is a drop-in replacement for ``hyperledger/iroha`` — the
 same ``/opt/iroha_data`` mount, ``KEY`` environment variable and
 entrypoint contract apply.
 
-Available tags:
-
-* ``latest`` / ``main`` — most recent build of the ``iroha1-main`` branch
-* release tags such as ``1.6.1-rc1`` — built together with the GitHub
-  release assets
+The example below uses the published corrections-branch tag, not a stable
+release. For a deployment, select a tested release tag when available or
+pin its manifest digest. Older tags in the parent namespace are not aliases.
 
 To use it, swap the image reference in the command above and pass
 ``IROHA_POSTGRES_HOST`` so the entrypoint waits for Postgres:
@@ -158,10 +156,10 @@ To use it, swap the image reference in the command above and pass
   --network=iroha-network \
   -e KEY='node0' \
   -e IROHA_POSTGRES_HOST=some-postgres \
-  ghcr.io/baziorek/iroha1-cpp:latest
+  ghcr.io/baziorek/iroha1-cpp/iroha:release-1.6.1-correctionsAfterReview
 
 .. note:: The fork's CI also publishes a **builder** image,
-  ``ghcr.io/baziorek/iroha1-cpp-builder``, which contains the full
+  ``ghcr.io/baziorek/iroha1-cpp/iroha-builder``, which contains the full
   toolchain for compiling Iroha inside Docker — see :ref:`build-guide`.
   It is intended for builds, not for running a node.
 
@@ -170,7 +168,7 @@ To use it, swap the image reference in the command above and pass
   (see :ref:`deploy-guide`) generates the docker-compose files, keys and
   genesis block. Point it at the fork image via the ``IROHA_IMAGE``
   environment variable, e.g.
-  ``IROHA_IMAGE=ghcr.io/baziorek/iroha1-cpp:latest``.
+  ``IROHA_IMAGE=ghcr.io/baziorek/iroha1-cpp/iroha:release-1.6.1-correctionsAfterReview``.
 
 .. note:: If you are using Iroha with RocksDB, please add ``--entrypoint irohad`` to these parameters, to skip the PostgreSQL container check.
 .. note:: To use `metrics <../maintenance/metrics.html>`_ with Docker please also set up the port ``-p7001:7001`` and edit the ``config.docker`` file with ``0.0.0.0:7001``.
