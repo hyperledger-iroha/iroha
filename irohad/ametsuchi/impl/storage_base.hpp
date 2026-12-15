@@ -33,6 +33,17 @@ namespace iroha {
 
 namespace iroha::ametsuchi {
 
+  using CommitCallback =
+      std::function<void(std::shared_ptr<const shared_model::interface::Block>)>;
+
+  /// Notify in ledger order for (previous, top]. Staged blocks stay available
+  /// until notification finishes, even though the WSV has already committed.
+  expected::Result<void, std::string> notifyCommittedBlocks(
+      const BlockStorage &persistent, const BlockStorage &staged,
+      shared_model::interface::types::HeightType previous,
+      shared_model::interface::types::HeightType top,
+      const CommitCallback &notify);
+
   class AmetsuchiTest;
   class PostgresOptions;
   class VmCaller;

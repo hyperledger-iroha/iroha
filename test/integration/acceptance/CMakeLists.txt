@@ -136,6 +136,13 @@ if(USE_BURROW)
         acceptance_fixture
         integration_framework
         )
+    find_package(nlohmann_json CONFIG REQUIRED)
+    addtest(burrow_receipt_parity_test burrow_receipt_parity_test.cpp)
+    target_link_libraries(burrow_receipt_parity_test
+        acceptance_fixture
+        integration_framework
+        nlohmann_json::nlohmann_json
+        )
 endif()
 
 addtest(get_role_permissions_test
@@ -178,3 +185,43 @@ target_link_libraries(hex_keys_test
    acceptance_fixture
    integration_framework
    )
+
+# NB: executor/set_account_detail_test already exists; this target covers
+# acceptance-level edge cases (key/value size limits) from this directory.
+addtest(set_account_detail_edge_test
+    set_account_detail_test.cpp
+    )
+target_link_libraries(set_account_detail_edge_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(compare_and_set_account_detail_test
+    compare_and_set_account_detail_test.cpp
+    )
+target_link_libraries(compare_and_set_account_detail_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(role_management_test
+    role_management_test.cpp
+    )
+target_link_libraries(role_management_test
+    acceptance_fixture
+    integration_framework
+    )
+
+addtest(set_setting_value_test
+    set_setting_value_test.cpp
+    )
+target_link_libraries(set_setting_value_test
+    acceptance_fixture
+    integration_framework
+    )
+
+if(USE_BURROW)
+  addtest(burrow_account_detail_test burrow_account_detail_test.cpp)
+  target_link_libraries(burrow_account_detail_test
+      acceptance_fixture integration_framework nlohmann_json::nlohmann_json)
+endif()

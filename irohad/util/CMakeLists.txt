@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+set(EXECUTABLE_OUTPUT_PATH ${PROJECT_BINARY_DIR}/bin)
+
 add_library(irohad_utility_status_notifier status_notifier.cpp)
 
 add_library(irohad_utility_proto_status_tools proto_status_tools.cpp)

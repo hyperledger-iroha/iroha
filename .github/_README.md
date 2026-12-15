@@ -13,24 +13,29 @@ There are GitHub Actions Workflows called [`Iroha1`](build-iroha1.src.yml) and [
 
 USAGE of Iroha1-fork
 -----
-GitHub Actions Workflow [`Iroha1-fork`](build-iroha1-fork.src.yml) solves task of automated build and deployment of Iroha1 from forks.
+[`Iroha1 PR qualification`](build-iroha1-fork.src.yml) tests pull requests
+from forks and the same repository using `pull_request`, read-only permissions
+and no registry login. It builds and tests Linux Debug and Release, stages
+Debian packages, starts a local runtime image from those packages, checks live
+and unreachable readiness endpoints, and exercises the macOS vcpkg entry point.
+It does not publish.
 
-Runs on **pull request** from forks to Iroha1 main and development branches.
-
-The workflow is started on pull request creation or update. The workflow is paused on steps that require build of untrusted code. Maintainers are notified to review the code and allow build and deployment. 
+For `iroha1-main` branch protection, wait for the new checks to pass on the
+candidate, then replace `build-UD (ubuntu gcc-10 Debug normal)` and
+`build-UR (ubuntu gcc-10 Release normal)` with `Linux GCC 14 (Debug)` and
+`Linux GCC 14 (Release)`, from GitHub Actions. Keep DCO and review requirements.
 
 
 USAGE of Iroha1
 -----
-GitHub Actions Workflow [`Iroha1`](build-iroha1.src.yml) solves task of automated build and deployment Iroha1 from Hyperledger/iroha repository.
+GitHub Actions Workflow [`Iroha1`](build-iroha1.src.yml) solves task of automated build and deployment of Iroha1 in this fork (originally written for Hyperledger/iroha).
 There are events when it is running:
-- on **pull request** to Iroha1 main and development branches
+- the Windows build also runs on **pull request**; publishing jobs do not
 - on **push** to main or development branches including event when PR is **merged**
 - on **workflow dispatch** to run WF manually on special branch with defined buildspec through web interface or via CLI tool
-- **scheduled** every night
 - _(under construction PR #XX) on **comment to PR** which contains buildspec._
 
-Default `buildspec` is _`/build all`_
+Default `buildspec` for pushes is _`/build ubuntu debug release gcc-14`_
 
 ### Buildspec
 Build matrix is a way to select among number of configurations to be built.
@@ -45,7 +50,7 @@ List of files
   Same as previous, but for forks
 - `workflows/build-iroha1.yml`
   Result worflow taken by GitHub and generated with make-workflows script. Long file of repeated code. DO NOT EDIT MANUALLY.
-- `workflows/build-iroha1.yml`
+- `workflows/build-iroha1-fork.yml`
   Same as previous, but for forks
 - `make-workflows.sh`
   A tool to generate workflows/*.yml from *.src.yml - evaluates anchors. [Read the docs](_README.make-workflows.md).
@@ -58,7 +63,7 @@ List of files
     chatops-gen-matrix.sh '/build ubuntu clang; /build macos release ursa'
     echo /build [build_spec...] | chatops-gen-matrix.sh
   EXAMPLE build_spec:
-    /build ubuntu release gcc10
+    /build ubuntu release gcc13
     /build macos llvm release; /build macos clang ursa release
     /build all
     /build ubuntu all              ## build all possible configurations on Ubuntu
@@ -72,9 +77,9 @@ List of files
     ursa
     release|Release
     debug|Debug
-    gcc|gcc-9|gcc9
-    gcc-10|gcc10
-    clang|clang-10|clang10
+    gcc|gcc-14|gcc14
+    gcc-13|gcc13
+    clang
     llvm
     msvc
     skip-testing|skip_testing
@@ -83,7 +88,7 @@ List of files
 - `pre-commit-hook.sh`
   See docs of make-workflows. Use instead of pre-commit as `ln -s ../../.github/pre-commit-hook.sh .git/hooks/pre-commit`, reserv alternative.
 - `TESTS_ALLOWED_TO_FAIL`
-  One day tests of Iroha became failing. To fix CI and postpone fixing tests, this file was invented. It allows CI to pass even when listed tests are failing. DO NOT USE UNLESS YOU DEFINITELY KNOW WHAT'S GOING. KEEP IT EMPTY.
+  Diagnostic builds may tolerate listed failures. Tag builds and every build selected for a published runtime image require all CTest categories to pass, including on branch pushes.
 
 Worth noting
 -----

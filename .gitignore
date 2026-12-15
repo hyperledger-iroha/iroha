@@ -2,6 +2,8 @@ config/__pycahe__
 **/__pycache__/*
 __pycache__/*
 build/*
+build-new/*
+build-*/
 *.DS_Store
 *.vscode/
 *.swp
@@ -37,3 +39,9 @@ cmake-build*
 /.gtm/
 
 *.deb
+
+# docs build output
+docs/_build/
+
+# local clone of the python client fork (reference only)
+iroha-python-fork/

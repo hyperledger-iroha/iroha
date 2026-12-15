@@ -5,7 +5,8 @@
 
 #include "ametsuchi/impl/failover_callback.hpp"
 
-#include <ciso646>
+
+#include <libpq-fe.h>
 
 #include <soci/postgresql/soci-postgresql.h>
 

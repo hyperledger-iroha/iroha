@@ -589,6 +589,31 @@ func GetTransactions(hashes string) ([]*pb.Transaction, error) {
 	}
 }
 
+func GetEngineReceipts(txHash string) ([]*pb.EngineReceipt, error) {
+	metaPayload := MakeQueryPayloadMeta()
+	query := &pb.Query{Payload: &pb.Query_Payload{
+		Meta: &metaPayload,
+		Query: &pb.Query_Payload_GetEngineReceipts{
+			GetEngineReceipts: &pb.GetEngineReceipts{TxHash: txHash}}}}
+	queryResponse, err := makeProtobufQueryAndExecute(IrohaQueryExecutor, query)
+	if err != nil {
+		return []*pb.EngineReceipt{}, err
+	}
+	switch response := queryResponse.Response.(type) {
+	case *pb.QueryResponse_ErrorResponse:
+		return []*pb.EngineReceipt{}, fmt.Errorf(
+			"ErrorResponse in GetEngineReceipts: %d, %v",
+			response.ErrorResponse.ErrorCode,
+			response.ErrorResponse.Message,
+		)
+	case *pb.QueryResponse_EngineReceiptsResponse:
+		engineReceiptsResponse := queryResponse.GetEngineReceiptsResponse()
+		return engineReceiptsResponse.EngineReceipts, nil
+	default:
+		return []*pb.EngineReceipt{}, fmt.Errorf("Wrong response type in GetEngineReceipts")
+	}
+}
+
 // -----------------------Helper functions---------------------------------------
 
 func MakeQueryPayloadMeta() pb.QueryPayloadMeta {
@@ -634,7 +659,7 @@ func handleErrors(result *C.Iroha_CommandError, err error, commandName string) (
 	}
 	if result.error_code != 0 {
 		error_extra := ""
-		error_extra_ptr := result.error_extra.toStringAndRelease()
+		error_extra_ptr := charBufferToStringAndRelease(&result.error_extra)
 		if error_extra_ptr != nil {
 			error_extra = ": " + *error_extra_ptr
 		}

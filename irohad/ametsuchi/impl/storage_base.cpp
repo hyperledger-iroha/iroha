@@ -5,7 +5,9 @@
 
 #include "ametsuchi/impl/storage_base.hpp"
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "ametsuchi/impl/block_index_impl.hpp"
 #include "ametsuchi/impl/peer_query_wsv.hpp"
@@ -19,6 +21,7 @@
 #include "logger/logger.hpp"
 #include "logger/logger_manager.hpp"
 #include "main/subscription.hpp"
+#include "common/std_format.hpp"
 
 namespace iroha::ametsuchi {
 
@@ -95,28 +98,54 @@ namespace iroha::ametsuchi {
     IROHA_EXPECTED_TRY_GET_VALUE(
         mutable_storage, createMutableStorage(std::move(command_executor)));
     const bool is_inserted = mutable_storage->apply(block);
-    commit(std::move(mutable_storage));
-    if (is_inserted) {
-      return {};
-    }
-    return "Stateful validation failed.";
+    if (!is_inserted)
+      return "Stateful validation failed.";
+    IROHA_EXPECTED_ERROR_CHECK(commit(std::move(mutable_storage)));
+    return {};
   }
 
   CommitResult StorageBase::commit(
       std::unique_ptr<MutableStorage> mutable_storage) {
-    auto old_height = blockStore()->size();
+    const auto previous = ledgerState();
     IROHA_EXPECTED_TRY_GET_VALUE(
         result, std::move(*mutable_storage).commit(*blockStore()));
     ledgerState(result.ledger_state);
-    auto new_height = blockStore()->size();
-    for (auto height = old_height + 1; height <= new_height; ++height) {
-      auto maybe_block = blockStore()->fetch(height);
-      if (not maybe_block) {
-        return fmt::format("Failed to fetch block {}", height);
-      }
-      callback_(*std::move(maybe_block));
+    // The restorer's no-op staging store reindexes existing blocks without
+    // publishing them as new commits.
+    if (result.block_storage->size() != 0) {
+      IROHA_EXPECTED_ERROR_CHECK(notifyCommittedBlocks(
+          *blockStore(), *result.block_storage,
+          previous ? (*previous)->top_block_info.height : 0,
+          result.ledger_state->top_block_info.height, callback_));
     }
     return expected::makeValue(std::move(result.ledger_state));
+  }
+
+  expected::Result<void, std::string> notifyCommittedBlocks(
+      const BlockStorage &persistent, const BlockStorage &staged,
+      shared_model::interface::types::HeightType previous,
+      shared_model::interface::types::HeightType top,
+      const CommitCallback &notify) {
+    using shared_model::interface::types::HeightType;
+    while (previous < top) {
+      const size_t count = std::min<HeightType>(top - previous, kBlockFetchBatchSize);
+      std::vector<HeightType> batch;
+      batch.reserve(count);
+      for (size_t i = 0; i < count; ++i)
+        batch.push_back(++previous);
+      auto blocks = persistent.fetchBlocks(batch);
+      for (auto height : batch) {
+        auto it = blocks.find(height);
+        if (it != blocks.end()) {
+          notify(std::move(it->second));
+        } else if (auto block = staged.fetch(height)) {
+          notify(std::move(*block));
+        } else {
+          return std::format("Committed block {} unavailable in persistent and staged storage", height);
+        }
+      }
+    }
+    return {};
   }
 
   void StorageBase::prepareBlockImpl(std::unique_ptr<TemporaryWsv> wsv,
@@ -160,7 +189,7 @@ namespace iroha::ametsuchi {
 
     try {
       if (not blockStore()->insert(block)) {
-        return fmt::format("Failed to insert block {}", *block);
+        return std::format("Failed to insert block {}", *block);
       }
 
       db_context.commitPrepared(prepared_block_name_);
@@ -193,7 +222,7 @@ namespace iroha::ametsuchi {
                                               block->hash()));
       return expected::makeValue(ledgerState().value());
     } catch (const std::exception &e) {
-      std::string msg(fmt::format("failed to apply prepared block {}: {}",
+      std::string msg(std::format("failed to apply prepared block {}: {}",
                                   block->hash().hex(),
                                   e.what()));
       return expected::makeError(msg);

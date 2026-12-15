@@ -44,6 +44,44 @@ Dropping WSV
 By default Iroha reuses WSV state on startup, so there is no need in `--reuse_state` flag anymore. However, it is left for backward compatibility.
 If you want to drop WSV state, start Iroha with '--drop_state' flag. Given this flag, Iroha will reset and overwrite the state database.
 
+.. warning::
+   When PostgreSQL also holds the blocks (``block_store_path`` is omitted),
+   dropping the working database removes its ``blocks`` table too. Do not
+   use ``--drop_state`` on the only copy of that ledger. Back up the entire
+   database and verify restoration in isolation first.
+
+The Linux acceptance harness in ``test/system/upgrade/`` starts the candidate
+on a stopped 1.6.0 WSV without dropping or replaying it on PostgreSQL (both
+flat-file and native blocks) and RocksDB. It separately exercises rebuild,
+catch-up and restart. A historical Burrow daemon supplies PostgreSQL WSVs for
+the singleton reuse and multi-topic refusal/replay tests below. These are
+stopped-node tests, not qualification for a rolling, mixed-version upgrade.
+
+.. _legacy-burrow-topic-recovery:
+
+Recovering legacy PostgreSQL Burrow topics
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If startup reports ``Ambiguous legacy Burrow topic order``, it has not
+assigned positions or enabled the node. Stop all writers and retain verified
+backups of the blocks, WSV, original genesis and configuration. Do not edit
+the rows or infer positions from a dump or heap order.
+
+Replay the canonical ledger in isolation with a Burrow-enabled candidate:
+
+* With flat-file blocks, use a **copy** of the block directory and a separate
+  working database. Rebuild its WSV with ``--drop_state``.
+* With native PostgreSQL blocks, create a **new** working database by running
+  the candidate with the original genesis and ``--exit_after_init``. In a
+  single transaction on the new database only, truncate ``public.blocks``
+  and restore a data-only dump of that table from the stopped source. Start
+  the candidate on the new database without genesis or drop flags to replay
+  the suffix. Never drop the source database, which also holds the blocks.
+
+Check the rebuilt height, top hash, affected receipts and state against
+the canonical ledger before replacing a stopped node's store. If replay or
+verification fails, keep the network stopped and the original backup intact.
+
 State Database Schema version
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -46,6 +46,8 @@ namespace iroha::ametsuchi {
     boost::optional<std::shared_ptr<const iroha::LedgerState>> getLedgerState()
         const;
 
+    std::optional<iroha::TopBlockInfo> getTopBlockInfo() const override;
+
     expected::Result<CommitResult, std::string> commit(
         BlockStorage &block_storage)
         && override;
@@ -70,13 +72,14 @@ namespace iroha::ametsuchi {
         MutableStoragePredicate predicate);
 
     boost::optional<std::shared_ptr<const iroha::LedgerState>> ledger_state_;
+    const shared_model::interface::types::HeightType initial_height_;
 
     DatabaseTransaction &db_tx_;
     std::unique_ptr<WsvCommand> wsv_command_;
     std::unique_ptr<PeerQuery> peer_query_;
     std::unique_ptr<BlockIndex> block_index_;
     std::shared_ptr<TransactionExecutor> transaction_executor_;
-    std::unique_ptr<BlockStorage> block_storage_;
+    std::shared_ptr<BlockStorage> block_storage_;
 
     bool committed;
 

@@ -25,6 +25,7 @@ namespace iroha {
       MOCK_METHOD1(do_commit,
                    expected::Result<MutableStorage::CommitResult, std::string>(
                        BlockStorage &));
+      MOCK_CONST_METHOD0(getTopBlockInfo, std::optional<iroha::TopBlockInfo>());
 
       expected::Result<MutableStorage::CommitResult, std::string> commit(
           BlockStorage &block_storage)

@@ -69,7 +69,7 @@ What is added to the request structure in case of pagination
     :widths: 15, 30, 20, 15
 
     "Page size", "size of the page to be returned by the query, if the response contains fewer transactions than a page size, then next tx hash will be empty in response", "page_size > 0", "5"
-    "First tx hash", "hash of the first transaction in the page. If that field is not set — then the first transactions are returned", "hash in hex format", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "First tx hash", "hash of the first transaction in the page. If that field is not set — then the first transactions are returned", "hash in hex format", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
     "ordering", "how the results should be ordered (before pagination is applied)", "see fields below", "see fields below"
     "ordering.sequence", "ordeing spec, like in SQL ORDER BY", "sequence of fields and directions", "[{kCreatedTime, kAscending}, {kPosition, kDescending}]"
     "First tx time", "time of the first transaction in query result. If that field is not set - then the transactions starting from first are returned", "Google Protocol Buffer Timestamp type", "0001-01-01T00:00:00Z <= first tx time <= 9999-12-31T23:59:59.999999999Z"
@@ -86,6 +86,35 @@ Purpose
 Retrieve a receipt of a CallEngine command.
 Similar to the eth.GetTransactionReceipt API call of Ethereum JSON RPC API.
 Allows to access the event log created during computations inside the EVM.
+
+Receipts are returned in command-index order. Within a receipt, logs and
+their topics retain emission order. Log addresses are lowercase hex on both
+PostgreSQL and RocksDB, including when reading older PostgreSQL records.
+Contracts that use the JSON bytes returned by Burrow's ``getEngineReceipts``
+must run on a network where all validating nodes use this representation.
+
+When replaying blocks together, a contract can read receipts from an earlier
+block in the same batch, just as on a node that committed the blocks one at a
+time. RocksDB records the transaction creator in new committed status entries;
+older entries still resolve the creator from the corresponding committed block.
+Receipt visibility follows that transaction creator, but each receipt's
+``caller`` comes from its own ``CallEngine`` command. A grant to call on
+another account's behalf does not give that account access to the creator's
+receipts. Upgrade validators together before using delegated caller values in
+contract decisions.
+New RocksDB logs are keyed by their emission ID, not by the node's clock.
+Existing logs retain their stored IDs; no reindex is needed. A log already
+overwritten by an older writer cannot be recovered from the WSV alone.
+
+On PostgreSQL each new topic has a stored position within its log. On first
+startup with an older PostgreSQL WSV, a single topic in a log receives position
+zero. If any log has multiple topics without positions, startup refuses the
+entire migration: physical row order is not evidence of emission order. The
+read-only WSV checker likewise refuses to certify such logs. Stop old writers,
+retain a backup and follow :ref:`legacy-burrow-topic-recovery` rather than
+assigning positions manually. If an earlier candidate already assigned
+positions from physical row order, the schema cannot distinguish them from
+real ordinals; rebuild that WSV from canonical blocks as well.
 
 Request Schema
 --------------
@@ -145,7 +174,7 @@ Response Structure
     "call_result.result_data", "the value returned by the contract", "string in hex representation", "00"
     "contract_address", "EVM address of a newly deployed contract", "20-bytes string in hex representation", "7C370993FD90AF204FD582004E2E54E6A94F2651"
     "logs", "Array of EVM event logs created during smart contract execution.", "see below", "see below"
-    "logs.[].address", "the contract caller EVM address", "20-bytes string in hex representation", "577266A3CE7DD267A4C14039416B725786605FF4"
+    "logs.[].address", "EVM address that emitted the log", "20 bytes in lowercase hex", "577266a3ce7dd267a4c14039416b725786605ff4"
     "logs.[].data", "the logged data", "hex string", "0000000000000000000000007203DF5D7B4F198848477D7F9EE080B207E544DD000000000000000000000000000000000000000000000000000000000000006D"
     "logs.[].topics", "log topic as in Ethereum", "32-byte strings", "[3990DB2D31862302A685E8086B5755072A6E2B5B780AF1EE81ECE35EE3CD3345, 000000000000000000000000969453762B0C739DD285B31635EFA00E24C25628]"
 
@@ -467,7 +496,7 @@ and the information required to query the subsequent page (if exists).
         "Transactions", "an array of pending transactions", "Pending transactions", "{tx1, tx2…}"
         "All transactions size", "the number of stored transactions", "all_transactions_size >= 0", "0"
         "Next batch info", "A reference to the next page - the message might be not set in a response", "", ""
-        "First tx hash", "hash of the first transaction in the next batch",  "hash in hex format", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+        "First tx hash", "hash of the first transaction in the next batch",  "hash in hex format", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
         "Batch size", "Minimum page size required to fetch the next batch", "batch_size > 0", "3"
 
 Get Pending Transactions (deprecated)
@@ -584,7 +613,7 @@ Response Structure
 
     "Transactions", "an array of transactions for given account", "Committed transactions", "{tx1, tx2…}"
     "All transactions size", "total number of transactions created by the given account", "", "100"
-    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for the given account", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for the given account", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Get Account Asset Transactions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -639,7 +668,7 @@ Response Structure
 
     "Transactions", "an array of transactions for given account and asset", "Committed transactions", "{tx1, tx2…}"
     "All transactions size", "total number of transactions for given account and asset", "", "100"
-    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for given account and asset", "bddd58404d1315e0eb27902c5d7c8eb0602c16238f005773df406bc191308929"
+    "Next transaction hash", "hash pointing to the next transaction after the last transaction in the page. Empty if a page contains the last transaction for given account and asset", "7d6947aad3b9cf3af86ba914e1219d9a18f908ec1ae1f364b8cac79b548887a4"
 
 Possible Stateful Validation Errors
 -----------------------------------
