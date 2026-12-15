@@ -1522,6 +1522,12 @@ impl RawGenesisTransaction {
             parameters.transaction().max_tx_bytes(),
             parameters.sumeragi().max_block_bytes(),
         )?;
+        // A full proposal, full outputs and the executed reserve must fit the executed-wire
+        // limit; core refuses every later invocation that leaves them incoherent.
+        parameters
+            .block()
+            .execution_output()
+            .validate_block_bytes(parameters.sumeragi().max_block_bytes().get())?;
         // Executed genesis applies the same rule before installing its schedule; checking it
         // here keeps an author from signing a genesis that every validator would reject.
         iroha_data_model::sumeragi_finality::ChainParamsRecord::from_parameters(
@@ -3366,6 +3372,55 @@ mod tests {
                 NonZeroU32::new(4 * 1024 * 1024).unwrap(),
             )));
             assert!(manifest.effective_parameters().is_err());
+        }
+    }
+
+    #[test]
+    fn effective_block_and_output_limits_fit_the_executed_wire_limit() {
+        use iroha_data_model::parameter::{ExecutionOutputPolicyV1, system::BlockParameter};
+        let block_bytes = u64::from(
+            iroha_data_model::parameter::system::SumeragiParameters::default()
+                .max_block_bytes
+                .get(),
+        );
+        let exact = ExecutionOutputPolicyV1::bootstrap();
+        let exact = ExecutionOutputPolicyV1 {
+            max_executed_wire_bytes: block_bytes
+                + exact.max_total_output_bytes
+                + exact.executed_reserve_bytes(),
+            ..exact
+        };
+        let over = ExecutionOutputPolicyV1 {
+            max_executed_wire_bytes: exact.max_executed_wire_bytes - 1,
+            ..exact
+        };
+        for (policy, accepted) in [(exact, true), (over, false)] {
+            policy.validate().expect("finite output profile");
+            let mut manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("chain-executed-wire-limit"),
+                ".",
+                CryptoAdmissionPolicyV1::new(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Secp256k1,
+                    Algorithm::BlsNormal,
+                ])
+                .expect("explicit policy for the current genesis regression"),
+            )
+            .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+            .expect("explicit fixture staking policy")
+            .build_raw_for_test();
+            manifest.transactions[0]
+                .parameters
+                .get_or_insert_default()
+                .set_parameter(Parameter::Block(BlockParameter::ExecutionOutput(policy)));
+            let result = manifest.effective_parameters();
+            assert_eq!(result.is_ok(), accepted, "{policy:?}");
+            if !accepted {
+                assert!(
+                    format!("{:?}", result.unwrap_err()).contains("executed-wire limit"),
+                    "the refusal names the executed-wire limit"
+                );
+            }
         }
     }
 

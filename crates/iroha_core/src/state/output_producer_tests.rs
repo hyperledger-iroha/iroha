@@ -224,35 +224,62 @@ fn source(state: &State, count: u32) -> SignedBlock {
     builder.build_with_signature(0, ALICE_KEYPAIR.private_key())
 }
 
-#[test]
-fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_metered_read() {
+// Sealed commitments hash their full frame on each visit. A skipped traversal
+// is observable in Norito's cumulative work counters even on a warm input.
+fn sealed_input_block(state: &State, count: u32) -> SignedBlock {
     use iroha_data_model::transaction::signed::{
         SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
     };
+
+    let mut builder = BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0));
+    for index in 0..count {
+        let payload = SealedTransactionCommitmentPayload::new(
+            state.network_id,
+            ALICE_ID.clone(),
+            Hash::new(index.to_le_bytes()),
+            4,
+            10,
+            None,
+        );
+        builder.push_sealed_transaction_commitment(SignedSealedTransactionCommitment::sign(
+            payload,
+            ALICE_KEYPAIR.private_key(),
+        ));
+    }
+    builder.build_with_signature(0, ALICE_KEYPAIR.private_key())
+}
+
+fn measured_encode_work<T>(read: impl FnOnce() -> T) -> (T, usize, usize) {
     use norito::core::{
         EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
     };
 
+    let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: 1 << 20,
+        max_byte_visits: usize::MAX,
+        max_operations: usize::MAX,
+        max_depth: 128,
+    };
+    let result = with_cumulative_encode_work(&mut budget, || {
+        with_bounded_encode_work(limits, || Ok(read()))
+    })
+    .unwrap()
+    .unwrap();
+    (
+        result,
+        budget.remaining_byte_visits(),
+        budget.remaining_operations(),
+    )
+}
+
+#[test]
+fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_metered_read() {
+    use iroha_crypto::MerkleTree;
+
     let state = state(16_384);
     for count in [0_u32, 1, 3, 4] {
-        // A sealed entrypoint hashes its full frame on each visit, making a
-        // skipped traversal observable in Norito's cumulative work counters.
-        let mut builder = BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0));
-        for index in 0..count {
-            let payload = SealedTransactionCommitmentPayload::new(
-                state.network_id,
-                ALICE_ID.clone(),
-                Hash::new(index.to_le_bytes()),
-                4,
-                10,
-                None,
-            );
-            builder.push_sealed_transaction_commitment(SignedSealedTransactionCommitment::sign(
-                payload,
-                ALICE_KEYPAIR.private_key(),
-            ));
-        }
-        let block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
+        let block = sealed_input_block(&state, count);
         let independent = || {
             MerkleTree::root_from_typed_leaves(
                 block.network_entrypoints().map(TransactionEntrypoint::hash),
@@ -260,44 +287,24 @@ fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_mete
             .map(Hash::from)
         };
         let expected = independent();
-        assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+        let checked = ExecutionSource::checked(&block).unwrap();
+        assert!(std::ptr::eq(checked.block(), &block));
+        assert_eq!(checked.input_root(), expected);
         norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
-            assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+            assert_eq!(
+                ExecutionSource::checked(&block).unwrap().input_root(),
+                expected
+            );
+            assert_eq!(checked.input_root(), expected);
         });
 
-        // The caller may enter a meter after validating the proposal. The
-        // conditional read must charge exactly the same work as a fresh root.
-        let read_and_charge = |original: bool| {
-            let checked_root = checked_proposal_input_root(&block).unwrap();
-            let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
-            let limits = EncodeWorkLimits {
-                max_frame_bytes: 1 << 20,
-                max_byte_visits: usize::MAX,
-                max_operations: usize::MAX,
-                max_depth: 128,
-            };
-            let root = with_cumulative_encode_work(&mut budget, || {
-                with_bounded_encode_work(limits, || {
-                    Ok(if original {
-                        independent()
-                    } else {
-                        checked_root()
-                    })
-                })
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(root, expected);
-            (
-                budget.remaining_byte_visits(),
-                budget.remaining_operations(),
-            )
-        };
-        let spent = read_and_charge(true);
+        // Retention may enter a meter after the original comparison.
+        let original = measured_encode_work(independent);
+        assert_eq!(original.0, expected);
         if count > 0 {
-            assert!(spent.1 < usize::MAX);
+            assert!(original.2 < usize::MAX);
         }
-        assert_eq!(read_and_charge(false), spent);
+        assert_eq!(measured_encode_work(|| checked.input_root()), original);
     }
 }
 
@@ -500,6 +507,10 @@ fn actual_execution_order_preserves_canonical_network_output_positions() {
         })
         .unwrap();
     assert_eq!(
+        retained(&block).input_root,
+        source.network_input_merkle_tree().root().map(Hash::from)
+    );
+    assert_eq!(
         retained(&block).rows,
         (0..3)
             .map(|i| ExecutionOutputV1::Network(row(i, 0)))
@@ -547,8 +558,30 @@ fn changed_source_cannot_take_reserved_plan_or_run_body() {
     let state = state(16_384);
     let source = source(&state, 1);
     let foreign = super::tests::source(&state, 2);
+    let stale = SignedBlock::presigned(
+        source.signatures().next().unwrap().clone(),
+        source.header(),
+        foreign.external_transactions().skip(1).cloned().collect(),
+    );
+    assert_eq!(stale.header(), source.header());
+    assert_eq!(
+        stale.network_entrypoint_count(),
+        source.network_entrypoint_count()
+    );
+    assert_ne!(
+        stale.network_input_merkle_commitment(),
+        source.network_input_merkle_commitment()
+    );
     let (mut block, _recording) = recorded_component_block(&state, source.header());
+    assert!(block.reserve_ordinary_execution_outputs(&stale).is_err());
     block.reserve_ordinary_execution_outputs(&source).unwrap();
+    assert!(
+        block
+            .produce_ordinary_execution_outputs(&stale, |_| panic!(
+                "changed input under original header"
+            ))
+            .is_err()
+    );
     assert!(
         block
             .produce_ordinary_execution_outputs(&foreign, |_| panic!("foreign source"))

@@ -1,7 +1,7 @@
-//! Writes the cross-SDK golden camera captures to `fixtures/petal/petal_captures_v5.json`.
+//! Writes the cross-SDK golden camera captures to `fixtures/petal/petal_captures_v6.json`.
 //!
 //! Each capture is a degraded 8-bit luma plane (zlib + base64) of one card of
-//! the `one-pass` stream in `petal_stream_v5.json`, together with the decode
+//! the `one-pass` stream in `petal_stream_v6.json`, together with the decode
 //! result every conforming decoder must reach, turn and kana lanes included. Merge sets are several captures
 //! of one shown frame whose merge recovers field lanes none of them reads alone;
 //! the mixed set shows the rings of one frame over the petal field of the next, so
@@ -397,7 +397,7 @@ fn zlib64(luma: &Luma) -> String {
 
 fn main() {
     let path = std::env::args().nth(1).expect("output path");
-    // the stream every capture displays: identical to `one-pass` in petal_stream_v5.json
+    // the stream every capture displays: identical to `one-pass` in petal_stream_v6.json
     let mut rng = iroha_petal::prng::Xorshift32::new(2);
     let payload: Vec<u8> = (0..3000).map(|_| rng.next_byte()).collect();
     let encoder = StreamEncoder::new(&payload, 2).expect("stream");
@@ -1108,7 +1108,7 @@ fn main() {
         ));
     }
     let out = format!(
-        "{{\n  \"fixture_version\": 5,\n  \"format\": \"petal-captures-v5\",\n  \"payload_hex\": \"{}\",\n  \"payload_kind\": 2,\n  \"captures\": [\n{}\n  ],\n  \"tracks\": [\n{}\n  ],\n  \"merges\": [\n{}\n  ],\n  \"mixed_merges\": [\n{}\n  ],\n  \"negatives\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"fixture_version\": 6,\n  \"format\": \"petal-captures-v6\",\n  \"payload_hex\": \"{}\",\n  \"payload_kind\": 2,\n  \"captures\": [\n{}\n  ],\n  \"tracks\": [\n{}\n  ],\n  \"merges\": [\n{}\n  ],\n  \"mixed_merges\": [\n{}\n  ],\n  \"negatives\": [\n{}\n  ]\n}}\n",
         hex(&payload),
         entries.join(",\n"),
         tracks.join(",\n"),

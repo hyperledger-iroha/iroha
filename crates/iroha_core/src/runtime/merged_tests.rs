@@ -8,7 +8,6 @@ use iroha_data_model::{
     NetworkId,
     runtime::lifecycle::{
         ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RuntimeNoticeV1, SupportAttestationV1,
-        committee_digest,
     },
 };
 
@@ -69,6 +68,7 @@ fn schedule(chain: &CertifiedTestChain, change: ChangeSetV1, time_ms: u64) {
     .unwrap();
     drop(view);
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -84,7 +84,6 @@ fn schedule(chain: &CertifiedTestChain, change: ChangeSetV1, time_ms: u64) {
             change_set: id,
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: chain.height(),
             valid_from: chain.height(),
             valid_until: change.effective_height + 1,
@@ -191,9 +190,8 @@ fn supported_pairs_source() -> String {
             .unwrap()
             .selection
     };
-    // Compute the SDK table from this catalog. The separate Taira reconstruction
-    // tests still require both identities in the deployed certificate.
-    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::compiled_scoped(catalog);
+    // The candidate's keyed and scoped root must retain the combined services and bundle.
+    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::candidate_scoped(catalog);
     assert_eq!(scoped.services_profile, combined.services_profile);
     assert_eq!(scoped.bindings, combined.bindings);
     let parliament = catalog::additions::PARLIAMENT_ANONYMOUS.module;

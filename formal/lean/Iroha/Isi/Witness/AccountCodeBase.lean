@@ -23,7 +23,7 @@ def codeVerify : Verifiers :=
   ⟨fun _ => none, fun p _ _ => some (verified p), fun _ _ _ => true⟩
 
 def codeState : Iroha.Isi.Account.Code.State :=
-  ⟨none, 2 ^ 64 - 1, 2 ^ 30, false, 1000, 100, codeRuntime, codeVerify,
+  ⟨none, 2 ^ 64 - 1, false, 1000, 100, codeRuntime, codeVerify,
    fun a => if a = alice then [11] else [], fun _ => none, fun _ => none, fun _ => none,
    fun _ => none, [], fun _ => {}, fun _ _ _ => none⟩
 

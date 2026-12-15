@@ -171,10 +171,8 @@ impl PricedEvidenceV1 {
                 authority_context_height: material.authority_context_height,
                 pool_id: delta.pool_id,
                 asset_binding_commitment: delta.asset_binding_commitment,
-                old_root: delta.old_root,
-                new_root: delta.new_root,
-                old_epoch: delta.old_epoch,
-                new_epoch: delta.new_epoch,
+                anchor_root: delta.anchor_root,
+                anchor_epoch: delta.anchor_epoch,
                 nullifiers: delta.nullifiers.clone(),
                 output_commitments: delta.output_commitments.clone(),
                 encrypted_outputs: delta.encrypted_outputs.clone(),
@@ -431,7 +429,10 @@ fn verifier_stops_keep_their_class_and_every_judgement_is_the_uniform_refusal() 
         (Refusal::Statement, Answer::Rejected),
         (Refusal::Slot, Answer::Rejected),
         (Refusal::SwapBinding, Answer::Rejected),
-        (Refusal::Successor, Answer::Rejected),
+        (
+            Refusal::Ledger(PrivateSwapLedgerErrorV1::Anchor),
+            Answer::Rejected,
+        ),
         (Refusal::Body, Answer::Rejected),
     ] {
         assert_eq!(refusal.redact(), answer, "{refusal:?}");
@@ -560,6 +561,49 @@ fn priced_prepare_checks_both_routes_at_the_committed_closing_anchor() {
 }
 
 #[test]
+fn priced_availability_and_prepare_require_a_fresh_anchor_but_completion_only_retention() {
+    use iroha_data_model::nexus::PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1 as WINDOW;
+
+    use super::{
+        committee::check_priced_note_for_vote_v1,
+        planner::{PricedLegKeysSeenV1, plan_note_leg_v1},
+    };
+
+    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
+    let evidence = PricedEvidenceV1::build(&fixture, &fixture.ledger, |_, _| {
+        vec![0xA5; APX1_WIRE_BYTES]
+    });
+    let delta = &evidence.deltas[0];
+    let intent = &evidence.manifest.intent;
+    let key = fixture.market.sides[0].key();
+    // Relabel the in-memory head while keeping the original anchor row.
+    // This isolates the window test without constructing a thousand blocks.
+    for (age, expected) in [
+        (WINDOW, Ok(())),
+        (WINDOW + 1, Err(PrivateSwapLedgerErrorV1::Anchor)),
+    ] {
+        let mut ledger = fixture.ledger.clone();
+        ledger.notes.pools.get_mut(&key).unwrap().epoch = delta.anchor_epoch + age;
+        // The previous upload check used just this completion dry run.
+        plan_note_leg_v1(
+            &ledger,
+            &intent.material,
+            intent.bundle_id.0,
+            delta.leg_ordinal,
+            delta,
+            20,
+            Hash::prehashed([0; Hash::LENGTH]),
+            &mut PricedLegKeysSeenV1::default(),
+        )
+        .expect("a registered leg can still complete");
+        assert_eq!(
+            check_priced_note_for_vote_v1(&ledger, intent, delta, 20),
+            expected
+        );
+    }
+}
+
+#[test]
 fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
     use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
 
@@ -575,7 +619,9 @@ fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
             batch_digest,
             commitment: statement.output_commitments[0],
             retirement_nonce: [7; 32],
-            root: statement.new_root,
+            root: iroha_data_model::privacy::PrivacyRootV1::new([0x67; 32]),
+            position: 0,
+            path: [[0; 32]; 32],
         });
         changed.deltas[index].account_batch_digest = Some(batch_digest);
         changed.apz[index] = probe_leg_proof_v1(statement, 0);
@@ -638,18 +684,8 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
         let keys = accepted.keys();
         let delta = &evidence.deltas[leg];
         assert_eq!(
-            (
-                keys.parent_epoch,
-                keys.parent_root,
-                keys.successor_epoch,
-                keys.successor_root
-            ),
-            (
-                delta.old_epoch,
-                delta.old_root,
-                delta.new_epoch,
-                delta.new_root
-            )
+            (keys.anchor_epoch, keys.anchor_root),
+            (delta.anchor_epoch, delta.anchor_root)
         );
         assert_eq!(keys.nullifiers, delta.nullifiers);
         assert_eq!(keys.output_commitments, delta.output_commitments);
@@ -719,23 +755,23 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
     for (name, request, refusal) in [
         (
             "old address",
-            unaddressed,
+            &unaddressed,
             PricedCommitteeRefusalV1::SharedEvidence,
         ),
         (
             "old P",
-            unbound.request(0),
+            &unbound.request(0),
             PricedCommitteeRefusalV1::SwapBinding,
         ),
         (
             "other memo",
-            memo.request(0),
+            &memo.request(0),
             PricedCommitteeRefusalV1::Slot,
         ),
     ] {
         let probe = ProbeLegProofsV1::default();
         assert_eq!(
-            verify_as(&fixture, ledger, &probe, 0, &request),
+            verify_as(&fixture, ledger, &probe, 0, request),
             Err(refusal),
             "{name}"
         );

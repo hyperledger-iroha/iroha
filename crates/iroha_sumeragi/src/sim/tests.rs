@@ -393,6 +393,24 @@ scenario_test!(f23_non_3f1_committees, "F23", scenarios::f23);
 #[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {
+        // An image rollback (SR46) leaves the victim among the faults: if it halts, it halts
+        // because its record does not cover a verified own signature.
+        for r in 0..world.replicas.len() {
+            if let Some(reason) = world.replicas[r]
+                .host
+                .core()
+                .and_then(|core| core.status().halted)
+                && world.machines[world.replicas[r].machine].byz
+                && world.seed % 8 == 7
+            {
+                assert_eq!(
+                    reason,
+                    crate::api::HaltReason::SafetyRecordInconsistent,
+                    "seed {}: replica {r}",
+                    world.seed
+                );
+            }
+        }
         // R2 works under every variant (forged, replayed and relayed echoes, rolled-back key
         // stores, reinstalled keys): every honest node that lost a record anchors again.
         for r in world.honest() {

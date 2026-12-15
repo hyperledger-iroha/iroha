@@ -129,11 +129,11 @@ class AccountAddressNativeTest {
 
     @Test
     fun rawCanonicalInputBoundIsCheckedBeforeCopyingOrNativeAllocation() {
-        for (size in listOf(0, -1, 64 * 1024 * 1024 + 1, Int.MAX_VALUE)) {
+        for (size in listOf(-1, 0, 1, 49, 51, 64 * 1024 * 1024, Int.MAX_VALUE)) {
             val error = assertFailsWith<AccountAddressException> { AccountAddressNative.requireCanonicalSize(size) }
             assertEquals(AccountAddressErrorCode.INVALID_LENGTH, error.code)
         }
-        for (size in listOf(1, 64 * 1024 * 1024)) AccountAddressNative.requireCanonicalSize(size)
+        AccountAddressNative.requireCanonicalSize(50)
         for (size in listOf(0, -1, 65536, Int.MAX_VALUE)) {
             val error = assertFailsWith<AccountAddressException> { AccountAddressNative.requireSingleSize(1, size) }
             assertEquals(AccountAddressErrorCode.INVALID_PUBLIC_KEY, error.code)

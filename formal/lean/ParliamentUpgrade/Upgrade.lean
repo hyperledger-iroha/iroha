@@ -16,77 +16,84 @@ An unsuccessful local computation does not produce a ledger outcome. -/
 namespace ParliamentUpgrade.Upgrade
 open Iroha.Isi.Runtime Iroha.Isi.Runtime.ChangeSets
 
-/-- Support validity has an inclusive lower bound and an exclusive upper bound. -/
-def countsFor (a : Attestation) (id height digest : Nat) : Bool :=
-  a.changeSet == id && a.committee == digest && decide (a.validFrom ≤ height) &&
-    decide (height < a.validUntil)
+/-- Support validity has an inclusive lower bound and an exclusive upper bound. An attestation
+names its validator, not a committee. -/
+def countsFor (a : Attestation) (id height : Nat) : Bool :=
+  a.changeSet == id && decide (a.validFrom ≤ height) && decide (height < a.validUntil)
 
-/-- A digest failure rejects support. `verify` is signature verification of the signed payload.
-The root's authenticated committee is supplied by the caller. -/
-def committeeSupports (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+/-- `verify` is signature verification of the signed payload. The root's authenticated committee
+of the activating block is supplied by the caller; every member must have a counted vote. -/
+def committeeSupports (verify : Attestation → Bool) (committee : List Nat)
     (attestations : List Attestation) (id height : Nat) : Bool :=
-  match digest with
-  | none => false
-  | some d => committee.all fun v => attestations.any fun a =>
-      a.validator == v && countsFor a id height d && verify a
+  committee.all fun v => attestations.any fun a =>
+    a.validator == v && countsFor a id height && verify a
 
 /-- Both intervals use `u64::saturating_add` and the committed block time. -/
 def noticeElapsed (r : Record) (nowMs : Nat) : Bool :=
   decide (satAdd r.proposedMs r.notice.ms ≤ nowMs) &&
     decide (satAdd r.approvedMs r.notice.cushion ≤ nowMs)
 
-def ready (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
-    (id height nowMs : Nat) (r : Record) : Bool :=
-  r.status == .scheduled && r.changeSet.effective == height && noticeElapsed r nowMs &&
-    committeeSupports verify digest committee r.attestations id height
+/-- The exclusive end of the support window, `ChangeSetRecordV1::support_window_end`. -/
+def windowEnd (r : Record) : Nat :=
+  if validWindow r.changeSet.effective r.window then r.changeSet.effective + r.window else 0
 
-/-- The actual signature, change identity, committee binding and interval of a counted vote. -/
-structure Counted (verify : Attestation → Bool) (v id height digest : Nat) (a : Attestation) : Prop where
+def ready (verify : Attestation → Bool) (committee : List Nat)
+    (id height nowMs : Nat) (r : Record) : Bool :=
+  r.status == .scheduled && decide (r.changeSet.effective ≤ height) && decide (height < windowEnd r) &&
+    noticeElapsed r nowMs && committeeSupports verify committee r.attestations id height
+
+/-- A waiting decision requires a possible later height in the checked window. -/
+def hasLater (r : Record) (height : Nat) : Bool :=
+  decide (satAdd height 1 < windowEnd r)
+
+/-- The actual signature, change identity and interval of a counted vote. -/
+structure Counted (verify : Attestation → Bool) (v id height : Nat) (a : Attestation) : Prop where
   signer : a.validator = v
   change : a.changeSet = id
-  roster : a.committee = digest
   started : a.validFrom ≤ height
   unexpired : height < a.validUntil
   signature : verify a = true
 
-theorem support_iff {verify digest committee attestations id height} :
-    committeeSupports verify digest committee attestations id height = true ↔
-    ∃ d, digest = some d ∧ ∀ v ∈ committee, ∃ a ∈ attestations, Counted verify v id height d a := by
-  cases digest with
-  | none => simp [committeeSupports]
-  | some d =>
-    simp only [committeeSupports, List.all_eq_true, List.any_eq_true, Bool.and_eq_true,
-      countsFor, beq_iff_eq, decide_eq_true_eq, Option.some.injEq, exists_eq_left']
-    constructor
-    · intro h v hv
-      obtain ⟨a, ha, ⟨hs, ⟨⟨⟨hi, hd⟩, hl⟩, hu⟩⟩, hsig⟩ := h v hv
-      exact ⟨a, ha, hs, hi, hd, hl, hu, hsig⟩
-    · intro h v hv
-      obtain ⟨a, ha, k⟩ := h v hv
-      exact ⟨a, ha, ⟨k.signer, ⟨⟨⟨k.change, k.roster⟩, k.started⟩, k.unexpired⟩⟩, k.signature⟩
+theorem support_iff {verify committee attestations id height} :
+    committeeSupports verify committee attestations id height = true ↔
+    ∀ v ∈ committee, ∃ a ∈ attestations, Counted verify v id height a := by
+  simp only [committeeSupports, List.all_eq_true, List.any_eq_true, Bool.and_eq_true,
+    countsFor, beq_iff_eq, decide_eq_true_eq]
+  constructor
+  · intro h v hv
+    obtain ⟨a, ha, ⟨hs, ⟨⟨hi, hl⟩, hu⟩⟩, hsig⟩ := h v hv
+    exact ⟨a, ha, hs, hi, hl, hu, hsig⟩
+  · intro h v hv
+    obtain ⟨a, ha, k⟩ := h v hv
+    exact ⟨a, ha, ⟨k.signer, ⟨⟨k.change, k.started⟩, k.unexpired⟩⟩, k.signature⟩
+
+/-- Support is retained across committee changes: a vote counted for one activation committee
+counts for every other committee that contains its validator, at the same height. -/
+theorem counted_any_committee {verify v id height a} (k : Counted verify v id height a) :
+    countsFor a id height = true ∧ verify a = true := by
+  simp [countsFor, k.change, k.started, k.unexpired, k.signature]
 
 structure Block where
   height : Nat
   nowMs : Nat
   committee : List Nat
-  /-- `committee_digest` of the supplied committee; `none` represents an encoding failure. -/
-  digest : Option Nat
   verify : Attestation → Bool
 
 structure Authorization (b : Block) (id : Nat) (r : Record) : Prop where
   scheduled : r.status = .scheduled
-  effective : r.changeSet.effective = b.height
+  started : r.changeSet.effective ≤ b.height
+  inWindow : b.height < windowEnd r
   proposalNotice : satAdd r.proposedMs r.notice.ms ≤ b.nowMs
   approvalNotice : satAdd r.approvedMs r.notice.cushion ≤ b.nowMs
-  allValidators : ∃ d, b.digest = some d ∧
-    ∀ v ∈ b.committee, ∃ a ∈ r.attestations, Counted b.verify v id b.height d a
+  allValidators : ∀ v ∈ b.committee, ∃ a ∈ r.attestations, Counted b.verify v id b.height a
 
-theorem ready_iff {b id r} : ready b.verify b.digest b.committee id b.height b.nowMs r = true ↔
+theorem ready_iff {b id r} : ready b.verify b.committee id b.height b.nowMs r = true ↔
     Authorization b id r := by
   simp only [ready, Bool.and_eq_true, beq_iff_eq, noticeElapsed, decide_eq_true_eq, support_iff]
   constructor
-  · rintro ⟨⟨⟨hs, he⟩, hp, ha⟩, hv⟩; exact ⟨hs, he, hp, ha, hv⟩
-  · intro k; exact ⟨⟨⟨k.scheduled, k.effective⟩, k.proposalNotice, k.approvalNotice⟩, k.allValidators⟩
+  · rintro ⟨⟨⟨⟨hs, he⟩, hw⟩, hp, ha⟩, hv⟩; exact ⟨hs, he, hw, hp, ha, hv⟩
+  · intro k
+    exact ⟨⟨⟨⟨k.scheduled, k.started⟩, k.inWindow⟩, k.proposalNotice, k.approvalNotice⟩, k.allValidators⟩
 
 /-- Immutable descriptor identities and contents are represented by naturals. The caller computes
 identities from canonical bytes. -/
@@ -159,9 +166,11 @@ theorem published_immutable {defs prev xs} (hc : checkPublications defs prev xs 
 /-- Results supplied for this change applied to this exact store. `resolved` is the identity of
 the successor after ordered transitions and closure checking. `otherChecks` includes capacity,
 transition support and migration readiness. `releaseChecks` models the release-specific filters:
-`none` is local support computation refusal, `some false` a completed native rejection. A release
-missing a definition passes this filter and can halt at the final block check. -/
+`none` is an incomplete check or a locally missing definition. Both stop this node before
+the row writes. `some false` is a completed native rejection. -/
 structure Checks where
+  /-- The identity of the current selection could be computed. -/
+  predecessorKnown : Bool
   publications : Publications
   resolved : Option Nat
   otherChecks : Bool
@@ -169,16 +178,22 @@ structure Checks where
   releaseChecks : Option Bool
 
 def applicable (s : Store) (r : Record) (c : Checks) : Bool :=
-  s.selection == r.changeSet.predecessor && checkPublications s.definitions none c.publications &&
+  c.predecessorKnown && s.selection == r.changeSet.predecessor &&
+    checkPublications s.definitions none c.publications &&
     c.resolved == some r.changeSet.successor && c.otherChecks && !c.stranded
 
 inductive Outcome | skipped | lapsed | activated deriving DecidableEq, Repr
 
-/-- A single iteration on the scheduled table. `skipped` includes future and terminal records.
-The returned store is staged in the caller's block transaction. -/
+/-- A single iteration on the scheduled table. `skipped` includes future and terminal records
+and records that wait inside their support window. The returned store is staged in the caller's
+block transaction. -/
 def settleOne (b : Block) (id : Nat) (r : Record) (s : Store) (c : Checks) : Option (Outcome × Store) :=
   if r.status != .scheduled || decide (b.height < r.changeSet.effective) then some (.skipped, s)
-  else if ready b.verify b.digest b.committee id b.height b.nowMs r && applicable s r c then
+  else if !ready b.verify b.committee id b.height b.nowMs r && hasLater r b.height then
+    if !c.predecessorKnown then none
+    else if s.selection == r.changeSet.predecessor then some (.skipped, s)
+    else some (.lapsed, s)
+  else if ready b.verify b.committee id b.height b.nowMs r && applicable s r c then
     c.releaseChecks.map fun ok =>
       if ok then (.activated, ⟨r.changeSet.successor, publish s.definitions c.publications⟩)
       else (.lapsed, s)
@@ -186,6 +201,7 @@ def settleOne (b : Block) (id : Nat) (r : Record) (s : Store) (c : Checks) : Opt
 
 structure Activation (b : Block) (id : Nat) (r : Record) (s : Store) (c : Checks) : Prop where
   authority : Authorization b id r
+  known : c.predecessorKnown = true
   predecessor : s.selection = r.changeSet.predecessor
   fresh : checkPublications s.definitions none c.publications = true
   successor : c.resolved = some r.changeSet.successor
@@ -194,7 +210,8 @@ structure Activation (b : Block) (id : Nat) (r : Record) (s : Store) (c : Checks
   checked : c.releaseChecks = some true
 
 private theorem applicable_iff {s r c} : applicable s r c = true ↔
-    s.selection = r.changeSet.predecessor ∧ checkPublications s.definitions none c.publications = true ∧
+    c.predecessorKnown = true ∧ s.selection = r.changeSet.predecessor ∧
+    checkPublications s.definitions none c.publications = true ∧
     c.resolved = some r.changeSet.successor ∧ c.otherChecks = true ∧ c.stranded = false := by
   simp [applicable, and_assoc]
 
@@ -207,17 +224,23 @@ theorem activated_iff {b id r s c t} : settleOne b id r s c = some (.activated, 
     split at h
     · cases h
     · split at h
-      · rename_i ok
-        obtain ⟨auth, pred, fresh, succ, supported, obligations⟩ :=
-          (and_congr ready_iff applicable_iff).mp (Bool.and_eq_true_iff.mp ok)
-        cases chk : c.releaseChecks with
-        | none => simp [chk] at h
-        | some flag => cases flag <;> simp [chk] at h; exact ⟨⟨auth, pred, fresh, succ, supported, obligations, chk⟩, h.symm⟩
-      · cases h
+      · split at h <;> first | cases h | (split at h <;> cases h)
+      · split at h
+        · rename_i ok
+          obtain ⟨auth, known, pred, fresh, succ, supported, obligations⟩ :=
+            (and_congr ready_iff applicable_iff).mp (Bool.and_eq_true_iff.mp ok)
+          cases chk : c.releaseChecks with
+          | none => simp [chk] at h
+          | some flag =>
+            cases flag <;> simp [chk] at h
+            exact ⟨⟨auth, known, pred, fresh, succ, supported, obligations, chk⟩, h.symm⟩
+        · cases h
   · rintro ⟨ok, rfl⟩
     have ha := ready_iff.mpr ok.authority
-    have hc := applicable_iff.mpr ⟨ok.predecessor, ok.fresh, ok.successor, ok.supported, ok.obligations⟩
-    simp [settleOne, ok.authority.scheduled, ok.authority.effective, ha, hc, ok.checked]
+    have hc := applicable_iff.mpr
+      ⟨ok.known, ok.predecessor, ok.fresh, ok.successor, ok.supported, ok.obligations⟩
+    have early : ¬ b.height < r.changeSet.effective := Nat.not_lt_of_ge ok.authority.started
+    simp [settleOne, ok.authority.scheduled, early, ha, hc, ok.checked]
 
 theorem activated_authority {b id r s c t} (h : settleOne b id r s c = some (.activated, t)) :
     Authorization b id r := (activated_iff.mp h).1.authority
@@ -225,17 +248,65 @@ theorem activated_authority {b id r s c t} (h : settleOne b id r s c = some (.ac
 /-- One missing current validator suffices to prevent a new activation, regardless of the number
 of other signatures (including duplicate and former-member signatures). -/
 theorem missing_validator_blocks {b id r s c v} (member : v ∈ b.committee)
-    (missing : ∀ d, b.digest = some d → ∀ a ∈ r.attestations, ¬ Counted b.verify v id b.height d a)
+    (missing : ∀ a ∈ r.attestations, ¬ Counted b.verify v id b.height a)
     (t : Store) : settleOne b id r s c ≠ some (.activated, t) := by
   intro h
-  obtain ⟨d, hd, voters⟩ := (activated_authority h).allValidators
-  obtain ⟨a, ha, counted⟩ := voters v member
-  exact missing d hd a ha counted
+  obtain ⟨a, ha, counted⟩ := (activated_authority h).allValidators v member
+  exact missing a ha counted
 
-/-- Overdue changes lapse even if today's native checks or signature verifier would refuse. -/
-theorem overdue_lapses {b id r s c} (hs : r.status = .scheduled) (late : r.changeSet.effective < b.height) :
+/-- Changes past their support window lapse even if today's native checks or signature
+verifier would refuse. -/
+theorem overdue_lapses {b id r s c} (hs : r.status = .scheduled) (started : r.changeSet.effective ≤ b.height)
+    (late : windowEnd r ≤ b.height) : settleOne b id r s c = some (.lapsed, s) := by
+  have noWait : ¬ satAdd b.height 1 < windowEnd r := by
+    have bounded : windowEnd r ≤ u64Max := by
+      unfold windowEnd
+      split
+      · rename_i valid; simp only [validWindow, decide_eq_true_eq] at valid; exact valid.2
+      · exact Nat.zero_le _
+    unfold satAdd; omega
+  have closed : ¬ b.height < windowEnd r := Nat.not_lt_of_ge late
+  simp [settleOne, hasLater, ready, hs, Nat.not_lt_of_ge started, noWait, closed]
+
+/-- At the last height of its window, a due change set without unanimous support lapses. -/
+theorem last_height_lapses_without_support {b id r s c v} (hs : r.status = .scheduled)
+    (started : r.changeSet.effective ≤ b.height) (last : windowEnd r ≤ satAdd b.height 1)
+    (member : v ∈ b.committee) (missing : ∀ a ∈ r.attestations, ¬ Counted b.verify v id b.height a) :
     settleOne b id r s c = some (.lapsed, s) := by
-  simp [settleOne, ready, hs, Nat.not_lt_of_ge (Nat.le_of_lt late), Nat.ne_of_lt late]
+  have noWait : ¬ satAdd b.height 1 < windowEnd r := Nat.not_lt_of_ge last
+  have unsupported : committeeSupports b.verify b.committee r.attestations id b.height = false := by
+    cases h : committeeSupports b.verify b.committee r.attestations id b.height
+    · rfl
+    · obtain ⟨a, ha, k⟩ := support_iff.mp h v member; exact (missing a ha k).elim
+  simp [settleOne, hasLater, ready, hs, Nat.not_lt_of_ge started, noWait, unsupported]
+
+/-- Before the last height of its window, a due change set without unanimous support waits:
+no write, no event, and the store is unchanged. -/
+theorem early_height_waits_without_support {b id r s c v} (hs : r.status = .scheduled)
+    (started : r.changeSet.effective ≤ b.height) (early : satAdd b.height 1 < windowEnd r)
+    (known : c.predecessorKnown = true) (matchesPredecessor : s.selection = r.changeSet.predecessor)
+    (member : v ∈ b.committee) (missing : ∀ a ∈ r.attestations, ¬ Counted b.verify v id b.height a) :
+    settleOne b id r s c = some (.skipped, s) := by
+  have unsupported : committeeSupports b.verify b.committee r.attestations id b.height = false := by
+    cases h : committeeSupports b.verify b.committee r.attestations id b.height
+    · rfl
+    · obtain ⟨a, ha, k⟩ := support_iff.mp h v member; exact (missing a ha k).elim
+  simp [settleOne, hasLater, ready, hs, Nat.not_lt_of_ge started, early, unsupported, known, matchesPredecessor]
+
+/-- A window of one block reproduces the exact-height rule: a due change set never waits, and
+it is inside its window exactly at its effective height (otherwise it lapses as overdue). -/
+theorem window_of_one {b : Block} {r : Record}
+    (one : r.window = 1) (bounded : r.changeSet.effective < u64Max)
+    (started : r.changeSet.effective ≤ b.height) :
+    hasLater r b.height = false ∧
+      (decide (b.height < windowEnd r) = decide (b.height = r.changeSet.effective)) := by
+  have valid : validWindow r.changeSet.effective r.window = true := by
+    simp [validWindow, one]; omega
+  have endAt : windowEnd r = r.changeSet.effective + 1 := by unfold windowEnd; rw [if_pos valid, one]
+  simp only [hasLater, endAt, satAdd, decide_eq_false_iff_not]
+  constructor
+  · omega
+  · by_cases h : b.height = r.changeSet.effective <;> simp [h] <;> omega
 
 /-- Cancelled, lapsed and activated rows cannot activate on replay. -/
 theorem terminal_skipped {b id r s c} (h : r.status ≠ .scheduled) :
@@ -248,12 +319,16 @@ theorem unactivated_frame {b id r s c result t} (h : settleOne b id r s c = some
   split at h
   · cases h; rfl
   · split at h
-    · cases chk : c.releaseChecks with
-      | none => simp [chk] at h
-      | some ok => cases ok <;> simp [chk] at h <;> obtain ⟨rfl, rfl⟩ := h
-                   · rfl
-                   · contradiction
-    · cases h; rfl
+    · split at h
+      · cases h
+      · split at h <;> cases h <;> rfl
+    · split at h
+      · cases chk : c.releaseChecks with
+        | none => simp [chk] at h
+        | some ok => cases ok <;> simp [chk] at h <;> obtain ⟨rfl, rfl⟩ := h
+                     · rfl
+                     · contradiction
+      · cases h; rfl
 
 /-- Every iteration preserves every previously published descriptor byte identity. -/
 theorem preserves_definitions {b id r s c result t} (h : settleOne b id r s c = some (result, t))
@@ -281,23 +356,46 @@ structure Work where
   record : Record
   checks : Store → Checks
 
-def settleAll (b : Block) (s : Store) : List Work → Option Store
+def due (r : Record) (height : Nat) : Bool :=
+  r.status == .scheduled && decide (r.changeSet.effective ≤ height)
+
+/-- Once a predecessor waits, no later row can activate during this pass. -/
+def settleStep (b : Block) (waiting : Bool) (s : Store) (w : Work) : Option (Outcome × Store) :=
+  if waiting && due w.record b.height then
+    some (if hasLater w.record b.height then .skipped else .lapsed, s)
+  else settleOne b w.id w.record s (w.checks s)
+
+def advance (b : Block) (waiting : Bool) (w : Work) (outcome : Outcome) : Bool :=
+  waiting || (due w.record b.height && decide (outcome = .skipped))
+
+def settleAllFrom (b : Block) (waiting : Bool) (s : Store) : List Work → Option Store
   | [] => some s
   | w :: rest => do
-    let (_, t) ← settleOne b w.id w.record s (w.checks s)
-    settleAll b t rest
+    let (outcome, t) ← settleStep b waiting s w
+    settleAllFrom b (advance b waiting w outcome) t rest
+
+def settleAll (b : Block) (s : Store) := settleAllFrom b false s
+
+private theorem preserves_from {b waiting s work t} (ok : settleAllFrom b waiting s work = some t)
+    {k d} (old : s.definitions k = some d) : t.definitions k = some d := by
+  induction work generalizing waiting s with
+  | nil => cases ok; exact old
+  | cons w ws ih =>
+    cases h : settleStep b waiting s w with
+    | none => simp [settleAllFrom, h] at ok
+    | some result =>
+      rcases result with ⟨o, next⟩
+      apply ih (s := next) (waiting := advance b waiting w o)
+      · simpa [settleAllFrom, h] using ok
+      unfold settleStep at h
+      split at h
+      · cases h; exact old
+      · exact preserves_definitions h old
 
 /-- A block's complete ordered run preserves all published contents across competing changes. -/
 theorem fold_preserves_definitions {b s work t} (ok : settleAll b s work = some t)
-    {k d} (old : s.definitions k = some d) : t.definitions k = some d := by
-  induction work generalizing s with
-  | nil => cases ok; exact old
-  | cons w ws ih =>
-    cases h : settleOne b w.id w.record s (w.checks s) with
-    | none => simp [settleAll, h] at ok
-    | some result =>
-      rcases result with ⟨o, next⟩
-      exact ih (by simpa [settleAll, h] using ok) (preserves_definitions h old)
+    {k d} (old : s.definitions k = some d) : t.definitions k = some d :=
+  preserves_from ok old
 
 /-- Final installation and support checks can prevent the local node from completing block start.
 The model returns a store only after the caller supplies a successful final check. -/

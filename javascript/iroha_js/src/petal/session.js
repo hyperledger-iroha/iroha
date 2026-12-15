@@ -66,8 +66,25 @@ import { readTurns, turnPacket } from "./turns.js";
 
 /** How long a decoded pose stays usable for tracking the next frames, in milliseconds. */
 export const TRACK_WINDOW_MS = 500;
+/** Delay without independent atoms before suggesting a change of framing. */
+export const STALL_MS = 1500;
+const GUIDANCE = Object.freeze({
+  searching: "Fit all four blossoms in view.",
+  synchronizing: "Hold the card steady and in focus.",
+  receiving: "Keep the card in view.",
+  stalled: "Adjust the angle to avoid glare and bring the whole card into focus.",
+  complete: "Transfer verified.",
+});
+
+function scanPhase(progress, located, idleMs) {
+  if (progress.complete) return "complete";
+  if (progress.meta !== null) return idleMs >= STALL_MS ? "stalled" : "receiving";
+  return located ? "synchronizing" : "searching";
+}
+
 /** Shown frames whose captures are held for merging. */
 export const MERGE_WINDOW = 6;
+const NO_MERGE = Object.freeze({ merged: "", accepted: true });
 /** Captures held per shown frame; a further capture replaces the oldest. */
 export const MERGE_CAPTURES = 4;
 /** Turn lanes remembered as read (the four of each of the last `MERGE_WINDOW` shown frames). */
@@ -247,6 +264,7 @@ export class PetalScanSession {
   reset() {
     this._assembler.reset();
     this._startedMs = null;
+    this._progressMs = 0;
     this._lastRank = 0;
     this._lastPose = null;
     this._held = [];
@@ -282,6 +300,7 @@ export class PetalScanSession {
    *   frame (sector digits), `turned` lists the turn lanes read from it (the
    *   sector digits of the field lanes they ride on), `kana` lists the kana
    *   lanes read from it (their names `P0`, `K0`, `P1`, `K1` concatenated), and
+   *   `phase` reports the scan state and `guidance` gives a short framing hint.
    *   `completed` is the finished payload, delivered exactly once.
    */
   push(image, nowMs) {
@@ -319,36 +338,42 @@ export class PetalScanSession {
         this._stats.inferred += 1;
       }
       this._lastPose = { frame: result.frame, atMs: nowMs };
-      lanes = this._absorb(result.frame);
+      const direct = this._absorb(result.frame);
+      lanes = direct.lanes;
       let spent = this._cost(tracked !== null ? TRACK : SEARCH, pushStarted);
       const merges = this._stats.merges;
       let partStarted = performance.now();
-      merged = this._merge(image, result.frame);
+      // A rejected identity can share the active stream's short tag. Its
+      // evidence and supplemental atoms must stay out of that stream.
+      const merge = direct.accepted ? this._merge(image, result.frame) : NO_MERGE;
+      merged = merge.merged;
       if (this._stats.merges > merges) {
         spent += this._cost(MERGE, partStarted);
       }
-      const kanaTries = this._stats.kanaTries;
-      partStarted = performance.now();
-      kana = this._kana(image, result.frame);
-      const bands = this._stats.kanaTries - kanaTries;
-      if (bands > 0) {
-        spent += this._cost(Object.freeze({ kind: "bands", count: bands }), partStarted);
-      }
-      // a capture whose bands read a lane tries the turn lanes only with time to spare (see the
-      // module docs)
-      if (kana === "") {
-        turned = this._turn(image, result.frame);
-      } else if (spent + (this._turnCostMs ?? 2 * spent) <= CAPTURE_BUDGET_MS) {
-        const turnTries = this._stats.turnTries;
-        turned = this._turn(image, result.frame);
-        if (this._stats.turnTries > turnTries) {
-          this._stats.spareTurns += 1;
+      if (direct.accepted && merge.accepted) {
+        const kanaTries = this._stats.kanaTries;
+        partStarted = performance.now();
+        kana = this._kana(image, result.frame);
+        const bands = this._stats.kanaTries - kanaTries;
+        if (bands > 0) {
+          spent += this._cost(Object.freeze({ kind: "bands", count: bands }), partStarted);
+        }
+        // Read turn lanes alongside decoded bands only when time allows.
+        if (kana === "") {
+          turned = this._turn(image, result.frame);
+        } else if (spent + (this._turnCostMs ?? 2 * spent) <= CAPTURE_BUDGET_MS) {
+          const turnTries = this._stats.turnTries;
+          turned = this._turn(image, result.frame);
+          if (this._stats.turnTries > turnTries) {
+            this._stats.spareTurns += 1;
+          }
         }
       }
     }
     // A code that was found but could not be read (`no_orientation`) still
     // counts as located.
-    if (error !== "no_finders" && error !== "unsupported_image") {
+    const located = error !== "no_finders" && error !== "unsupported_image";
+    if (located) {
       this._stats.located += 1;
     }
     const progress = this._assembler.progress();
@@ -359,7 +384,11 @@ export class PetalScanSession {
       }
     }
     this._lastRank = progress.rank;
-    return Object.freeze({ error, lanes, merged, turned, kana, progress, completed: this._assembler.takeCompleted() });
+    const phase = scanPhase(progress, located, nowMs - this._progressMs);
+    return Object.freeze({
+      error, lanes, merged, turned, kana, phase, guidance: GUIDANCE[phase], progress,
+      completed: this._assembler.takeCompleted(),
+    });
   }
 
   /** What `work` cost, given that it started at `startedMs` on the monotonic clock. */
@@ -379,15 +408,22 @@ export class PetalScanSession {
       this._stats.readable += 1;
     }
     const previousMeta = this._assembler.progress().meta;
-    frame.feed(this._assembler);
+    const accepted = frame.feed(this._assembler);
+    this._checkStreamChange(previousMeta);
+    return { lanes, accepted };
+  }
+
+  _checkStreamChange(previousMeta) {
     // An eight-bit tag may collide across streams; done flags, evidence and
     // the turn lanes tried belong to the full stream identity. Captures held
     // before the first beacon are kept.
     if (previousMeta !== null && !sameMeta(this._assembler.progress().meta, previousMeta)) {
       this._held = [];
       this._forgetTurns();
+      this._startedMs = null;
+      this._progressMs = 0;
+      this._lastRank = 0;
     }
-    return lanes;
   }
 
   /**
@@ -496,7 +532,7 @@ export class PetalScanSession {
    */
   _merge(image, frame) {
     const shown = shownFrame(frame);
-    if (shown === null) return "";
+    if (shown === null) return NO_MERGE;
     let held = this._held.find((h) => h.shown.tag === shown.tag && h.shown.frame === shown.frame);
     if (held === undefined) {
       if (this._held.length === MERGE_WINDOW) this._held.shift();
@@ -508,16 +544,17 @@ export class PetalScanSession {
     }
     if (held.done.every(Boolean)) {
       held.evidence = [];
-      return "";
+      return NO_MERGE;
     }
     const evidence = fieldEvidence(image, frame, this._limits.decode);
-    if (evidence === null) return "";
+    if (evidence === null) return NO_MERGE;
     if (held.evidence.length === MERGE_CAPTURES) held.evidence.shift();
     held.evidence.push(evidence);
-    if (held.evidence.length < 2) return "";
+    if (held.evidence.length < 2) return NO_MERGE;
     this._stats.merges += 1;
     const results = mergeFields(held.evidence, held.done);
     let merged = "";
+    const packets = [];
     FIELD_LANES.forEach((lane, sector) => {
       const result = results[sector];
       const packet = result === null ? null : parseAtomLane(lane, result.data);
@@ -526,11 +563,14 @@ export class PetalScanSession {
         return;
       }
       held.done[sector] = true;
-      this._assembler.pushAtoms(packet);
+      packets.push(packet);
       this._stats.mergedLanes += 1;
       merged += laneLetter(lane);
     });
     if (held.done.every(Boolean)) held.evidence = [];
-    return merged;
+    const previousMeta = this._assembler.progress().meta;
+    const accepted = this._assembler._pushPackets(null, packets);
+    this._checkStreamChange(previousMeta);
+    return { merged, accepted };
   }
 }

@@ -345,9 +345,9 @@ class PetalImageDecodeTest {
         val again = assertNotNull(PetalDecoder.decodeAt(luma, decoded.pose))
         assertEquals("D0123", again.lanes)
         // frame 5 carries atoms on every lane
-        assertNull(decoded.beacon())
+        assertEquals(encoder.meta, decoded.beacon()?.meta)
         assertEquals(5, decoded.atomPackets().size)
-        assertEquals(21, decoded.atomPackets().sumOf { it.atomCount })
+        assertEquals(20, decoded.atomPackets().sumOf { it.atomCount })
     }
 
     @Test
@@ -409,6 +409,14 @@ class PetalImageDecodeTest {
         val decoded = assertNotNull(PetalDecoder.decode(assertNotNull(PetalLuma.fromRaw(n, n, rotated))).frame, "decodes")
         assertNull(decoded.d)
         assertEquals(1, decoded.rotation)
+        val mirrored = ByteArray(n * n) { at -> rotated[(at / n) * n + n - 1 - at % n] }
+        val reflected = assertNotNull(PetalDecoder.decode(assertNotNull(PetalLuma.fromRaw(n, n, mirrored))).frame)
+        assertTrue(reflected.mirrored)
+        assertNull(reflected.d)
+        assertEquals(encoder.meta, reflected.beacon()?.meta)
+        val receiver = PetalStreamAssembler(PetalAssemblerLimits(maxPendingAtoms = 0))
+        reflected.feed(receiver)
+        assertEquals(19L, receiver.progress().atomsReceived)
         val truth = encoder.laneData(9)
         for (sector in 0 until PetalLayout.SECTORS) assertContentEquals(truth.field(sector), decoded.field(sector)?.data)
     }
@@ -981,9 +989,9 @@ class PetalImageDecodeTest {
         for (ring in 0 until PetalLayout.RING_COUNT) {
             for (slot in 0 until PetalLayout.ringSlots(ring)) {
                 val center = PetalLayout.slotCenter(ring, slot)
-                val value = image.rgbAt(center[0].toInt(), center[1].toInt()) ushr 16
+                val value = image.rgbAt(center[0].toInt(), center[1].toInt())
                 if (frame.isDotLit(PetalLayout.ringOffset(ring) + slot)) {
-                    assertTrue(value > 150, "ring $ring slot $slot should be lit")
+                    assertEquals(PetalPalette.DEFAULT.ringColor(ring), value, "ring $ring slot $slot should be lit")
                 } else {
                     assertEquals(0, value, "ring $ring slot $slot should be dark")
                 }
@@ -999,9 +1007,9 @@ class PetalImageDecodeTest {
         // stream (turned petals and katakana tiles included).
         val encoder = PetalStreamEncoder(PetalTestSupport.payload(700, 2), 2)
         val expected = listOf(
-            Triple(0, PetalRenderOptions(512, 2), 0xFBDF_7940.toInt()),
-            Triple(1, PetalRenderOptions(300, 3), 0xB52F_B2C1.toInt()),
-            Triple(6, PetalRenderOptions(777, 4), 0xCA8B_70B1.toInt()),
+            Triple(0, PetalRenderOptions(512, 2), 0xCE04_6763.toInt()),
+            Triple(1, PetalRenderOptions(300, 3), 0x45EE_D0F5),
+            Triple(6, PetalRenderOptions(777, 4), 0xE0E9_E9D9.toInt()),
         )
         for ((frame, options, crc) in expected) {
             val rgb = PetalRenderer.render(encoder.cells(frame), options)
@@ -1021,8 +1029,14 @@ class PetalImageDecodeTest {
         assertEquals(frame.dots().count { it }, list.dots.size)
         val image = PetalRenderer.renderSquare(frame, PetalRenderOptions(1024, 1))
         val palette = PetalPalette.DEFAULT
-        for (dot in list.dots) assertEquals(palette.pink, image.rgbAt(dot.x.toInt(), dot.y.toInt()), "dot at ${dot.x},${dot.y}")
-        for (disc in list.finderDiscs) assertEquals(palette.light, image.rgbAt(disc.x.toInt(), disc.y.toInt()))
+        assertEquals(listOf(palette.pink, 0xC4C3EC, palette.ice), (0..2).map(palette::ringColor))
+        for (dot in list.dots) assertEquals(palette.ringColor(dot.ring), image.rgbAt(dot.x.toInt(), dot.y.toInt()))
+        for (disc in list.finderDiscs) {
+            val expected = if (disc.radius == PetalLayout.FINDER_CORE) palette.pink else palette.light
+            assertEquals(expected, image.rgbAt(disc.x.toInt(), disc.y.toInt()))
+        }
+        assertEquals(4 * (1 + PetalLayout.FINDER_PETALS), list.finderAccents.size)
+        for (disc in list.finderAccents) assertEquals(palette.pink, image.rgbAt(disc.x.toInt(), disc.y.toInt()))
         for (notch in list.finderNotches) assertEquals(palette.background, image.rgbAt(notch.x.toInt(), notch.y.toInt()))
         var previous = -1
         for (petal in list.petals) {
@@ -1088,7 +1102,7 @@ class PetalImageDecodeTest {
                 val expected = when {
                     inked && light[index] -> palette.ink
                     light[index] -> palette.light
-                    inked -> palette.pink
+                    inked -> palette.darkGlyphColor(if (tile.band == 0) 9 - tile.row else tile.row)
                     else -> palette.background
                 }
                 assertEquals(expected, image.rgbAt(px, py), "tile $index at ($dx, $dy)")

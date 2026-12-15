@@ -94,6 +94,22 @@ impl CompactShape {
     pub fn chunk_count(self) -> usize {
         self.chunks
     }
+    /// Next canonical chunk index when reading the stripe matrix by column.
+    ///
+    /// Start at zero. Consecutive chunks of the same stripe are separated by
+    /// `stripe_count()` sends, so losing up to `m * stripe_count()` consecutive
+    /// chunks costs at most `m` per stripe. All systematic columns precede parity.
+    /// Returns `None` after the final chunk or for an out-of-range index.
+    pub fn next_interleaved_chunk(self, index: usize) -> Option<usize> {
+        let width = self.k + self.m;
+        if index < self.chunks - width {
+            Some(index + width)
+        } else if index < self.chunks - 1 {
+            Some(index % width + 1)
+        } else {
+            None
+        }
+    }
     /// Exact caller-owned u16 coefficient/index workspace elements, independent of row size.
     pub fn workspace_words(self) -> usize {
         self.workspace
@@ -362,6 +378,28 @@ mod tests {
     /// Recommended consensus layout: 4 data rows, 2 parity rows, 256 KiB maximum rows.
     const ROW: usize = 256 * 1024;
     const MIB: usize = 1024 * 1024;
+    #[test]
+    fn interleaving_covers_every_column_then_stops() {
+        for k in 1..=16 {
+            for m in 1..=16 {
+                let width = k + m;
+                for stripes in [1, 2, 3, 16, 1024 / width] {
+                    let shape = CompactShape::new((stripes - 1) * k * 8 + 1, k, m, 8).unwrap();
+                    let mut cursor = Some(0);
+                    for column in 0..width {
+                        for stripe in 0..stripes {
+                            let index = stripe * width + column;
+                            assert_eq!(cursor, Some(index));
+                            cursor = shape.next_interleaved_chunk(index);
+                        }
+                    }
+                    assert_eq!(cursor, None);
+                    assert_eq!(shape.next_interleaved_chunk(shape.chunk_count()), None);
+                    assert_eq!(shape.next_interleaved_chunk(usize::MAX), None);
+                }
+            }
+        }
+    }
     /// `(k, m, maximum row bytes, payload bytes, BLAKE3 of the complete codeword)`, pinned
     /// from the original log/exp and bit-serial SIMD kernels: stripe and row boundaries of the
     /// recommended layout, other protocol shapes, and the extreme 1+16 and 16+1 stripes.
@@ -608,6 +646,43 @@ mod tests {
                             )
                             .is_err()
                     );
+                }
+            }
+        }
+    }
+    #[test]
+    fn interleaving_recovers_every_maximum_burst_in_sixteen_stripes() {
+        // Same 4+2 geometry as a 16 MiB broadcast, with short rows so every
+        // burst alignment can be checked against the independent encoder.
+        let len = 15 * 4 * 64 + 17;
+        let shape = CompactShape::new(len, 4, 2, 64).unwrap();
+        let payload = pinned_payload(4, 2, 64, len);
+        let codeword = reference::compact_encode(&payload, 4, 2, 64);
+        let mut workspace = vec![0; shape.workspace_words()];
+        let mut output = vec![0; codeword.len()];
+        let mut recovered = vec![0; len];
+        let order: Vec<_> = std::iter::successors(Some(0), |&i| shape.next_interleaved_chunk(i))
+            .take(shape.chunk_count() + 1)
+            .collect();
+        assert_eq!(order.len(), 96);
+        let row = |i| &codeword[shape.chunk_range(i).unwrap()];
+        for burst in [32, 33] {
+            for lost in order.windows(burst) {
+                let mut received: Vec<_> = (0..order.len()).map(|i| Some(row(i))).collect();
+                for &i in lost {
+                    received[i] = None;
+                }
+                let result = shape.reconstruct_into(
+                    &received,
+                    &mut recovered,
+                    &mut output,
+                    &mut workspace,
+                    |i, bytes| bytes == row(i),
+                );
+                assert_eq!(result.is_ok(), burst == 32, "lost {lost:?}");
+                if result.is_ok() {
+                    assert_eq!(recovered, payload);
+                    assert_eq!(output, codeword);
                 }
             }
         }

@@ -33,6 +33,7 @@ fn captured_complete_source_keeps_original_graph_and_credits_after_state_drop() 
         let original_pool = block.pipeline_ivm_prepared_cache.execution_budget().clone();
         block.capture_exec_witness().unwrap();
         let witness = block.take_exec_witness().unwrap();
+        assert_eq!(witness.hash(), iroha_crypto::HashOf::new(witness.wire()));
         assert_eq!(witness.manifest(), &manifest);
         assert_eq!(witness.source_entries().len(), 3);
         assert_eq!(witness.leaves().len(), 1);

@@ -157,6 +157,53 @@ impl Payment {
     }
 }
 
+#[test]
+fn wallet_authorizes_the_debit_principal_and_only_the_designated_fee_note() -> Result<()> {
+    use iroha_core_privacy::privacy_engines::atomic_private_settlement::inspect_atomic_private_settlement_authorized_leg_v1;
+
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(hash(0xF8)),
+    );
+    let governed = governed_legs(&measurement_routes_v1(3)?, 301, 401)?;
+    let data: Vec<_> = (0..3).map(default_private_settlement_leg_data).collect();
+    let plan = Payment::new(network, &governed, &data)?;
+    let intent = proof_manifest(network, 302, 400, &governed)?.proof_intent();
+    for (i, leg) in plan.legs.iter().enumerate() {
+        let funding = leg.wallet_funding();
+        assert!(
+            !funding
+                .input_commitments
+                .contains(&leg.principal.commitment)
+        );
+        let authorized = wallet_input::authorize_with_account_leg(
+            &intent,
+            i,
+            &governed[i].governance,
+            &data[i],
+            funding,
+            Some((leg, &plan.batch)),
+        )?;
+        let inspection = inspect_atomic_private_settlement_authorized_leg_v1(
+            &intent,
+            u8::try_from(i)?,
+            &authorized,
+        )?;
+        let terms = authorized.plaintext();
+        assert!(terms.account_batch.as_ref() == Some(&plan.batch));
+        assert_eq!(terms.inputs[0].commitment, leg.principal.commitment);
+        assert_eq!(inspection.input_ids.len(), if i == 0 { 2 } else { 1 });
+        if let Some((fee, _)) = &leg.fee {
+            assert_eq!(terms.inputs[1].commitment, fee.commitment);
+        }
+        assert_eq!(
+            terms.outputs[0].note.spending_authority,
+            leg.retirement_authority(network)?
+        );
+        assert!(!terms.outputs[1].note.active);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn pay(client: &Client, instructions: Vec<InstructionBox>) -> Result<SignedTransaction> {
     let account = client.account_client();

@@ -524,7 +524,8 @@ fn execute<const WIDTH: usize>(
         finished.max_rss_bytes
     );
     eprintln!(
-        "BCK26_DLMM_BATCH_V1 swaps={BATCH_SIZE} peers=12 visits=4 apz=16 apx=8 carriers=32 fees=24 locks=144 roots=16 nullifiers=32 outputs=48 prepared_us={} registered_us={} voted_us={} locked_us={} observed_us={} verified_us={}",
+        "BCK26_DLMM_BATCH_V1 swaps={BATCH_SIZE} peers=12 visits=4 apz=16 apx=8 carriers=32 fees=24 locks={} roots=16 nullifiers=32 outputs=48 prepared_us={} registered_us={} voted_us={} locked_us={} observed_us={} verified_us={}",
+        BATCH_SIZE * PRICED_SETTLEMENT_RESOURCE_LOCKS_V1,
         prepared.as_micros(),
         registered.as_micros(),
         voted.as_micros(),

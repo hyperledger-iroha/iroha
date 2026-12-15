@@ -1,4 +1,4 @@
-//! Writes the cross-SDK golden vectors to `fixtures/petal/petal_stream_v5.json`.
+//! Writes the cross-SDK golden vectors to `fixtures/petal/petal_stream_v6.json`.
 //!
 //! `cargo run -p iroha_petal --example gen_fixtures -- <output path>`
 use std::fmt::Write as _;
@@ -79,7 +79,7 @@ fn payload(len: usize, seed: u32) -> Vec<u8> {
 fn main() {
     let path = std::env::args().nth(1).expect("output path");
     let mut out = String::new();
-    out.push_str("{\n  \"fixture_version\": 5,\n  \"format\": \"petal-stream-v5\",\n");
+    out.push_str("{\n  \"fixture_version\": 6,\n  \"format\": \"petal-stream-v6\",\n");
     // constants
     let _ = writeln!(
         out,
@@ -140,10 +140,11 @@ fn main() {
     let palette = Palette::default();
     let _ = writeln!(
         out,
-        "  \"palette\": {{\"background\": {}, \"light\": {}, \"pink\": {}, \"backdrop\": {}, \"ink\": {}}},",
+        "  \"palette\": {{\"background\": {}, \"light\": {}, \"pink\": {}, \"ice\": {}, \"backdrop\": {}, \"ink\": {}}},",
         list(&palette.background),
         list(&palette.light),
         list(&palette.pink),
+        list(&palette.ice),
         list(&palette.backdrop),
         list(&palette.ink)
     );

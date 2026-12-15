@@ -27,6 +27,7 @@ from iroha_petal import (
     FIELD_DATA,
     FIELD_LANES,
     FINDER_CENTERS,
+    AssemblerLimits,
     Beacon,
     DecodeError,
     DecodeErrorKind,
@@ -259,6 +260,14 @@ class DecodeTest(unittest.TestCase):
         decoded = decode_frame(rotated)
         self.assertIsNone(decoded.d)
         self.assertEqual(decoded.rotation, 1)
+        self.assertEqual(decoded.beacon().meta, encoder(decode_test_payload(), KIND).meta)
+        assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=0))
+        decoded.feed(assembler)
+        self.assertEqual(assembler.progress().atoms_received, 19)
+        reflected = decode_frame(rotated.mirrored())
+        self.assertTrue(reflected.mirrored)
+        self.assertIsNone(reflected.d)
+        self.assertEqual(reflected.beacon(), decoded.beacon())
         for result, expected in zip(decoded.fields, lane_data(9).fields):
             self.assertEqual(result.data if result else None, expected)
 
@@ -397,7 +406,7 @@ class DecodeTest(unittest.TestCase):
         for frame in range(stream.systematic_frames()):
             decoded = decode_frame(setup(frame))
             packets = decoded.atom_packets()
-            self.assertEqual(sum(len(p.atoms) for p in packets), 20 if frame % 4 == 0 else 21)
+            self.assertEqual(sum(len(p.atoms) for p in packets), 19 if frame % 4 == 0 else 20)
             decoded.feed(assembler)
         completed = assembler.take_completed()
         self.assertIsNotNone(completed)

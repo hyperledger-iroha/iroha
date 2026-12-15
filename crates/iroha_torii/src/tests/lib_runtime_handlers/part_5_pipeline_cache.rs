@@ -448,8 +448,14 @@ async fn original_history_pool_refusal_preserves_pending_status_and_refuses_visi
             StatusCode::TOO_MANY_REQUESTS
         );
     }
+    let endpoint = app.endpoint_execution.budget();
+    let endpoint_held = endpoint
+        .try_reserve_bytes(endpoint.limit_bytes() - endpoint.reserved_bytes())
+        .unwrap();
     assert_eq!(
-        routing::handle_version(app.state.clone()).await.status(),
+        routing::handle_version(&app.endpoint_execution, app.state.clone())
+            .await
+            .status(),
         StatusCode::TOO_MANY_REQUESTS,
         "latest-version read cannot report missing genesis under capacity pressure"
     );
@@ -469,6 +475,14 @@ async fn original_history_pool_refusal_preserves_pending_status_and_refuses_visi
             StatusCode::TOO_MANY_REQUESTS
         );
     }
+    drop(endpoint_held);
+    assert_eq!(
+        routing::handle_version(&app.endpoint_execution, app.state.clone())
+            .await
+            .status(),
+        StatusCode::OK,
+        "a released endpoint can read history while State and Explorer are occupied"
+    );
     drop(occupied);
     drop(occupied_cold);
     let outcome = owner

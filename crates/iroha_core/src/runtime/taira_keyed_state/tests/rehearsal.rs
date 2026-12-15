@@ -53,7 +53,7 @@ fn the_rehearsal_takes_both_steps_in_a_discarded_overlay_and_changes_nothing() {
     let before = state.verify_world_state_accumulator().unwrap();
 
     let report = state.rehearse_taira_keyed_state().expect("rehearsal");
-    assert_eq!(report.predecessor, LIVE_TIME_IRONWOOD_SELECTION);
+    assert_eq!(report.predecessor, CANDIDATE_TIME_IRONWOOD);
     assert_eq!(report.parent_height, tip.height());
     let [adoption, cutover] = report.steps.as_slice() else {
         panic!("two steps: {:?}", report.steps);
@@ -122,7 +122,7 @@ fn the_rehearsal_takes_both_steps_in_a_discarded_overlay_and_changes_nothing() {
         let view = state.view();
         assert_eq!(
             view.world().runtime_selection().id().unwrap().to_string(),
-            LIVE_TIME_IRONWOOD_SELECTION,
+            CANDIDATE_TIME_IRONWOOD,
         );
         for step in STEPS {
             assert!(retained_certificate(view.world(), step).unwrap().is_none());

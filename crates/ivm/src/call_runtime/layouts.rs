@@ -78,6 +78,16 @@ struct CallLayoutsData {
     _allocation_lease: Option<ExecutionMemoryLease>,
 }
 
+// The CS1 encoding carries at least one tag per node and two four-byte
+// magic strings per callable. Each byte is counted only once.
+const _: () = {
+    use crate::execution_memory::{CALL_LAYOUT_BYTES_PER_BYTE, RUNTIME_OWNER_BYTES};
+
+    assert!(size_of::<CallNodeLayoutV1>() <= CALL_LAYOUT_BYTES_PER_BYTE);
+    assert!(size_of::<CallableLayout>() <= 8 * CALL_LAYOUT_BYTES_PER_BYTE);
+    assert!(size_of::<(usize, usize, CallLayoutsData)>() <= RUNTIME_OWNER_BYTES);
+};
+
 impl CallLayouts {
     pub(crate) fn prepare(
         interface: &EmbeddedContractInterfaceV1,

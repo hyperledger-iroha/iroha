@@ -5,7 +5,7 @@ using Hyperledger.Iroha.Petal;
 namespace Hyperledger.Iroha.Sdk.Tests;
 
 /// <summary>
-/// Decodes the golden camera captures in <c>fixtures/petal/petal_captures_v5.json</c>:
+/// Decodes the golden camera captures in <c>fixtures/petal/petal_captures_v6.json</c>:
 /// every conforming decoder must read the lanes named in <c>must_decode</c>, the turn
 /// lanes named in <c>must_turn</c> and the kana lanes named in <c>must_kana</c>, must never
 /// report wrong data for any lane, must report the recorded inferred corner, must follow
@@ -49,8 +49,8 @@ public sealed class PetalCaptureTests(ITestOutputHelper output)
     [Fact]
     public void GoldenCapturesDecodeAsRecorded()
     {
-        Assert.Equal(5, PetalTestSupport.Number(Doc, "fixture_version"));
-        Assert.Equal("petal-captures-v5", Doc.GetProperty("format").GetString());
+        Assert.Equal(6, PetalTestSupport.Number(Doc, "fixture_version"));
+        Assert.Equal("petal-captures-v6", Doc.GetProperty("format").GetString());
         var captures = Doc.GetProperty("captures").EnumerateArray().ToArray();
         Assert.Equal(CaptureNames, captures.Select(static capture => capture.GetProperty("name").GetString()));
         var assembler = new PetalStreamAssembler();

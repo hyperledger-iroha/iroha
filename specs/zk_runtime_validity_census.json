@@ -1944,6 +1944,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_public_finding_phase_blocks", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_sortition_pulse_delay_blocks", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_timed_ovn.*", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_tle_key_lifecycle.*", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.plain_voting_enabled", 2],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.slash_double_vote_bps", 2],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.slash_ineligible_proof_bps", 1],
@@ -2155,6 +2156,25 @@
    ],
    "sites": [
     ["crates/iroha_core/src/state/state_block_construction.rs", "node_policy_read", "settlement.router.*", 1]
+   ]
+  },
+  {
+   "id": "cfg.execution_policy.chain",
+   "kind": "node_local_config",
+   "status": "open",
+   "owner": "F.4",
+   "path": "crates/iroha_config/src/parameters/actual.rs",
+   "symbol": "pub fn execution_policy_digest_v1(",
+   "gates": "Signed chain identity for the Sumeragi instance and the state.chain_id cell.",
+   "decided_by": "The execution-policy hash binds the configured chain ID. A different label fails native genesis validation before publication.",
+   "attribution": "read",
+   "open_reason": "Move the chain ID to signed genesis metadata before retiring the execution-policy digest.",
+   "sites": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/sumeragi/node/tests/root_owner_tests.rs",
+     "name": "prepared_root_refuses_a_different_chain_id_before_publication"
+    }
    ]
   },
   {
@@ -5811,7 +5831,7 @@
     ["javascript/iroha_js/src/crypto.js", "sdk_availability", "capability_manifest", 1],
     ["javascript/iroha_js/src/crypto.js", "sdk_availability", "exact12", 1],
     ["javascript/iroha_js/src/index.js", "sdk_availability", "exact12", 6],
-    ["javascript/iroha_js/src/norito.js", "sdk_availability", "exact12", 159],
+    ["javascript/iroha_js/src/norito.js", "sdk_availability", "exact12", 165],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "capability_manifest", 32],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "exact12", 95],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "readiness", 27],
@@ -5987,7 +6007,7 @@
     ["python/iroha_python/src/iroha_python/crypto.py", "sdk_availability", "exact12", 49],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "capability_manifest", 1],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "exact12", 2],
-    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 277],
+    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 282],
     ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "capability_manifest", 12],
     ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "exact12", 8]
    ]
@@ -6055,7 +6075,7 @@
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "exact12", 63],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "qualification", 1],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "readiness", 23],
-    ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "sdk_availability", "exact12", 145],
+    ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "sdk_availability", "exact12", 146],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "capability_manifest", 16],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "exact12", 31],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift", "sdk_availability", "exact12", 8],
@@ -6310,7 +6330,7 @@
     },
     {
      "path": "crates/iroha_torii/src/private_settlement.rs",
-     "function": "active_config_at_view",
+     "function": "validate_phase_manifest_policy_at_view",
      "contains": "PrivateSettlementPolicyV1::from_parameters"
     }
    ],
@@ -6942,6 +6962,12 @@
    "catalog": "execution_policy_digest_v1",
    "groups": [
     {
+     "entry": "cfg.execution_policy.chain",
+     "fields": [
+      "chain_id"
+     ]
+    },
+    {
      "entry": "cfg.pipeline.bounds",
      "fields": [
       "pipeline.overlay_max_instructions",
@@ -7108,6 +7134,11 @@
       "governance.parliament_timed_ovn.opening_phase_blocks",
       "governance.parliament_timed_ovn.max_ballot_retries",
       "governance.parliament_timed_ovn.max_corpus_entries",
+      "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+      "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+      "governance.parliament_tle_partial_release_signer_provider_handle",
+      "governance.parliament_tle_partial_release_signer_provider_revision",
+      "governance.parliament_tle_partial_release_signer_provider_policy_digest",
       "governance.rules_committee_size",
       "governance.agenda_council_size",
       "governance.interest_panel_size",
@@ -7431,20 +7462,20 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 111},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 114},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tools": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "ecc-batch": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "ed25519-native": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 32},
+   "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 33},
    "json": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "node-crypto": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
-   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 67},
+   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 69},
    "rand": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "rayon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 34},
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 35},
    "sm-ccm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 9},
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 14},
    "sm-neon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
@@ -7575,9 +7606,9 @@
   }
  },
  "summary": {
-  "entries": 248,
-  "sites": 1589,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 128, "open": 38, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 149, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 249,
+  "sites": 1590,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 128, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 149, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

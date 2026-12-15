@@ -3,8 +3,9 @@
 //! One driver runs per consensus instance. Its [`Kernel`] owns the sans-IO
 //! [`iroha_sumeragi::Core`] (constructed on the event-loop thread, since it is `!Send`), the
 //! bounded ingress ([`ingress`]), the persist-before-effect barrier ([`barrier`]), the ordered
-//! persistence queue ([`persist`]), the execution, apply and build scheduler ([`exec`]) and the
-//! serving scheduler ([`serve`]). It performs no I/O: it turns the core's actions into
+//! persistence queue ([`persist`]) behind body-store admission ([`custody`]: a body the store
+//! has no room for is refused before the core takes it, so no write ever waits for space), the
+//! execution, apply and build scheduler ([`exec`]) and the serving scheduler ([`serve`]). It performs no I/O: it turns the core's actions into
 //! operations ([`Op`]) for three worker threads — persistence, executor, serving — and the
 //! transport, and their completions back into core events. [`Driver::spawn`] runs the kernel on
 //! its own thread with the workers over the backends of [`traits`]; the §13.5 conformance runs
@@ -41,6 +42,7 @@
 pub mod acquisition;
 mod audit;
 pub mod barrier;
+pub mod custody;
 pub mod exec;
 pub mod ingress;
 mod node_gate;
@@ -114,7 +116,7 @@ use self::{
         PublicationError, RecordStore, SendOutcome,
     },
 };
-use super::metrics::InstanceMetrics;
+use super::{body_record, metrics::InstanceMetrics};
 pub use retirement::OriginalPublicationOwner;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(in crate::sumeragi) use retirement::PublicationSession;
@@ -361,6 +363,8 @@ pub struct Kernel {
     persist: PersistQueue,
     exec: ExecSched,
     serve: ServeSched,
+    /// Body-store admission (§7.4): bodies are admitted before the core takes them.
+    custody: custody::BodyLedger,
     out: VecDeque<Op>,
     frame_limit: u64,
     /// Local time of the latest call that told it.
@@ -405,6 +409,7 @@ impl Kernel {
             persist: PersistQueue::new(config.backoff),
             exec: ExecSched::new(applied, config.backoff, registrations),
             serve: ServeSched::new(config.serve),
+            custody: custody::BodyLedger::default(),
             out: VecDeque::new(),
             frame_limit: config.frame_limit,
             now: start.now,
@@ -435,6 +440,30 @@ impl Kernel {
     /// The execution scheduler (read-only).
     pub fn exec(&self) -> &ExecSched {
         &self.exec
+    }
+
+    /// Admit bodies within the body store's capacity from now on, starting from what it holds
+    /// (§7.4). Called once, right after [`Kernel::start`]; until then admission is unbounded.
+    pub fn set_body_custody(&mut self, custody: custody::BodyCustody) {
+        let applied = self.exec.applied();
+        if custody
+            .stored
+            .iter()
+            .any(|(height, _, _)| *height <= applied)
+        {
+            // Application can be durable when a crash loses its queued prune. Put that prune
+            // ahead of the first new body write before crediting the space it will free.
+            self.persist.push(Write::Prune(applied));
+        }
+        self.custody = custody::BodyLedger::new(custody);
+        self.custody
+            .size_for(u64::from(self.core.height_config().params.max_block_bytes));
+        self.custody.retire_through(applied);
+    }
+
+    /// The body-store admission ledger (read-only).
+    pub fn body_custody(&self) -> &custody::BodyLedger {
+        &self.custody
     }
 
     /// Queue a network message (O6–O8); the node's own messages are dropped (O7).
@@ -472,9 +501,16 @@ impl Kernel {
         Some(Event::Message { from, msg })
     }
 
-    /// Hand one input to the core and route its actions (O1).
+    /// Hand one input to the core and route its actions (O1). A body the store has no room for
+    /// is refused before the core takes custody of it (§7.4, [`custody`]).
     pub fn handle(&mut self, now: Millis, event: Event) {
         self.now = now;
+        let applied = self.exec.applied();
+        let Some(event) =
+            custody::admit(&mut self.custody, &self.core, &*self.hasher, applied, event)
+        else {
+            return;
+        };
         let actions = self.core.handle(now, event);
         self.route(actions);
     }
@@ -483,6 +519,12 @@ impl Kernel {
     /// oracles): returns a copy of them.
     pub fn handle_observed(&mut self, now: Millis, event: Event) -> Vec<Action> {
         self.now = now;
+        let applied = self.exec.applied();
+        let Some(event) =
+            custody::admit(&mut self.custody, &self.core, &*self.hasher, applied, event)
+        else {
+            return Vec::new();
+        };
         let actions = self.core.handle(now, event);
         self.route(actions.clone());
         actions
@@ -500,15 +542,25 @@ impl Kernel {
             }
             match action {
                 Action::PersistSafety(record) => {
+                    let safety = record.as_ref();
+                    let lock = custody::RecordLock::of(safety);
+                    let signed = custody::SignedViews::of(safety);
                     let (seq, superseded) = self.persist.push_record(record);
                     if let Some(old) = superseded {
                         self.barrier.superseded(old, seq);
                     }
                     self.barrier.persisting(seq);
+                    self.custody.record_routed(seq, superseded, lock, signed);
+                    #[cfg(all(test, sumeragi_core_mutation = "HC826"))]
+                    self.release_bodies(seq);
                 }
                 Action::StoreBody { block } => {
-                    // An applied height lives in the block store.
+                    // An applied height lives in the block store. Every body written was
+                    // admitted within the store's capacity (§7.4); count its record.
                     if block.header().height > self.exec.applied() {
+                        let len = body_record::record_len(&block).unwrap_or(u64::MAX);
+                        self.custody
+                            .store(block.header().height, block.hash(&*self.hasher), len);
                         self.persist.push(Write::Body(Box::new(block)));
                     }
                 }
@@ -653,6 +705,20 @@ impl Kernel {
         }
     }
 
+    /// Queue the lock-superseded release (§7.4 body durability) that the records durable through
+    /// `durable` allow; each runs after every earlier write, before every later body write.
+    fn release_bodies(&mut self, durable: u64) {
+        let core = &self.core;
+        let releases = self
+            .custody
+            .durable(durable, self.exec.applied(), |height, hash| {
+                core.keeps_body(height, hash)
+            });
+        for (height, hashes) in releases {
+            self.persist.push(Write::Release { height, hashes });
+        }
+    }
+
     /// A worker's completion at local time `now`.
     pub fn complete(&mut self, now: Millis, completion: Completion) {
         self.now = now;
@@ -663,10 +729,13 @@ impl Kernel {
                     for effect in self.barrier.release(durable) {
                         self.effect(effect);
                     }
+                    #[cfg(not(all(test, sumeragi_core_mutation = "HC826")))]
+                    self.release_bodies(durable);
                 }
                 Err(write) => {
                     if let Some((old, newer)) = self.persist.failed(seq, write, now) {
                         self.barrier.superseded(old, newer);
+                        self.custody.superseded(old);
                     }
                 }
             },
@@ -696,6 +765,11 @@ impl Kernel {
         let batch = self.out.len().min(MAX_OPS_PER_POLL);
         let mut ops: Vec<Op> = self.out.drain(..batch).collect();
         if let Some((seq, write)) = self.persist.next(now) {
+            if matches!(&write, Write::Body(_)) {
+                // A queued prune can discard a failed body while this successor is already
+                // ahead of the prune. Its writer needs the applied height before the retry.
+                self.custody.publish_applied(self.exec.applied());
+            }
             ops.push(Op::Persist { seq, write });
         }
         if let Some(op) = self.exec.next(now) {
@@ -964,6 +1038,9 @@ pub enum DriverError {
         /// Configured.
         limit: u64,
     },
+    /// The body store could not list what it holds (§7.4 admission starts from it).
+    #[error("sumeragi body store inventory: {0}")]
+    BodyInventory(#[source] std::io::Error),
     /// A thread could not be spawned.
     #[error("sumeragi driver thread: {0}")]
     Thread(#[from] std::io::Error),
@@ -1554,7 +1631,11 @@ impl DriverHandle {
     /// stopped thread stopped the instance ([`DriverHandle::stopped`]).
     pub fn halted(&self) -> Option<HaltReason> {
         if self.shared.node_gate.is_closed() {
-            return Some(HaltReason::DriverAnomaly);
+            return Some(if self.shared.node_gate.contradicted() {
+                HaltReason::SafetyRecordInconsistent
+            } else {
+                HaltReason::DriverAnomaly
+            });
         }
         self.status()
             .and_then(|s| s.halted)
@@ -2262,7 +2343,16 @@ fn run_loop(
         };
         let now = clock.now();
         if let Some(event) = kernel.next_input(now) {
+            let first_output = kernel.out.len();
             kernel.handle(now, event);
+            if let Some(fault) = shared.node_gate.commit_contradiction(&kernel, first_output) {
+                shared.publish(&mut kernel);
+                contained("observer", || workers.observer.fault(&fault));
+                contained("observer", || {
+                    workers.observer.halt(&HaltReason::SafetyRecordInconsistent)
+                });
+                return Err(Worker::Loop);
+            }
             let operations = kernel.poll(clock.now());
             drop(operation);
             workers.dispatch(operations)?;

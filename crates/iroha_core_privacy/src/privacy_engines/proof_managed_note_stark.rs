@@ -276,10 +276,11 @@ pub struct ProofManagedNoteStarkProtocolV1 {
     /// Relation-specific domain embedded in the ordered layout frame.
     pub(crate) relation_layout_domain: &'static [u8],
 }
-fn validate_note_fri_soundness_v1(
+/// Layout of the largest trace a profile admits.
+fn maximum_note_layout_v1(
     parameters: aggregate::AggregateStarkParametersV1,
-) -> Result<aggregate::AggregateFriTheorem2BoundV1, ProofManagedNoteStarkErrorV1> {
-    let layout = aggregate::AggregateProofLayoutV1::new(
+) -> Result<aggregate::AggregateProofLayoutV1, ProofManagedNoteStarkErrorV1> {
+    aggregate::AggregateProofLayoutV1::new(
         parameters,
         vec![aggregate::AggregateTraceGroupLayoutV1 {
             native_trace_log2: parameters.maximum_trace_log2,
@@ -288,7 +289,26 @@ fn validate_note_fri_soundness_v1(
             aux_width: parameters.maximum_aux_columns_per_instance,
         }],
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_aggregate_error_v1)
+}
+/// Descriptor clause naming a masked quotient decomposition.
+///
+/// `cap` is the exclusive coefficient cap of each opened block, `stride` the coefficient
+/// distance between blocks and `cap - stride` the coefficient count of each boundary mask.
+pub(crate) fn masked_quotient_descriptor_clause_v1(
+    chunks: usize,
+    cap: usize,
+    stride: usize,
+) -> String {
+    format!(
+        ":quotient=adjacent-masked-monomial-blocks:blocks={chunks}:cap={cap}:stride={stride}:boundary-mask={}-fp4:",
+        cap.saturating_sub(stride)
+    )
+}
+fn validate_note_fri_soundness_v1(
+    parameters: aggregate::AggregateStarkParametersV1,
+) -> Result<aggregate::AggregateFriTheorem2BoundV1, ProofManagedNoteStarkErrorV1> {
+    let layout = maximum_note_layout_v1(parameters)?;
     let fold_count = u8::try_from(
         layout
             .fri_rounds(parameters)
@@ -324,6 +344,56 @@ fn validate_note_fri_soundness_v1(
         .map_err(map_aggregate_error_v1)
 }
 impl ProofManagedNoteStarkProtocolV1 {
+    /// Public quotient geometry `(cap, stride, boundary-mask coefficients)` of the profile.
+    ///
+    /// # Errors
+    /// Returns `InvalidProfile` when the parameters admit no layout or no masked split.
+    pub(crate) fn masked_quotient_geometry_v1(
+        &self,
+    ) -> Result<(usize, usize, usize), ProofManagedNoteStarkErrorV1> {
+        let layout = maximum_note_layout_v1(self.parameters)?;
+        let cap = layout
+            .fri_degree_cap(self.parameters)
+            .map_err(map_aggregate_error_v1)?;
+        let stride = layout
+            .composition_stride_v1(self.parameters)
+            .map_err(map_aggregate_error_v1)?;
+        let masks = cap
+            .checked_sub(stride)
+            .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+        Ok((cap, stride, masks))
+    }
+    /// Require the masked quotient decomposition and a descriptor that names its geometry.
+    ///
+    /// A proof opens every quotient block at each query position and at the DEEP point. Only
+    /// the private boundary masks give those individual answers randomness beyond their
+    /// AIR-determined sum (ZK-AUDIT-37). A profile without them, with more than one trace
+    /// size or whose descriptor does not name the derived geometry is refused, so it can
+    /// neither prove, verify nor compile. Profile preparation separately requires the masked
+    /// blocks to hold the largest honest quotient.
+    fn validate_masked_quotient_v1(&self) -> Result<(), ProofManagedNoteStarkErrorV1> {
+        #[cfg(test)]
+        if self.parameters.proof_magic == quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
+            return Ok(());
+        }
+        let parameters = self.parameters;
+        if parameters.quotient_mask_domain.is_none()
+            || parameters.minimum_trace_log2 != parameters.maximum_trace_log2
+        {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        let (cap, stride, _) = self.masked_quotient_geometry_v1()?;
+        let clause =
+            masked_quotient_descriptor_clause_v1(parameters.composition_degree_chunks, cap, stride);
+        if !self
+            .profile_descriptor
+            .windows(clause.len())
+            .any(|window| window == clause.as_bytes())
+        {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        Ok(())
+    }
     /// Enforce the sole first-release security profile and unique domains.
     pub(crate) fn validate(self) -> Result<(), ProofManagedNoteStarkErrorV1> {
         self.parameters.validate().map_err(map_aggregate_error_v1)?;
@@ -336,6 +406,7 @@ impl ProofManagedNoteStarkProtocolV1 {
             return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
         }
         let fri_soundness = validate_note_fri_soundness_v1(self.parameters)?;
+        self.validate_masked_quotient_v1()?;
         let mask_geometry = transparent_stark_zk_mask_geometry_v1(
             usize::from(
                 self.maximum_constraint_degree
@@ -2036,25 +2107,9 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
         .try_reserve_exact(lanes.len())
         .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
     let parameters = prepared.protocol.parameters;
-    if let Some(domain) = parameters.quotient_mask_domain {
-        let geometry = super::composition_masking::QuotientChunkGeometryV1::new_v1(
-            &prepared.layout,
-            parameters,
-        )
-        .map_err(map_aggregate_error_v1)?;
-        let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
-        for lane in lanes.iter_mut() {
-            compositions.push(
-                geometry
-                    .blinded_subgroup_coefficients_v1(
-                        core::mem::take(lane),
-                        evaluation_log2,
-                        &mut mask_rng,
-                    )
-                    .map_err(map_aggregate_error_v1)?,
-            );
-        }
-    } else {
+    // Tests build an unmasked control proof under a reserved prefix; no other build has it.
+    #[cfg(test)]
+    if parameters.proof_magic == quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
         for lane in lanes.iter() {
             compositions.push(
                 aggregate::split_composition_subgroup_coefficients_v1(
@@ -2066,6 +2121,25 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
                 .map_err(map_aggregate_error_v1)?,
             );
         }
+        return Ok(compositions.into_inner());
+    }
+    let domain = parameters
+        .quotient_mask_domain
+        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+    let geometry =
+        super::composition_masking::QuotientChunkGeometryV1::new_v1(&prepared.layout, parameters)
+            .map_err(map_aggregate_error_v1)?;
+    let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
+    for lane in lanes.iter_mut() {
+        compositions.push(
+            geometry
+                .blinded_subgroup_coefficients_v1(
+                    core::mem::take(lane),
+                    evaluation_log2,
+                    &mut mask_rng,
+                )
+                .map_err(map_aggregate_error_v1)?,
+        );
     }
     Ok(compositions.into_inner())
 }
@@ -3780,7 +3854,7 @@ mod tests {
     use rand::{Rng, SeedableRng as _};
     use rand_chacha::ChaCha12Rng;
     use std::sync::OnceLock;
-    const MOCK_PROFILE_DESCRIPTOR_V1: &[u8] = b"proof-managed-note-mock-relation-v1:wire=PMN1-v1:trace=2^13:base=8:profile-aux=0:profile-fixed=0:profile-constraints=1:constraint-degree=2:max-proof=4194304";
+    const MOCK_PROFILE_DESCRIPTOR_V1: &[u8] = b"proof-managed-note-mock-relation-v1:wire=PMN1-v1:trace=2^13:base=8:profile-aux=0:profile-fixed=0:profile-constraints=1:constraint-degree=2:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:max-proof=4194304";
     const MOCK_TRACE_LOG2_V1: u8 = 13;
     const MOCK_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         aggregate::AggregateStarkDomainsV1 {
@@ -3807,7 +3881,7 @@ mod tests {
     fn mock_parameters_v1() -> aggregate::AggregateStarkParametersV1 {
         aggregate::AggregateStarkParametersV1 {
             proof_magic: *b"PMN1",
-            quotient_mask_domain: None,
+            quotient_mask_domain: Some(b"proof-managed-note-mock-quotient-boundary-masks-v1"),
             proof_version: 1,
             fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -4310,7 +4384,136 @@ mod tests {
         );
     }
 
-    // Independent coefficient oracle for the settlement split. Work in a
+    /// The same prepared profile under the test-only unmasked control prefix.
+    fn unmasked_control_v1(prepared: &PreparedNoteProfileV1) -> PreparedNoteProfileV1 {
+        let mut control = prepared.clone();
+        control.protocol.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        control.protocol.parameters.quotient_mask_domain = None;
+        control
+    }
+
+    #[test]
+    fn unmasked_quotient_split_is_reachable_only_under_the_test_control_prefix() {
+        let adapter = MockAdapterV1::default();
+        let mut prepared = prepare_note_profile_v1(&adapter).expect("mock profile");
+        prepared.protocol.parameters.quotient_mask_domain = None;
+        let lde_size = prepared.layout.common_lde_size();
+        let (base, aux) = (
+            vec![vec![F::ZERO; lde_size]; NOTE_COPY_WIDTH_V1],
+            vec![vec![F::ZERO; lde_size]; NOTE_COPY_AUX_WIDTH_V1],
+        );
+        let evaluation_log2 = quotient_evaluation_log2_v1(&prepared).expect("quotient subgroup");
+        let fixed = fixed_lde_columns_v1(
+            &prepared.fixed_columns,
+            prepared.trace_log2,
+            evaluation_log2,
+        )
+        .expect("fixed subgroup");
+        let copy = NoteCopyChallengesV1 {
+            lanes: std::array::from_fn(|_| NoteCopyLaneChallengesV1 {
+                beta: F(3),
+                gamma: F(5),
+            }),
+        };
+        let alphas = vec![vec![E::ONE; prepared.constraint_count]];
+        let compose = |prepared: &PreparedNoteProfileV1| {
+            composition_lane_coefficients_v1(
+                &adapter,
+                prepared,
+                (&base, &aux, &fixed),
+                copy,
+                &(),
+                &alphas,
+                &mut ChaCha12Rng::from_seed([0x6e; 32]),
+                NoteProverModeV1::Honest,
+            )
+            .map(|_| ())
+        };
+        let masked = prepare_note_profile_v1(&adapter).expect("mock profile");
+        assert_eq!(compose(&masked), Ok(()));
+        // A profile without masks that reaches the quotient builder is refused unless it
+        // carries the test-only control prefix.
+        assert_eq!(
+            compose(&prepared),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        );
+        assert_eq!(compose(&unmasked_control_v1(&prepared)), Ok(()));
+    }
+
+    #[test]
+    fn note_profiles_without_their_masked_quotient_geometry_are_refused() {
+        let adapter = MockAdapterV1::default();
+        let protocol = adapter.protocol_v1();
+        assert_eq!(protocol.validate(), Ok(()));
+        assert_eq!(
+            protocol.masked_quotient_geometry_v1(),
+            Ok((9_216, 9_078, 138))
+        );
+        let refused = |protocol: ProofManagedNoteStarkProtocolV1| {
+            assert_eq!(
+                protocol.validate(),
+                Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+            );
+        };
+        let mut unmasked = protocol;
+        unmasked.parameters.quotient_mask_domain = None;
+        refused(unmasked);
+        // One clause names one geometry, so a profile admits exactly one trace size.
+        let mut ranged = protocol;
+        ranged.parameters.minimum_trace_log2 -= 1;
+        refused(ranged);
+        assert_eq!(
+            masked_quotient_descriptor_clause_v1(4, 9_216, 9_078),
+            ":quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:"
+        );
+        let clause = "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:";
+        let descriptor =
+            core::str::from_utf8(MOCK_PROFILE_DESCRIPTOR_V1).expect("ASCII descriptor");
+        for replacement in [
+            // The pre-repair APX1 statement of the geometry.
+            "quotient=4-masked-blocks:cap9216:stride9079:boundary137fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9079:boundary-mask=137-fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=139-fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=3:cap=9216:stride=9078:boundary-mask=138-fp4:",
+            "",
+        ] {
+            let mut stale = protocol;
+            stale.profile_descriptor = Box::leak(
+                descriptor
+                    .replace(clause, replacement)
+                    .into_bytes()
+                    .into_boxed_slice(),
+            );
+            assert_ne!(stale.profile_descriptor, MOCK_PROFILE_DESCRIPTOR_V1);
+            refused(stale);
+        }
+        // Every proving and verifying entry point validates the profile first.
+        let mut unmasked_adapter = adapter.clone();
+        unmasked_adapter.parameters.quotient_mask_domain = None;
+        assert!(matches!(
+            prepare_note_profile_v1(&unmasked_adapter),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+        assert!(matches!(
+            prove_proof_managed_note_stark_v1_with_rng(
+                &unmasked_adapter,
+                &mock_base_columns_v1(),
+                &mut ChaCha12Rng::from_seed([0x6f; 32]),
+            ),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+        let (_, _, proof) = proof_fixture_v1();
+        assert_eq!(
+            verify_proof_managed_note_stark_v1(&unmasked_adapter, proof),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        );
+        // The unmasked control exists only in test builds and only under its reserved prefix.
+        let mut control = unmasked;
+        control.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        assert_eq!(control.validate(), Ok(()));
+    }
+
+    // Independent coefficient oracle for the masked note split. Work in a
     // rectangular coefficient matrix and explicitly place both signed terms.
     fn reference_masked_quotient_v1(
         evaluations: &[E],
@@ -4331,7 +4534,7 @@ mod tests {
         let mut power = F::ONE;
         let parameters = prepared.protocol.parameters;
         let cap = prepared.layout.fri_degree_cap(parameters).unwrap();
-        // APZ1 reserves one coefficient for the DEEP opening and one unopened mask.
+        // Every note profile reserves one coefficient for the DEEP opening and one unopened mask.
         let reserve = parameters.query_count + 2;
         let stride = cap - reserve;
         let mut blocks = vec![vec![E::ZERO; cap]; parameters.composition_degree_chunks];
@@ -4346,7 +4549,7 @@ mod tests {
         let mut source = ChaCha12Rng::from_seed([0x6d; 32]);
         let mut rng = NoteQuotientMaskRngV1::new(
             &mut source,
-            b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            parameters.quotient_mask_domain.expect("masked profile"),
         )
         .unwrap();
         for boundary in 1..blocks.len() {
@@ -4539,27 +4742,31 @@ mod tests {
             }
             x = x.mul(step);
         }
+        let control = unmasked_control_v1(&prepared);
         let serial = serial_lanes
             .iter()
             .map(|lane| {
                 aggregate::split_composition_subgroup_evaluations_v1(
                     lane,
                     evaluation_log2,
-                    prepared.protocol.parameters,
-                    &prepared.layout,
+                    control.protocol.parameters,
+                    &control.layout,
                 )
                 .expect("serial composition split")
             })
             .collect::<Vec<_>>();
-        assert_eq!(run(1, &prepared), serial);
-        assert_eq!(run(4, &prepared), serial);
-        let mut masked = prepared.clone();
-        masked.protocol.parameters.proof_magic = *b"APZ1";
-        masked.protocol.parameters.quotient_mask_domain =
+        assert_eq!(run(1, &control), serial);
+        assert_eq!(run(4, &control), serial);
+        let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &prepared)];
+        assert_eq!(run(1, &prepared), expected);
+        assert_eq!(run(4, &prepared), expected);
+        let mut settlement = prepared.clone();
+        settlement.protocol.parameters.proof_magic = *b"APZ1";
+        settlement.protocol.parameters.quotient_mask_domain =
             Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
-        let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &masked)];
-        assert_eq!(run(1, &masked), expected);
-        assert_eq!(run(4, &masked), expected);
+        let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &settlement)];
+        assert_eq!(run(1, &settlement), expected);
+        assert_eq!(run(4, &settlement), expected);
     }
 
     #[test]
@@ -4625,9 +4832,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         ];
+        let control = unmasked_control_v1(&prepared);
         let subgroup = composition_lanes_v1(
             &adapter,
-            &prepared,
+            &control,
             (&base_lde, &aux_lde, &fixed_subgroup),
             copy_challenges,
             &(),
@@ -4674,15 +4882,12 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = aggregate::split_composition_evaluations_v1(
             &full,
-            prepared.protocol.parameters,
-            &prepared.layout,
+            control.protocol.parameters,
+            &control.layout,
         )
         .expect("full-domain split");
         assert_eq!(subgroup, vec![expected]);
-        let mut masked = prepared;
-        masked.protocol.parameters.proof_magic = *b"APZ1";
-        masked.protocol.parameters.quotient_mask_domain =
-            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
+        let masked = prepared;
         let subgroup = composition_lanes_v1(
             &adapter,
             &masked,
@@ -4692,7 +4897,7 @@ mod tests {
             &alphas,
             &mut ChaCha12Rng::from_seed([0x6d; 32]),
         )
-        .expect("masked settlement subgroup composition");
+        .expect("masked subgroup composition");
         assert_eq!(subgroup, vec![reference_masked_quotient_v1(&full, &masked)]);
     }
 
@@ -5805,6 +6010,7 @@ mod tests {
         // n = 8192, mask degree = 975, terminal degree = 143, six folds.
         // Quotients span four coefficient chunks; their combined degree is
         // compared with the composition capacity, not one FRI input chunk.
+        // Masked blocks start every 9,216 - 138 = 9,078 coefficients.
         let maximum_composition_degree = prepared
             .layout
             .maximum_composition_degree(prepared.protocol.parameters)
@@ -5812,7 +6018,7 @@ mod tests {
         assert_eq!(maximum_trace_degree, 9_167);
         assert_eq!(maximum_quotient_degree, 10_142);
         assert_eq!(maximum_fri_input_degree, 9_215);
-        assert_eq!(maximum_composition_degree, 36_863);
+        assert_eq!(maximum_composition_degree, 4 * 9_078 - 1);
         assert!(maximum_trace_degree <= maximum_fri_input_degree);
         assert!(maximum_quotient_degree > maximum_fri_input_degree);
         assert!(maximum_quotient_degree <= maximum_composition_degree);
@@ -5854,7 +6060,8 @@ mod tests {
         assert_eq!(degree_four_quotient, 53_052);
         assert_eq!(degree_nine_quotient, 139_847);
         assert_eq!(production_fri_input_capacity, 18_431);
-        assert_eq!(production_composition_capacity, 73_727);
+        // Masked blocks start every 18,432 - 138 = 18,294 coefficients.
+        assert_eq!(production_composition_capacity, 4 * 18_294 - 1);
         assert!(
             maximum_masked_trace_degree_v1(production_trace_size).expect("production trace degree")
                 <= production_fri_input_capacity
@@ -6233,3 +6440,7 @@ mod tests {
 #[cfg(test)]
 #[path = "apz1_simulator.rs"]
 pub(in crate::privacy_engines) mod apz1_simulator;
+
+#[cfg(test)]
+#[path = "quotient_mask_audit.rs"]
+pub(in crate::privacy_engines) mod quotient_mask_audit;

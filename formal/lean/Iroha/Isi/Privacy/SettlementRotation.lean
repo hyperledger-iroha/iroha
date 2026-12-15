@@ -11,7 +11,7 @@ def rotationChecks (c : Crypto) (s : State) (expected : Nat) (g : Governance) : 
   [(instructionFields g && expected != 0 && expected != g.current.digest, .malformed),
    (admittedNow c s, .policy), (routeActive s g.key.route, .policy),
    (g.key.route.incarnation != 1 && g.key.id != 0, .malformed),
-   (!s.lockedHeads.contains g.key, .policy), (g.validFields, .malformed),
+   (!s.registeredPools.contains g.key, .policy), (g.validFields, .malformed),
    (decide (1 < s.ctx.height) && g.current.activation == s.ctx.height && g.current.active s.ctx.height, .policy)]
 
 def exactRetry (current g : Governance) (p : Pool) : Bool :=
@@ -85,7 +85,7 @@ theorem rotate_revision {c a e g w w'} (h : (rotate c a e g).run w = .ok ((),w')
   · exact Or.inr ⟨cur,p,hc,hp,hx⟩
 
 isi "iroha.private_settlement.rotate_pool_policy.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1", "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1", "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_head_lock_range_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(", "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1", "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1", "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_output_lock_range_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(", "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
     "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"]
   model := rotate
   characterization := [rotate_ok]

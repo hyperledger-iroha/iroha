@@ -58,6 +58,11 @@ pub(super) fn seal_public_transcripts(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BUNDLE_SEAL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Seal an already canonical ordinary bundle sequence through the identical borrowed stream.
 ///
 /// This adapter does not sort, merge, or repair bundles. The owning inventory verifier must
@@ -65,6 +70,8 @@ pub(super) fn seal_public_transcripts(
 pub(super) fn seal_public_transcript_bundles(
     bundles: &[TransferTranscriptBundle],
 ) -> Result<SourceTranscriptSeal, String> {
+    #[cfg(test)]
+    BUNDLE_SEAL_PASSES.with(|passes| passes.set(passes.get() + 1));
     seal_public_transcript_entries(
         bundles
             .iter()

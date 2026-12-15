@@ -25,7 +25,7 @@ enum class PetalLane(
     val wordLength: Int,
     /** Parity bytes. */
     val parityLength: Int,
-    /** Atoms carried (lane `D`: on frames without a beacon). */
+    /** Number of 16-byte slots. A beacon occupies one slot. */
     val atoms: Int,
     whiteningSeed: Int,
 ) {
@@ -89,14 +89,14 @@ object PetalLanes {
     /** Bytes of the per-lane header (`tag`, `frame` high, `frame` low). */
     const val LANE_HEADER_LEN = 3
 
-    /** Atoms carried by lane `D` on frames that do not carry a beacon. */
+    /** Atoms carried by lane `D` when it does not repeat the field beacon. */
     const val D_ATOMS = 1
 
-    /** Atoms carried by each field lane. */
+    /** Number of 16-byte slots in a field lane, including any beacon. */
     const val FIELD_ATOMS = 5
 
     /** Most atoms one frame can carry (the four field lanes and lane `D`). */
-    const val ATOMS_PER_FRAME = PetalLayout.SECTORS * FIELD_ATOMS + D_ATOMS
+    const val ATOMS_PER_FRAME = PetalLayout.SECTORS * FIELD_ATOMS - 1 + D_ATOMS
 
     /** Codeword length of lane `D` in bytes. */
     const val D_WORD = PetalLayout.D_BITS / 8

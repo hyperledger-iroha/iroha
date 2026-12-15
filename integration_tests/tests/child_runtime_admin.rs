@@ -42,7 +42,7 @@ use iroha_data_model::{
         definition::{RootSelectionV1, SelectionId},
         lifecycle::{
             ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeNoticeV1,
-            SelectionTransitionV1, committee_digest,
+            SelectionTransitionV1,
         },
     },
     sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
@@ -89,6 +89,7 @@ fn policy() -> ChildRuntimeAdminPolicyV1 {
             .collect(),
         threshold: 2,
         notice: RuntimeUpgradePolicyV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             activation: notice,
             disable: notice,
         },
@@ -764,7 +765,6 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
             record.change_set == change
                 && record.status == ChangeSetStatusV1::Activated(change.effective_height)
         );
-        let committee = committee_digest(&view.committee)?;
         let mut voters = Vec::new();
         for signed in &record.attestations {
             signed.verify()?;
@@ -775,7 +775,6 @@ fn four_validators_activate_derived_multisig_registration() -> Result<()> {
                     && vote.change_set == id
                     && vote.predecessor == original
                     && vote.successor == change.successor
-                    && vote.committee == committee
             );
             voters.push(vote.validator.clone());
         }

@@ -434,3 +434,53 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn observer_bootstrap_advertises_the_signed_execution_policy() -> Result<()> {
+    use iroha_data_model::{
+        block::consensus::SumeragiGenesisContextParameters,
+        isi::{InstructionBox, SetParameter},
+        parameter::{Parameter, system::SumeragiParameters},
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+    };
+
+    iroha_genesis::init_instruction_registry();
+    let fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    let mut extra: Vec<InstructionBox> =
+        vec![SetParameter::new(Parameter::Custom(fees.into_custom_parameter().unwrap())).into()];
+    extra.extend(
+        SumeragiParameters::default().parameters().map(|parameter| {
+            InstructionBox::from(SetParameter::new(Parameter::Sumeragi(parameter)))
+        }),
+    );
+    let fixture = NativeFinalityFixture::start_with_genesis_extension(
+        "sumeragi-certified-test-chain",
+        SumeragiGenesisContextParameters::recommended().nexus_amx_context_hash,
+        extra,
+    );
+    let genesis = GenesisBlock(fixture.genesis().clone());
+    let local = keys()?;
+    let remote = keys()?;
+    let peer = Peer::new(
+        "127.0.0.1:12001".parse()?,
+        remote.node().public_key().clone(),
+    );
+    let config = root(
+        &"127.0.0.1:12002".parse()?,
+        &local,
+        &peer,
+        remote.node(),
+        &genesis,
+    )?;
+    let (_, instance, caps) =
+        bootstrap::prepare(&config, &genesis, remote.node().public_key().clone())?;
+    let caps = caps.consensus.expect("observer consensus handshake");
+    let signed =
+        iroha_genesis::signed_genesis_consensus_metadata(&genesis.0).expect("signed metadata");
+    assert_eq!(caps.consensus_fingerprint, instance.0);
+    assert_eq!(
+        caps.config.execution_policy_hash, signed.sumeragi_context.execution_policy_hash,
+        "observer must advertise the signed execution policy"
+    );
+    Ok(())
+}

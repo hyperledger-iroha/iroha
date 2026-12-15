@@ -100,8 +100,8 @@ def observation(peer: int, finalized: bool, *, staged: bool = False, local_only:
                             "replay_markers": 1, "receipts": 1}.items():
             counts[name] += delta
     if staged:
-        counts.update(staged_pool_heads=1, staged_nullifiers=2, staged_output_commitments=3,
-                      staged_locks=6, replicated_staged_locks=0 if local_only else 28)
+        counts.update(staged_nullifiers=2, staged_output_commitments=3,
+                      staged_locks=5, replicated_staged_locks=0 if local_only else 25)
     response = {"format_version": 1, "height": finalized_height if finalized else baseline_height,
                 "commitment": hash_literal(24 if finalized else 23),
                 "ledger_commitment": hash_literal(12 if finalized else 11),
@@ -736,7 +736,7 @@ class SmokeEvidenceTests(unittest.TestCase):
                                       0, bundle, before, after)
         pending = M.state_identity(observation(0, True, staged=True, local_only=True), 0, "pending")
         local = M.release_runner._validate_finalized_local_reconciliation(pending, after, None)
-        self.assertEqual(local[0], 6)
+        self.assertEqual(local[0], 5)
         M.release_runner._validate_finalized_local_reconciliation(after, after, local)
         for invalid in (
                 M.state_identity(observation(0, True, staged=True), 0, "replicated"),

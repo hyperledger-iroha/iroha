@@ -43,6 +43,7 @@ def enum_tags(path: str, name: str) -> dict[str, int]:
 
 ACTION = "iroha_sumeragi::api::Action"
 BODY = "iroha_sumeragi::availability::AvailableBody"
+RECORD = "SafetyRecord"  # rustc prints this unique name trimmed
 QC = "iroha_sumeragi::message::Qc"
 KERNEL = "driver::Kernel"
 BARRIER = "barrier::Barrier"
@@ -117,13 +118,14 @@ NONE = tagged("None", 0)
 class PathRun:
     """Specialize one reachable path. Unknown instructions, operands and cycles fail closed."""
 
-    def __init__(self, graph, locals_, layouts, calls):
+    def __init__(self, graph, locals_, layouts, calls, live_across_loop):
         self.graph = graph
         self.locals = locals_.copy()
         self.layouts = layouts
         self.calls = calls
         self.trace = []
         self.loop = None
+        self.live_across_loop = live_across_loop
 
     def value(self, expr):
         expr = re.sub(r"^(?:copy |move |&mut |&)", "", expr)
@@ -172,22 +174,23 @@ class PathRun:
         visited = set()
         while current in self.graph:
             if self.loop and current == self.loop[0]:
-                # An arbitrary present element has been processed. The same
-                # iterator local survives into the same next() loop header.
-                require(self.value(self.loop[1]) == self.loop[2], "changed iterator on backedge")
+                # Every origin needed at the next iteration (or its empty exit)
+                # must survive an arbitrary present element in the same local.
+                require(all(self.value(k) == v for k, v in self.loop[1].items()), "changed loop input")
                 return "repeat"
             require(current not in visited, f"unexpected cycle at {current}")
             visited.add(current)
             body = self.graph[current]
-            # The iterator cut forgets all temporaries. Checking both exits
-            # from this cut therefore applies at every iteration, including
-            # after earlier actions have taken other match arms.
+            # Forget temporaries except the kernel, iterator and any origin the
+            # checked loop exit needs. A repeat must preserve all three.
             if f"<{ITER} as Iterator>::next(" in body[-1]:
                 place = re.fullmatch(LOCAL + r" = &mut " + LOCAL + ";", body[0])
                 require(place and len(body) == 2 and self.loop is None, "unsupported iteration header")
-                it = self.value(place[2])
-                self.loop = (current, place[2], it)
-                self.locals = {"_1": self.locals["_1"], place[2]: it}
+                live = {k: v for k, v in self.locals.items() if v in self.live_across_loop}
+                require(set(live.values()) == set(self.live_across_loop), "missing loop input")
+                live.update({"_1": self.locals["_1"], place[2]: self.value(place[2])})
+                self.loop = (current, live)
+                self.locals = live.copy()
             for line in body[:-1]:
                 assign = re.fullmatch(LOCAL + r" = (.+);", line)
                 if assign:
@@ -234,8 +237,8 @@ class PathRun:
         raise Unsupported(f"missing reachable block: {current}")
 
 
-def observe(graph, args, layouts, leaves, exit="return"):
-    run = PathRun(graph, {f"_{i}": v for i, v in enumerate(args, 1)}, layouts, leaves)
+def observe(graph, args, layouts, leaves, exit="return", live_across_loop=()):
+    run = PathRun(graph, {f"_{i}": v for i, v in enumerate(args, 1)}, layouts, leaves, live_across_loop)
     require(run.run() == exit, "wrong normal exit or loop backedge")
     return run.trace, run.locals.get("_0")
 
@@ -295,6 +298,7 @@ def generate(graphs, layouts, tags):
     barrier = (kernel, "barrier")
     exec_ = (kernel, "exec")
     persist = (kernel, "persist")
+    custody = (kernel, "custody")
     metrics = "metrics"
     now = (kernel, "now")
     q = "qc"
@@ -304,8 +308,8 @@ def generate(graphs, layouts, tags):
     next_ = f"<{ITER} as Iterator>::next"
     into = f"<{ARRAY} as IntoIterator>::into_iter"
 
-    def run(name, args, leaves, exit="return"):
-        return observe(graphs[name], args, layouts, leaves, exit)
+    def run(name, args, leaves, exit="return", live_across_loop=()):
+        return observe(graphs[name], args, layouts, leaves, exit, live_across_loop)
 
     # Check the original guarded call to hold with this exact sequence and action.
     tr, gated = run("gated", [action], {})
@@ -346,6 +350,12 @@ def generate(graphs, layouts, tags):
         for prior in (NONE, some("old seq")):
             leaves = {
                 **route_leaves(record, observe_metrics, some(record)),
+                (f"<Box<{RECORD}> as AsRef<{RECORD}>>::as_ref", "original record"): ("borrowed record", "borrow"),
+                ("RecordLock::of", "borrowed record"): ("record lock", "lock"),
+                ("SignedViews::of", "borrowed record"): ("signed views", "views"),
+                ("BodyLedger::record_routed", custody, "new seq", prior, "record lock", "signed views"): (
+                    None, "track"
+                ),
                 ("PersistQueue::push_record", persist, "original record"): (("new seq", prior), "push"),
                 (f"{BARRIER}::superseded", barrier, "old seq", "new seq"): (None, "redirect"),
                 (f"{BARRIER}::persisting", barrier, "new seq"): (None, "persisting"),
@@ -354,7 +364,8 @@ def generate(graphs, layouts, tags):
             prefix = ["context", "retain", "iter", "next", "metrics"] + (
                 [] if observe_metrics == NONE else ["record"]
             )
-            require(tr == prefix + ["push"] + ([] if prior == NONE else ["redirect"]) + ["persisting"], tr)
+            redirects = [] if prior == NONE else ["redirect"]
+            require(tr == prefix + ["borrow", "lock", "views", "push"] + redirects + ["persisting", "track"], tr)
 
     forwards = []
     for admitted in (NONE, some("admitted occurrence")):
@@ -387,16 +398,17 @@ def generate(graphs, layouts, tags):
         leaves = {
             ("PersistQueue::done", persist, "reported seq"): ("watermark", "done"),
             (f"{BARRIER}::release", barrier, "watermark"): ("released batch", "release"),
+            (f"{KERNEL}::release_bodies", kernel, "watermark"): (None, "release bodies"),
             (f"{KERNEL}::effect", kernel, "released occurrence"): (None, "effect"),
             (f"{KERNEL}::collect", kernel): (None, "collect"),
             **iterate("released batch", element),
         }
         tr, _ = run(
-            "complete", [kernel, "now", completion], leaves, "return" if element == NONE else "repeat"
+            "complete", [kernel, "now", completion], leaves, "return" if element == NONE else "repeat",
+            live_across_loop=("watermark",),
         )
-        require(
-            tr == ["clock", "done", "release", "iter", "next", "collect" if element == NONE else "effect"], tr
-        )
+        tail = ["release bodies", "collect"] if element == NONE else ["effect"]
+        require(tr == ["clock", "done", "release", "iter", "next"] + tail, tr)
 
     failure = tagged(
         "Persisted", tags["completion"]["Persisted"], "reported seq", tagged("Err", 1, "original write")
@@ -405,10 +417,12 @@ def generate(graphs, layouts, tags):
         leaves = {
             ("PersistQueue::failed", persist, "reported seq", "original write", "now"): (retry, "failed"),
             (f"{BARRIER}::superseded", barrier, "old seq", "new seq"): (None, "redirect"),
+            ("BodyLedger::superseded", custody, "old seq"): (None, "forget"),
             (f"{KERNEL}::collect", kernel): (None, "collect"),
         }
         tr, _ = run("complete", [kernel, "now", failure], leaves)
-        require(tr == ["clock", "failed"] + ([] if retry == NONE else ["redirect"]) + ["collect"], tr)
+        redirects = [] if retry == NONE else ["redirect", "forget"]
+        require(tr == ["clock", "failed"] + redirects + ["collect"], tr)
 
     # The field used by ExecSched::halted is precisely its own halt slot.
     tr, value = run("halted", ["exec"], {})

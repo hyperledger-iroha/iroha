@@ -85,6 +85,18 @@ fn borrowed_all_kinds_match_sole_owned_canonical_frame_in_every_layout() {
 }
 
 #[test]
+fn effect_scratch_limit_does_not_limit_canonical_digest() {
+    for length in [0, 10, 1024, 8192] {
+        let value = vec![0x81_u8; length];
+        let domain = b"test-effect-frame";
+        assert_eq!(
+            immutable_effect_digest(domain, &value).unwrap(),
+            Hash::new_from_chunks(&[domain, &norito::encode_canonical(&value).unwrap()])
+        );
+    }
+}
+
+#[test]
 fn immutable_effect_digest_equals_the_stream_with_and_without_a_codec_meter() {
     let tape = frames();
     let limits =
@@ -126,6 +138,18 @@ fn ordered_journal_matches_independent_owned_frames_at_every_prefix() {
     let mut journal = FastpqExecutionEffectCommitmentV1::new(tape.context);
     for count in 0..=original.len() {
         tape.effects = original[..count].to_vec();
+        assert_eq!(
+            FastpqExecutionEffectCommitmentV1::try_from(&tape).unwrap(),
+            journal
+        );
+        if count != 0 {
+            let mut invalid = tape.clone();
+            invalid.effects[count - 1].ordinal = u32::MAX;
+            assert!(matches!(
+                FastpqExecutionEffectCommitmentV1::try_from(&invalid),
+                Err(norito::Error::NonCanonicalEncoding)
+            ));
+        }
         assert_eq!(journal.digest().unwrap(), owned_oracle(&tape));
         assert_eq!(
             execution_effects_digest_v1(&tape).unwrap(),

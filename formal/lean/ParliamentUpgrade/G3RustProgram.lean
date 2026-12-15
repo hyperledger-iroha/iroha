@@ -145,7 +145,7 @@ def rustNative (h : Host) (c : Context) (action : Action) (row : Option Record) 
     | .reject => return .rejected h.dirtyRow
     | .accept => pure ()
     if row.isSome then return .rejected h.dirtyRow
-    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, []⟩
+    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, c.supportWindow change, []⟩
     pure (.ok (some record))
   | .cancel _ => do
     let some record := rustScheduled row | return .rejected h.dirtyRow

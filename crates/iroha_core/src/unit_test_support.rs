@@ -146,6 +146,21 @@ pub fn release_registration(
     registration
 }
 
+/// Exercise a collector pass between a fixture's baseline and its exact refund check.
+///
+/// Each test owns its State pool. The process also has a shared epoch collector
+/// that can refund retired setup generations to that pool on any test thread.
+pub(crate) fn exercise_fixture_reclamation() {
+    crossbeam_epoch::pin().flush();
+    std::thread::spawn(|| {
+        for _ in 0..256 {
+            crossbeam_epoch::pin().flush();
+        }
+    })
+    .join()
+    .expect("run the concurrent fixture collector");
+}
+
 /// Run one exact test in this harness with private process-wide globals.
 ///
 /// Returns `true` in the parent after the child completes exactly once, and

@@ -106,7 +106,7 @@ struct PrivateSettlementOperationContract {
     auth: PrivateSettlementAuthContract,
 }
 
-const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContract; 14] = [
+const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContract; 16] = [
     PrivateSettlementOperationContract {
         path: "/v1/nexus/private-settlements/context/{height}",
         method: "post",
@@ -180,11 +180,27 @@ const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContrac
         auth: PrivateSettlementAuthContract::Identity("participant_validator_roster_member"),
     },
     PrivateSettlementOperationContract {
+        path: "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        method: "post",
+        request: Some("#/components/schemas/PrivateSettlementRetainedProofRequestV1"),
+        success: "200",
+        response: "#/components/schemas/PrivateSettlementRetainedProofResponseV1",
+        auth: PrivateSettlementAuthContract::Identity("participant_validator_roster_member"),
+    },
+    PrivateSettlementOperationContract {
         path: "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
         method: "post",
         request: Some("#/components/schemas/PrivateSettlementAuditorCapsuleRequestV1"),
         success: "200",
         response: "#/components/schemas/PrivateSettlementAuditorCapsuleResponseV1",
+        auth: PrivateSettlementAuthContract::Identity("governed_local_auditor"),
+    },
+    PrivateSettlementOperationContract {
+        path: "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        method: "post",
+        request: Some("#/components/schemas/PrivateSettlementRetainedCapsuleRequestV1"),
+        success: "200",
+        response: "#/components/schemas/PrivateSettlementRetainedCapsuleResponseV1",
         auth: PrivateSettlementAuthContract::Identity("governed_local_auditor"),
     },
     PrivateSettlementOperationContract {
@@ -263,7 +279,7 @@ fn private_settlement_openapi_covers_the_exact_catalog_family() {
             (descriptor.path(), method)
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(catalog.len(), 14);
+    assert_eq!(catalog.len(), 16);
     assert_eq!(documented, catalog);
     assert!(
         !private_settlement::TEST_NETWORK_STATE_COMMITMENT
@@ -313,6 +329,8 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
             Some(
                 if contract.method == "get"
                     || contract.path.ends_with("/audit-capsule")
+                    || contract.path.ends_with("/retained-proof")
+                    || contract.path.ends_with("/retained-capsule")
                     || contract.path.ends_with("/context/{height}")
                 {
                     "read"
@@ -634,6 +652,42 @@ fn private_settlement_top_level_v1_dtos_are_strict() {
         (
             "PrivateSettlementAuditorCapsuleRequestV1",
             &["audit_policy"][..],
+        ),
+        (
+            "PrivateSettlementRetainedProofRequestV1",
+            &["manifest", "availability"][..],
+        ),
+        (
+            "PrivateSettlementRetainedCapsuleRequestV1",
+            &["manifest", "availability", "audit_policy"][..],
+        ),
+        (
+            "PrivateSettlementRetainedProofResponseV1",
+            &[
+                "authoritative_height",
+                "manifest",
+                "audit_policy",
+                "committee_authority",
+                "statement",
+                "proof",
+                "delta",
+                "audit_capsule_digest",
+                "availability",
+            ][..],
+        ),
+        (
+            "PrivateSettlementRetainedCapsuleResponseV1",
+            &[
+                "authoritative_height",
+                "manifest",
+                "audit_policy",
+                "access_audit_policy",
+                "committee_authority",
+                "statement",
+                "delta",
+                "audit_capsule",
+                "availability",
+            ][..],
         ),
         (
             "PrivateSettlementAuditApprovalRequestV1",

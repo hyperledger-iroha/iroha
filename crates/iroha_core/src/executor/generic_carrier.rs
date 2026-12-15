@@ -122,7 +122,6 @@ impl Executor {
             gas_asset_opt,
             fee_sponsor,
             skip_nexus_fee,
-            ..
         }: InstructionFeeContext,
     ) -> Result<(), ValidationFail> {
         let instruction = admission::original_candidate(

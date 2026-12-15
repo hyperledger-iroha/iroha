@@ -55,12 +55,12 @@ import {
 export const ATOM_LEN = 16;
 /** Bytes of the per-lane header (`tag`, `frame` high, `frame` low). */
 export const LANE_HEADER_LEN = 3;
-/** Atoms carried by lane D on frames that do not carry a beacon. */
+/** Atoms carried by lane D when it has no beacon. */
 export const D_ATOMS = 1;
-/** Atoms carried by each field lane. */
+/** Atom slots per field lane. The rotating beacon occupies one slot in one sector. */
 export const FIELD_ATOMS = 5;
 /** Most atoms one frame can carry (the four field lanes and lane D). */
-export const ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS + D_ATOMS;
+export const ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS - 1 + D_ATOMS;
 
 /** Codeword length of lane D in bytes. */
 export const D_WORD = D_BITS / 8;
@@ -316,7 +316,7 @@ export class PetalFrameCells {
     kanaPilotSymbolsInto(glyphs, light);
     /** The glyph (0-15, see `glyphs.js`) every katakana tile shows, in `kanaTiles` order. */
     this.kanaGlyphs = kanaGlyphs === undefined ? glyphs : glyphArray(kanaGlyphs);
-    /** Whether every katakana tile is light (`1`: filled, glyph in ink) or dark (`0`: glyph in pink). */
+    /** Whether each katakana tile is light (`1`, glyph in ink) or dark (`0`, glyph in the row colour). */
     this.kanaLight = kanaLight === undefined ? light : cellArray(kanaLight, KANA_TILE_COUNT, "kanaLight");
   }
 

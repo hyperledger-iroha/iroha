@@ -644,6 +644,8 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "connect_norito_validation_fee_current_policy_proof_request_v1",
             "connect_norito_validation_fee_current_policy_proof_verify_v1",
             "connect_norito_private_settlement_committee_proof_response_verify_v1",
+            "connect_norito_private_settlement_retained_proof_response_verify_v1",
+            "connect_norito_private_settlement_retained_capsule_response_verify_v1",
             "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
             "connect_norito_private_settlement_audit_approval_response_verify_v1",
             "soranet_mldsa_parameters",

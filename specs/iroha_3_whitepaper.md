@@ -7,8 +7,9 @@ multi-lane pipeline, Nexus data spaces, and the Asset Exchange Toolkit (AXT).
 
 ## 1. Overview
 
-Iroha 3 provides horizontal scalability and cross-domain workflows through the
-mandatory **Nexus** runtime:
+Iroha 3 provides one shared ledger with cross-domain workflows through the
+mandatory **Nexus** runtime. Execution capacity scales through independently signed
+data space roots, not through lanes:
 
 - A single, globally shared network called **SORA Nexus**. All Iroha v3 peers participate in this universal
   ledger rather than operating isolated deployments. Organisations join by registering their own data spaces,
@@ -16,9 +17,12 @@ mandatory **Nexus** runtime:
 - A single product implementation: every deployment uses Nexus, including
   deployments configured with one lane. Kotodama contracts and IVM bytecode use
   the same execution environment throughout the product.
-- Lanes: additional consensus instances that order independent workloads in parallel; the global chain
-  merges their certified blocks.
-- Data spaces (DS) that isolate execution environments while remaining composable through on-chain anchors.
+- Lanes: additional Sumeragi instances that admit and certify transaction batches in parallel. The global
+  chain merges their certified blocks and executes every merged transaction in one serial order, so lanes do
+  not raise the global execution ceiling (`sumeragi_lanes.md` §0).
+- Data spaces (DS): the environments for institutional data, authority and policy. A data space that exists
+  only in the catalog executes on the global chain. One with an independently signed root executes its own
+  State with local finality and composes through authenticated AMX records (`sumeragi.md` §11).
 - The Asset Exchange Toolkit (AXT) for atomic, cross-space value transfers and contract-controlled swaps.
 - One deterministic consensus protocol (Sumeragi, execute before vote) for the global chain and every lane.
 
@@ -38,8 +42,8 @@ engineering-level detail.
 
 ## 3. Data spaces (Nexus)
 
-- **Isolation:** Each data space maintains its own consensus lane, world state segment, and Kura storage. This
-  supports privacy domains while keeping the global SORA Nexus ledger coherent through anchors.
+- **Isolation:** A data space with an independently signed root keeps its own State, Kura and local finality
+  (`sumeragi.md` §11). A catalog-only data space, with or without lanes, shares the global World and execution.
 - **Anchors:** Regular commits produce anchor artifacts that summarise the DS state (Merkle roots, proofs,
   commitments) and publish them to the global lane for auditability.
 - **Lane groups and composability:** Data spaces may declare composability groups that permit atomic AXT

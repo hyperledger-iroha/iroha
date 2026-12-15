@@ -364,6 +364,23 @@ fn nexus_fee_asset_definition_id() -> AssetDefinitionId {
     )
 }
 
+/// Author the identical fee schedule in the signed genesis of both fixtures.
+fn settlement_fee_parameter(sink: AccountId) -> Parameter {
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.fee_asset_id = nexus_fee_asset_definition_id();
+    fees.fee_sink_account_id = sink;
+    fees.base_fee = Quantity::zero();
+    fees.per_byte_fee = Quantity::zero();
+    fees.per_instruction_fee = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER
+        .parse()
+        .expect("canonical settlement carrier fee");
+    fees.per_gas_unit_fee = Quantity::zero();
+    Parameter::Custom(
+        fees.into_custom_parameter()
+            .expect("signed fixture fee policy"),
+    )
+}
+
 fn bounded_nexus_fee() -> FeePaymentIntent {
     FeePaymentIntent::authority(
         vec![FeeChargeLimit::new(
@@ -757,23 +774,9 @@ fn localnet_builder_with_funding(
             },
         )
         .with_genesis_instruction(npos_override_instruction(VALIDATORS_PER_LANE))
-        .with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
-            iroha_data_model::parameter::Parameter::Custom({
-                let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-                fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
-                fees.fee_asset_id = (nexus_fee_asset_definition_id().to_string())
-                    .parse()
-                    .expect("canonical fixture fee asset");
-                fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_instruction_fee = (NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER)
-                    .parse()
-                    .expect("explicit fixture fee quantity");
-                fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.into_custom_parameter()
-                    .expect("explicit signed fixture fee policy")
-            }),
-        ))
+        .with_genesis_instruction(SetParameter::new(settlement_fee_parameter(
+            ALICE_ID.clone(),
+        )))
         .with_config_layer(move |layer| {
             let lanes = (0..shape.lane_count())
                 .map(|lane| {
@@ -1696,46 +1699,60 @@ fn private_settlement_funding_material(
     digest.finalize().into()
 }
 
+fn funding_input_amount(
+    ordinal: usize,
+    private_data: &PrivateSettlementLegPrivateData,
+) -> Result<u128> {
+    let reimbursement = if ordinal == 0 { 5 } else { 0 };
+    private_data
+        .amount
+        .checked_add(7)
+        .and_then(|value| value.checked_add(reimbursement))
+        .ok_or_else(|| eyre!("private settlement input amount overflow"))
+}
+
+fn funded_note(
+    network_id: iroha::data_model::NetworkId,
+    governance: &PrivateSettlementPoolGovernanceV1,
+    ordinal: usize,
+    note: u8,
+    value: u128,
+) -> Result<(PrivateSettlementAuditNoteOpeningV1, [u8; 32])> {
+    let material =
+        |field| private_settlement_funding_material(network_id, governance, ordinal, note, field);
+    let spending_secret = material(0);
+    let mut opening = PrivateSettlementAuditNoteOpeningV1 {
+        active: true,
+        commitment: PrivacyCommitmentV1::new([0; 32]),
+        value,
+        spending_authority: derive_note_authority_v1(&spending_secret)?,
+        rho: material(1),
+        blinding: material(2),
+        memo_digest: material(3),
+        dummy_domain: None,
+    };
+    prepare_atomic_private_settlement_funding_note_v1(&mut opening)?;
+    Ok((opening, spending_secret))
+}
+
 fn private_settlement_funding(
     network_id: iroha::data_model::NetworkId,
     governance: &PrivateSettlementPoolGovernanceV1,
     ordinal: usize,
     private_data: &PrivateSettlementLegPrivateData,
 ) -> Result<PrivateSettlementFunding> {
-    let reimbursement = if ordinal == 0 { 5 } else { 0 };
-    let input_amount = private_data
-        .amount
-        .checked_add(7)
-        .and_then(|value| value.checked_add(reimbursement))
-        .ok_or_else(|| eyre!("private settlement input amount overflow"))?;
-    let material = |note, field| {
-        private_settlement_funding_material(network_id, governance, ordinal, note, field)
-    };
-    let mut notes = Vec::with_capacity(2);
-    for (note, value) in [(0_u8, input_amount), (1_u8, 1_u128)] {
-        let mut opening = PrivateSettlementAuditNoteOpeningV1 {
-            active: true,
-            commitment: PrivacyCommitmentV1::new([0; 32]),
-            value,
-            spending_authority: derive_note_authority_v1(&material(note, 0))?,
-            rho: material(note, 1),
-            blinding: material(note, 2),
-            memo_digest: material(note, 3),
-            dummy_domain: None,
-        };
-        prepare_atomic_private_settlement_funding_note_v1(&mut opening)?;
-        notes.push(opening);
-    }
-    // The second funded note stays unspent. The spend's zero-value slot is a
-    // fresh bundle-bound virtual dummy, not this reserve note.
-    let input_commitments = [notes[0].commitment, notes[1].commitment];
+    let amount = funding_input_amount(ordinal, private_data)?;
+    let (opening, spending_secret) = funded_note(network_id, governance, ordinal, 0, amount)?;
+    let (reserve, _) = funded_note(network_id, governance, ordinal, 1, 1)?;
+    // The reserve stays unspent. The zero-value input is a fresh bundle-bound dummy.
+    let input_commitments = [opening.commitment, reserve.commitment];
     ensure!(
         input_commitments[0] != input_commitments[1],
         "funding note collision"
     );
     Ok(PrivateSettlementFunding {
-        opening: notes.remove(0),
-        spending_secret: material(0, 0),
+        opening,
+        spending_secret,
         input_commitments,
     })
 }
@@ -1794,6 +1811,15 @@ fn activate_governed_private_pools(
 ) -> Result<u64> {
     // Derive every funded setup instruction before committing any setup work.
     let activations = governed_pool_activation_instructions(network_id, governed, private_data)?;
+    submit_pool_activations(sponsor, governed, activations, expiry_height)
+}
+
+fn submit_pool_activations(
+    sponsor: &Client,
+    governed: &[GovernedLeg],
+    activations: Vec<ActivatePrivateSettlementPoolV1>,
+    expiry_height: u64,
+) -> Result<u64> {
     let account = sponsor.account_client();
     // These independently governed pools are separate setup operations. Each
     // original transaction is signed for one native route with its own fee bound.
@@ -2336,10 +2362,8 @@ fn seal_payment(
         authority_context_height: manifest.authority_context_height,
         pool_id: governed.governance.body.pool_id,
         asset_binding_commitment: governed.governance.body.asset_binding_commitment,
-        old_root: PrivacyRootV1::new(bytes(0x20 + ordinal as u8)),
-        new_root: PrivacyRootV1::new(bytes(0x24 + ordinal as u8)),
-        old_epoch: 1,
-        new_epoch: 2,
+        anchor_root: PrivacyRootV1::new(bytes(0x20 + ordinal as u8)),
+        anchor_epoch: 1,
         nullifiers: vec![
             PrivacyNullifierV1::new(bytes(0x30 + ordinal as u8 * 2)),
             PrivacyNullifierV1::new(bytes(0x31 + ordinal as u8 * 2)),
@@ -2664,10 +2688,8 @@ fn seal_payment(
         bootstrap.initial_commitments == initial_commitments,
         "bootstrap origin differs from the canonically activated funding"
     );
-    statement.old_root = bootstrap.old_root;
-    statement.new_root = bootstrap.new_root;
-    statement.old_epoch = bootstrap.old_epoch;
-    statement.new_epoch = bootstrap.new_epoch;
+    statement.anchor_root = bootstrap.anchor_root;
+    statement.anchor_epoch = bootstrap.anchor_epoch;
     statement.validate()?;
     Ok(SealedPayment {
         statement,
@@ -5937,18 +5959,9 @@ fn participant_assets_execute_paid_setup_after_signed_genesis_domain_transfer() 
                 )
                 .into(),
             ]);
-            // TestChainConfig defaults to a signed zero-fee genesis. Author the
-            // actual rates here so registration exercises the production fee path.
-            let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-            fees.fee_asset_id = nexus_fee_asset_definition_id();
-            fees.fee_sink_account_id = BOB_ID.clone();
-            fees.base_fee = Quantity::zero();
-            fees.per_byte_fee = Quantity::zero();
-            fees.per_instruction_fee = NEXUS_FEE_PER_PRIVATE_SETTLEMENT_CARRIER.parse().unwrap();
-            fees.per_gas_unit_fee = Quantity::zero();
-            config.genesis_parameters.push(Parameter::Custom(
-                fees.into_custom_parameter().expect("signed setup fees"),
-            ));
+            config
+                .genesis_parameters
+                .push(settlement_fee_parameter(BOB_ID.clone()));
             let mut chain = CertifiedTestChain::start(config)
                 .expect("the actual signed genesis registers and transfers the bootstrap domain");
             assert_eq!(chain.genesis_account(), &SAMPLE_GENESIS_ACCOUNT_ID.clone());
@@ -6790,9 +6803,9 @@ fn pool_activation_orders_commitments_without_reordering_spend_slots() {
             [[0x70; 32], funding.spending_secret],
         )
         .expect("the same initial set has the same origin and successor roots");
-        assert_eq!(bootstrap.old_root, reordered.old_root);
-        assert_eq!(bootstrap.new_root, reordered.new_root);
-        assert_eq!((bootstrap.old_epoch, bootstrap.new_epoch), (1, 2));
+        assert_eq!(bootstrap.anchor_root, reordered.anchor_root);
+        assert_eq!(bootstrap.appended_root, reordered.appended_root);
+        assert_eq!(bootstrap.anchor_epoch, 1);
     }
     assert_eq!(seen_input_orders, [true, true]);
 }

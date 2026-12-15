@@ -488,7 +488,12 @@ class CardRenderTest(unittest.TestCase):
                 v = py + 0.5 - SQUARE_TOP - tile.y
                 inked = kana_inked(glyph, u, v)
                 if inked:
-                    expected = palette.ink if light else palette.pink
+                    step = 9 - tile.row if tile.band == 0 else tile.row
+                    dark_glyph = tuple(
+                        round(p + (palette.ice[k] - p) * step / 9)
+                        for k, p in enumerate(palette.pink)
+                    )
+                    expected = palette.ink if light else dark_glyph
                 else:
                     expected = palette.light if light else palette.background
                 at = (py * 1024 + px) * 3

@@ -453,6 +453,30 @@ new ABI. Delete the import after adoption. The inventory records
 this declaration under `declared_cutovers`, which the guard does not check.
 This declaration changes no live network.
 
+**Architecture review, 2026-12-13.** This first-release cutover replaces
+the prior synthetic history. Its signed execution policy no longer matches
+the policy including Parliament TLE limits and signer-provider binding.
+The [four-validator fixture](../fixtures/core/first_release_history/manifest.json)
+captures a signed genesis and two certified successors with the committed
+account layout and the revised policy.
+
+Register and Finalize now carry a retained pool anchor. The staged lock
+keys reserve disjoint resources. The lock value and the final receipt
+both contain the revised leg delta. Runtime support binds the validator
+key and each scheduled change set stores its support window. The local
+baseline changes three instruction layouts and four storage positions.
+The separate decision on earlier storage drift in
+[account commitment item 44](account_id_commitment.md#11-open-items)
+remains open for adoption by a network preserving State.
+
+Use the new IPS1 and PQS1 descriptors and rederive verifier and manifest
+identities. PQA1 embeds PQS1. The APX1 descriptor also binds the actual split.
+No previous note verifier or layout decoder is selected on failure. See
+[the quotient audit](zk_cryptographic_audit.md#zk-audit-37-proof-managed-note-profiles-disclosed-adjacent-quotient-blocks) for the limits of
+the argument. These changes introduce no ABI version and grant no authority
+to replace a live selection or restart a network. An already selected definition
+remains immutable under the [governed rules](live_runtime_upgrades.md).
+
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the
 previous build.

@@ -16,8 +16,7 @@ use crate::privacy_engines::{
     },
     ivm_private_note::derive_note_nullifier_for_namespace_v1,
     proof_managed_accumulator::{
-        ProofManagedAccumulatorErrorV1, append_proof_managed_commitments_v1,
-        validate_proof_managed_frontier_v1,
+        ProofManagedAccumulatorErrorV1, validate_proof_managed_frontier_v1,
     },
     prover_randomness::{TryCryptoProverRandomnessErrorV1, derive_healthy_try_crypto_seed_v1},
 };
@@ -28,8 +27,8 @@ use iroha_data_model::{
         PrivateSettlementProofProfileV1, VerifiedPrivateSettlementOpeningsV1,
     },
     privacy::{
-        PrivacyNamespaceScopeV1, PrivacyPoolProgramNamespaceV1, PrivacyRootV1,
-        PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyNamespaceScopeV1, PrivacyPoolProgramNamespaceV1, PrivacyRuntimeNamespaceV1,
+        PrivacyRuntimeProtocolIdV1,
     },
 };
 
@@ -333,7 +332,9 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     }
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     // Private construction state only. The fully bound public statement is validated below
-    // after its real nullifiers, encrypted outputs, successor root and capsule exist.
+    // after its real nullifiers, encrypted outputs and capsule exist. The leg anchors at
+    // the authenticated cut's head, the newest root this wallet has verified. Validators
+    // append its outputs to whatever head is current when the bundle finalizes.
     let account_funding = if let Some(batch) = &plaintext.account_batch {
         let opening = plaintext.inputs.first().ok_or(E::Binding)?;
         let temporary =
@@ -366,6 +367,8 @@ pub fn prepare_atomic_private_settlement_leg_v1(
                     zeroize::Zeroizing::new(plaintext.outputs.first().ok_or(E::Binding)?.note.blinding)
                 ).map_err(|_|E::Binding)?.retirement_nonce(plaintext.network_id),
                 root: temporary.root,
+                position: temporary.position,
+                path: temporary.path,
             },
         )
     } else {
@@ -383,10 +386,8 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         authority_context_height: cut.height(),
         pool_id: pool.pool_id,
         asset_binding_commitment: leg.asset_binding_commitment,
-        old_root: pool.root,
-        new_root: PrivacyRootV1::new([0; 32]),
-        old_epoch: pool.epoch,
-        new_epoch: pool.epoch.checked_add(1).ok_or(E::Binding)?,
+        anchor_root: pool.root,
+        anchor_epoch: pool.epoch,
         nullifiers: Vec::new(),
         output_commitments: Vec::new(),
         encrypted_outputs: Vec::new(),
@@ -448,15 +449,6 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         cut.verify_output_absent(*commitment)
             .map_err(|_| E::Binding)?;
     }
-    let successor = append_proof_managed_commitments_v1(
-        namespace,
-        pool.tree_size,
-        pool.leaf,
-        &pool.ommers,
-        pool.root,
-        &statement.output_commitments,
-    )?;
-    statement.new_root = successor.root;
     plaintext
         .validate_against_proof_intent(manifest)
         .map_err(|_| E::Binding)?;

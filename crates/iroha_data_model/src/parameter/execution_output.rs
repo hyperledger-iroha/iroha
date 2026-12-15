@@ -9,6 +9,40 @@ use crate::block::{
     output_budget::{ExecutionOutputLimits, ExecutionOutputTerminalCeilings},
 };
 
+/// Executed-wire bytes of a global block outside its proposal, its output rows, its
+/// output-merkle leaves and its merged lane inputs: block signatures, result framing, the
+/// fragment count, the AXT policy snapshot and transitioned data spaces
+/// (`specs/sumeragi_lanes.md` §4.2).
+///
+/// TODO: FASTPQ transfer transcripts and AXT envelopes grow with the executed inputs and
+/// are not bounded by this reserve or by `max_total_output_bytes`; the resource-plans
+/// owner must give them a committed per-input bound before a profile relies on it.
+pub const EXECUTED_WIRE_FIXED_RESERVE_BYTES: u64 = 1024 * 1024;
+
+/// Executed-wire bytes of one output-merkle leaf: its 32-byte hash and element framing.
+pub const EXECUTED_WIRE_OUTPUT_LEAF_BYTES: u64 = 48;
+
+/// Executed-wire bytes one merged lane input adds beyond its bytes in the certified lane
+/// payload: its execution context and the framing of its entrypoint and context.
+pub const MERGED_INPUT_OVERHEAD_BYTES: u64 = 1024;
+
+/// The executed-wire limit cannot hold a full proposal, full outputs and the fixed reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "block cap {max_block_bytes} plus output cap {max_total_output_bytes} plus executed reserve \
+     {reserve_bytes} exceeds the executed-wire limit {max_executed_wire_bytes}"
+)]
+pub struct ExecutedWireCoherenceError {
+    /// Block payload cap at the checked height.
+    pub max_block_bytes: u32,
+    /// Agreed aggregate output-row bytes.
+    pub max_total_output_bytes: u64,
+    /// [`ExecutionOutputPolicyV1::executed_reserve_bytes`].
+    pub reserve_bytes: u64,
+    /// Agreed executed-wire limit.
+    pub max_executed_wire_bytes: u64,
+}
+
 /// Atomic consensus output-capacity envelope installed at genesis.
 ///
 /// Core rejects post-genesis changes: already-admitted indivisible work must not
@@ -127,6 +161,51 @@ impl ExecutionOutputPolicyV1 {
         }
         Ok(())
     }
+
+    /// Executed-wire bytes reserved for everything but the proposal, the output rows and
+    /// the merged lane inputs: [`EXECUTED_WIRE_FIXED_RESERVE_BYTES`] and one
+    /// [`EXECUTED_WIRE_OUTPUT_LEAF_BYTES`] per permitted output row.
+    #[must_use]
+    pub fn executed_reserve_bytes(self) -> u64 {
+        EXECUTED_WIRE_FIXED_RESERVE_BYTES.saturating_add(
+            u64::from(self.max_outputs).saturating_mul(EXECUTED_WIRE_OUTPUT_LEAF_BYTES),
+        )
+    }
+
+    /// Executed-wire bytes the merged lane inputs of a global block may use when its
+    /// proposal is at most `max_block_bytes` (`specs/sumeragi_lanes.md` §4.2): the
+    /// executed-wire limit less the block cap, the output cap and the executed reserve,
+    /// saturating at zero.
+    #[must_use]
+    pub fn merged_wire_budget(self, max_block_bytes: u32) -> u64 {
+        self.max_executed_wire_bytes
+            .saturating_sub(u64::from(max_block_bytes))
+            .saturating_sub(self.max_total_output_bytes)
+            .saturating_sub(self.executed_reserve_bytes())
+    }
+
+    /// Check that a full proposal of `max_block_bytes`, full outputs and the executed
+    /// reserve fit the executed-wire limit, so a block without merged lane inputs can never
+    /// exceed it.
+    /// # Errors
+    /// The sum exceeds `max_executed_wire_bytes`.
+    pub fn validate_block_bytes(
+        self,
+        max_block_bytes: u32,
+    ) -> Result<(), ExecutedWireCoherenceError> {
+        let required = u64::from(max_block_bytes)
+            .saturating_add(self.max_total_output_bytes)
+            .saturating_add(self.executed_reserve_bytes());
+        if required > self.max_executed_wire_bytes {
+            return Err(ExecutedWireCoherenceError {
+                max_block_bytes,
+                max_total_output_bytes: self.max_total_output_bytes,
+                reserve_bytes: self.executed_reserve_bytes(),
+                max_executed_wire_bytes: self.max_executed_wire_bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl core::fmt::Display for ExecutionOutputPolicyV1 {
@@ -214,6 +293,30 @@ mod tests {
                 .validate_time_invocations(policy.max_time_invocations + 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn executed_wire_budget_subtracts_block_outputs_and_reserve() {
+        let policy = ExecutionOutputPolicyV1::bootstrap();
+        let reserve = EXECUTED_WIRE_FIXED_RESERVE_BYTES + 65_536 * EXECUTED_WIRE_OUTPUT_LEAF_BYTES;
+        assert_eq!(policy.executed_reserve_bytes(), reserve);
+        let block = 16 * 1024 * 1024;
+        assert_eq!(
+            policy.merged_wire_budget(block),
+            MAX_EXECUTED_BLOCK_WIRE_BYTES - u64::from(block) - 64 * 1024 * 1024 - reserve
+        );
+        policy.validate_block_bytes(block).unwrap();
+        // The largest coherent block cap leaves no merged budget; one more byte is refused.
+        let largest =
+            u32::try_from(MAX_EXECUTED_BLOCK_WIRE_BYTES - policy.max_total_output_bytes - reserve)
+                .unwrap();
+        policy.validate_block_bytes(largest).unwrap();
+        assert_eq!(policy.merged_wire_budget(largest), 0);
+        let error = policy.validate_block_bytes(largest + 1).unwrap_err();
+        assert_eq!(error.max_block_bytes, largest + 1);
+        assert_eq!(error.reserve_bytes, reserve);
+        assert_eq!(policy.merged_wire_budget(largest + 1), 0);
+        assert_eq!(policy.merged_wire_budget(u32::MAX), 0);
     }
 
     #[test]

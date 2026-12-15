@@ -1176,6 +1176,7 @@ fn collect_runtime_directory(
 }
 fn execution_policy_projection(config: &actual::Root) -> [u8; 32] {
     actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,
@@ -2655,8 +2656,9 @@ fn project_prepared_runtime_config(
         .map(|data_dir| -> color_eyre::Result<_> {
             let state_dir = data_dir.state_dir();
             let records_dir = &projected_effective.sumeragi.records_dir;
-            // The Kura store and the safety records of the validator's keys travel with the
-            // mounted directory: the launcher asserts fresh keys only while they do not exist.
+            // The Kura store and the consensus history of the validator's keys travel with the
+            // mounted directory: the launcher checks that history before it consumes the
+            // first-boot token the bundle generator armed in `state/`.
             ensure!(
                 projected_effective.data_dir.as_ref() == Some(data_dir)
                     && projected_effective
@@ -2674,9 +2676,15 @@ fn project_prepared_runtime_config(
             let records_dir = container_data_dir_path(data_dir, records_dir).ok_or_else(|| {
                 eyre!("prepared validator {index} safety-record directory has no container path")
             })?;
+            let installation_log =
+                container_data_dir_path(data_dir, &projected_effective.sumeragi.installation_log)
+                    .ok_or_else(|| {
+                    eyre!("prepared validator {index} installation log has no container path")
+                })?;
             Ok(PreparedDataDir {
                 source_path: data_dir.root().to_path_buf(),
                 records_dir,
+                installation_log,
             })
         })
         .transpose()?;
@@ -4024,22 +4032,51 @@ mod tests {
         assert!(!output.contains("/storage"));
         assert!(!output.lines().any(|line| line == "volumes:"));
         // The launcher mirrors the generated `start.sh`: it runs from the node data directory
-        // and asserts fresh keys only before the validator's safety records exist.
+        // and asserts fresh keys only by consuming the first-boot token the generator armed,
+        // before the validator's records or installation log exist.
         assert_eq!(
             output
                 .matches(
-                    "umask 077 && cd /var/lib/iroha && FRESH_KEY= && \
-                     if [ ! -d /var/lib/iroha/state/kura-sumeragi-records ]; \
-                     then FRESH_KEY=--sumeragi-assert-fresh-key; fi && exec env -i "
+                    "umask 077 && cd /var/lib/iroha && FRESH_KEY= && HISTORY=0 && \
+                     if [ -e /var/lib/iroha/state/kura-sumeragi-records ] || \
+                     [ -L /var/lib/iroha/state/kura-sumeragi-records ] || \
+                     [ -e /var/lib/iroha/state/kura-sumeragi-installation.log ] || \
+                     [ -L /var/lib/iroha/state/kura-sumeragi-installation.log ]; \
+                     then HISTORY=1; fi && \
+                     if [ -e /var/lib/iroha/state/sumeragi-first-boot ] || \
+                     [ -L /var/lib/iroha/state/sumeragi-first-boot ]; then "
                 )
                 .count(),
             4,
             "{output}"
         );
+        assert_eq!(
+            output
+                .matches(
+                    "rm -f /var/lib/iroha/state/sumeragi-first-boot && sync && \
+                     FRESH_KEY=--sumeragi-assert-fresh-key;"
+                )
+                .count(),
+            4,
+            "{output}"
+        );
+        assert!(
+            !output.contains("if [ ! -d"),
+            "missing history never asserts freshness"
+        );
+        for index in 0..4 {
+            assert_eq!(
+                fs::read(config_dir.join(format!("nodes/peer{index}/state/sumeragi-first-boot")))
+                    .expect("the bundle arms the token the Compose launcher consumes"),
+                b""
+            );
+        }
         let start = fs::read_to_string(config_dir.join("start.sh")).expect("read start.sh");
         assert!(
-            start.contains(r#"if [ ! -d "$NODE_DIR/state/kura-sumeragi-records" ]; then"#),
-            "Compose and start.sh assert fresh keys under the same condition"
+            start.contains(
+                r#"sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/state/kura-sumeragi-records" "$NODE_DIR/state/kura-sumeragi-installation.log" || exit 1"#
+            ) && start.contains(r#"sumeragi_token="$2/sumeragi-first-boot""#),
+            "Compose and start.sh consume the same first-boot token under the same history"
         );
         let projected = projected_raw
             .parse::<toml::Table>()
@@ -4558,6 +4595,10 @@ mod tests {
         assert_eq!(
             peer0.records_dir,
             "/var/lib/iroha/state/kura-sumeragi-records"
+        );
+        assert_eq!(
+            peer0.installation_log,
+            "/var/lib/iroha/state/kura-sumeragi-installation.log"
         );
         assert!(
             bundle

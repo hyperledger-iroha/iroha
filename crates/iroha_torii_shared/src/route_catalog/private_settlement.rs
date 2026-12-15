@@ -79,6 +79,22 @@ const fn validator_get(id: &'static str, path: &'static str) -> RouteDescriptor 
     .with_private_no_store()
 }
 
+const fn validator_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Post,
+        path,
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::ValidatorRosterMember,
+    )
+    .with_authentication(AuthenticationPolicy::IdentityBoundSignature)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_private_no_store()
+}
+
 const fn auditor_post(id: &'static str, path: &'static str) -> RouteDescriptor {
     RouteDescriptor::new(
         id,
@@ -226,6 +242,20 @@ pub const AUDITOR_CAPSULE: RouteDescriptor = auditor_read_post(
     "private_settlement.auditor.capsule",
     "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
 );
+/// Fetch the material this validator's availability share covers, promoted or
+/// not, as an exact participant committee validator naming the final manifest
+/// and certificate.
+pub const RETAINED_PROOF: RouteDescriptor = validator_read_post(
+    "private_settlement.committee.retained_proof",
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+);
+/// Fetch the retained encrypted audit capsule this validator's availability
+/// share covers, as an authorized local auditor naming the final manifest and
+/// certificate.
+pub const RETAINED_CAPSULE: RouteDescriptor = auditor_read_post(
+    "private_settlement.auditor.retained_capsule",
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+);
 /// Submit a purpose-separated local-auditor approval for one leg.
 pub const AUDITOR_APPROVAL: RouteDescriptor = auditor_post(
     "private_settlement.auditor.approval",
@@ -268,7 +298,9 @@ pub const ROUTES: &[RouteDescriptor] = &[
     LEG_UPLOAD,
     LEG_STATUS,
     COMMITTEE_PROOF,
+    RETAINED_PROOF,
     AUDITOR_CAPSULE,
+    RETAINED_CAPSULE,
     AUDITOR_APPROVAL,
     BUNDLE_SUBMIT,
     BUNDLE_STATUS,
@@ -339,7 +371,7 @@ mod tests {
             );
             assert!(route.requires_private_no_store());
         }
-        for route in [AUDITOR_CAPSULE, AUDITOR_APPROVAL] {
+        for route in [AUDITOR_CAPSULE, RETAINED_CAPSULE, AUDITOR_APPROVAL] {
             assert_eq!(route.admission(), AdmissionPolicy::GovernedAuditor);
             assert_eq!(
                 route.authentication(),
@@ -347,15 +379,23 @@ mod tests {
             );
             assert!(route.requires_private_no_store());
         }
-        assert_eq!(
-            COMMITTEE_PROOF.admission(),
-            AdmissionPolicy::ValidatorRosterMember
-        );
-        assert_eq!(
-            COMMITTEE_PROOF.authentication(),
-            AuthenticationPolicy::IdentityBoundSignature
-        );
-        assert!(COMMITTEE_PROOF.requires_private_no_store());
+        for route in [COMMITTEE_PROOF, RETAINED_PROOF] {
+            assert_eq!(route.admission(), AdmissionPolicy::ValidatorRosterMember);
+            assert_eq!(
+                route.authentication(),
+                AuthenticationPolicy::IdentityBoundSignature
+            );
+            assert!(route.requires_private_no_store());
+        }
+        // Custody reads write nothing, whichever method carries their request.
+        for route in [
+            COMMITTEE_PROOF,
+            RETAINED_PROOF,
+            AUDITOR_CAPSULE,
+            RETAINED_CAPSULE,
+        ] {
+            assert_eq!(route.effect(), RouteEffect::ReadOnly);
+        }
     }
 
     #[test]

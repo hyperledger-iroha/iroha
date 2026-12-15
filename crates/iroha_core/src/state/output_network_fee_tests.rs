@@ -135,12 +135,6 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
     let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
         .expect("gas quote must complete for this fixture");
     assert!(gas > 0);
-    // Alice has no controller record yet, so her first transaction also reserves write 3,
-    // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
-    // item 21).
-    let record_gas = crate::gas::account_controller_record_gas(
-        &iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone()),
-    );
     for exact in [false, true] {
         let (state, asset) = priced_fixture(None);
         let source = carrier(
@@ -148,6 +142,7 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
             vec![input(&state, body.clone(), payment(&asset, 3), false)],
         );
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        let record_gas = alice_controller_record_gas(&block.world);
         block.gas_limit_per_block = gas + record_gas - u64::from(!exact);
         let fragments = block.committed_fragment_count();
         execute(&mut block, &source).unwrap();
@@ -635,7 +630,9 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
         .sign(ALICE_KEYPAIR.private_key());
     let source = carrier(&state, vec![TransactionEntrypoint::External(signed)]);
     let (mut block, _recording) = recorded_network_block(&state, &source);
-    block.gas_limit_per_block = gas_limit;
+    // The signed VM cap stays at three units after the controller reservation.
+    let record_gas = alice_controller_record_gas(&block.world);
+    block.gas_limit_per_block = gas_limit + record_gas;
     let fragments = block.committed_fragment_count();
     execute(&mut block, &source).unwrap();
     let result = network_row(&block, 0).result.as_ref();
@@ -649,7 +646,7 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
         fault.site.position,
         IvmFaultPositionV1::Execute { .. }
     ));
-    assert_eq!(block.gas_used_in_block, gas_limit);
+    assert_eq!(block.gas_used_in_block, gas_limit + record_gas);
     assert_eq!(balance(&block, &asset, &ALICE_ID), Quantity::from(9_u32));
     assert_eq!(
         balance(&block, &asset, &iroha_test_samples::BOB_ID),
@@ -803,6 +800,7 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let work_after_refusal;
     {
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        let record_gas = alice_controller_record_gas(&block.world);
         let fragments = block.committed_fragment_count();
         let probe = fee_decode_test_scope::refuse_actual_fee_decode();
         let outcome = execute(&mut block, &source);
@@ -828,10 +826,10 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
         ));
         assert_eq!(block.committed_fragment_count(), fragments);
         assert_fee_tail_state(&block, &asset, 10);
-        // Direct work is retained exactly once in this poisoned, disposable block.
+        // Direct work and the controller reservation each count once in the disposable block.
         // Neither fixture has governance ballot penalties or confidential operations.
         work_after_refusal = fee_tail_work(&block);
-        assert_eq!(work_after_refusal, (gas, 0, 0, 0, 0));
+        assert_eq!(work_after_refusal, (gas + record_gas, 0, 0, 0, 0));
         assert!(
             execute(&mut block, &source).is_err(),
             "a poisoned block cannot retry in place"

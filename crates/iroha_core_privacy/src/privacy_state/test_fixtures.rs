@@ -667,8 +667,9 @@ fn pgc_persisted_fixture() -> PgcPersistedFixture {
     let provenance =
         PrivacyRootProvenanceV1::verified_bootstrap(bootstrap_digest, bootstrap_proof_digest, 9)
             .expect("bootstrap root provenance");
-    let policy =
-        PrivacyProtocolPolicyV1::canonical_default_v1(PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1);
+    let policy = PrivacyProtocolPolicyV1::canonical_default_v1(
+        PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1,
+    );
     let mut protocol_policies = Storage::new();
     protocol_policies.insert(
         PrivacyProtocolPolicyKeyV1::new(PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1),
@@ -904,8 +905,9 @@ fn orchard_persisted_fixture() -> OrchardPersistedFixture {
         .expect("Orchard head key");
     let state_key =
         PrivacyCommitmentKeyV1::orchard_pool_state(namespace).expect("Orchard state key");
-    let policy =
-        PrivacyProtocolPolicyV1::canonical_default_v1(PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1);
+    let policy = PrivacyProtocolPolicyV1::canonical_default_v1(
+        PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1,
+    );
     let mut protocol_policies = Storage::new();
     protocol_policies.insert(
         PrivacyProtocolPolicyKeyV1::new(PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1),
@@ -997,8 +999,9 @@ fn ironwood_persisted_fixture() -> OrchardPersistedFixture {
         .expect("Orchard head key");
     let state_key =
         PrivacyCommitmentKeyV1::orchard_pool_state(namespace).expect("Orchard state key");
-    let policy =
-        PrivacyProtocolPolicyV1::canonical_default_v1(PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1);
+    let policy = PrivacyProtocolPolicyV1::canonical_default_v1(
+        PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1,
+    );
     let mut protocol_policies = Storage::new();
     protocol_policies.insert(
         PrivacyProtocolPolicyKeyV1::new(PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1),
@@ -1078,7 +1081,7 @@ struct ProofManagedPersistedFixture {
     initial_root: PrivacyRootV1,
 }
 impl ProofManagedPersistedFixture {
-    fn load(&self) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
+    fn load(&self) -> Result<PrivacyProofManagedPoolSnapshotV1, PrivacyStateValidationErrorV1> {
         self.load_with_retention(
             PrivacyConsensusPolicyV1::taira_default().admission_retained_root_count(),
         )
@@ -1086,7 +1089,7 @@ impl ProofManagedPersistedFixture {
     fn load_with_retention(
         &self,
         retained_root_count: u32,
-    ) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
+    ) -> Result<PrivacyProofManagedPoolSnapshotV1, PrivacyStateValidationErrorV1> {
         load_privacy_proof_managed_pool_snapshot_v1(
             self.namespace,
             retained_root_count,
@@ -1244,13 +1247,15 @@ fn proof_managed_note_persisted_fixture(
                 },
             )
         }
-        PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => PrivacyProofManagedPoolBootstrapV1::PqMaspStarkV1(
-            iroha_data_model::privacy::PrivacyPqMaspPoolBootstrapV1 {
-                pool_id: PrivacyPoolIdV1::new(nonzero(0xB1)),
-                asset_definition_id,
-                initial_note_commitments,
-            },
-        ),
+        PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => {
+            PrivacyProofManagedPoolBootstrapV1::PqMaspStarkV1(
+                iroha_data_model::privacy::PrivacyPqMaspPoolBootstrapV1 {
+                    pool_id: PrivacyPoolIdV1::new(nonzero(0xB1)),
+                    asset_definition_id,
+                    initial_note_commitments,
+                },
+            )
+        }
         _ => panic!("note fixture accepts only private-IVM or PQ-MASP"),
     };
     let namespace = bootstrap.namespace();
@@ -1354,7 +1359,7 @@ struct FcmpPersistedFixture {
     initial_root: PrivacyRootV1,
 }
 impl FcmpPersistedFixture {
-    fn load(&self) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
+    fn load(&self) -> Result<PrivacyProofManagedPoolSnapshotV1, PrivacyStateValidationErrorV1> {
         self.load_with_retention(
             PrivacyConsensusPolicyV1::taira_default().admission_retained_root_count(),
         )
@@ -1362,7 +1367,7 @@ impl FcmpPersistedFixture {
     fn load_with_retention(
         &self,
         retained_root_count: u32,
-    ) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
+    ) -> Result<PrivacyProofManagedPoolSnapshotV1, PrivacyStateValidationErrorV1> {
         load_privacy_proof_managed_pool_snapshot_v1(
             self.namespace,
             retained_root_count,

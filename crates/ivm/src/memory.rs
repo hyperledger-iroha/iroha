@@ -49,7 +49,7 @@ pub use write_log::{WriteLogEntry, WriteLogSnapshot};
 std::thread_local! {
     static REFUSE_NEXT_READ_TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// Memory read range recorded for conflict detection in parallel execution.
+/// Memory range recorded by an explicitly attached access log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessRange {
     pub addr: u64,
@@ -100,18 +100,28 @@ pub struct Memory {
     ///
     /// Runtime-template snapshots preserve this identity.
     baseline_lineage: crate::cache_memory::SharedValue<()>,
-    /// Addresses read during execution when access tracking is enabled.
-    read_log: Mutex<ReadLog>,
-    /// Log of writes performed during execution (byte-accurate).
-    write_log: Mutex<WriteLog>,
+    /// Per-access history is opt-in. Production execution has no such owner.
+    access_logs: Option<MemoryAccessLogs>,
     /// Attached only for one explicit local diagnostic run; never cloned into a template.
     diagnostic_access_recorder: Option<DiagnosticMemoryAccessRecorder>,
     // Release aggregate charges after every owned allocation above is destroyed.
     data: MemoryImage,
 }
 
+struct MemoryAccessLogs {
+    reads: Mutex<ReadLog>,
+    writes: Mutex<WriteLog>,
+}
+
+// Frame initialization depends on the written range even without a log.
+struct PreparedWrite {
+    range: AccessRange,
+    entry: Option<WriteLogEntry>,
+}
+
 /// One fixed guest image with its original allocation owner attached.
-/// Only Core's cold nested checkout uses the finite active pool so far.
+/// Every Core checkout, root or nested, holds a funded image reserved from the
+/// State execution pool; local images serve VMs constructed without a pool.
 enum MemoryImage {
     Local(crate::cache_memory::OwnedAllocation<u8>),
     Funded(ExecutionBuffer<u8>),
@@ -166,7 +176,7 @@ impl DerefMut for MemoryImage {
     }
 }
 /// Bytes committed by one memory Merkle leaf.
-const MERKLE_CHUNK_BYTES: usize = 32;
+pub(crate) const MERKLE_CHUNK_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryGeometry {
@@ -278,9 +288,7 @@ impl Memory {
         recorder.ensure_remaining(demand)
     }
 
-    // Fixed storage and both access logs carry their own lifetime charges.
-    // TODO: Complete original active-pool plans for read-log growth, hardware
-    // and remaining snapshot scratch before claiming complete execution funding.
+    // Fixed storage and any attached logs carry their original pool charges.
     pub(crate) fn prepare_for_cache(&mut self) -> bool {
         if !self.call_frames.compact_for_cache() {
             return false;
@@ -293,8 +301,9 @@ impl Memory {
     }
     pub(crate) fn try_retain(&self) -> bool {
         self.data.try_retain()
-            && self.read_log.lock().try_retain()
-            && self.write_log.lock().try_retain()
+            && self.access_logs.as_ref().is_none_or(|logs| {
+                logs.reads.lock().try_retain() && logs.writes.lock().try_retain()
+            })
             && self.tree.as_ref().is_none_or(ByteMerkleTree::try_retain)
             && self.dirty_chunks.try_retain()
             && self.modified_chunks.try_retain()
@@ -303,8 +312,10 @@ impl Memory {
     }
     pub(crate) fn activate_cache_accounting(&mut self) {
         self.data.mark_unmeasured();
-        self.read_log.lock().make_active();
-        self.write_log.lock().make_active();
+        if let Some(logs) = &self.access_logs {
+            logs.reads.lock().make_active();
+            logs.writes.lock().make_active();
+        }
         if let Some(tree) = &self.tree {
             tree.make_active();
         }
@@ -384,8 +395,8 @@ impl Memory {
     /// Allocate the Merkle storage on first use and commit every pending leaf.
     ///
     /// The allocation is the zero tree the pending bitmap is relative to. A
-    /// funded image admits it from its original pool here, as its write and read
-    /// logs admit their rows; an image without a pool allocates it locally.
+    /// funded image admits it from its original pool here. An image without
+    /// a pool allocates it locally.
     ///
     /// # Errors
     /// Defers locally when the pool refuses the admission or leaf or node
@@ -688,12 +699,7 @@ impl Memory {
             modified_chunks,
             template_generation: 0,
             baseline_lineage: crate::cache_memory::SharedValue::new((), Some(0)),
-            read_log: Mutex::new(
-                active_budget.map_or_else(ReadLog::default, ReadLog::with_memory_budget),
-            ),
-            write_log: Mutex::new(
-                active_budget.map_or_else(WriteLog::default, WriteLog::with_memory_budget),
-            ),
+            access_logs: None,
             diagnostic_access_recorder: None,
         };
         mem.activate_cache_accounting();
@@ -1281,49 +1287,74 @@ impl Memory {
         self.update_merkle(start, end - start);
         Ok(())
     }
-    /// Clear recorded access information.
+    /// Start observing reads and byte-accurate writes for tests and diagnostics.
+    ///
+    /// The logs start empty, grow with accesses and use this image's original
+    /// pool when funded. Reattaching preserves existing rows. Clearing or
+    /// resetting the memory clears the rows but keeps the observer attached.
+    /// Initialization tracking, Merkle updates and physical diagnostics are
+    /// independent of this observer.
+    pub fn attach_access_logs(&mut self) {
+        if self.access_logs.is_none() {
+            let budget = self.allocation_budget();
+            self.access_logs = Some(MemoryAccessLogs {
+                reads: Mutex::new(
+                    budget.map_or_else(ReadLog::default, ReadLog::with_memory_budget),
+                ),
+                writes: Mutex::new(
+                    budget.map_or_else(WriteLog::default, WriteLog::with_memory_budget),
+                ),
+            });
+        }
+    }
+
+    pub(crate) fn has_access_logs(&self) -> bool {
+        self.access_logs.is_some()
+    }
+
+    /// Clear recorded access information without detaching either log.
     pub fn clear_tracking(&self) {
-        self.with_read_log(ReadLog::clear);
-        self.with_write_log(WriteLog::clear);
+        if let Some(logs) = &self.access_logs {
+            self.with_locked_log(&logs.reads, ReadLog::clear);
+            self.with_locked_log(&logs.writes, WriteLog::clear);
+        }
     }
     /// Detach an immutable, independently accounted snapshot of recorded reads.
     ///
-    /// The snapshot holds no Memory lock across later loads or clears.
+    /// The snapshot is empty without [`Self::attach_access_logs`] and holds
+    /// no Memory lock across later loads or clears.
     ///
     /// # Errors
     /// Defers locally if original-pool credit or row allocation is unavailable.
     pub fn try_read_log_snapshot(&self) -> Result<ReadLogSnapshot, VMError> {
-        self.with_read_log(|log| log.try_snapshot())
+        let Some(logs) = &self.access_logs else {
+            return Ok(ReadLogSnapshot::default());
+        };
+        self.with_locked_log(&logs.reads, |log| log.try_snapshot())
     }
 
-    // Replacement and snapshot failures can refund original execution credit.
-    // Waiter callbacks must run after the read-log mutex releases, even on unwind.
-    fn with_read_log<R>(&self, operation: impl FnOnce(&mut ReadLog) -> R) -> R {
-        match self.allocation_budget() {
-            Some(budget) => {
-                budget.with_deferred_refund_notifications(|_| operation(&mut self.read_log.lock()))
-            }
-            None => operation(&mut self.read_log.lock()),
-        }
-    }
     /// Detach an immutable, independently accounted snapshot of recorded writes.
     ///
-    /// The snapshot owns its bytes and holds no Memory lock across later stores.
+    /// The snapshot is empty without [`Self::attach_access_logs`]. It owns its
+    /// bytes and holds no Memory lock across later stores.
     ///
     /// # Errors
     /// Defers locally if snapshot row or payload storage cannot be allocated.
     pub fn try_write_log_snapshot(&self) -> Result<WriteLogSnapshot, VMError> {
-        self.with_write_log(|log| log.try_snapshot())
+        let Some(logs) = &self.access_logs else {
+            return Ok(WriteLogSnapshot::default());
+        };
+        self.with_locked_log(&logs.writes, |log| log.try_snapshot())
     }
 
     // A charge refund may run a capacity-waiter callback. Keep every such
-    // callback outside the write-log lock, including failure and unwind paths.
-    fn with_write_log<R>(&self, operation: impl FnOnce(&mut WriteLog) -> R) -> R {
+    // callback outside the access-log lock, including failure and unwind paths.
+    fn with_locked_log<T, R>(&self, log: &Mutex<T>, operation: impl FnOnce(&mut T) -> R) -> R {
         match self.allocation_budget() {
             Some(budget) => {
-                budget.with_deferred_refund_notifications(|_| operation(&mut self.write_log.lock()))
+                budget.with_deferred_refund_notifications(|_| operation(&mut log.lock()))
             }
-            None => operation(&mut self.write_log.lock()),
+            None => operation(&mut log.lock()),
         }
     }
     /// Ranges of memory whose Merkle leaves are pending.
@@ -1390,10 +1421,12 @@ impl Memory {
             .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
         plan.include_child(DirtyChunks::memory_plan(self.modified_chunks.chunks())?)
             .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
-        plan.include_child(self.read_log.lock().memory_plan()?)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
-        plan.include_child(self.write_log.lock().memory_plan()?)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+        if let Some(logs) = &self.access_logs {
+            plan.include_child(logs.reads.lock().memory_plan()?)
+                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+            plan.include_child(logs.writes.lock().memory_plan()?)
+                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+        }
         // A copy holds Merkle storage only if this image has allocated its own;
         // otherwise it admits it, like this image, on its first root request.
         if let Some(tree) = &self.tree {
@@ -1429,8 +1462,18 @@ impl Memory {
             copied.copy_from_slice(&self.data);
             MemoryImage::Local(copied)
         };
-        let reads = self.with_read_log(|log| log.try_copy(lease.as_deref_mut()))?;
-        let copied_writes = self.with_write_log(|log| log.try_copy(lease.as_deref_mut()))?;
+        let access_logs = if let Some(logs) = &self.access_logs {
+            Some(MemoryAccessLogs {
+                reads: Mutex::new(
+                    self.with_locked_log(&logs.reads, |log| log.try_copy(lease.as_deref_mut()))?,
+                ),
+                writes: Mutex::new(
+                    self.with_locked_log(&logs.writes, |log| log.try_copy(lease.as_deref_mut()))?,
+                ),
+            })
+        } else {
+            None
+        };
         let tree = self
             .tree
             .as_ref()
@@ -1455,8 +1498,7 @@ impl Memory {
             modified_chunks: self.modified_chunks.try_copy(lease)?,
             template_generation: self.template_generation,
             baseline_lineage: self.baseline_lineage.clone(),
-            read_log: Mutex::new(reads),
-            write_log: Mutex::new(copied_writes),
+            access_logs,
             diagnostic_access_recorder: None,
         };
         if !copied.prepare_for_cache() {
@@ -1547,15 +1589,12 @@ impl Memory {
         len: u64,
         kind: DiagnosticMemoryAccessKind,
     ) -> Result<(), VMError> {
-        self.with_read_log(|reads| {
-            Self::append_read_range(
-                reads,
-                &self.data,
-                self.diagnostic_access_recorder.as_ref(),
-                addr,
-                len,
-                kind,
-            )
+        let recorder = self.diagnostic_access_recorder.as_ref();
+        let Some(logs) = &self.access_logs else {
+            return Self::record_diagnostic_read(&self.data, recorder, addr, len, kind);
+        };
+        self.with_locked_log(&logs.reads, |reads| {
+            Self::append_read_range(reads, &self.data, recorder, addr, len, kind)
         })
     }
 
@@ -1567,18 +1606,40 @@ impl Memory {
         len: u64,
         kind: DiagnosticMemoryAccessKind,
     ) -> Result<(), VMError> {
-        let reads = self.read_log.get_mut();
         let data = &self.data;
         let recorder = self.diagnostic_access_recorder.as_ref();
-        let mut append = || Self::append_read_range(reads, data, recorder, addr, len, kind);
-        match self.call_frames.allocation_budget() {
-            Some(budget) => budget.with_deferred_refund_notifications(|_| append()),
-            None => append(),
-        }
+        let Some(logs) = &mut self.access_logs else {
+            return Self::record_diagnostic_read(data, recorder, addr, len, kind);
+        };
+        Self::with_exclusive_log(
+            &mut logs.reads,
+            self.call_frames.allocation_budget(),
+            |reads| Self::append_read_range(reads, data, recorder, addr, len, kind),
+        )
     }
 
     fn append_read_range(
         reads: &mut ReadLog,
+        data: &[u8],
+        recorder: Option<&DiagnosticMemoryAccessRecorder>,
+        addr: u64,
+        len: u64,
+        kind: DiagnosticMemoryAccessKind,
+    ) -> Result<(), VMError> {
+        #[cfg(test)]
+        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
+            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            )));
+        }
+        let replacement = reads.prepare_growth()?;
+        Self::record_diagnostic_read(data, recorder, addr, len, kind)?;
+        // Both logs accept the complete access before caller output changes.
+        reads.record_prepared(replacement, AccessRange { addr, len });
+        Ok(())
+    }
+
+    fn record_diagnostic_read(
         data: &[u8],
         recorder: Option<&DiagnosticMemoryAccessRecorder>,
         addr: u64,
@@ -1590,11 +1651,6 @@ impl Memory {
                 crate::error::ExecutionDeferral::AllocationUnavailable,
             ))
         };
-        #[cfg(test)]
-        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
-            return Err(unavailable());
-        }
-        let replacement = reads.prepare_growth()?;
         if let Some(recorder) = recorder {
             let start = usize::try_from(addr).map_err(|_| unavailable())?;
             let len = usize::try_from(len).map_err(|_| unavailable())?;
@@ -1602,46 +1658,68 @@ impl Memory {
             let bytes = data.get(start..end).ok_or_else(unavailable)?;
             recorder.record_read(addr, bytes, kind)?;
         }
-        // Both logs accept the complete access before caller output changes.
-        reads.record_prepared(replacement, AccessRange { addr, len });
         Ok(())
     }
+
     fn prepare_write_tracking(
         &mut self,
         addr: u64,
         bytes: &[u8],
-    ) -> Result<WriteLogEntry, VMError> {
+    ) -> Result<PreparedWrite, VMError> {
         let unavailable = || {
             VMError::Deferred(VmDeferral::ExecutionDeferred(
                 crate::error::ExecutionDeferral::AllocationUnavailable,
             ))
         };
-        let copied = self.with_exclusive_write_log(|log| log.prepare(addr, bytes))?;
-        let start = usize::try_from(addr).map_err(|_| unavailable())?;
-        let end = start.checked_add(bytes.len()).ok_or_else(unavailable)?;
+        let entry = if let Some(logs) = &mut self.access_logs {
+            Some(Self::with_exclusive_log(
+                &mut logs.writes,
+                self.call_frames.allocation_budget(),
+                |log| log.prepare(addr, bytes),
+            )?)
+        } else {
+            None
+        };
         if let Some(recorder) = &self.diagnostic_access_recorder {
+            let start = usize::try_from(addr).map_err(|_| unavailable())?;
+            let end = start.checked_add(bytes.len()).ok_or_else(unavailable)?;
             let previous = self.data.get(start..end).ok_or_else(unavailable)?;
             recorder.record_write(addr, previous, bytes, DiagnosticMemoryAccessKind::Write)?;
         }
-        Ok(copied)
+        Ok(PreparedWrite {
+            range: AccessRange {
+                addr,
+                len: bytes.len() as u64,
+            },
+            entry,
+        })
     }
 
-    fn record_write(&mut self, entry: WriteLogEntry) {
+    fn record_write(&mut self, tracking: PreparedWrite) {
         self.call_frames
-            .record_write(entry.address(), entry.bytes().len() as u64);
-        // The prepared-capacity invariant normally makes this infallible. Keep
-        // payload refunds deferred even if that invariant unwinds.
-        self.with_exclusive_write_log(|log| log.record_prepared(entry));
+            .record_write(tracking.range.addr, tracking.range.len);
+        if let (Some(logs), Some(entry)) = (&mut self.access_logs, tracking.entry) {
+            // Defer payload refunds even on unwind.
+            Self::with_exclusive_log(
+                &mut logs.writes,
+                self.call_frames.allocation_budget(),
+                |log| log.record_prepared(entry),
+            );
+        }
     }
 
-    /// Run a store's write-log step through `&mut Memory` without locking.
+    /// Run an access-log step through `&mut Memory` without locking.
     ///
     /// Exclusive access already rules out every concurrent log user, so only
     /// the original pool's deferred refund scope remains: capacity-waiter
     /// callbacks still run after the operation, exactly as on the locked path.
-    fn with_exclusive_write_log<R>(&mut self, operation: impl FnOnce(&mut WriteLog) -> R) -> R {
-        let log = self.write_log.get_mut();
-        match self.call_frames.allocation_budget() {
+    fn with_exclusive_log<T, R>(
+        log: &mut Mutex<T>,
+        budget: Option<&AllocationBudget>,
+        operation: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        let log = log.get_mut();
+        match budget {
             Some(budget) => budget.with_deferred_refund_notifications(|_| operation(log)),
             None => operation(log),
         }
@@ -1705,6 +1783,7 @@ mod tests {
         let budget =
             AllocationBudget::new(image_bytes + leaf_bytes + node_bytes + bitmap_bytes + log_bytes);
         let mut funded = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
+        funded.attach_access_logs();
         let mut local = Memory::new_with_stack_limit(stack_limit).unwrap();
         funded.store_u8(Memory::STACK_START, 0xa5).unwrap();
         local.store_u8(Memory::STACK_START, 0xa5).unwrap();
@@ -1809,7 +1888,8 @@ mod tests {
             );
             // Fixed owners carry their own charge; retained scratch must not charge them twice.
             assert!(copy.prepare_for_cache());
-            assert!(copy.write_log.lock().is_empty());
+            assert!(!copy.has_access_logs());
+            assert!(copy.try_write_log_snapshot().unwrap().is_empty());
         }
     }
 
@@ -1832,6 +1912,7 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), 0);
         budget.set_limit_bytes(fixed_bytes);
         let mut memory = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
+        memory.attach_access_logs();
         assert_eq!(budget.reserved_bytes(), fixed_bytes);
         budget.set_limit_bytes(0);
         let dirty_words = memory.dirty_chunks.words().as_ptr();
@@ -1879,10 +1960,34 @@ mod tests {
     }
 
     #[test]
+    fn access_logs_start_at_attachment_and_reattaching_preserves_rows() {
+        let mut memory = Memory::new();
+        let addr = Memory::STACK_START;
+        memory.store_u8(addr, 7).unwrap();
+        assert_eq!(memory.load_u8(addr).unwrap(), 7);
+        assert!(memory.try_read_log_snapshot().unwrap().is_empty());
+        assert!(memory.try_write_log_snapshot().unwrap().is_empty());
+
+        memory.attach_access_logs();
+        memory.store_u8(addr, 9).unwrap();
+        assert_eq!(memory.load_u8(addr).unwrap(), 9);
+        memory.attach_access_logs();
+        assert_eq!(
+            &*memory.try_read_log_snapshot().unwrap(),
+            &[AccessRange { addr, len: 1 }]
+        );
+        let writes = memory.try_write_log_snapshot().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].address(), addr);
+        assert_eq!(writes[0].bytes(), &[9]);
+    }
+
+    #[test]
     fn exclusive_store_tracking_records_every_store_and_refunds_payloads_on_clear() {
         let budget = AllocationBudget::new(64 * 1024 * 1024);
         let mut memory =
             Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+        memory.attach_access_logs();
         let baseline = budget.reserved_bytes();
         memory.store_u8(Memory::OUTPUT_START, 1).unwrap();
         memory.store_u64(Memory::STACK_START, 0x0102).unwrap();
@@ -1912,8 +2017,10 @@ mod tests {
     #[test]
     fn write_log_row_and_payload_refusal_preserve_existing_store_state() {
         let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        memory.attach_access_logs();
         let budget = crate::cache_memory::TestMemoryBudget::new(64 * 1024);
-        memory.write_log = Mutex::new(WriteLog::with_test_budget(&budget));
+        memory.access_logs.as_mut().unwrap().writes =
+            Mutex::new(WriteLog::with_test_budget(&budget));
         for index in 0..4 {
             memory
                 .store_u8(Memory::OUTPUT_START + index, index as u8)
@@ -1955,6 +2062,7 @@ mod tests {
     #[test]
     fn guest_store_tracking_refusal_preserves_memory_cursor_and_log() {
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         let initial_root = memory.root().unwrap();
         let mut next = Memory::OUTPUT_START;
         crate::cache_memory::refuse_next_owned_allocation_for_test();
@@ -2040,6 +2148,7 @@ mod tests {
     #[test]
     fn invalid_output_rewind_precedes_tracking_allocation() {
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         memory.store_u8(Memory::OUTPUT_START, 7).unwrap();
         crate::cache_memory::refuse_next_owned_allocation_for_test();
         assert!(matches!(
@@ -2063,6 +2172,7 @@ mod tests {
     #[test]
     fn exclusive_guest_load_tracks_the_exact_range_and_retries_a_local_refusal() {
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         let addr = Memory::STACK_START;
         memory.store_u128(addr, 0x10000000000000007).unwrap();
         REFUSE_NEXT_READ_TRACKING.with(|v| v.set(true));
@@ -2101,7 +2211,8 @@ mod tests {
 
     #[test]
     fn guest_read_tracking_refusal_leaves_outputs_and_logs_unchanged() {
-        let memory = Memory::new();
+        let mut memory = Memory::new();
+        memory.attach_access_logs();
         let address = Memory::OUTPUT_START;
         let reads: [fn(&Memory) -> Result<(), VMError>; 5] = [
             |memory| memory.load_u8(Memory::OUTPUT_START).map(|_| ()),
@@ -2178,10 +2289,11 @@ mod tests {
     #[test]
     fn read_log_growth_refusal_preserves_accesses_and_retry() {
         let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        memory.attach_access_logs();
         let address = Memory::OUTPUT_START;
         memory.load_u8(address).unwrap();
         while {
-            let reads = memory.read_log.lock();
+            let reads = memory.access_logs.as_ref().unwrap().reads.lock();
             reads.len() < reads.capacity()
         } {
             memory.load_u8(address).unwrap();
@@ -2189,9 +2301,17 @@ mod tests {
         let before = memory
             .try_read_log_snapshot()
             .expect("allocate read-log snapshot");
-        assert!(memory.read_log.lock().capacity() > 0);
+        assert!(memory.access_logs.as_ref().unwrap().reads.lock().capacity() > 0);
         assert!(memory.prepare_for_cache());
-        assert!(memory.write_log.lock().is_empty());
+        assert!(
+            memory
+                .access_logs
+                .as_ref()
+                .unwrap()
+                .writes
+                .lock()
+                .is_empty()
+        );
         let before_root = memory.root().unwrap();
         crate::cache_memory::refuse_next_owned_vec_growth_for_test();
         assert!(matches!(
@@ -2220,6 +2340,7 @@ mod tests {
     fn fallible_template_memory_copy_preserves_bytes_root_and_lineage() {
         let mut source =
             Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).expect("bounded test memory");
+        source.attach_access_logs();
         source
             .store_u64(Memory::STACK_START, 0x1234_5678)
             .expect("owned stack write");
@@ -2238,8 +2359,14 @@ mod tests {
         assert!(copied.shares_baseline_lineage(&source));
         assert_ne!(copied.data.as_ptr(), source.data.as_ptr());
         assert_eq!(copied.modified_chunks, source.modified_chunks);
-        assert_eq!(&**copied.read_log.lock(), &**source.read_log.lock());
-        assert_eq!(*copied.write_log.lock(), *source.write_log.lock());
+        assert_eq!(
+            &**copied.access_logs.as_ref().unwrap().reads.lock(),
+            &**source.access_logs.as_ref().unwrap().reads.lock()
+        );
+        assert_eq!(
+            *copied.access_logs.as_ref().unwrap().writes.lock(),
+            *source.access_logs.as_ref().unwrap().writes.lock()
+        );
         assert_eq!(
             (copied.load_u64(Memory::STACK_START)).expect("expected successful fixture result"),
             0x1234_5678
@@ -2417,6 +2544,7 @@ mod tests {
     #[test]
     fn runtime_template_geometry_mismatch_fails_without_replacing_memory() {
         let mut worker = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        worker.attach_access_logs();
         let template =
             Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE + Memory::STACK_ALIGNMENT).unwrap();
         worker
@@ -2485,6 +2613,7 @@ mod tests {
         let read_bytes = 4 * std::mem::size_of::<AccessRange>();
         let budget = AllocationBudget::new(total_bytes + row_bytes + 1 + read_bytes);
         let mut worker = Memory::new_with_stack_limit_funded(stack_limit, &budget).unwrap();
+        worker.attach_access_logs();
         worker.store_u8(Memory::HEAP_START, 0xB6).unwrap();
         assert_eq!(
             (worker.load_u8(Memory::HEAP_START)).expect("expected successful fixture result"),
@@ -2583,8 +2712,7 @@ mod tests {
             modified_chunks: DirtyChunks::new(8, None).unwrap(),
             template_generation: 0,
             baseline_lineage: crate::cache_memory::SharedValue::new((), Some(0)),
-            read_log: Mutex::new(ReadLog::default()),
-            write_log: Mutex::new(WriteLog::default()),
+            access_logs: None,
             diagnostic_access_recorder: None,
         };
         mem.data[0..32].fill(0xAA);
@@ -2626,8 +2754,7 @@ mod tests {
             modified_chunks: DirtyChunks::new(8, None).unwrap(),
             template_generation: 0,
             baseline_lineage: crate::cache_memory::SharedValue::new((), Some(0)),
-            read_log: Mutex::new(ReadLog::default()),
-            write_log: Mutex::new(WriteLog::default()),
+            access_logs: None,
             diagnostic_access_recorder: None,
         };
         let mut rebuilt = incremental
@@ -2868,6 +2995,7 @@ mod tests {
     #[test]
     fn quote_inspection_does_not_mutate_memory_access_tracking() {
         let mut mem = Memory::new();
+        mem.attach_access_logs();
         let address = mem.alloc(4).expect("allocate quote fixture");
         mem.store_bytes(address, &[1, 2, 3, 4])
             .expect("write quote fixture");

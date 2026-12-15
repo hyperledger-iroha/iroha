@@ -2332,13 +2332,9 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
         crate::execution_packets::INSTRUCTION_WINDOWS,
         crate::execution_packets::MAX_STEPS + 1
     );
-    // The protected callable-depth limit and the nested-contract host limit
-    // are different bounds owned by different crates.
+    // Protected calls within one VM and nested child VMs have distinct limits.
     assert_eq!(crate::limits::MAX_CONTRACT_CALL_DEPTH, 1024);
-    assert_eq!(
-        scan::const_literal(&scan::read(CORE_HOST), "MAX_NESTED_CONTRACT_CALL_DEPTH"),
-        Some(32)
-    );
+    assert_eq!(crate::limits::MAX_NESTED_CONTRACT_CALL_DEPTH, 32);
     let restricted = |id: &str, opcode: u8| {
         component(id)
             .and_then(|entry| {

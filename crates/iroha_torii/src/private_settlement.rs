@@ -33,6 +33,8 @@ use iroha_core::private_settlement::{
     PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarLifecycleV1,
     PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1,
     PrivateSettlementSidecarStoreOutcomeV1, fetch_private_settlement_auditor_view_v1,
+    fetch_private_settlement_retained_auditor_view_v1,
+    fetch_private_settlement_retained_committee_view_v1,
     validate_private_settlement_committee_authority_v1,
 };
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
@@ -65,6 +67,8 @@ use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementLifecycleDtoV1, PrivateSettlementPhaseCertificateRequestV1,
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
+    PrivateSettlementRetainedCapsuleRequestV1, PrivateSettlementRetainedCapsuleResponseV1,
+    PrivateSettlementRetainedProofRequestV1, PrivateSettlementRetainedProofResponseV1,
 };
 use std::{
     collections::BTreeMap,
@@ -1385,7 +1389,6 @@ struct PrivateSettlementTestNetworkStateCountsV1 {
     replay_markers: u64,
     receipts: u64,
     abort_markers: u64,
-    staged_pool_heads: u64,
     staged_nullifiers: u64,
     staged_output_commitments: u64,
     replicated_staged_locks: u64,
@@ -1443,13 +1446,8 @@ fn private_settlement_test_network_ledger_evidence_at_view(
     ),
     Response,
 > {
-    let height = u64::try_from(view.height()).map_err(|_| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "private_settlement_height_unavailable",
-        )
-    })?;
-    active_config_at_view(height, view)?;
+    let height = view_height_v1(view)?;
+    private_settlement_admission_open_at_view_v1(height, view)?;
     let unavailable = |_| {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1514,7 +1512,6 @@ pub async fn handler_test_network_state_commitment(
         replay_markers: ledger.counts.replay_markers,
         receipts: ledger.counts.receipts,
         abort_markers: ledger.counts.abort_markers,
-        staged_pool_heads: staged.counts.pool_heads,
         staged_nullifiers: staged.counts.nullifiers,
         staged_output_commitments: staged.counts.output_commitments,
         replicated_staged_locks: replicated_staged.count,
@@ -1600,9 +1597,9 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
         ),
         // Committed state, as this validator currently sees it, does not
         // entitle this exact leg to custody. A committed receipt or abort for
-        // the bundle keeps the same bytes refused for good; a view still
-        // behind the head the leg extends can change, and so can a network
-        // mask in force that excludes the class of the leg's audit policy.
+        // the bundle permanently rules out this upload. A view behind the
+        // leg's anchor epoch can catch up, and a network mask that excludes
+        // the leg's audit class can change.
         // Not retried by the SDK.
         PrivateSettlementSidecarStoreErrorV1::NotAdmissible => error_response(
             StatusCode::FORBIDDEN,
@@ -1678,11 +1675,26 @@ fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response 
     }
 }
 
+/// Whether committed state admits new private-settlement work at `height`,
+/// and under which limits.
+///
+/// This predicate gates only work that creates a new obligation: the
+/// availability share, promotion, Prepare and Commit votes, certificate
+/// handoff, auditor approval and the Register carrier. Committed policy owns
+/// it (the native IPS1 relation limits, the compiled settlement profile and
+/// `PrivateSettlementPolicyV1`), and a closure takes effect only after every
+/// previously admissible expiry.
+///
+/// Work that finishes or serves an existing obligation never consults it:
+/// committee-proof, auditor-capsule, leg-status and sponsor certificate
+/// reads serve a record through its signed retention, and Finalize, Abort,
+/// expiry, reconciliation and pruning continue after a closure. Their
+/// obligation ends when the record does (`obligations_v1` on the store).
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
-fn active_config_at_view(
+fn private_settlement_admission_open_at_view_v1(
     height: u64,
     state: &iroha_core::state::StateView<'_>,
 ) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
@@ -1876,17 +1888,6 @@ fn view_height_v1(view: &iroha_core::state::StateView<'_>) -> Result<u64, Respon
     })
 }
 
-/// Bind sidecar read eligibility and the retention check to one committed view.
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn active_sidecar_height(view: &iroha_core::state::StateView<'_>) -> Result<u64, Response> {
-    let height = view_height_v1(view)?;
-    active_config_at_view(height, view)?;
-    Ok(height)
-}
-
 /// Policy for a promotion upload, evaluated against one committed `view`.
 ///
 /// Cheap structural and governed-limit checks run first; the committee
@@ -2022,7 +2023,7 @@ fn validate_phase_manifest_policy_at_view(
     authoritative_height: u64,
     stage: PrivateSettlementManifestStageV1,
 ) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
-    let config = active_config_at_view(authoritative_height, view)?;
+    let config = private_settlement_admission_open_at_view_v1(authoritative_height, view)?;
     let protocol = view.world().privacy_protocol_policies().get(
         &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
             iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
@@ -2333,11 +2334,10 @@ pub async fn handler_availability_share(
                 // The committed view is released before the write; the
                 // upload holds its reservation until the write takes it over
                 // or a refusal drops it. Right before the write, a fresh
-                // committed view repeats the entitlement, so a receipt or
-                // abort of the bundle, a move of the pool head the leg
-                // extends, or a network mask that excludes the class of the
-                // leg's audit policy, committed since admission, refuses the
-                // write and the share with 403.
+                // committed view repeats the entitlement. A receipt or
+                // abort, an anchor outside the window, a spent resource or
+                // an excluded audit class now refuses the write and share
+                // with 403. A head advance alone can leave the leg eligible.
                 signer
                     .persist_and_sign(upload, |material| {
                         let view = worker_app.state.view();
@@ -2637,6 +2637,10 @@ pub async fn handler_phase_certificate(
 }
 
 /// Recover exact durable Prepare and Commit QCs as the immutable bundle sponsor.
+///
+/// Recovery serves existing custody, so it does not consult
+/// [`private_settlement_admission_open_at_view_v1`]. The record's signed
+/// retention and the sponsor binding decide.
 pub async fn handler_phase_certificates_get(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -2647,7 +2651,7 @@ pub async fn handler_phase_certificates_get(
         Ok(digest) => digest,
         Err(response) => return response,
     };
-    let height = match active_sidecar_height(&app.state.view()) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -2785,6 +2789,9 @@ pub async fn handler_leg_upload(
 }
 
 /// Return an allowlisted lifecycle projection for one encrypted leg.
+///
+/// The projection serves existing custody through the record's signed
+/// retention, whether or not new admissions are open.
 pub async fn handler_leg_status(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -2794,7 +2801,7 @@ pub async fn handler_leg_status(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match active_sidecar_height(&app.state.view()) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -2826,6 +2833,9 @@ pub async fn handler_leg_status(
 }
 
 /// Return proof and opaque delta material only to an exact committee validator.
+///
+/// The availability share promised this custody until its signed retention,
+/// so the read does not depend on whether new admissions are open.
 pub async fn handler_committee_proof(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -2835,7 +2845,7 @@ pub async fn handler_committee_proof(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match active_sidecar_height(&app.state.view()) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -2870,6 +2880,122 @@ pub async fn handler_committee_proof(
     }
 }
 
+/// Return the material this validator's availability share covers to an exact
+/// committee validator, whether or not the record was promoted.
+///
+/// The request names the final manifest and the certificate it binds for the
+/// leg; the core read refuses a set-aside record, a manifest the committed
+/// receipt contradicts, a certificate without this validator's signer bit, a
+/// reader outside the leg committee and a height past signed retention, all as
+/// `private_settlement_unavailable`. It writes nothing, so it does not depend
+/// on whether new admissions are open.
+pub async fn handler_retained_proof(
+    State(app): State<SharedAppState>,
+    Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
+    Extension(authenticated): Extension<crate::operator_signatures::AuthenticatedOperatorPublicKey>,
+    Path(payload_digest): Path<String>,
+    NoritoJson(request): NoritoJson<PrivateSettlementRetainedProofRequestV1>,
+) -> Response {
+    let (Ok(store), Ok(signer)) = (runtime.store(), runtime.availability_signer()) else {
+        return private_settlement_unavailable();
+    };
+    let digest = match parse_digest(&payload_digest) {
+        Ok(digest) => digest,
+        Err(response) => return response,
+    };
+    let validator = iroha_model_base::peer::PeerId::from(authenticated.0);
+    // The response, up to a full proof, is encoded inside the admitted job.
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            let state = app.state.view();
+            let view = fetch_private_settlement_retained_committee_view_v1(
+                &state,
+                &store,
+                digest,
+                signer.peer_id(),
+                &validator,
+                &request.manifest,
+                &request.availability,
+            )
+            .map_err(map_store_error)?;
+            Ok(JsonBody(PrivateSettlementRetainedProofResponseV1 {
+                authoritative_height: view.authoritative_height,
+                manifest: view.manifest,
+                audit_policy: view.audit_policy,
+                committee_authority: view.committee_authority,
+                statement: view.statement,
+                proof: view.proof,
+                delta: view.delta,
+                audit_capsule_digest: view.audit_capsule_digest,
+                availability: view.availability,
+            })
+            .into_response())
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Return the retained encrypted capsule this validator's availability share
+/// covers to an exact governed auditor, whether or not the record was promoted.
+///
+/// The share-covered read is the one [`handler_retained_proof`] performs; the
+/// auditor is then authorized against committed pool governance exactly as for
+/// [`handler_auditor_capsule`]. Proof bytes are absent.
+pub async fn handler_retained_capsule(
+    State(app): State<SharedAppState>,
+    Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
+    Extension(authenticated): Extension<crate::operator_signatures::AuthenticatedOperatorPublicKey>,
+    Path(payload_digest): Path<String>,
+    NoritoJson(request): NoritoJson<PrivateSettlementRetainedCapsuleRequestV1>,
+) -> Response {
+    let (Ok(store), Ok(signer)) = (runtime.store(), runtime.availability_signer()) else {
+        return private_settlement_unavailable();
+    };
+    let digest = match parse_digest(&payload_digest) {
+        Ok(digest) => digest,
+        Err(response) => return response,
+    };
+    let served = runtime
+        .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
+            let state = app.state.view();
+            let view = fetch_private_settlement_retained_auditor_view_v1(
+                &state,
+                &store,
+                digest,
+                signer.peer_id(),
+                &request.manifest,
+                &request.availability,
+                &request.audit_policy,
+                &authenticated.0,
+            )
+            .map_err(map_store_error)?;
+            let material = view.material;
+            Ok(JsonBody(PrivateSettlementRetainedCapsuleResponseV1 {
+                authoritative_height: view.authoritative_height,
+                manifest: material.manifest,
+                audit_policy: material.audit_policy,
+                access_audit_policy: view.access_policy,
+                committee_authority: material.committee_authority,
+                statement: material.statement,
+                delta: material.delta,
+                audit_capsule: material.audit_capsule,
+                availability: material.availability,
+            })
+            .into_response())
+        })
+        .await;
+    match served {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+/// Authorize one governed auditor against one committed view.
+///
+/// Reading retained capsule material serves existing custody, so this does
+/// not consult [`private_settlement_admission_open_at_view_v1`]. The auditor
+/// approval route checks admission before recording new evidence.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -2890,7 +3016,7 @@ fn governed_auditor_view(
 > {
     let store = runtime.store()?;
     let state = app.state.view();
-    let height = active_sidecar_height(&state)?;
+    let height = view_height_v1(&state)?;
     let digest = parse_digest(payload_digest)?;
     let authenticated = fetch_private_settlement_auditor_view_v1(
         &state,
@@ -3113,7 +3239,10 @@ fn auditor_approval_v1(
         || {
             let state = app.state.view();
             let tip = view_height_v1(&state)?;
-            Ok((tip, active_config_at_view(tip, &state)?))
+            Ok((
+                tip,
+                private_settlement_admission_open_at_view_v1(tip, &state)?,
+            ))
         },
     );
     let (height, (digest, authenticated_view, stored_at), config) = match checked {
@@ -3938,7 +4067,7 @@ mod tests {
 
     #[cfg(feature = "app_api")]
     #[test]
-    fn active_config_reads_committed_private_extension_at_its_effective_height() {
+    fn admission_open_reads_committed_private_extension_at_its_effective_height() {
         use iroha_core::{
             state::World,
             sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
@@ -3961,17 +4090,17 @@ mod tests {
             .genesis_parameters
             .push(Parameter::Custom(policy.to_custom_parameter().unwrap()));
         let mut chain = CertifiedTestChain::start(config).expect("signed private policy schedule");
-        assert_eq!(active_sidecar_height(&chain.state().view()).unwrap(), 1);
+        assert_eq!(view_height_v1(&chain.state().view()).unwrap(), 1);
         assert_eq!(
-            active_config_at_view(1, &chain.state().view()).unwrap(),
+            private_settlement_admission_open_at_view_v1(1, &chain.state().view()).unwrap(),
             policy.current_limits,
         );
         chain.commit_at(2, Vec::new());
         assert_eq!(
-            active_config_at_view(2, &chain.state().view()).unwrap(),
+            private_settlement_admission_open_at_view_v1(2, &chain.state().view()).unwrap(),
             successor
         );
-        assert_eq!(active_sidecar_height(&chain.state().view()).unwrap(), 2);
+        assert_eq!(view_height_v1(&chain.state().view()).unwrap(), 2);
     }
 
     #[cfg(feature = "app_api")]
@@ -4021,7 +4150,7 @@ mod tests {
         inner.state = chain.state().clone();
         inner.kura = chain.kura().clone();
         assert!(
-            active_config_at_view(2, &app.state.view()).is_err(),
+            private_settlement_admission_open_at_view_v1(2, &app.state.view()).is_err(),
             "actual new-admission policy is closed after the committed update"
         );
         (app, receipt, abort)
@@ -4098,6 +4227,421 @@ mod tests {
             statuses,
             [StatusCode::OK; 3],
             "new-admission closure must not hide successful, aborted or unresolved originals"
+        );
+    }
+
+    /// A chain whose committed IPS1 limits close new private-settlement
+    /// admissions at height 2, advanced to `height`, served by a fresh app.
+    #[cfg(feature = "app_api")]
+    fn admission_closed_app_v1(
+        height: u64,
+    ) -> (
+        iroha_core::sumeragi::test_chain::CertifiedTestChain,
+        SharedAppState,
+    ) {
+        use iroha_data_model::privacy::{IvmPrivateNoteLimitsV1, PrivacyRuntimeProtocolLimitsV1};
+
+        let mut chain = configured_private_settlement_chain_for_test(Some(
+            PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(IvmPrivateNoteLimitsV1 {
+                max_input_count: 1,
+                max_output_count: 2,
+            }),
+        ));
+        // `commit_at` takes a block time; each call commits one block.
+        for time_ms in 3..=height {
+            chain.commit_at(time_ms, Vec::new());
+        }
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let inner = Arc::get_mut(&mut app).expect("unique fixture app");
+        inner.state = chain.state().clone();
+        inner.kura = chain.kura().clone();
+        assert_eq!(view_height_v1(&app.state.view()).ok(), Some(height));
+        assert!(
+            private_settlement_admission_open_at_view_v1(height, &app.state.view()).is_err(),
+            "committed IPS1 limits close new admissions"
+        );
+        (chain, app)
+    }
+
+    /// A runtime over `store`, without signers: reads need none.
+    #[cfg(feature = "app_api")]
+    fn store_runtime_v1(
+        store: PrivateSettlementFileSidecarStoreV1,
+        availability_signer: Option<Arc<PrivateSettlementAvailabilitySignerV1>>,
+    ) -> PrivateSettlementToriiRuntimeV1 {
+        PrivateSettlementToriiRuntimeV1 {
+            store: Some(Arc::new(store)),
+            availability_signer,
+            phase_signer: None,
+            admission: PrivateSettlementRequestAdmissionV1::new(
+                &iroha_config::parameters::actual::NexusAtomicPrivateSettlement::default(),
+            ),
+        }
+    }
+
+    /// The statuses of the four custody reads: committee proof for a member
+    /// and for an outside key, leg status, and sponsor certificate recovery.
+    #[cfg(feature = "app_api")]
+    async fn custody_read_statuses_v1(
+        app: &SharedAppState,
+        runtime: &PrivateSettlementToriiRuntimeV1,
+        payload_digest: Hash,
+        member: &PublicKey,
+        sponsor: &AccountId,
+    ) -> [StatusCode; 4] {
+        let outsider = KeyPair::from_seed(vec![0xE7; 32], Algorithm::BlsNormal);
+        let client = KeyPair::from_seed(vec![0xE8; 32], Algorithm::Ed25519);
+        let account = |account: AccountId| VerifiedCanonicalRequest {
+            signer: client.public_key().clone(),
+            verified_signers: vec![client.public_key().clone()],
+            account,
+            offchain_signing_key: false,
+        };
+        let committee = |key: PublicKey| {
+            handler_committee_proof(
+                State(app.clone()),
+                Extension(runtime.clone()),
+                Extension(crate::operator_signatures::AuthenticatedOperatorPublicKey(
+                    key,
+                )),
+                Path(payload_digest.to_string()),
+            )
+        };
+        let member_proof = committee(member.clone()).await;
+        let member_status = member_proof.status();
+        if member_status == StatusCode::OK {
+            let bytes = axum::body::to_bytes(member_proof.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("bounded committee view");
+            let view: PrivateSettlementCommitteeProofResponseV1 =
+                norito::json::from_slice(&bytes).expect("committee view DTO");
+            assert_eq!(view.availability.body.payload_digest, payload_digest);
+        }
+        [
+            member_status,
+            committee(outsider.public_key().clone()).await.status(),
+            handler_leg_status(
+                State(app.clone()),
+                Extension(runtime.clone()),
+                Extension(account(AccountId::new(client.public_key().clone()))),
+                Path(payload_digest.to_string()),
+            )
+            .await
+            .status(),
+            handler_phase_certificates_get(
+                State(app.clone()),
+                Extension(runtime.clone()),
+                Extension(account(sponsor.clone())),
+                Path(payload_digest.to_string()),
+            )
+            .await
+            .status(),
+        ]
+    }
+
+    /// Reads of existing custody keep serving after committed policy closes
+    /// new admissions: before and after a store reopen, after the bundle's
+    /// committed abort is reconciled, and until the signed retention, after
+    /// which the store owes nothing.
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn custody_reads_survive_admission_closure_across_restart_until_retention() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::test_fixtures::{
+            aps_provisional_material_fixture_v1, aps_sidecar_material_fixture_v1,
+        };
+
+        let fixture = aps_sidecar_material_fixture_v1();
+        let parts = &fixture.sidecar;
+        let body = &parts.payload.availability.body;
+        let digest = body.payload_digest;
+        let member = fixture.validator.public_key().clone();
+        let sponsor = parts.manifest.sponsor().clone();
+        let stored_at = parts.manifest.authority_context_height + 1;
+        let (chain, app) = admission_closed_app_v1(stored_at + 1);
+        let height = stored_at + 1;
+
+        let directory = tempfile::tempdir().expect("temporary sidecar parent");
+        let root = directory.path().join("restricted-sidecars");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        store
+            .store_provisional_unverified_for_tests(
+                aps_provisional_material_fixture_v1(
+                    &parts.manifest,
+                    &parts.policy,
+                    &parts.authority,
+                    &parts.payload,
+                ),
+                stored_at,
+            )
+            .expect("signed provisional custody");
+        store
+            .promote(PrivateSettlementRestrictedSidecarV1 {
+                manifest: parts.manifest.clone(),
+                policy: parts.policy.clone(),
+                authority: parts.authority.clone(),
+                payload: parts.payload.clone(),
+                stored_at_height: stored_at,
+            })
+            .expect("promotion");
+        let served = [
+            StatusCode::OK,
+            StatusCode::NOT_FOUND,
+            StatusCode::OK,
+            StatusCode::OK,
+        ];
+        let runtime = store_runtime_v1(store, None);
+        assert_eq!(
+            custody_read_statuses_v1(&app, &runtime, digest, &member, &sponsor).await,
+            served,
+            "closing new admissions must not end custody this validator signed for"
+        );
+        drop(runtime);
+
+        // Restart: the reopened store serves the same custody.
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        let abort = iroha_data_model::nexus::PrivateSettlementAbortReceiptV1 {
+            version: AtomicPrivateSettlementV1::VERSION,
+            network_id: parts.manifest.network_id,
+            bundle_id: parts.manifest.bundle_id,
+            manifest_digest: parts.manifest.manifest_digest().expect("manifest digest"),
+            finalized_height: height,
+            reason: PrivateSettlementAbortReasonV1::ParticipantRejected,
+        };
+        let mut unrelated = abort_carrier_manifest_fixture();
+        unrelated.network_id = *chain.state().network_id_ref();
+        let unrelated_receipt = iroha_data_model::nexus::PrivateSettlementReceiptV1 {
+            version: AtomicPrivateSettlementV1::VERSION,
+            manifest: unrelated,
+            authority_catalog:
+                iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
+            legs: Vec::new(),
+            finalized_height: height,
+        };
+        assert_ne!(
+            unrelated_receipt.manifest.bundle_id,
+            parts.manifest.bundle_id
+        );
+        let mut world = chain.state().world.block();
+        world.seed_private_settlement_terminal_read_fixture(unrelated_receipt, abort);
+        world.commit();
+        // The supervised worker's page job reconciles under closed admission.
+        assert_eq!(
+            reconcile_private_settlement_page_v1(&reopened, &app.state, None),
+            Ok(None)
+        );
+        assert_eq!(
+            reopened
+                .public_status(digest, height)
+                .expect("reconciled status")
+                .lifecycle,
+            PrivateSettlementSidecarLifecycleV1::Aborted
+        );
+        assert_eq!(
+            reopened.obligations_v1(height).expect("obligations"),
+            iroha_core::private_settlement::PrivateSettlementSidecarObligationsV1 {
+                unresolved: 0,
+                retained: 1,
+                retained_until: Some(body.retention_until_height),
+            }
+        );
+        let runtime = store_runtime_v1(reopened, None);
+        assert_eq!(
+            custody_read_statuses_v1(&app, &runtime, digest, &member, &sponsor).await,
+            served,
+            "a reconciled terminal record is served through its signed retention"
+        );
+        // Past the signed retention nothing is owed and pruning reclaims it.
+        let store = runtime.store.clone().expect("store");
+        let past = body.retention_until_height + 1;
+        assert!(store.obligations_v1(past).expect("drained").is_drained());
+        assert_eq!(store.prune(past).expect("retention prune"), 1);
+        assert_eq!(
+            store
+                .fetch_for_committee(digest, &fixture.validator, past)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+    }
+
+    /// Under closed admission the auditor capsule read still reaches request
+    /// parsing and core authorization: a malformed digest is a 400, not the
+    /// admission refusal it used to receive first.
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn auditor_capsule_reads_reach_authorization_after_admission_closure() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::test_fixtures::aps_sidecar_material_fixture_v1;
+
+        let fixture = aps_sidecar_material_fixture_v1();
+        let (_chain, app) = admission_closed_app_v1(2);
+        let directory = tempfile::tempdir().expect("temporary sidecar parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            directory.path().join("restricted-sidecars"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let availability = Arc::new(
+            PrivateSettlementAvailabilitySignerV1::new(KeyPair::from_seed(
+                vec![0x76; 32],
+                Algorithm::BlsNormal,
+            ))
+            .expect("native availability signer"),
+        );
+        let runtime = store_runtime_v1(store, Some(availability));
+        let request = PrivateSettlementAuditorCapsuleRequestV1 {
+            audit_policy: fixture.sidecar.policy.clone(),
+        };
+        let signing = fixture.signing.public_key().clone();
+        let malformed = auditor_capsule_v1(&app, &runtime, "not-a-digest", &request, &signing);
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let unknown = auditor_capsule_v1(
+            &app,
+            &runtime,
+            &Hash::new(b"unknown retained leg").to_string(),
+            &request,
+            &signing,
+        );
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The retained-leg reads serve a signed but unpromoted leg, under closed
+    /// admission, to an entitled committee validator naming the exact final
+    /// manifest and certificate, and refuse every other reader, certificate
+    /// and responder with the uniform 404.
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn retained_leg_reads_serve_unpromoted_custody_only_to_entitled_readers() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::test_fixtures::{
+            aps_provisional_material_fixture_v1, aps_sidecar_material_fixture_v1,
+        };
+        use iroha_torii_shared::private_settlement_api::validate_private_settlement_retained_proof_response_v1;
+
+        let fixture = aps_sidecar_material_fixture_v1();
+        let parts = &fixture.sidecar;
+        let digest = parts.payload.availability.body.payload_digest;
+        let stored_at = parts.manifest.authority_context_height + 1;
+        let (_chain, app) = admission_closed_app_v1(stored_at + 1);
+        let directory = tempfile::tempdir().expect("temporary sidecar parent");
+        let root = directory.path().join("restricted-sidecars");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        {
+            let store =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+            store
+                .store_provisional_unverified_for_tests(
+                    aps_provisional_material_fixture_v1(
+                        &parts.manifest,
+                        &parts.policy,
+                        &parts.authority,
+                        &parts.payload,
+                    ),
+                    stored_at,
+                )
+                .expect("signed provisional custody");
+        }
+        assert_eq!(parts.payload.availability.signers_bitmap, 0b0111);
+        let runtime_signed_by = |index: usize| {
+            let store =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+            store_runtime_v1(
+                store,
+                Some(Arc::new(
+                    PrivateSettlementAvailabilitySignerV1::new(
+                        fixture.validator_keys[index].clone(),
+                    )
+                    .expect("committee availability signer"),
+                )),
+            )
+        };
+        let request = PrivateSettlementRetainedProofRequestV1 {
+            manifest: parts.manifest.clone(),
+            availability: parts.payload.availability.clone(),
+        };
+        let read = |runtime: &PrivateSettlementToriiRuntimeV1,
+                    key: &PublicKey,
+                    request: &PrivateSettlementRetainedProofRequestV1| {
+            handler_retained_proof(
+                State(app.clone()),
+                Extension(runtime.clone()),
+                Extension(crate::operator_signatures::AuthenticatedOperatorPublicKey(
+                    key.clone(),
+                )),
+                Path(digest.to_string()),
+                NoritoJson(request.clone()),
+            )
+        };
+        let member = fixture.validator_keys[1].public_key().clone();
+        let outsider = KeyPair::from_seed(vec![0xE7; 32], Algorithm::BlsNormal);
+
+        let runtime = runtime_signed_by(0);
+        let served = read(&runtime, &member, &request).await;
+        assert_eq!(served.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(served.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("bounded retained view");
+        let view: PrivateSettlementRetainedProofResponseV1 =
+            norito::json::from_slice(&bytes).expect("retained view DTO");
+        assert_eq!(view.authoritative_height, stored_at + 1);
+        assert_eq!(view.proof, parts.payload.proof);
+        validate_private_settlement_retained_proof_response_v1(
+            &parts.manifest.network_id,
+            digest,
+            &request,
+            &view,
+        )
+        .expect("the retained view authenticates against its request");
+
+        let mut unnamed = request.clone();
+        unnamed.availability.signers_bitmap = 0b1011;
+        for (key, request) in [(outsider.public_key(), &request), (&member, &unnamed)] {
+            let refused = read(&runtime, key, request).await;
+            assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+            let bytes = axum::body::to_bytes(refused.into_body(), 4096)
+                .await
+                .expect("bounded error body");
+            let error: norito::json::Value =
+                norito::json::from_slice(&bytes).expect("typed JSON error body");
+            assert_eq!(
+                error["code"].as_str(),
+                Some("private_settlement_unavailable")
+            );
+        }
+        drop(runtime);
+        // Validator 3's share is not in the certificate: it serves nothing.
+        let unsigned = runtime_signed_by(3);
+        assert_eq!(
+            read(&unsigned, &member, &request).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        drop(unsigned);
+
+        // The auditor read is refused by committed governance this chain lacks,
+        // and a malformed digest is still a 400.
+        let runtime = runtime_signed_by(0);
+        let capsule_request = PrivateSettlementRetainedCapsuleRequestV1 {
+            manifest: parts.manifest.clone(),
+            availability: parts.payload.availability.clone(),
+            audit_policy: parts.policy.clone(),
+        };
+        let capsule = |payload_digest: String| {
+            handler_retained_capsule(
+                State(app.clone()),
+                Extension(runtime.clone()),
+                Extension(crate::operator_signatures::AuthenticatedOperatorPublicKey(
+                    fixture.signing.public_key().clone(),
+                )),
+                Path(payload_digest),
+                NoritoJson(capsule_request.clone()),
+            )
+        };
+        assert_eq!(
+            capsule(digest.to_string()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            capsule("not-a-digest".to_owned()).await.status(),
+            StatusCode::BAD_REQUEST
         );
     }
 
@@ -4626,9 +5170,10 @@ mod tests {
             row.policy.is_none(),
             "native defaults require no registration"
         );
-        active_config_at_view(2, &view).expect("actual selected native relation and defaults");
+        private_settlement_admission_open_at_view_v1(2, &view)
+            .expect("actual selected native relation and defaults");
         assert!(
-            active_config_at_view(1, &view).is_err(),
+            private_settlement_admission_open_at_view_v1(1, &view).is_err(),
             "another committed height cannot replace this view"
         );
         for (inputs, outputs) in [(1, 2), (2, 1)] {
@@ -4653,7 +5198,7 @@ mod tests {
                 "certified block applies the scheduled policy"
             );
             assert!(
-                active_config_at_view(2, &view).is_err(),
+                private_settlement_admission_open_at_view_v1(2, &view).is_err(),
                 "settlement requires its complete input/output relation"
             );
         }
@@ -4670,7 +5215,7 @@ mod tests {
         inner.kura = chain.kura().clone();
         let view = app.state.view();
         assert_eq!(view.height(), 2);
-        active_config_at_view(2, &view)
+        private_settlement_admission_open_at_view_v1(2, &view)
             .expect("actual selected native admission with default policy");
         let bundle_id = Hash::new(b"identifier without local sidecars or terminal records");
         assert!(
@@ -4744,11 +5289,11 @@ mod tests {
             3
         );
         assert!(
-            active_config_at_view(2, &current).is_err(),
+            private_settlement_admission_open_at_view_v1(2, &current).is_err(),
             "a height from another cut is rejected"
         );
         assert_eq!(
-            active_config_at_view(3, &current).unwrap(),
+            private_settlement_admission_open_at_view_v1(3, &current).unwrap(),
             iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
                 current.world().parameters(),
             )
@@ -4794,7 +5339,7 @@ mod tests {
         ));
         Arc::get_mut(&mut app).expect("unique receipt app").state = Arc::clone(chain.state());
         assert!(
-            active_config_at_view(2, &app.state.view()).is_err(),
+            private_settlement_admission_open_at_view_v1(2, &app.state.view()).is_err(),
             "new settlement admission is closed"
         );
         let pending = handler_bundle_receipt(

@@ -96,16 +96,17 @@ public interface IPetalCanvas
 
 /// <summary>One corner finder: a solid five-petal sakura blossom.</summary>
 /// <remarks>
-/// Draw the core disc and the five petal circles in the light colour, then the
-/// five notch circles in the background colour.
+/// Draw the five light petals, cut out the notches with the background colour,
+/// then add the pink core and stamens.
 /// </remarks>
 public sealed class PetalFinderShape
 {
-    internal PetalFinderShape(PetalPoint center, PetalPoint[] petals, PetalPoint[] notches)
+    internal PetalFinderShape(PetalPoint center, PetalPoint[] petals, PetalPoint[] notches, PetalPoint[] stamens)
     {
         Center = center;
         PetalCenters = Array.AsReadOnly(petals);
         NotchCenters = Array.AsReadOnly(notches);
+        StamenCenters = Array.AsReadOnly(stamens);
     }
 
     /// <summary>Blossom centre in canvas units.</summary>
@@ -125,6 +126,12 @@ public sealed class PetalFinderShape
 
     /// <summary>Radius of each notch circle.</summary>
     public double NotchRadius => PetalLayout.FinderNotchRadius;
+
+    /// <summary>Centres of the five pink discs on the petal axes.</summary>
+    public IReadOnlyList<PetalPoint> StamenCenters { get; }
+
+    /// <summary>Radius of each pink disc on a petal axis.</summary>
+    public double StamenRadius => PetalLayout.FinderStamenRadius;
 }
 
 /// <summary>One <c>#</c> cell of the <c>天</c> lattice, drawn in the backdrop colour inside <see cref="PetalLayout.BackdropRadius"/>.</summary>
@@ -157,7 +164,7 @@ public readonly record struct PetalDotShape(PetalPoint Center, double Radius, in
 /// <param name="X">Left edge of the tile square in square coordinates.</param>
 /// <param name="Y">Top edge of the tile square in square coordinates (negative above the square).</param>
 /// <param name="Glyph">The glyph it shows, 0 to 15 (see <see cref="PetalGlyphs"/>).</param>
-/// <param name="Light">Whether the tile is light (filled, glyph in ink) rather than dark (glyph in pink).</param>
+/// <param name="Light">Whether the tile has a light fill and ink glyph or a dark fill and gradient glyph.</param>
 public readonly record struct PetalTileShape(int Tile, double X, double Y, byte Glyph, bool Light);
 
 /// <summary>
@@ -167,15 +174,15 @@ public readonly record struct PetalTileShape(int Tile, double X, double Y, byte 
 /// </summary>
 /// <remarks>
 /// <para>
-/// Painting order: background over the whole card; finders (core and petals in the light colour,
-/// then notches in the background colour); the <see cref="BackdropCells"/> in the backdrop colour,
+/// Painting order: background over the whole card, finders (light petals, background notches,
+/// pink core and stamens), the <see cref="BackdropCells"/> in the backdrop colour,
 /// clipped to the disc of radius <see cref="PetalLayout.BackdropRadius"/> around the canvas
 /// centre; every lit petal in its colour (light inside the <c>天</c>, pink outside), antialiased:
 /// an ellipse of half-length <see cref="PetalHalfLength"/> along its
 /// <see cref="PetalCellShape.Angle"/> (its outward direction plus its turn) and half-width
 /// <see cref="PetalHalfWidth"/>, minus its notch, a disc of radius <see cref="PetalNotchRadius"/>
 /// centred <see cref="PetalNotchDistance"/> along that angle (<see cref="IPetalCanvas.FillPetal"/>);
-/// lit dots in pink. The notch must be drawn: it tells a petal from one turned by half a turn, and
+/// lit dots in <see cref="DotColor"/>. The notch must be drawn: it tells a petal from one turned by half a turn, and
 /// the turn reader's templates include it.
 /// </para>
 /// <para>
@@ -184,7 +191,7 @@ public readonly record struct PetalTileShape(int Tile, double X, double Y, byte 
 /// light colour (<see cref="IPetalCanvas.FillRoundedRectangle"/>); a dark tile is not filled. Its
 /// glyph is stroked along <see cref="KanaGlyphStrokes"/> (polylines in tile-local units from the
 /// tile's top-left corner, round caps and joins, width <see cref="KanaStrokeWidth"/>,
-/// <see cref="IPetalCanvas.StrokePolyline"/>) in ink on a light tile and pink on a dark one
+/// <see cref="IPetalCanvas.StrokePolyline"/>) in ink on a light tile and a row-specific hue on a dark one
 /// (<see cref="GlyphColor"/>). Every stroke lies inside its rounded tile, so no clip is needed.
 /// </para>
 /// <para>
@@ -282,10 +289,15 @@ public sealed class PetalDrawList
         return TileStrokes[glyph];
     }
 
-    /// <summary>The colour of <paramref name="tile"/>'s glyph: ink on a light tile, pink on a dark one.</summary>
+    /// <summary>The fill of a lit dot, from pink on the inner ring to ice on the outer.</summary>
+    /// <param name="dot">A ring dot of this list.</param>
+    /// <returns>The dot colour.</returns>
+    public PetalColor DotColor(PetalDotShape dot) => Palette.RingColor(dot.Ring);
+
+    /// <summary>The glyph colour, ink on a light tile and a row-specific hue on a dark one.</summary>
     /// <param name="tile">A tile of this list.</param>
     /// <returns>The glyph colour.</returns>
-    public PetalColor GlyphColor(PetalTileShape tile) => tile.Light ? Palette.Ink : Palette.Pink;
+    public PetalColor GlyphColor(PetalTileShape tile) => tile.Light ? Palette.Ink : Palette.DarkGlyphColor(tile.Tile);
 
     /// <summary>Builds the draw list of a frame.</summary>
     /// <param name="cells">The frame cells.</param>
@@ -347,11 +359,13 @@ public sealed class PetalDrawList
         canvas.FillRectangle(X(0.0), offsetY, PetalLayout.Canvas * scale, PetalLayout.CardHeight * scale, palette.Background);
         foreach (var finder in FinderShapes)
         {
-            canvas.FillCircle(X(finder.Center.X), Y(finder.Center.Y), finder.CoreRadius * scale, palette.Light);
             foreach (var petal in finder.PetalCenters)
                 canvas.FillCircle(X(petal.X), Y(petal.Y), finder.PetalRadius * scale, palette.Light);
             foreach (var notch in finder.NotchCenters)
                 canvas.FillCircle(X(notch.X), Y(notch.Y), finder.NotchRadius * scale, palette.Background);
+            canvas.FillCircle(X(finder.Center.X), Y(finder.Center.Y), finder.CoreRadius * scale, palette.Pink);
+            foreach (var stamen in finder.StamenCenters)
+                canvas.FillCircle(X(stamen.X), Y(stamen.Y), finder.StamenRadius * scale, palette.Pink);
         }
 
         canvas.PushCircleClip(X(PetalLayout.Center), Y(PetalLayout.Center), PetalLayout.BackdropRadius * scale);
@@ -372,7 +386,7 @@ public sealed class PetalDrawList
         }
 
         foreach (var dot in dots)
-            canvas.FillCircle(X(dot.Center.X), Y(dot.Center.Y), dot.Radius * scale, palette.Pink);
+            canvas.FillCircle(X(dot.Center.X), Y(dot.Center.Y), dot.Radius * scale, DotColor(dot));
         Span<PetalPoint> points = stackalloc PetalPoint[8];
         foreach (var tile in tiles)
         {
@@ -405,6 +419,7 @@ public sealed class PetalDrawList
             var center = PetalLayout.FinderCenterTable[i];
             var petals = new PetalPoint[PetalLayout.FinderPetals];
             var notches = new PetalPoint[PetalLayout.FinderPetals];
+            var stamens = new PetalPoint[PetalLayout.FinderPetals];
             for (var petal = 0; petal < PetalLayout.FinderPetals; petal++)
             {
                 var angle = -(Math.PI / 2.0) + Math.Tau * petal / PetalLayout.FinderPetals;
@@ -415,9 +430,11 @@ public sealed class PetalDrawList
                 notches[petal] = new PetalPoint(
                     center.X + PetalLayout.FinderOuter * cos,
                     center.Y + PetalLayout.FinderOuter * sin);
+                var offset = PetalLayout.FinderStamenOffsets[petal];
+                stamens[petal] = new PetalPoint(center.X + offset.X, center.Y + offset.Y);
             }
 
-            shapes[i] = new PetalFinderShape(center, petals, notches);
+            shapes[i] = new PetalFinderShape(center, petals, notches, stamens);
         }
 
         return shapes;

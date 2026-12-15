@@ -7,12 +7,19 @@
 //! [`BodyStore::prune_through`] drops every height at or below the applied height (the
 //! committed body then lives in the block store).
 //!
-//! The store is bounded by [`BodyLimits::max_bytes`]: a body that would exceed it fails like a
-//! full disk and is retried by the persistence worker until pruning frees space. Uncommitted
-//! view churn can exhaust this finite capacity. Prepared bodies remain durable because a
-//! delayed valid certificate can still require them; deleting superseded in-memory proposals
-//! alone is not authority to evict their bodies. Capacity exhaustion stops persistence until
-//! storage is recovered, preserving custody rather than silently discarding certified work.
+//! The store is bounded by a [`BodyCapacity`] shared with the driver: at least
+//! [`BodyLimits::max_bytes`] (the floor), raised by the driver's admission ledger to the
+//! records the committed maximum block needs (`driver::custody`). The ledger admits a body
+//! before the core takes custody of it, so every body the driver writes fits. The store's own
+//! check with the same limit is a defence against foreign writers: a body that would exceed it
+//! fails like a full disk. Prepared bodies remain durable because a delayed valid certificate
+//! can still require them; deleting superseded in-memory proposals alone is not authority to
+//! evict their bodies.
+//!
+//! One publication is in flight at a time. A publication that failed keeps its prepared bytes
+//! for retry. Application drops queued retries for the applied height. The driver publishes
+//! the applied height before dispatching each body, so a later body can replace a retired
+//! original even ahead of its prune.
 
 use std::{
     fs::File,
@@ -37,7 +44,11 @@ use std::fs;
 use super::{
     body_read::{BodyReadError, BodyReadJob, BodyReader, FileBodyRead},
     body_record::PreparedBodyWrite,
-    driver::{SharedCrypto, traits::BodyStore},
+    driver::{
+        SharedCrypto,
+        custody::{BodyCapacity, BodyCustody},
+        traits::BodyStore,
+    },
     durable_artifact,
     records::{Faults, FsStep, NoFaults},
 };
@@ -49,12 +60,13 @@ const LOCK_NAME: &str = ".custody.lock";
 /// Bounds of a body store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyLimits {
-    /// Largest total size of the stored body files, in bytes.
+    /// Floor of the total size of the stored body files, in bytes; the driver raises the
+    /// limit to the records the committed maximum block needs (`driver::custody`).
     pub max_bytes: u64,
 }
 
 impl Default for BodyLimits {
-    /// Finite 1 GiB custody cap; prolonged uncommitted view churn can exhaust it.
+    /// A 1 GiB floor per instance.
     fn default() -> Self {
         Self { max_bytes: 1 << 30 }
     }
@@ -78,6 +90,7 @@ pub struct FileBodyStore {
     hasher: SharedCrypto,
     faults: Arc<dyn Faults>,
     limits: BodyLimits,
+    capacity: BodyCapacity,
     instance: Hash32,
     execution_budget: AllocationBudget,
     pending_write: Mutex<Option<PendingBodyPublication>>,
@@ -221,6 +234,7 @@ impl FileBodyStore {
             hasher,
             faults,
             limits,
+            capacity: BodyCapacity::sized(limits.max_bytes),
             instance: *instance,
             execution_budget,
             pending_write: Mutex::new(None),
@@ -247,6 +261,43 @@ impl FileBodyStore {
     pub fn bytes(&self) -> io::Result<u64> {
         let _guard = self.custody.lock()?;
         scan(&self.custody, false)
+    }
+
+    /// The stored records `(height, block hash, file bytes)`, ascending (temporary files of an
+    /// interrupted write are not records).
+    ///
+    /// # Errors
+    /// A lock or directory-read failure.
+    pub fn stored(&self) -> io::Result<Vec<(u64, Hash32, u64)>> {
+        let _guard = self.custody.lock()?;
+        let mut stored = Vec::new();
+        self.custody.directory.visit_entries(|name| {
+            self.custody.revalidate()?;
+            let Some(height) = parse_height(&name.to_string_lossy()) else {
+                return Ok(());
+            };
+            let directory = self.custody.directory.open_child(name)?;
+            directory.visit_entries(|name| {
+                self.custody.revalidate()?;
+                let name_text = name.to_string_lossy();
+                let mut hash = [0_u8; 32];
+                if name_text.ends_with(TEMP_SUFFIX)
+                    || hex::decode_to_slice(name_text.as_bytes(), &mut hash).is_err()
+                {
+                    return Ok(());
+                }
+                let file = directory
+                    .open_regular_optional(name)?
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                let length = file.metadata()?.len();
+                directory.require_same_regular_file(name, &file)?;
+                stored.push((height, Hash32(hash), length));
+                Ok(())
+            })
+        })?;
+        self.custody.revalidate()?;
+        stored.sort_unstable();
+        Ok(stored)
     }
 
     /// The heights that hold bodies, ascending.
@@ -287,6 +338,22 @@ impl BodyStore for FileBodyStore {
             .with_deferred_refund_notifications(|_| {
                 self.custody.revalidate()?;
                 let mut pending = self.pending_write.lock();
+                // A failed publication whose height has since been retired by the applied
+                // height is abandoned: the persistence queue dropped its write with the
+                // prune. The next body may already precede that prune in the queue.
+                // Application permits dropping the pending bytes here. Only the actual
+                // prune publishes retirement authority to readers.
+                #[cfg(not(all(test, sumeragi_core_mutation = "HC824")))]
+                if pending.as_ref().is_some_and(|original| {
+                    original.prepared.body() != body
+                        && original.prepared.body().header().height
+                            <= self
+                                .retirement_through
+                                .load(Ordering::Acquire)
+                                .max(self.capacity.applied_before_write())
+                }) {
+                    *pending = None;
+                }
                 if let Some(original) = pending.as_ref() {
                     if original.prepared.body() != body {
                         return Err(io::Error::new(
@@ -330,7 +397,7 @@ impl BodyStore for FileBodyStore {
                 if !held
                     && scan(&self.custody, false)?
                         .checked_add(len)
-                        .is_none_or(|total| total > self.limits.max_bytes)
+                        .is_none_or(|total| total > self.capacity.limit())
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::StorageFull,
@@ -367,8 +434,9 @@ impl BodyStore for FileBodyStore {
     }
 
     fn prune_through(&self, height: u64) -> io::Result<()> {
-        // Match put's pending-owner then operation-lock order. Explicit retirement may
-        // release a height handle, but never the pending original bytes or their funding.
+        // Match put's pending-owner then operation-lock order. Explicit retirement releases
+        // the height handle only; the pending original bytes and their funding stay until the
+        // next `put` of a different body, which finds the retired height and drops them.
         let mut pending = self.pending_write.lock();
         let _guard = self.custody.lock()?;
         // Publish local applied-height authority before removing any path. An open
@@ -405,8 +473,36 @@ impl BodyStore for FileBodyStore {
         self.custody.revalidate()
     }
 
+    fn release(&self, height: u64, hashes: &[Hash32]) -> io::Result<()> {
+        // Same owner order as `put`. The persistence queue performs a release only after every
+        // earlier write, so no pending original is one of these bodies.
+        let _pending = self.pending_write.lock();
+        let _guard = self.custody.lock()?;
+        let name = height_name(height);
+        let Some(directory) = self.custody.directory.open_child_optional(&name)? else {
+            return Ok(());
+        };
+        let display = self.dir.join(&name);
+        self.faults.before(FsStep::Remove, &display)?;
+        for hash in hashes {
+            self.custody.revalidate()?;
+            directory.remove_regular(hex::encode(hash.0))?;
+        }
+        self.faults.before(FsStep::SyncDir, &display)?;
+        self.custody.revalidate()?;
+        directory.sync()?;
+        self.custody.revalidate()
+    }
+
     fn retirement_authorized(&self, height: u64) -> bool {
         height > 0 && height <= self.retirement_through.load(Ordering::Acquire)
+    }
+
+    fn custody(&self) -> io::Result<BodyCustody> {
+        Ok(BodyCustody {
+            capacity: self.capacity.clone(),
+            stored: self.stored()?,
+        })
     }
 }
 

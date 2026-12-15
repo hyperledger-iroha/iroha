@@ -870,6 +870,43 @@ fn touring_maximum_complete_envelope_includes_wagers_equipment_and_both_state_op
 }
 
 #[test]
+fn touring_public_envelope_reconstructs_every_prover_witness_column() {
+    let mut request = request(ClassedRaceTrackV1::Harbor, 2, false);
+    let mut prefix = request.replay.clone();
+    prefix.dnf_events.clear();
+    let checkpoint = replay_classed_race_v1(&prefix).unwrap();
+    assert!(
+        crate::execution_proofs::compiled_execution_profile_v1(&classed_race_profile_id_v1())
+            .is_none()
+    );
+
+    for checkpoint_state in [None, Some(checkpoint)] {
+        request.checkpoint_state = checkpoint_state;
+        let mut payload = payload_from_request(&request).unwrap();
+        let producer = ClassedRaceAdapterV1::new(&request.statement, &payload).unwrap();
+        let expected_columns = witness_columns(&producer).unwrap();
+        let expected_digest = producer.public_input_digest_v1().unwrap();
+
+        // The decoder requires a nonempty proof. Its contents are unnecessary to rebuild the trace.
+        payload.stark_bytes.push(0);
+        let encoded = ExecutionProofEnvelopeV1 {
+            version: 1,
+            profile_id: classed_race_profile_id_v1(),
+            statement: request.statement,
+            proof_bytes: payload.encode(),
+        }
+        .encode();
+        let envelope: ExecutionProofEnvelopeV1 =
+            decode_exact(&encoded, CLASSED_RACE_MAX_PROOF_BYTES_V1).unwrap();
+        let public_payload = decode_payload(&envelope).unwrap();
+        assert_eq!(public_payload.checkpoint_state, request.checkpoint_state);
+        let verifier = ClassedRaceAdapterV1::new(&envelope.statement, &public_payload).unwrap();
+        assert_eq!(verifier.public_input_digest_v1().unwrap(), expected_digest);
+        assert!(witness_columns(&verifier).unwrap() == expected_columns);
+    }
+}
+
+#[test]
 fn touring_valid_public_claim_rejects_zero_wire_at_cryptographic_verification() {
     let request = request(ClassedRaceTrackV1::NeonTokyo, 2, false);
     let mut payload = payload_from_request(&request).unwrap();

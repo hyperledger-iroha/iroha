@@ -10,6 +10,10 @@ import {
   AtomicPrivateSettlementToriiClientV1,
   AtomicPrivateSettlementToriiErrorV1,
 } from "../src/atomicPrivateSettlement.js";
+import {
+  parseStrictIntegerJsonWithOpaqueBytes,
+  parseStrictLosslessIntegerJson,
+} from "../src/strictLosslessJson.js";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -130,8 +134,7 @@ function auditApprovalRequest(networkId = attestationNetworkId()) {
           proof_digest: fixture.identifiers.payload_json,
           capsule_digest: fixture.identifiers.payload_json,
           delta_digest: fixture.identifiers.payload_json,
-          old_root: "11".repeat(32),
-          new_root: "22".repeat(32),
+          anchor_root: "11".repeat(32),
           authority_digest:
             fixture.responses.audit_approval.responder_attestation.body.authority_digest,
           authority_context_height: 100,
@@ -155,7 +158,8 @@ function auditorCapsuleRequest() {
 test("shared fixture pins the complete JavaScript operation catalog", () => {
   assert.equal(fixture.fixture_kind, "norito_json_transport_contract_v1");
   assert.equal(fixture.version, 1);
-  for (const expected of fixture.request_routes) {
+  const routes = [...fixture.request_routes, ...fixture.retained_read_routes];
+  for (const expected of routes) {
     const actual = AtomicPrivateSettlementOperationV1[expected.operation];
     assert.ok(actual, `missing operation ${expected.operation}`);
     assert.equal(actual.path, expected.path);
@@ -164,7 +168,7 @@ test("shared fixture pins the complete JavaScript operation catalog", () => {
   }
   assert.equal(
     Object.keys(AtomicPrivateSettlementOperationV1).length,
-    fixture.request_routes.length,
+    routes.length,
   );
 });
 
@@ -857,6 +861,218 @@ test("approval acknowledgement binds the prepared request and rejects substituti
     /differs from the configured networkId/u,
   );
   assert.equal(fetched, false);
+});
+
+test("an approval body naming a successor root pair fails closed before fetch", async () => {
+  // The approval binds the leg's anchor root only; validators append at finalization.
+  const parsed = JSON.parse(new TextDecoder().decode(auditApprovalRequest().bytes()));
+  const { anchor_root: anchorRoot, ...rest } = parsed.approval.body;
+  const variants = [
+    { ...rest, old_root: anchorRoot, new_root: "22".repeat(32) },
+    { ...parsed.approval.body, new_root: "22".repeat(32) },
+  ];
+  for (const body of variants) {
+    let fetched = false;
+    const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+      networkId: attestationNetworkId(),
+      async fetchImpl() {
+        fetched = true;
+        throw new Error("must not fetch");
+      },
+    });
+    const request = new AtomicPrivateSettlementPreparedRequestV1(
+      AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
+      JSON.stringify({ ...parsed, approval: { ...parsed.approval, body } }),
+    );
+    await assert.rejects(
+      () => client.submitAuditApproval(
+        fixture.identifiers.payload_hex,
+        request,
+        { roleHeaderProvider: roleHeaders },
+      ),
+      /approval body has unexpected public fields/u,
+    );
+    assert.equal(fetched, false);
+  }
+});
+
+test("retained proof and capsule agree on the signed anchor and leg digests", () => {
+  const approval = JSON.parse(readFileSync(
+    new URL("../../../fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json", import.meta.url),
+    "utf8",
+  ));
+  const { body } = JSON.parse(approval.request_json).approval;
+  const vectors = fixture.retained_vectors;
+  assert.equal(vectors.network_hex, approval.network_id_hex);
+  assert.equal(vectors.payload_hex, approval.requested_payload_digest_hex);
+  // Separate fixture runs generate fresh hybrid keys. Only the two retained
+  // views share the same policy, statement and delta digests.
+  const proof = vectors.proof_response;
+  for (const kind of ["proof", "capsule"]) {
+    const { statement, delta, manifest } = vectors[`${kind}_response`];
+    assert.deepEqual(statement.anchor_root, body.anchor_root);
+    assert.deepEqual(delta.anchor_root, body.anchor_root);
+    assert.ok(Number.isSafeInteger(statement.anchor_epoch));
+    assert.equal(delta.anchor_epoch, statement.anchor_epoch);
+    assert.equal(delta.statement_digest, proof.delta.statement_digest);
+    assert.deepEqual(manifest, vectors[`${kind}_request`].manifest);
+    assert.equal(manifest.legs[body.leg_ordinal].delta_digest, proof.manifest.legs[body.leg_ordinal].delta_digest);
+  }
+});
+
+for (const [method, operationName, verifierName, kind] of [
+  ["getRetainedProof", "RETAINED_PROOF", "privateSettlementVerifyRetainedProofResponseV1", "proof"],
+  ["getRetainedCapsule", "RETAINED_CAPSULE", "privateSettlementVerifyRetainedCapsuleResponseV1", "capsule"],
+]) {
+  const vectors = fixture.retained_vectors;
+  const bodyText = JSON.stringify(vectors[`${kind}_request`], null, 2);
+  const reply = vectors[`${kind}_response`];
+  test(`${method} signs and verifies the exact retained read at the selected validator`, async () => {
+    const receipt = jsonBytes(reply);
+    const operation = AtomicPrivateSettlementOperationV1[operationName];
+    const request = new AtomicPrivateSettlementPreparedRequestV1(operation, bodyText);
+    const options = {
+      roleHeaderProvider({ method: verb, path, body }) {
+        assert.equal(verb, "POST");
+        assert.equal(path, operation.path.replace("{payload_digest}", vectors.payload_hex));
+        assert.equal(new TextDecoder().decode(body), bodyText);
+        return roleHeaders();
+      },
+    };
+    let calls = 0;
+    const client = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+      networkId: vectors.network_hex,
+      nativeVerifier: {
+        ...acceptingNativeVerifier(),
+        [verifierName](received, sent, network, digest) {
+          calls += 1;
+          assert.deepEqual(received, receipt);
+          assert.equal(new TextDecoder().decode(sent), bodyText);
+          assert.equal(Buffer.from(network).toString("hex"), vectors.network_hex);
+          assert.equal(Buffer.from(digest).toString("hex"), vectors.payload_hex);
+        },
+      },
+      async fetchImpl(target, init) {
+        assert.equal(target, `https://committee.example${operation.path.replace("{payload_digest}", vectors.payload_hex)}`);
+        assert.equal(init.method, "POST");
+        assert.equal(init.headers["Content-Type"], "application/json");
+        assert.equal(init.headers["x-iroha-operator-signature"], roleHeaders()["x-iroha-operator-signature"]);
+        assert.equal(new TextDecoder().decode(init.body), bodyText);
+        return response(receipt, target);
+      },
+    });
+    const result = await client[method](vectors.payload_hex, request, options);
+    assert.deepEqual(result.bytes(), receipt);
+    assert.equal(calls, 1);
+  });
+
+  test(`${method} refuses wrong operations, missing verification and oversized retained data`, async () => {
+    const operation = AtomicPrivateSettlementOperationV1[operationName];
+    const request = new AtomicPrivateSettlementPreparedRequestV1(operation, bodyText);
+    const options = { roleHeaderProvider: roleHeaders };
+    assert.throws(
+      () => new AtomicPrivateSettlementPreparedRequestV1(operation, new Uint8Array(12 * 1024 * 1024 + 1)),
+      /exceeds its route bound/u,
+    );
+    let fetched = false;
+    let verified = false;
+    const transport = {
+      networkId: vectors.network_hex,
+      async fetchImpl(target) {
+        fetched = true;
+        return response(reply, target);
+      },
+    };
+    const missing = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+      ...transport,
+      nativeVerifier: acceptingNativeVerifier(),
+    });
+    await assert.rejects(() => missing[method](vectors.payload_hex, auditorCapsuleRequest(), options),
+      /bound to another operation/u);
+    await assert.rejects(() => missing[method](vectors.payload_hex, request, options),
+      /restricted response verifier is unavailable/u);
+    assert.equal(fetched, false);
+    const nativeVerifier = {
+      ...acceptingNativeVerifier(),
+      [verifierName]() {
+        verified = true;
+        throw new Error("private response verification failure");
+      },
+    };
+    const refusing = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+      ...transport, nativeVerifier,
+    });
+    await assert.rejects(() => refusing[method](vectors.payload_hex, request, options),
+      { message: "atomic private settlement response is invalid" });
+    assert.equal(verified, true);
+    verified = false;
+    const oversized = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+      ...transport,
+      nativeVerifier,
+      async fetchImpl(target) {
+        return response(reply, target, { headers: { "content-length": String(32 * 1024 * 1024 + 1) } });
+      },
+    });
+    await assert.rejects(() => oversized[method](vectors.payload_hex, request, options),
+      AtomicPrivateSettlementToriiErrorV1);
+    assert.equal(verified, false);
+  });
+}
+
+test("opaque byte handling applies only to the selected top-level field", () => {
+  const text = '{"proof":[0,9,10,99,100,255],"nested":{"proof":[256,-1,9007199254740993]}}';
+  const parse = (limit) => parseStrictIntegerJsonWithOpaqueBytes(text, "reply", "proof", limit);
+  const parsed = parse(6);
+  assert.equal(parsed.proof, 6);
+  assert.deepEqual(parsed.nested.proof, [256, -1, 9007199254740993n]);
+  assert.deepEqual(parseStrictLosslessIntegerJson(text, "reply").proof, [0, 9, 10, 99, 100, 255]);
+  assert.throws(() => parse(5), /exceeds its limit/u);
+  assert.throws(() => parse(0), /positive byte limit/u);
+});
+
+test("retained proof bytes have their own bound and leave the JSON node budget intact", async () => {
+  const request = new AtomicPrivateSettlementPreparedRequestV1(
+    AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+    '{"manifest":{},"availability":{}}',
+  );
+  const header = '{"authoritative_height":101,"manifest":{},"availability":{},'
+    + '"audit_policy":{},"committee_authority":{},"statement":{},"delta":{},'
+    + '"audit_capsule_digest":"' + fixture.identifiers.payload_json + '","proof":';
+  let receipt;
+  let calls = 0;
+  const client = new AtomicPrivateSettlementToriiClientV1("https://committee.example", {
+    networkId: attestationNetworkId(),
+    nativeVerifier: {
+      ...acceptingNativeVerifier(),
+      privateSettlementVerifyRetainedProofResponseV1(received) {
+        calls += 1;
+        assert.deepEqual(received, receipt);
+      },
+    },
+    async fetchImpl(target) {
+      return response(receipt, target);
+    },
+  });
+  const read = (tail) => {
+    receipt = textEncoder.encode(header + tail + "}");
+    return client.getRetainedProof(fixture.identifiers.payload_hex, request, {
+      roleHeaderProvider: roleHeaders,
+    });
+  };
+  const result = await read("[ " + "0,".repeat(2_000_000) + "\n255 ]");
+  assert.deepEqual(result.bytes(), receipt);
+  assert.equal(calls, 1);
+  for (const malformed of [
+    "[]", "{}", "[null]", "[[1]]", "[1,]", "[01]", "[-1]", "[-0]", "[256]",
+    "[1.0]", "[1e0]", '[1],"pro\\u006ff":[2]', '[0],"manifest":{}',
+  ]) {
+    await assert.rejects(read(malformed), AtomicPrivateSettlementToriiErrorV1);
+  }
+  await assert.rejects(
+    read("[" + "0,".repeat(8 * 1024 * 1024) + "0]"),
+    AtomicPrivateSettlementToriiErrorV1,
+  );
+  assert.equal(calls, 1);
 });
 
 test("committee proof is network-bound and restricted routes fail closed natively", async () => {

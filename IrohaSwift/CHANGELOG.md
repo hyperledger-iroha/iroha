@@ -4,6 +4,12 @@ All notable changes to `IrohaSwift` are documented in this file.
 
 ## [Unreleased]
 
+- Petal Stream format 6 (`0x60`) places a checked beacon in a rotating field
+  sector on every frame. Receivers can synchronize with the rings obscured,
+  including in mirrored captures. `PetalScanOutcome.phase` reports acquisition,
+  progress, stalls and verified completion along with camera guidance. The
+  card keeps its layout and adds pink blossom details and ice-blue accents.
+
 - Account ID cutover (`specs/account_id_commitment.md` phase 3): `AccountAddress` wraps the
   50-byte `AccountIdBytes` (`idBytes`, `accountClass`, `singleKeyAlgorithm`). The embedded
   controller layout is gone with `ControllerPayload`, `singleControllerInfo()`,

@@ -8315,7 +8315,6 @@ fn fault_ledger_identity(observation: &FaultStateObservationV1) -> Result<FaultL
         .ok_or_else(|| eyre!("fault state count vector is not an object"))?
         .clone();
     for field in [
-        "staged_pool_heads",
         "staged_nullifiers",
         "staged_output_commitments",
         "replicated_staged_locks",
@@ -8386,24 +8385,24 @@ fn validate_fault_lock_shape_v1(
     observation: &FaultStateObservationV1,
     participants: usize,
 ) -> Result<()> {
-    let staged_pool_heads = fault_count(&observation.counts, "staged_pool_heads")?;
+    // A committee-local leg reserves two nullifiers and three output
+    // commitments; no reservation names a pool head.
     let staged_nullifiers = fault_count(&observation.counts, "staged_nullifiers")?;
     let staged_outputs = fault_count(&observation.counts, "staged_output_commitments")?;
     let staged_total = fault_count(&observation.counts, "staged_locks")?;
+    let staged_legs = staged_outputs / 3;
     ensure!(
-        staged_pool_heads <= u64::try_from(participants)?
-            && staged_nullifiers == staged_pool_heads.saturating_mul(2)
-            && staged_outputs == staged_pool_heads.saturating_mul(3)
-            && staged_total
-                == staged_pool_heads
-                    .saturating_add(staged_nullifiers)
-                    .saturating_add(staged_outputs),
+        staged_legs <= u64::try_from(participants)?
+            && staged_outputs == staged_legs.saturating_mul(3)
+            && staged_nullifiers == staged_legs.saturating_mul(2)
+            && staged_total == staged_nullifiers.saturating_add(staged_outputs),
         "validator #{} exposed an impossible committee-local staged-lock shape",
         observation.peer_index
     );
     let replicated = fault_count(&observation.counts, "replicated_staged_locks")?;
+    // One bundle row and eight resource rows per leg; no row names a pool head.
     let expected_replicated = u64::try_from(participants)?
-        .checked_mul(9)
+        .checked_mul(8)
         .and_then(|count| count.checked_add(1))
         .ok_or_else(|| eyre!("replicated APS staged-lock count overflow"))?;
     ensure!(
@@ -9581,7 +9580,6 @@ fn fault_replicated_prepare_registration_ready_v1(
     ensure_fault_state_converged(before)?;
     let baseline = &before.validators[0];
     for field in [
-        "staged_pool_heads",
         "staged_nullifiers",
         "staged_output_commitments",
         "replicated_staged_locks",
@@ -9593,8 +9591,9 @@ fn fault_replicated_prepare_registration_ready_v1(
         );
     }
     ensure_fault_ledger_unchanged_before_finality(before, prepared)?;
+    // One bundle row and eight resource rows per leg; no row names a pool head.
     let expected_replicated = u64::try_from(participants)?
-        .checked_mul(9)
+        .checked_mul(8)
         .and_then(|count| count.checked_add(1))
         .ok_or_else(|| eyre!("replicated Prepare-lock count overflow"))?;
     ensure!(
@@ -9696,8 +9695,7 @@ fn ensure_fault_prepare_lock_planes_full_v1(
     for observation in &prepared.validators {
         if observation.peer_index < VALIDATORS_PER_LANE {
             ensure!(
-                fault_count(&observation.counts, "staged_pool_heads")? == 0
-                    && fault_count(&observation.counts, "staged_nullifiers")? == 0
+                fault_count(&observation.counts, "staged_nullifiers")? == 0
                     && fault_count(&observation.counts, "staged_output_commitments")? == 0
                     && fault_count(&observation.counts, "staged_locks")? == 0
                     && observation.staged_lock_commitment == baseline.staged_lock_commitment,
@@ -9707,10 +9705,9 @@ fn ensure_fault_prepare_lock_planes_full_v1(
             continue;
         }
         ensure!(
-            fault_count(&observation.counts, "staged_pool_heads")? == 1
-                && fault_count(&observation.counts, "staged_nullifiers")? == 2
+            fault_count(&observation.counts, "staged_nullifiers")? == 2
                 && fault_count(&observation.counts, "staged_output_commitments")? == 3
-                && fault_count(&observation.counts, "staged_locks")? == 6
+                && fault_count(&observation.counts, "staged_locks")? == 5
                 && observation.staged_lock_commitment != baseline.staged_lock_commitment,
             "participant validator #{} lacks one complete committee-local leg lock",
             observation.peer_index
@@ -9773,7 +9770,6 @@ fn ensure_fault_state_finalized_once(
         "governance",
         "pools",
         "abort_markers",
-        "staged_pool_heads",
         "staged_nullifiers",
         "staged_output_commitments",
         "replicated_staged_locks",
@@ -10992,14 +10988,14 @@ fn route_loss_probe_nonce() -> Result<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Build the vote probe's request headers: the client's configured headers except
-/// its own authentication and witness headers, then the four canonical V1
-/// authentication headers and JSON content negotiation. Torii spells its header
+/// Replace configured credentials with the five canonical single-key headers,
+/// including the public key that binds the signature to the account commitment.
+/// Use JSON for both request and response. Torii spells its header
 /// names in mixed case, so each name is normalized rather than taken as a static
 /// lowercase name.
 fn route_loss_vote_probe_headers<'a>(
     client_headers: impl IntoIterator<Item = (&'a String, &'a String)>,
-    auth: [(&str, String); 4],
+    auth: [(&str, String); 5],
 ) -> Result<reqwest::header::HeaderMap> {
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in client_headers {
@@ -11050,7 +11046,9 @@ fn send_route_loss_vote_probe(
     route: &str,
     body: Vec<u8>,
 ) -> Result<RouteLossResponseV1> {
-    use iroha_torii::{HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS};
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    };
 
     ensure!(
         endpoint.path().ends_with('/'),
@@ -11089,6 +11087,12 @@ fn send_route_loss_vote_probe(
         (
             HEADER_TIMESTAMP_MS,
             iroha::client::canonical_request_timestamp_header_value(timestamp_ms)?,
+        ),
+        (
+            HEADER_PUBLIC_KEY,
+            iroha::client::canonical_request_public_key_header_value(
+                client.key_pair().public_key(),
+            )?,
         ),
         (HEADER_NONCE, nonce),
     ];
@@ -11926,8 +11930,8 @@ fn verify_invalid_leg_carrier_is_state_byte_identical(
     let first = invalid_deltas
         .first_mut()
         .ok_or_else(|| eyre!("invalid-leg probe lacks a participant delta"))?;
-    first.new_epoch = first
-        .new_epoch
+    first.anchor_epoch = first
+        .anchor_epoch
         .checked_add(1)
         .ok_or_else(|| eyre!("invalid-leg epoch probe overflow"))?;
     let legs = invalid_deltas
@@ -13186,29 +13190,8 @@ struct CertifiedSettlement {
 }
 
 impl CertifiedSettlement {
-    fn from_verified(
-        certified: &iroha_core::sumeragi::certified_chain::CertifiedBlock,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
-    ) -> Result<Self> {
-        ensure!(
-            certified
-                .commit_qc()
-                .is_some_and(|qc| qc.signers.count_ones() == 3),
-            "settlement lacks exact three-of-four native quorum"
-        );
-        let committed = certified.committed();
-        Ok(Self {
-            block_header: committed.block().header(),
-            block_wire: committed.block().encode_wire()?,
-            context_id: committed.id(),
-            executed_wire: committed.block().executed_block_wire_identity()?,
-            entrypoint_hash,
-        })
-    }
-
-    // Each history already authenticated its own exact quorum. Different
-    // signer subsets can certify one decision. Keep the full first peer's
-    // frame for transaction checks, byte accounting and same-peer replay.
+    /// Each prefix authenticates its own exact quorum. Different signer sets can
+    /// certify one execution, so keep the full wire for same-peer checks and replay.
     fn same_decision(&self, other: &Self) -> bool {
         self.context_id == other.context_id
             && self.executed_wire == other.executed_wire
@@ -13560,41 +13543,70 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                     proofs[ordinal + 1].block_wire
                 );
             }
-            // A different exact quorum may witness the same execution.
-            // The independent prefix verifier must still refuse wrong-sized QCs.
+            // Independently verify two genuine exact quorums over one decision.
+            // Unequal local certificates must never mask a different result or entry.
             use iroha_core::sumeragi::test_chain::Signers;
-            let original = CertifiedSettlement::from_verified(&certified[1], entrypoint).unwrap();
-            let qc = certified[1].commit_qc().unwrap();
+            use iroha_data_model::block::{CommitCertificate, decode_framed_signed_block};
+            let tip = certified[1].committed();
+            let original = certified[1].commit_qc().unwrap();
+            let mut source = [0; Hash::LENGTH];
+            let tx = tip.block().external_transactions().next().unwrap();
+            source.copy_from_slice(tx.hash().as_ref());
+            assert!(
+                certified_settlement(&certified[..1], source)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(certified_settlement(&duplicate, source).is_err());
             let with_signers = |signers| {
-                let mut variant = proofs.clone();
-                let mut block =
-                    iroha_data_model::block::decode_framed_signed_block(&variant[2].block_wire)
-                        .unwrap();
+                let qc = chain.commit_qc_at_view(
+                    tip.height(),
+                    original.view,
+                    tip.core_hash(),
+                    tip.result(),
+                    signers,
+                );
+                let mut changed = proofs.clone();
+                let block = decode_framed_signed_block(&changed[2].block_wire).unwrap();
                 let cert = block.commit_certificate().unwrap();
-                let alternate =
-                    chain.commit_qc_at_view(3, qc.view, qc.block_hash, qc.result, signers);
-                let replacement = iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+                let replacement = CommitCertificate::from_untrusted_parts(
                     cert.consensus_header().to_vec(),
-                    norito::encode_canonical(&alternate).unwrap(),
+                    norito::encode_canonical(&qc).unwrap(),
                     cert.result_preimage().to_vec(),
                     cert.availability().to_vec(),
                 );
-                block.set_commit_certificate(Some(replacement));
-                variant[2].block_wire = block.encode_wire().unwrap();
-                variant
+                changed[2].block_wire = block
+                    .with_commit_certificate(Some(replacement))
+                    .encode_wire()
+                    .unwrap();
+                verify(3, &changed)
             };
-            let alternate = verify(3, &with_signers(Signers::LastThree)).unwrap();
-            let mut other = CertifiedSettlement::from_verified(&alternate[1], entrypoint).unwrap();
-            assert_ne!(original.block_wire, other.block_wire);
-            assert!(original.same_decision(&other));
+            let decision = |signers| {
+                certified_settlement(&with_signers(signers).unwrap(), source)
+                    .unwrap()
+                    .unwrap()
+            };
+            let first = decision(Signers::Quorum);
+            let mut other = decision(Signers::LastThree);
+            assert_ne!(first.block_wire, other.block_wire);
+            assert_eq!(first.entrypoint_hash, entrypoint);
+            assert!(first.same_decision(&other));
             other.executed_wire.0 += 1;
-            assert!(!original.same_decision(&other));
-            other.executed_wire = original.executed_wire;
+            assert!(!first.same_decision(&other));
+            other.executed_wire = first.executed_wire;
             other.context_id = certified[0].committed().id();
-            assert!(!original.same_decision(&other));
-            for invalid in [Signers::BelowQuorum, Signers::All] {
-                assert!(verify(3, &with_signers(invalid)).is_err());
-            }
+            assert!(!first.same_decision(&other));
+            other.context_id = first.context_id;
+            other.entrypoint_hash = certified[0]
+                .committed()
+                .block()
+                .external_transactions()
+                .next()
+                .unwrap()
+                .hash_as_entrypoint();
+            assert!(!first.same_decision(&other));
+            assert!(with_signers(Signers::BelowQuorum).is_err());
+            assert!(with_signers(Signers::All).is_err());
             assert!(verify(0, &proofs).is_err());
             assert!(verify(4_097, &proofs).is_err());
             assert!(
@@ -13645,12 +13657,11 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
 }
 
 fn certified_settlement(
-    network: &Network,
-    client: &Client,
+    history: &[iroha_core::sumeragi::certified_chain::CertifiedBlock],
     source_id: [u8; 32],
 ) -> Result<Option<CertifiedSettlement>> {
     let mut receipt = None;
-    for certified in authenticated_native_history(network, client)? {
+    for certified in history {
         let committed = certified.committed();
         for (index, entrypoint) in committed.block().network_entrypoints().enumerate() {
             let TransactionEntrypoint::External(transaction) = entrypoint else {
@@ -13672,10 +13683,25 @@ fn certified_settlement(
                 "certified settlement was rejected: {:?}",
                 output.result
             );
-            receipt = Some(CertifiedSettlement::from_verified(
-                &certified,
-                transaction.hash_as_entrypoint(),
-            )?);
+            ensure!(
+                certified
+                    .commit_qc()
+                    .is_some_and(|qc| qc.signers.count_ones() == 3),
+                "settlement lacks exact three-of-four native quorum"
+            );
+            // CertifiedPrefix already checked this identity against the exact
+            // certificate-free block wire. Reuse it without rehashing the block.
+            let execution = &committed.commitment().execution;
+            receipt = Some(CertifiedSettlement {
+                block_header: committed.block().header(),
+                block_wire: committed.block().encode_wire()?,
+                context_id: committed.id(),
+                executed_wire: (
+                    execution.executed_block_wire_len,
+                    execution.executed_block_wire_hash,
+                ),
+                entrypoint_hash: transaction.hash_as_entrypoint(),
+            });
         }
     }
     Ok(receipt)
@@ -13693,7 +13719,10 @@ fn wait_for_identical_settlement_finality(
         let observations = collect_bounded_observations(
             network.all_peers().cloned().collect(),
             TEST_STACK_BYTES,
-            |peer| certified_settlement(network, &peer.client(), source_id),
+            |peer| {
+                authenticated_native_history(network, &peer.client())
+                    .and_then(|history| certified_settlement(&history, source_id))
+            },
         );
         for (peer_index, observation) in observations.into_iter().enumerate() {
             match observation {
@@ -13708,7 +13737,8 @@ fn wait_for_identical_settlement_finality(
                 receipts
                     .iter()
                     .all(|receipt| receipt.same_decision(&expected)),
-                "validators differ on certified settlement decision"
+                "validators differ on certified settlement decision at height {}",
+                expected.block_header.height()
             );
             return Ok(expected);
         }
@@ -15481,7 +15511,6 @@ fn fault_observation_fixture(
             "replay_markers": (if finalized { 1 } else { 0 }),
             "receipts": (if finalized { 1 } else { 0 }),
             "abort_markers": 0,
-            "staged_pool_heads": 0,
             "staged_nullifiers": 0,
             "staged_output_commitments": 0,
             "replicated_staged_locks": 0,
@@ -15507,7 +15536,7 @@ fn smoke_registration_snapshot_fixture() -> (FaultStateSnapshotV1, FaultStateSna
     let mut registered = before.clone();
     "smoke-registered-fixture".clone_into(&mut registered.label);
     for observation in &mut registered.validators {
-        set_smoke_registration_count(observation, "replicated_staged_locks", 28);
+        set_smoke_registration_count(observation, "replicated_staged_locks", 25);
         observation.replicated_staged_lock_commitment = "8".repeat(64);
         if observation.peer_index >= 4 && observation.peer_index % 4 != 3 {
             set_smoke_registration_local_leg(observation);
@@ -15533,10 +15562,9 @@ fn set_smoke_registration_count(
 /// peers `4 + 4c` through `7 + 4c`, so the commitment names the committee.
 fn set_smoke_registration_local_leg(observation: &mut FaultStateObservationV1) {
     for (field, count) in [
-        ("staged_pool_heads", 1),
         ("staged_nullifiers", 2),
         ("staged_output_commitments", 3),
-        ("staged_locks", 6),
+        ("staged_locks", 5),
     ] {
         set_smoke_registration_count(observation, field, count);
     }
@@ -15584,7 +15612,7 @@ fn smoke_prepare_registration_rejects_partial_missing_or_different_maps() {
     let expected = registered.validators[0]
         .replicated_staged_lock_commitment
         .clone();
-    for invalid_count in [1, 27, 29] {
+    for invalid_count in [1, 24, 26] {
         let mut invalid = registered.clone();
         set_smoke_registration_count(
             &mut invalid.validators[15],
@@ -15685,10 +15713,9 @@ fn smoke_prepare_registration_preserves_three_of_four_local_prepare() {
         assert_eq!(
             registered.validators[4 + committee * 4..8 + committee * 4]
                 .iter()
-                .filter(
-                    |observation| fault_count(&observation.counts, "staged_pool_heads").unwrap()
-                        == 1
-                )
+                .filter(|observation| {
+                    fault_count(&observation.counts, "staged_output_commitments").unwrap() == 3
+                })
                 .count(),
             3
         );
@@ -15718,7 +15745,7 @@ fn smoke_prepare_registration_requires_empty_baseline_and_exact_inventory() {
         .clone();
     let mut nonempty = before.clone();
     for observation in &mut nonempty.validators {
-        set_smoke_registration_count(observation, "replicated_staged_locks", 28);
+        set_smoke_registration_count(observation, "replicated_staged_locks", 25);
         observation.replicated_staged_lock_commitment = "7".repeat(64);
     }
     assert!(
@@ -15773,7 +15800,7 @@ fn fault_continuous_observer_tracks_local_reconciliation_without_partial_financi
     assert!(accumulator.record(&baseline, &substituted, 2, 0).is_err());
     assert!(accumulator.record(&baseline, &baseline, 2, 0).is_err());
     let mut replicated = pending.clone();
-    set_smoke_registration_count(&mut replicated, "replicated_staged_locks", 19);
+    set_smoke_registration_count(&mut replicated, "replicated_staged_locks", 17);
     assert!(accumulator.record(&baseline, &replicated, 2, 0).is_err());
     let terminal = accumulator.start_phase("terminal", false, true).unwrap();
     accumulator.checkpoint_phase(terminal, &[]).unwrap();
@@ -16468,12 +16495,15 @@ fn route_loss_http_probe_keeps_status_and_public_code() {
 
 #[test]
 fn route_loss_vote_probe_headers_accept_torii_header_names() {
-    use iroha_torii::{HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS};
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    };
 
     let auth = || {
         [
             (HEADER_ACCOUNT, "account".to_owned()),
             (HEADER_SIGNATURE, "signature".to_owned()),
+            (HEADER_PUBLIC_KEY, "current-key".to_owned()),
             (HEADER_TIMESTAMP_MS, "1".to_owned()),
             (HEADER_NONCE, "nonce".to_owned()),
         ]
@@ -16482,6 +16512,7 @@ fn route_loss_vote_probe_headers_accept_torii_header_names() {
         ("X-Iroha-Account".to_owned(), "stale-account".to_owned()),
         ("x-iroha-signature".to_owned(), "stale-signature".to_owned()),
         ("X-Iroha-Witness".to_owned(), "witness".to_owned()),
+        ("X-iroha-PUBLIC-key".to_owned(), "stale-key".to_owned()),
         ("X-Operator-Note".to_owned(), "kept".to_owned()),
     ]);
     let headers = route_loss_vote_probe_headers(&client_headers, auth()).unwrap();
@@ -16502,7 +16533,7 @@ fn route_loss_vote_probe_headers_accept_torii_header_names() {
         headers.get(reqwest::header::ACCEPT).unwrap(),
         "application/json"
     );
-    assert_eq!(headers.len(), 7);
+    assert_eq!(headers.len(), 8);
 
     let mut repeated = auth();
     repeated[3].0 = HEADER_ACCOUNT;

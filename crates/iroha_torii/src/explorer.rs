@@ -34,7 +34,7 @@ use iroha_data_model::{
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::{metadata::Metadata, name::Name, topology::DataSpaceId};
 use iroha_primitives::numeric::{Numeric, Quantity};
-use iroha_torii_shared::qr::{EcLevel, QrCode, QrError};
+use iroha_torii_shared::qr::{ExplorerAccountQrSnapshot, QrError};
 use mv::storage::StorageReadOnly;
 use norito::json::{self, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -45,9 +45,6 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-const ACCOUNT_QR_DIMENSION_PX: u32 = 192;
-const ACCOUNT_QR_ERROR_CORRECTION: EcLevel = EcLevel::M;
-const ACCOUNT_QR_ERROR_CORRECTION_LABEL: &str = "M";
 /// Default number of matching world records returned by an Explorer cursor page.
 pub(crate) const EXPLORER_CURSOR_DEFAULT_LIMIT: u32 = 25;
 /// Hard ceiling for matching world records returned by one Explorer cursor page.
@@ -534,37 +531,9 @@ pub(crate) struct ExplorerAccountsPage<'world> {
     pub pagination: ExplorerCursorMeta,
     pub items: Vec<ExplorerAccountDto<'world>>,
 }
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAccountQrDto {
-    pub canonical_id: String,
-    pub literal: String,
-    pub network_prefix: u16,
-    pub error_correction: &'static str,
-    pub modules: u32,
-    pub qr_version: u8,
-    pub svg: String,
-}
-impl ExplorerAccountQrDto {
-    pub(crate) fn build(account_id: &AccountId) -> Result<Self, QrError> {
-        let network_prefix = iroha_data_model::account::address::chain_discriminant();
-        let literal = account_id.to_string();
-        let (svg, qr_version) = render_account_qr_svg(&literal)?;
-        Ok(Self {
-            canonical_id: account_id.to_string(),
-            literal,
-            network_prefix,
-            error_correction: ACCOUNT_QR_ERROR_CORRECTION_LABEL,
-            modules: ACCOUNT_QR_DIMENSION_PX,
-            qr_version,
-            svg,
-        })
-    }
-}
-fn render_account_qr_svg(input: &str) -> Result<(String, u8), QrError> {
-    let code = QrCode::with_error_correction_level(input.as_bytes(), ACCOUNT_QR_ERROR_CORRECTION)?;
-    let version = code.version();
-    let svg = code.to_svg(ACCOUNT_QR_DIMENSION_PX, "#000000", "#FFFFFF");
-    Ok((svg, version))
+pub(crate) fn account_qr(account_id: &AccountId) -> Result<ExplorerAccountQrSnapshot, QrError> {
+    let prefix = iroha_data_model::account::address::chain_discriminant();
+    ExplorerAccountQrSnapshot::render(account_id.id_bytes(), prefix)
 }
 pub(crate) fn metadata_to_json(metadata: &Metadata) -> Value {
     norito::json::to_value(metadata).unwrap_or_else(|_| Value::Object(Map::new()))
@@ -2163,6 +2132,17 @@ mod tests {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             iroha_crypto::Hash::prehashed([0xA1; iroha_crypto::Hash::LENGTH]),
         ))
+    }
+    #[test]
+    fn account_qr_uses_the_current_chain_discriminant() {
+        use iroha_data_model::account::address::ChainDiscriminantGuard;
+
+        for prefix in [0, 369, 753, u16::MAX] {
+            let _guard = ChainDiscriminantGuard::enter(prefix);
+            let dto = super::account_qr(&ALICE_ID).unwrap();
+            assert_eq!(dto.network_prefix, prefix);
+            assert_eq!(dto.literal, ALICE_ID.id_bytes().to_i105(prefix));
+        }
     }
     #[test]
     fn legacy_world_offset_page_helpers_cannot_reenter() {

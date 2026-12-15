@@ -179,7 +179,11 @@ impl AggregateFriCommitmentLayoutV1 {
 pub struct AggregateStarkParametersV1 {
     /// Four-byte exact wire magic.
     pub(crate) proof_magic: [u8; 4],
-    /// SHAKE domain for blinding adjacent quotient blocks. None selects disjoint unmasked blocks.
+    /// SHAKE domain for the private boundary masks of adjacent quotient blocks.
+    ///
+    /// None selects disjoint blocks. The zk-X509 profiles blind those separately
+    /// (`zk_x509/composition_masking.rs`); proof-managed note profiles require a domain and
+    /// refuse None outside the test-only unmasked control.
     pub(crate) quotient_mask_domain: Option<&'static [u8]>,
     /// Exact proof version.
     pub(crate) proof_version: u16,
@@ -3337,6 +3341,8 @@ pub(crate) fn evaluate_composition_coefficients_v1(
     Ok(evaluations.into_vec_v1())
 }
 
+// Test oracle only: no production prover emits unmasked chunks.
+#[cfg(test)]
 fn unmasked_chunk_coefficients_v1(
     coefficients: &[E],
     parameters: AggregateStarkParametersV1,
@@ -3416,6 +3422,10 @@ pub fn split_composition_subgroup_evaluations_v1(
 }
 
 /// Interpolate the degree-bounded quotient and retain the canonical unmasked chunk coefficients.
+///
+/// Only test oracles and the test-build unmasked control proof call this; note profiles prove
+/// with the masked decomposition (ZK-AUDIT-37).
+#[cfg(test)]
 pub(super) fn split_composition_subgroup_coefficients_v1(
     evaluations: &[E],
     evaluation_log2: u8,

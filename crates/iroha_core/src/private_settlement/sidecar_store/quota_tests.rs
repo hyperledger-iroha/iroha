@@ -16,7 +16,6 @@ fn empty_quota_test_state_v1() -> SidecarStoreStateV1 {
         by_leg: BTreeMap::new(),
         provisional_index: BTreeMap::new(),
         provisional_by_leg: BTreeMap::new(),
-        pool_reservations: BTreeMap::new(),
         nullifier_reservations: BTreeMap::new(),
         output_reservations: BTreeMap::new(),
         pending: BTreeMap::new(),

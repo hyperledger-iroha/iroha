@@ -1161,6 +1161,11 @@ pub enum Error {
         /// than any proposer of the committed chain can include.
         reason: String,
     },
+    // `Executable::IvmProved`: no IVM execution relation is registered, so executing the
+    // envelope commits `NotPermitted("zk_proof: IvmProved requires the complete native STARK
+    // execution relation")` after its binding checks. Honest proposers never carry it.
+    /// No profile of this release admits proved IVM execution
+    ProvedExecutionUnavailable,
     /// Transaction routing could not be resolved: {reason}
     UnresolvedRoute {
         /// Deterministic route-resolution failure reason.
@@ -4607,6 +4612,18 @@ impl Queue {
         retired: &mut QueuePrivacyRetirements,
         #[cfg(feature = "telemetry")] telemetry_handle: &StateTelemetry,
     ) -> Result<PreparedQueueAdmission, Failure> {
+        // Honest proposers never carry an envelope no profile of this release can execute: it
+        // would only commit the fixed `IvmProved` rejection after the binding checks. The
+        // signed executable alone decides, before any State read, so every node and every
+        // overlay content gets the same verdict.
+        // TODO(M.2): removed with `Executable::IvmProved` when the canonical proved-invocation
+        // instruction replaces it.
+        if matches!(
+            checked.as_accepted().executable(),
+            Some(Executable::IvmProved(_))
+        ) {
+            return Err(Self::refused(Error::ProvedExecutionUnavailable, checked));
+        }
         if let Err(error) = state_access.check_runtime_payload(checked.as_accepted()) {
             return Err(Self::refused(error, checked));
         }
@@ -10213,6 +10230,7 @@ pub mod tests {
     }
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
+    include!("queue/proved_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
 

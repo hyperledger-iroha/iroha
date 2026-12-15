@@ -100,6 +100,7 @@ fn fixture() -> (
                 notice: RuntimeUpgradePolicyV1 {
                     activation: notice,
                     disable: notice,
+                    support_window_blocks: std::num::NonZeroU64::MIN,
                 },
                 provenance: None,
             },

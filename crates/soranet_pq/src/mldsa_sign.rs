@@ -1,19 +1,17 @@
 //! Borrowed ML-DSA-65 signing with strict key admission and direct OS entropy.
 use super::{MlDsaError, MlDsaSuite, backend};
 use rand_core::TryRng;
-use zeroize::Zeroizing;
 
 /// Sign using a canonical ML-DSA-65 secret key, fresh OS coins and an empty context.
 ///
 /// # Errors
 /// Returns an error for malformed secret keys or unavailable OS entropy.
 pub fn sign_mldsa65_detached(message: &[u8], secret_key: &[u8]) -> Result<Vec<u8>, MlDsaError> {
-    MlDsaSuite::MlDsa65.validate_secret_key(secret_key)?;
-    let mut coins = Zeroizing::new([0_u8; 32]);
-    rand::rngs::SysRng
-        .try_fill_bytes(coins.as_mut())
-        .map_err(|_| crate::RngError)?;
-    backend::sign(MlDsaSuite::MlDsa65, secret_key, &[], message, &coins)
+    backend::sign(MlDsaSuite::MlDsa65, secret_key, &[], message, |coins| {
+        rand::rngs::SysRng
+            .try_fill_bytes(coins)
+            .map_err(|_| MlDsaError::RngExt(crate::RngError))
+    })
 }
 
 #[cfg(test)]

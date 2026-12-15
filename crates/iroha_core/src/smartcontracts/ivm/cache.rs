@@ -205,8 +205,12 @@ impl PreparedContractCache {
 
     /// Original State-owned pool shared by roots and nested runtime preparation.
     ///
-    /// TODO: Enforce admission only after all construction, cloning, nested
-    /// invocation and host scratch allocations consume the prepaid owner.
+    /// Every checkout reserves its VM, runtime template and idle-runtime row here,
+    /// and a refusal defers the transaction instead of rejecting it.
+    /// The configuration floor covers the active runtime chain. Prepared
+    /// artifacts and concurrent State users need additional capacity.
+    /// TODO: Host scratch (TLV copies, decoded values, ISI and query containers)
+    /// still allocates outside this pool.
     pub fn execution_budget(&self) -> &iroha_allocation::AllocationBudget {
         &self.execution_budget
     }
@@ -3262,6 +3266,25 @@ impl IvmCache {
         let profile = super::profile::resolve_raw_artifact(world, bytes);
         self.summarize_executable_for_profile(bytes, profile.id())
     }
+    /// Prepare a public query using the service's own summary cache.
+    ///
+    /// Resolve the profile from the World that supplied the content address.
+    /// Cached artifacts still require an active profile in that World. On
+    /// eviction or failure, release the lock before waking capacity waiters.
+    ///
+    /// # Errors
+    /// Returns the original artifact admission error or local resource refusal.
+    pub fn prepare_query(
+        cache: &Mutex<Self>,
+        world: &impl crate::state::WorldReadOnly,
+        code_hash: Hash,
+        bytes: &[u8],
+    ) -> Result<ProgramSummary, ivm::VMError> {
+        Self::with_locked(cache, |cache| {
+            cache.summarize_program_with_hash_in_world(world, code_hash, bytes)
+        })
+    }
+
     /// Summarize trusted content with its original root's explicit policy.
     pub(crate) fn summarize_program_with_hash_in_world(
         &mut self,

@@ -291,9 +291,9 @@ theorem restored_schedule_activates
     (G3Rust.rustApply g (RustRefinement.custodyContext (ScheduleAdmission.context schedule ctx) e xs payload)
       p.certificate ⟨ScheduleAdmission.findRow schedule cs.id, none, existingReceipt⟩ = ⟨true, after, some receipt⟩ →
     after.terminal = some .enacted →
-    AttestationRust.Trace (Enactment.scheduled ctx.atPass cs proposed notice) votes →
+    AttestationRust.Trace (Enactment.scheduled ctx.atPass cs proposed notice (ScheduleAdmission.projectedWindow schedule cs)) votes →
     ActivationRust.runRow block cs.id
-      { Enactment.scheduled ctx.atPass cs proposed notice with attestations := votes } store obs = some row →
+      { Enactment.scheduled ctx.atPass cs proposed notice (ScheduleAdmission.projectedWindow schedule cs) with attestations := votes } store obs = some row →
     row.outcome = .activated →
     (∃ subject, r.subject (.schedule cs proposed notice) = some subject ∧
       r.head cert.expectedHead = .absent subject) ∧ ScheduleAdmission.Admitted schedule cs ∧
@@ -302,9 +302,10 @@ theorem restored_schedule_activates
     after.receipt = some ⟨p.attempt, ctx.atPass, .enacted⟩ ∧
     ReceiptRefinement.admit e (RustRefinement.raw payload receipt) xs =
       (none, xs ++ [RustRefinement.raw payload receipt]) ∧
-    store.selection = cs.predecessor ∧ row.store.selection = cs.successor ∧ cs.effective = block.height ∧
-    ∃ digest, block.digest = some digest ∧ ∀ v ∈ block.committee, ∃ a ∈ votes,
-      Upgrade.Counted block.verify v cs.id block.height digest a ∧ BoundTo a cs) := by
+    store.selection = cs.predecessor ∧ row.store.selection = cs.successor ∧ cs.effective ≤ block.height ∧
+    block.height < Upgrade.windowEnd (Enactment.scheduled ctx.atPass cs proposed notice (ScheduleAdmission.projectedWindow schedule cs)) ∧
+    ∀ v ∈ block.committee, ∃ a ∈ votes,
+      Upgrade.Counted block.verify v cs.id block.height a ∧ BoundTo a cs) := by
   obtain ⟨p, restored, exactPacket, keyEq, withinCut, prior⟩ := certified_in_snapshot snapshot stored
   obtain ⟨_, action, expect, origin, ⟨checked⟩⟩ := restore_checked restored
   refine ⟨p, restored, exactPacket, keyEq, withinCut, prior, ?_⟩

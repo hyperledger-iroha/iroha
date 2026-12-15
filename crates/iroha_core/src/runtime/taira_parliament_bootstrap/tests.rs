@@ -8,7 +8,6 @@ use iroha_data_model::{
     runtime::{
         lifecycle::{
             RestrictionKindV1, RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
-            committee_digest,
         },
         taira_parliament_bootstrap::{
             TAIRA_PARLIAMENT_BOOTSTRAP_SIGNATURE_DOMAIN_V1, TAIRA_PARLIAMENT_BOOTSTRAP_VERSION_V1,
@@ -170,12 +169,6 @@ fn schedule(fixture: &mut Fixture, certificate: TairaParliamentBootstrapCertific
 
 fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
     let id = change.id().unwrap();
-    let committee: Vec<_> = fixture
-        .chain
-        .validators()
-        .iter()
-        .map(|(peer, _)| peer.public_key().clone())
-        .collect();
     let height = fixture.chain.height();
     let time = fixture.next_time_ms();
     let view = fixture.chain.state().view();
@@ -193,7 +186,6 @@ fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
             change_set: id,
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: height,
             valid_from: height,
             valid_until: change.effective_height + 1,
@@ -381,6 +373,10 @@ fn activation_authority_requires_a_readable_exact_record_and_global_root() {
     tx.world.runtime_change_sets.insert(id, record.clone());
     assert_eq!(authority(tx).unwrap(), None);
     record.notice = original.plan.notice;
+    record.support_window_blocks = std::num::NonZeroU64::new(2).unwrap();
+    tx.world.runtime_change_sets.insert(id, record.clone());
+    assert_eq!(authority(tx).unwrap(), None);
+    record.support_window_blocks = std::num::NonZeroU64::MIN;
     record.status = ChangeSetStatusV1::Activated(3);
     tx.world.runtime_change_sets.insert(id, record.clone());
     assert_eq!(authority(tx).unwrap(), None);

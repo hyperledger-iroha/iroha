@@ -40,7 +40,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
 
     @Test
     fun sharedNoritoJsonFixturePinsEveryPreparedRouteAndTopLevelShape() {
-        val routes = fixture.listField("request_routes")
+        val routes = fixture.listField("request_routes") + fixture.listField("retained_read_routes")
         assertEquals(AtomicPrivateSettlementOperationV1.entries.size, routes.size)
         routes.forEach { entryValue ->
             val entry = entryValue.asObject("request route")
@@ -320,6 +320,114 @@ class AtomicPrivateSettlementToriiClientV1Test {
         assertContentEquals(payload.bytes(), verifier.approvalPayload)
         assertEquals(roleContext.publicKey(), verifier.approvalAuditorPublicKey)
         assertEquals(3, verifier.availabilityChecks)
+    }
+
+    @Test
+    fun retainedLegReadsSignAndVerifyTheExactRouteBodyAndResponse() {
+        val role = OperatorSigningContext(
+            TestNetworkIds.canonical(),
+            "ed0120${"35".repeat(32)}",
+        ) { ByteArray(64) { 11 } }
+        val operations = listOf(
+            AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+            AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+        )
+        for (operation in operations) {
+            val proof = operation == AtomicPrivateSettlementOperationV1.RETAINED_PROOF
+            val requestBody = linkedMapOf<String, Any?>(
+                "manifest" to mapOf("network_id" to TestNetworkIds.canonical().literal),
+                "availability" to mapOf("certificate" to "request-fixture"),
+            )
+            if (!proof) requestBody["audit_policy"] = mapOf("policy" to "requested-policy")
+            val request = AtomicPrivateSettlementPreparedRequestV1.fromNativePreparedJson(
+                operation, JsonEncoder.encode(requestBody).toByteArray(StandardCharsets.UTF_8),
+            )
+            val response = if (proof) {
+                committeeProofResponse() - setOf("audit_approvals", "lifecycle") + ("authoritative_height" to 43)
+            } else {
+                fixture.objectField("responses").objectField("auditor_capsule") - setOf("lifecycle", "responder_attestation")
+            }
+            val raw = ("  " + JsonEncoder.encode(response) + "\n").toByteArray(StandardCharsets.UTF_8)
+            val executor = CapturingSettlementExecutor(rawJsonResponse(raw))
+            val verifier = RecordingSettlementResponseVerifier()
+            val client = client(executor, verifier)
+            val received = if (proof) {
+                client.getRetainedProof(payload, request, role).join()
+            } else {
+                client.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals("/api" + operation.path.replace("{payload_digest}", payload.pathComponent()), executor.request.uri.path)
+            assertEquals("POST", executor.request.method)
+            assertEquals(RequestReplayPolicy.ONE_SHOT, executor.request.replayPolicy)
+            assertTrue(executor.request.headers.containsKey(OperatorRequestSigner.HEADER_SIGNATURE))
+            assertFalse(executor.request.headers.containsKey(CanonicalRequestSigner.HEADER_SIGNATURE))
+            assertContentEquals(request.bytes(), executor.request.body)
+            assertEquals(operation, verifier.retainedOperation)
+            assertContentEquals(executor.request.body, verifier.retainedRequest)
+            assertContentEquals(raw, verifier.retainedResponse)
+            assertContentEquals(raw, received.bytes())
+            assertContentEquals(TestNetworkIds.canonical().bytes(), verifier.retainedNetwork)
+            assertContentEquals(payload.bytes(), verifier.retainedPayload)
+            assertTrue(received.toString().contains("[REDACTED]"))
+
+            val unavailable = object : AtomicPrivateSettlementResponseVerifierV1 by verifier {
+                override fun requireRetainedReadsAvailable() = error("retained verifier unavailable")
+            }
+            val unused = CapturingSettlementExecutor(rawJsonResponse(raw))
+            val unavailableClient = client(unused, unavailable)
+            assertFailsWith<java.util.concurrent.CompletionException> {
+                if (proof) unavailableClient.getRetainedProof(payload, request, role).join()
+                else unavailableClient.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals(0, unused.invocationCount)
+            assertFailsWith<IllegalArgumentException> {
+                if (proof) unavailableClient.getRetainedCapsule(payload, request, role)
+                else unavailableClient.getRetainedProof(payload, request, role)
+            }
+            assertEquals(0, unused.invocationCount)
+            val rejected = client(
+                CapturingSettlementExecutor(rawJsonResponse(raw)),
+                RecordingSettlementResponseVerifier(rejectionMessage = "retained verification failed"),
+            )
+            val failure = assertFailsWith<java.util.concurrent.CompletionException> {
+                if (proof) rejected.getRetainedProof(payload, request, role).join()
+                else rejected.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals("atomic private settlement response is invalid", failure.cause?.message)
+        }
+    }
+
+    @Test
+    fun retainedNativeVerifiersRejectMalformedMaterialUnderTheRequestedIdentity() {
+        val verifier = AtomicPrivateSettlementNativeResponseVerifierV1
+        verifier.requireRetainedReadsAvailable()
+        val vectors = fixture.objectField("retained_vectors")
+        val network = vectors.stringField("network_hex").hexToByteArray()
+        val digest = vectors.stringField("payload_hex").hexToByteArray()
+        val substituted = digest.copyOf()
+        substituted[0] = (substituted[0].toInt() xor 1).toByte()
+        val malformed = "{}".toByteArray(StandardCharsets.UTF_8)
+        val cases = listOf(
+            "proof" to verifier::verifyRetainedProofResponse,
+            "capsule" to verifier::verifyRetainedCapsuleResponse,
+        )
+        for ((kind, verify) in cases) {
+            val request = JsonEncoder.encode(vectors.objectField("${kind}_request")).toByteArray(StandardCharsets.UTF_8)
+            val response = JsonEncoder.encode(vectors.objectField("${kind}_response")).toByteArray(StandardCharsets.UTF_8)
+            verify(response, request, network, digest)
+            assertFailsWith<IllegalStateException> {
+                verify(response, request, network, substituted)
+            }
+            assertFailsWith<IllegalStateException> {
+                verify(malformed, malformed, TestNetworkIds.canonical().bytes(), payload.bytes())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                verify(malformed, ByteArray(0), TestNetworkIds.canonical().bytes(), payload.bytes())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                verify(malformed, malformed, ByteArray(31), payload.bytes())
+            }
+        }
     }
 
     @Test
@@ -859,8 +967,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             "proof_digest" to identifiers.stringField("payload_json"),
             "capsule_digest" to identifiers.stringField("payload_json"),
             "delta_digest" to identifiers.stringField("payload_json"),
-            "old_root" to "11".repeat(32),
-            "new_root" to "22".repeat(32),
+            "anchor_root" to "11".repeat(32),
             "authority_digest" to acknowledgement.objectField("responder_attestation")
                 .objectField("body")
                 .stringField("authority_digest"),
@@ -969,6 +1076,20 @@ private object AcceptingSettlementResponseVerifier :
         requestedPayloadDigest: ByteArray,
     ) = Unit
 
+    override fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = Unit
+
+    override fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = Unit
+
     override fun verifyAuditorCapsuleResponse(
         responseJson: ByteArray,
         requestJson: ByteArray,
@@ -990,6 +1111,16 @@ private class RecordingSettlementResponseVerifier(
     private val rejectionMessage: String? = null,
 ) : AtomicPrivateSettlementResponseVerifierV1 {
     var availabilityChecks: Int = 0
+        private set
+    var retainedOperation: AtomicPrivateSettlementOperationV1? = null
+        private set
+    var retainedRequest: ByteArray? = null
+        private set
+    var retainedResponse: ByteArray? = null
+        private set
+    var retainedNetwork: ByteArray? = null
+        private set
+    var retainedPayload: ByteArray? = null
         private set
     var committeeResponse: ByteArray? = null
         private set
@@ -1031,6 +1162,41 @@ private class RecordingSettlementResponseVerifier(
         committeeResponse = responseJson.copyOf()
         committeeNetwork = expectedNetworkId.copyOf()
         committeePayload = requestedPayloadDigest.copyOf()
+    }
+
+    override fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = recordRetained(
+        AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+        responseJson, requestJson, expectedNetworkId, requestedPayloadDigest,
+    )
+
+    override fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = recordRetained(
+        AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+        responseJson, requestJson, expectedNetworkId, requestedPayloadDigest,
+    )
+
+    private fun recordRetained(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) {
+        rejectIfConfigured()
+        retainedOperation = operation
+        retainedResponse = responseJson.copyOf()
+        retainedRequest = requestJson.copyOf()
+        retainedNetwork = expectedNetworkId.copyOf()
+        retainedPayload = requestedPayloadDigest.copyOf()
     }
 
     override fun verifyAuditorCapsuleResponse(

@@ -592,7 +592,7 @@ fn prepare(
 }
 
 /// Collect the two independent custody certificates and auditor approvals
-/// before either committee is asked to lock the payment predecessors.
+/// before either committee is asked to reserve nullifiers and output commitments.
 fn prepare_requests(
     sponsor: &Client,
     committees: &[CommitteeEndpoints],

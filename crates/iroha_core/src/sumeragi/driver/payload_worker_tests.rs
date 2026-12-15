@@ -316,7 +316,7 @@ fn original_rows_reconstruct_through_worker_and_waiting_does_not_spin() {
 }
 
 #[test]
-fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_row() {
+fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_bursts() {
     let f = Fixture::with_payload_size((1 << 20) + 1);
     let mut sender = f.worker();
     let first = f.poll(&mut sender, f.disseminate());
@@ -333,9 +333,11 @@ fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_ro
         .collect();
     assert_eq!(
         rows.iter().map(|row| row.index).collect::<Vec<_>>(),
-        [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11]
+        [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11]
     );
-    for (missing, completes_at) in [(None, 9), (Some(6), 10)] {
+    // Missing send ordinal 1 drops signed index 6. Each four-row burst
+    // erases two rows per stripe, including across the data/parity boundary.
+    for (lost, completes_at) in [(0..0, 9), (1..2, 10), (0..4, 11), (6..10, 11), (8..12, 9)] {
         let mut receiver = f.worker();
         f.poll(
             &mut receiver,
@@ -345,7 +347,10 @@ fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_ro
             },
         );
         let mut completed = Vec::new();
-        for row in rows.iter().filter(|row| Some(row.index) != missing) {
+        for (ordinal, row) in rows.iter().enumerate() {
+            if lost.contains(&ordinal) {
+                continue;
+            }
             let p = f.poll(
                 &mut receiver,
                 PayloadWork::Chunk {

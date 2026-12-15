@@ -264,7 +264,8 @@ pub fn assemble(
 pub struct MergeProposal {
     /// The merged ranges, lanes ascending.
     pub merges: Vec<SumeragiLaneMerge>,
-    /// Transactions of the fresh merged blocks (the block capacity they reserve).
+    /// Input slots the fresh merged blocks reserve (`lanes::merge::MergeBudget`): each takes
+    /// its transactions or its executed bytes in slots, whichever is larger.
     pub transactions: usize,
     /// One millisecond after the latest creation time among those transactions.
     pub time_floor_ms: u64,

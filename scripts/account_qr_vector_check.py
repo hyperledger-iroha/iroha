@@ -13,7 +13,7 @@ Purpose
     - the level to be M, the level of the vectors (`fixtures/account/id_commitment_qr_vectors.json`
       `error_correction`), and the version to be the smallest version whose level-M byte
       capacity holds the literal (the capacity table of `scripts/account_id_commitment_vectors.py`);
-    - the literal to start with the sentinel of the body's `network_prefix`.
+    - the literal to decode to a canonical 50-byte commitment under the body's `network_prefix`.
 
     Two optional checks pin the account itself:
 
@@ -27,8 +27,7 @@ Purpose
       reference algorithm of `scripts/account_id_commitment_vectors.py`, encodes it under the
       body's sentinel, and requires the body's literal to equal it.
 
-    Both optional checks hold only for the commitment layout; before the cutover the literal
-    embeds the controller and they fail. A third holds before and after it:
+    A third optional check pins the network prefix:
 
     - `--expect-sentinel S` requires the body's sentinel (the sentinel of its `network_prefix`)
       to be `S`, the sentinel of the chain discriminant the network is configured with.
@@ -60,18 +59,9 @@ if str(SCRIPTS) not in sys.path:
 
 import account_id_commitment_vectors as reference  # noqa: E402
 import account_qr_roundtrip as reader  # noqa: E402
+from account_qr_roundtrip import sentinel_for  # noqa: E402
 
 DEFAULT_VECTORS = ROOT / "fixtures" / "account" / "id_commitment_qr_vectors.json"
-REQUIRED_FIELDS = ("canonical_id", "literal", "network_prefix", "error_correction", "qr_version", "svg")
-# Named chain discriminants (`crates/iroha_data_model/src/account/address.rs`); any other
-# discriminant is written `n` followed by its decimal value.
-NAMED_SENTINELS = {0x02F1: "sora", 0x0171: "test", 0x0000: "dev"}
-
-
-def sentinel_for(network_prefix: int) -> str:
-    """The I105 sentinel of a chain discriminant."""
-
-    return NAMED_SENTINELS.get(network_prefix, f"n{network_prefix}")
 
 
 def capacity_version(utf8_bytes: int) -> int:
@@ -139,10 +129,14 @@ def check_responses(
         if raw != raw_bodies[0]:
             problems.append(f"response {index} differs from response 0")
     try:
-        body = json.loads(raw_bodies[0].decode("utf-8"))
+        body = reader.parse_response(raw_bodies[0])
+    except reader.QrReadError as error:
+        return None, facts, problems + [f"response 0: {error}"]
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         return None, facts, problems + [f"response 0 is not JSON: {error}"]
-    missing = [field for field in REQUIRED_FIELDS if field not in body]
+    if not isinstance(body, dict):
+        return None, facts, problems + ["response 0 is not an object"]
+    missing = [field for field in reader.RESPONSE_FIELDS if field not in body]
     if missing:
         return None, facts, problems + [f"response 0 lacks {', '.join(missing)}"]
     try:
@@ -157,10 +151,6 @@ def check_responses(
     expected_level = fixture.get("error_correction")
     if expected_level != "M":
         problems.append(f"the vectors state level {expected_level!r}, not M")
-    if body["error_correction"] != "M":
-        problems.append(f"the response says level {body['error_correction']!r}, not M")
-    if symbol.level != "M":
-        problems.append(f"the symbol has level {symbol.level}, not M")
 
     try:
         version = capacity_version(len(utf8))
@@ -174,10 +164,8 @@ def check_responses(
                 f"{body['qr_version']} and the symbol has {symbol.version}"
             )
 
-    sentinel = sentinel_for(int(body["network_prefix"]))
+    sentinel = sentinel_for(body["network_prefix"])
     facts["sentinel"] = sentinel
-    if not literal.startswith(sentinel):
-        problems.append(f"the literal does not start with the sentinel {sentinel!r}")
     if expected_sentinel is not None and sentinel != expected_sentinel:
         problems.append(
             f"the network prefix {body['network_prefix']} has the sentinel {sentinel!r}, "

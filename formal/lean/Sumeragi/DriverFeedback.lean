@@ -11,7 +11,14 @@ the first poll and worker dispatch. Later arrivals include local outputs of the
 previous handler and intervening completions in arrival order. An opaque item
 denotes any other local event. Normal returns, the observed deadlines and the
 effects of unrelated handlers are inputs. The observation ends at dispatch,
-before Core checks the header or changes its configuration window. -/
+before Core checks the header or changes its configuration window.
+
+After `Kernel::handle` returns the native loop checks this input's new outputs
+for an SR46 contradiction. A contradiction halts Core (`handlerHalt`) and the
+loop never reaches the next poll. Its trace ends here or the next turn has
+`reached = false`. The worker delivery theorem requires `Live`, which excludes
+such a halt and requires each turn to be reached. Durability of the refusal
+and the next startup's key check are outside this theorem. -/
 namespace Sumeragi.DriverFeedback
 
 open CommitApply (Head appliedEvent)
@@ -92,6 +99,28 @@ def select (q : Queue) (t : Turn) : Dispatch × Queue :=
     | [] => (.idle,q)
     | e :: rest =>
       (dispatch q.halted e,⟨next.halted || terminal e,rest⟩)
+
+/-- Body-store admission (`driver::custody::admit`, spec §7.4) runs on the selected
+input before Core. It refuses only a body (`BodyAvailable` or `PayloadAuthored`), which
+this model treats as an opaque item: a refused body is dropped as a late body would be,
+and the core's want stays open. A scheduler item is always handed on unchanged, so every
+theorem below about notices, recovery and their order holds with admission in place. -/
+def admit (refuse : Nat → Bool) : Item → Option Item
+  | .worker e => some (.worker e)
+  | .other id => if refuse id then none else some (.other id)
+
+/-- Admission is the identity on scheduler items. -/
+theorem admitWorker (refuse : Nat → Bool) (e : CommitApply.Event) :
+    admit refuse (.worker e) = some (.worker e) := rfl
+
+/-- Admission refuses nothing but opaque items. -/
+theorem admitRefusesOnlyOpaque (refuse : Nat → Bool) (item : Item) (refused : admit refuse item = none) :
+    ∃ id, item = .other id ∧ refuse id = true := by
+  cases item with
+  | worker e => simp [admit] at refused
+  | other id =>
+    refine ⟨id, rfl, ?_⟩
+    cases h : refuse id <;> simp [admit, h] at refused ⊢
 
 /-- A failed gate or earlier loop exit cannot be followed by another
 selection on this invocation. Events gathered before selection include the
@@ -327,6 +356,10 @@ def rustRules : List (String × String) := [
   }"#),
   ("feedbackHandle", "pub fn handle(&mut self, now: Millis, event: Event) {
     self.now = now;
+    let applied = self.exec.applied();
+    let Some(event) = custody::admit(&mut self.custody, &self.core, &*self.hasher, applied, event) else {
+      return;
+    };
     let actions = self.core.handle(now, event);
     self.route(actions);
   }"),
@@ -347,14 +380,23 @@ def rustRules : List (String × String) := [
       }
     }
   }"),
-  ("feedbackLoop", "if let Some(event) = kernel.next_input(now) {
+  ("feedbackLoop", r#"if let Some(event) = kernel.next_input(now) {
+    let first_output = kernel.out.len();
     kernel.handle(now, event);
+    if let Some(fault) = shared.node_gate.commit_contradiction(&kernel, first_output) {
+      shared.publish(&mut kernel);
+      contained("observer", || workers.observer.fault(&fault));
+      contained("observer", || {
+        workers.observer.halt(&HaltReason::SafetyRecordInconsistent)
+      });
+      return Err(Worker::Loop);
+    }
     let operations = kernel.poll(clock.now());
     drop(operation);
     workers.dispatch(operations)?;
     shared.publish(&mut kernel);
     continue;
-  }"),
+  }"#),
   ("feedbackHalted", "if self.halted.is_some() {
     self.serve_only(event);
     return std::mem::take(&mut self.out);

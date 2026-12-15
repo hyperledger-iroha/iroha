@@ -42,7 +42,7 @@ public sealed class PetalDecoderTests
         Assert.Equal("D0123", decoded.Frame.Lanes);
         Assert.Equal(5, decoded.Frame.LanesOk);
         Assert.Equal(BitConverter.DoubleToInt64Bits(0.0), BitConverter.DoubleToInt64Bits(decoded.Frame.Pose.Distortion));
-        Assert.Null(decoded.Frame.Beacon());
+        Assert.Equal(SetupEncoder.Meta, decoded.Frame.Beacon()?.Meta);
         Assert.Equal(5, decoded.Frame.AtomPackets().Count);
         Assert.Equal(PetalStream.LaneFirstId(PetalLane.F0, 5), decoded.Frame.AtomPackets()[0].FirstId);
         Assert.Equal(PetalStream.LaneFirstId(PetalLane.D, 5), decoded.Frame.AtomPackets()[4].FirstId);
@@ -133,6 +133,15 @@ public sealed class PetalDecoderTests
         Assert.True(decoded.Success, decoded.Error.ToString());
         Assert.Null(decoded.Frame.D);
         Assert.Equal(1, decoded.Frame.Rotation);
+        Assert.Equal(SetupEncoder.Meta, decoded.Frame.Beacon()?.Meta);
+        var receiver = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 0 });
+        decoded.Frame.Feed(receiver);
+        Assert.Equal(19u, receiver.Progress.AtomsReceived);
+        var reflected = PetalDecoder.Decode(PetalTestSupport.Transform(rotated, (x, y) => (n - 1 - x, y)));
+        Assert.True(reflected.Success);
+        Assert.True(reflected.Frame.Mirrored);
+        Assert.Null(reflected.Frame.D);
+        Assert.Equal(decoded.Frame.Beacon(), reflected.Frame.Beacon());
         var truth = SetupEncoder.LaneData(9);
         for (var sector = 0; sector < PetalLayout.Sectors; sector++)
             Assert.Equal(truth.Fields[sector], decoded.Frame.Fields[sector]?.Data);
@@ -988,8 +997,35 @@ public sealed class PetalDecoderTests
         // a frame much later with nothing readable resets the session first
         var outcome = session.Push(new PetalLuma(640, 480), 60_000);
         Assert.Equal(PetalDecodeError.NoFinders, outcome.Error);
+        Assert.Equal(PetalScanPhase.Searching, outcome.Phase);
         Assert.Equal(0, outcome.Progress.Rank);
         Assert.Equal(2u, session.Stats.Frames);
+    }
+
+    [Fact]
+    public void ScanGuidanceUsesRankAndRestartsOnStreamChange()
+    {
+        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) });
+        var first = PetalTestSupport.RenderLuma(SetupEncoder, 1, 512, 2);
+        var acquired = session.Push(first, 0);
+        Assert.Equal(PetalScanPhase.Receiving, acquired.Phase);
+        Assert.Equal(SetupEncoder.Meta.SourceAtoms, acquired.Progress.SourceAtoms);
+        var blank = new PetalLuma(320, 240);
+        Assert.Equal(PetalScanPhase.Receiving, session.Push(blank, 1_499).Phase);
+        var stalled = session.Push(blank, 1_500);
+        Assert.Equal(PetalScanPhase.Stalled, stalled.Phase);
+        Assert.Equal(acquired.Progress.Rank, stalled.Progress.Rank);
+        Assert.Contains("angle", stalled.Guidance, StringComparison.Ordinal);
+        var next = new PetalStreamEncoder(PetalTestSupport.Payload(2_000, 19), 2);
+        session.Push(PetalTestSupport.RenderLuma(next, 0, 512, 2), 1_600);
+        var changed = session.Push(PetalTestSupport.RenderLuma(next, 1, 512, 2), 1_700);
+        Assert.Equal(next.Meta, changed.Progress.Meta);
+        Assert.Equal(PetalScanPhase.Receiving, changed.Phase);
+        Assert.Equal(next.Meta, session.Push(blank, 2_100).Progress.Meta);
+        session.Reset();
+        var small = new PetalStreamEncoder(PetalTestSupport.Payload(60, 31), 1);
+        Assert.Equal(PetalScanPhase.Complete, session.Push(PetalTestSupport.RenderLuma(small, 1, 512, 2), 2_200).Phase);
+        Assert.Equal(PetalScanPhase.Complete, session.Push(blank, 3_800).Phase);
     }
 
     [Fact]
@@ -1004,7 +1040,11 @@ public sealed class PetalDecoderTests
         Assert.True(session.Progress.Rank > rank);
         // still progressing, but the stream started more than two seconds ago
         var outcome = session.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
-        Assert.Null(outcome.Progress.Meta); // frame 2 has no beacon: the restarted stream waits for one
+        // A fresh session locks immediately on frame 2's field beacon.
+        var fresh = new PetalScanSession();
+        fresh.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
+        Assert.Equal(encoder.Meta, outcome.Progress.Meta);
+        Assert.Equal(fresh.Progress.Rank, outcome.Progress.Rank);
         Assert.True(outcome.Lanes.Length > 0);
     }
 
@@ -1029,6 +1069,7 @@ public sealed class PetalDecoderTests
         var session = new PetalScanSession();
         var outcome = session.Push(frame.ToLuma(), 0);
         Assert.Equal(PetalDecodeError.NoOrientation, outcome.Error);
+        Assert.Equal(PetalScanPhase.Synchronizing, outcome.Phase);
         Assert.Equal(1u, session.Stats.Located);
         Assert.Equal(0u, session.Stats.Readable);
         // a frame with no code at all is not "located"
@@ -1071,12 +1112,14 @@ public sealed class PetalDecoderTests
         var list = player.DrawListAt(TimeSpan.Zero);
         Assert.Equal(1 + list.BackdropCells.Count, canvas.Rectangles);
         Assert.Equal(list.Petals.Count, canvas.Petals);
-        Assert.Equal(4 * 11 + list.Dots.Count, canvas.Circles);
+        Assert.Equal(4 * 16 + list.Dots.Count, canvas.Circles);
         Assert.Equal(1, canvas.Clips);
         Assert.Equal(0, canvas.OpenClips);
         // the card's bands: light tiles are filled, every tile's glyph is stroked
         Assert.Equal(list.Tiles.Count(static tile => tile.Light), canvas.RoundedRectangles);
-        Assert.Equal(list.Tiles.Sum(static tile => PetalDrawList.KanaGlyphStrokes(tile.Glyph).Count), canvas.Strokes);
+        var colors = list.Tiles.SelectMany(tile =>
+            Enumerable.Repeat(list.GlyphColor(tile), PetalDrawList.KanaGlyphStrokes(tile.Glyph).Count));
+        Assert.Equal(colors, canvas.StrokeColors);
         Assert.Equal(PetalLayout.KanaTileCount, list.Tiles.Count);
         Assert.Throws<ArgumentOutOfRangeException>(() => new PetalFramePlayer(encoder, 0.0));
     }
@@ -1139,7 +1182,7 @@ public sealed class PetalDecoderTests
 
         public int RoundedRectangles { get; private set; }
 
-        public int Strokes { get; private set; }
+        public List<PetalColor> StrokeColors { get; } = [];
 
         public int Clips { get; private set; }
 
@@ -1162,8 +1205,7 @@ public sealed class PetalDecoderTests
         {
             Assert.True(points.Length >= 2);
             Assert.True(Math.Abs(width - 0.5 * PetalDrawList.KanaStrokeWidth) < 1e-12);
-            Assert.True(color == PetalPalette.Default.Ink || color == PetalPalette.Default.Pink);
-            Strokes++;
+            StrokeColors.Add(color);
         }
 
         public void FillPetal(

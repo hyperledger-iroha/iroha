@@ -46,9 +46,16 @@ admit that global anchor (`active_from <= height < closing`, when closing),
 and contain exactly the V1 `f = 1` four-validator committee. Each supplied BLS
 proof of possession is verified and must equal its pinned native record.
 Physical lane catalogs and manifest registries grant no participant authority.
-Pool bootstrap, governance rotation, Prepare registration, and receipt application
-also require the same native incarnation to admit the committed global anchor
-preceding their execution block, matching native transaction routing.
+Pool bootstrap, governance rotation and Prepare registration start new work, so
+they also require the same native incarnation to admit the committed global
+anchor preceding their execution block, matching native transaction routing.
+Receipt application (Finalize) continues a registered bundle: it requires each
+leg's exact incarnation to exist, not to admit new anchors, so a lane that
+starts closing after Register still finalizes the bundles registered on it. The
+lane step holds the retirement of an incarnation that a registered bundle names
+(`specs/sumeragi_lanes.md` §6.3) until Finalize, Abort or expiry releases the
+bundle. Register bounded that expiry by the committed `max_expiry_blocks`, and a
+closing incarnation admits no new bundle, so every hold ends.
 Private-settlement and all participant-lane authorities require a live
 `Committee` key for every member. A Committee-only peer is registered in WSV
 and trusted P2P state but is never
@@ -136,8 +143,16 @@ a salt that an observer can recompute, trying each asset of the cohort against
 the commitment reveals one pool-to-asset pair.
 
 For each leg the wallet extends the certified frontier by its first funded
-commitment for proof verification. The committee reconstructs that root and the
-canonical successor independently. The STARK fixes the funded input hash and
+commitment for proof verification. The restricted statement supplies the
+position and 32 sibling hashes for the first empty leaf at the retained
+anchor. At upload and Prepare, the committee verifies that the position
+equals the current tree size less three outputs per intervening epoch. The
+path must have empty subtrees to the right and occupied ones to the left.
+Folding the empty leaf along this path must give the anchor root. Folding
+the funded leaf along the same path must give the temporary membership
+root. An intervening append therefore leaves this witness usable within
+the anchor window. Only the three certified outputs enter the canonical
+tree at finalization. The STARK fixes the funded input hash and
 reuses its sixteen amount bytes in the first output hash and both conservation
 sums. That output hashes a verifier-derived retirement authority. Spending it
 would require a preimage under the note spending-key domain. The ordinary
@@ -229,9 +244,10 @@ V1 explicitly and are encoded with canonical Norito.
 - `PrivateSettlementLegPayloadV1` contains the restricted proof statement,
   proof bytes, opaque public delta, encrypted audit capsule, and certified
   restricted-availability metadata.
-- `PrivateSettlementDeltaV1` contains one route and opaque pool, old/new
-  roots and epochs, exactly two nullifiers, exactly three output commitments
-  with aligned ciphertexts, and statement/proof/capsule/policy bindings.
+- `PrivateSettlementDeltaV1` contains one route and opaque pool, the anchor
+  root and epoch, exactly two nullifiers, exactly three output commitments
+  with aligned ciphertexts, the optional account batch digest, and
+  statement/proof/capsule/policy bindings.
 - `PrivateSettlementAuditPolicyV1` carries distinct auditor signing and hybrid
   encryption keys, key epoch and height validity, `min_approvals`, and the
   mandatory capsule padding class `capsule_padding` of every capsule sealed
@@ -239,7 +255,7 @@ V1 explicitly and are encoded with canonical Norito.
 - `PrivateSettlementAuditApprovalV1` is a purpose-separated signature over the
   exact network, bundle, leg, full route (data space, lane and lane
   incarnation), auditor, policy digest and key epoch, statement/proof/capsule/
-  delta digests, old and new roots, authority digest and
+  delta digests, anchor root, authority digest and
   `authority_context_height`, and expiry.
 - `PrivateSettlementReceiptV1` carries the exact manifest plus a compact,
   deduplicated authority catalog and per-leg delta, Prepare-QC, and Commit-QC
@@ -271,16 +287,18 @@ verify it without fetching confidential material.
 The settlement profile is implemented under
 `crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/` and reuses the
 pinned IVM private-note STARK machinery. Its relation has exactly two input and
-three output slots. Activity is canonical from the private value: a positive
-input must prove membership in the old root, while a zero input is a virtual
-dummy and does not require a pre-existing leaf. Both slots retain the same
+three output slots. A positive input proves membership directly under the
+anchor for a note-only leg. In an account leg both the funded principal
+and any positive fee input prove membership under the temporary root derived
+from that anchor. A zero input is a virtual dummy and does not require a
+pre-existing leaf. Both slots retain the same
 hash/path topology and nonzero secret material. The AIR multiplies each of the input's 16 range-constrained value bytes
 by each computed-to-public root-byte difference and requires every product
 to be zero. A virtual dummy cannot
 contribute value, and its memo binds the current bundle, leg, slot, and private
 dummy domain. The relation permits a prior positive output to be spent with a
 fresh virtual dummy when the caller supplies the note opening, spending
-credential and membership path to the current pool root. The shipped file
+credential and membership path to a retained anchor inside the admission window. The shipped file
 wallet accepts staged witnesses. It does not discover received notes, maintain
 their paths as the pool advances, or retain a spendable change opening after
 reconciliation. Output roles remain recipient, optional payer change,
@@ -327,7 +345,7 @@ boundaries, other capture surfaces or the secret-only differential release gate.
 The relation enforces a balanced confidential note transition. The account
 bridge also binds the temporary funding root and retires the full principal.
 It binds the network, manifest proof-binding digest, bundle and leg ordinal,
-exact route, salted opaque asset/pool binding, old/new root and epoch, fixed
+exact route, salted opaque asset/pool binding, anchor root and epoch, fixed
 nullifiers and output ciphertexts, capsule and policy digests, key epoch,
 sponsor, public fee intent, and reimbursement terms.
 When honestly generated, one-time recipient/view keys reduce on-ledger account
@@ -351,16 +369,18 @@ The Rust wallet owns witness material in an owner-only APWB V1 envelope, exposes
 only public inspection, and consumes the envelope on every terminal proof
 attempt. Its secret input type is deliberately not cloneable, debuggable, or
 serializable. After proof self-verification, the native completion boundary
-derives the exact fixed-shape delta from the proved statement and an
-authenticated successor root. A second native boundary binds each completed leg
+derives the exact fixed-shape delta from the proved statement alone. The
+statement binds the retained anchor root and epoch and any authenticated
+funding append. No successor root is part of a leg (see
+[anchored spends](#anchored-spends-and-deferred-append)). A second native boundary binds each completed leg
 to its governed audit policy, exact four-validator authority, and retention
 height, then derives every payload/delta content address and one identical
 all-leg provisional manifest. The availability-share route requires reserved zero
 certificate digests on every leg. Upload, Prepare, Commit and Prepare registration
 require certificate digests on every leg. Callers cannot supply those post-proof digests as
 trusted values. The Python native worker retains the envelope in a native vault
-addressed by an opaque one-shot handle; Python supplies only the public
-successor root and receives the statement, proof, derived delta, and encrypted
+addressed by an opaque one-shot handle; Python supplies only public
+material and receives the statement, proof, derived delta, and encrypted
 capsule. No witness enters Python.
 
 Privacy STARK outer commitments, transcript derivation, query sampling and
@@ -453,7 +473,7 @@ stride between the quotient blocks; the preceding paragraphs use `h` and `s` for
 the native trace root and its stride on the evaluation coset.
 The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
 Its public marked SHA-256 descriptor digest is
-`8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831`.
+`0d2a0fafe8ca7c5368fc146b56160386a7b618f24812c1f33514ce462fda8695`.
 APZ1 retains four extension-field quotient openings per position and its
 2,527,280-byte frame. The relation-specific transcript profile binds the
 following decomposition before the first challenge.
@@ -481,12 +501,16 @@ quotient against the AIR.
 Fresh sampling of the masks is an honest-prover requirement. The wire contains
 the four randomized block answers and their existing commitment.
 
-This repair applies to APZ1. In
-`crates/iroha_core_privacy/src/privacy_engines/`, the IVM private-note profile
-IPS1 (`ivm_private_note/stark.rs`) and PQ-MASP profile PQS1 (`pq_masp/stark.rs`)
-still use the unmasked adjacent split in `proof_managed_note_stark.rs`. Their
-individual quotient openings lack boundary randomness, and the confidentiality
-finding remains open for both profiles.
+The IVM private-note profile IPS1 (`ivm_private_note/stark.rs`) and the
+PQ-MASP profile PQS1 (`pq_masp/stark.rs`) in
+`crates/iroha_core_privacy/src/privacy_engines/` use the same decomposition and
+parameters under their own mask domains, and the argument below applies to
+each. Their fixed columns are public statement data, every auxiliary column,
+including PQS1's reserved bridge, is trace-masked, and their input and output
+counts are public. The PQA1 ML-DSA-65 key and signature and the note ciphertexts
+lie outside the STARK transcript and outside this argument. The shared driver
+refuses a note profile without boundary masks or whose descriptor does not name
+the derived geometry.
 
 In the ideal oracle calculation, fix the honest verifier’s coins independently
 of the secret masks. For each successful honest trace, each base and
@@ -664,7 +688,7 @@ The approval signature is made with the auditor's governed signing key over
 little-endian `u64` length of the canonical Norito approval body, and that body.
 The body names the network, bundle, leg ordinal, full route (data space, lane
 and lane incarnation), auditor, audit-policy digest and key epoch, statement,
-proof, capsule and delta digests, old and new roots, the committee authority
+proof, capsule and delta digests, the anchor root, the committee authority
 digest and `authority_context_height`, and the expiry height. Every verifier
 below checks the signature over that preimage, requires the approval's policy
 digest and key epoch to name the governed policy, and requires
@@ -814,6 +838,59 @@ it never tries keys until authentication succeeds. Key files remain runtime
 only. Retention or rewrapping is still an operator/governance obligation and a
 release recovery test, not an implicit property of AEAD.
 
+## Anchored spends and deferred append
+
+A leg proves membership under a retained note-pool root or its temporary
+extension by the funded account input. The statement and delta identify
+the retained root by `anchor_root` and
+`anchor_epoch`. Neither carries a successor. The approval body carries
+`anchor_root`. The proof descriptor binds `anchor=retained-pool-root+epoch`
+and `successor=validator-appended-at-finalization`. These first-release
+definitions change in place for a fresh genesis. Taira can use them on
+its fresh genesis only if the earlier definitions are absent from every
+live selection.
+
+- **Anchor checks.** Upload admission, committee Prepare and registration
+  each require the exact anchor in the pool's `private_settlement_roots`.
+  The epoch must satisfy `0 <= head_epoch - anchor_epoch <=
+  PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1` (1024 epochs). At the head's
+  epoch the anchor root must equal the head root. Finalization requires
+  retention even after the anchor leaves the window for new registrations.
+- **Locks.** Each committee member reserves two nullifiers and three
+  outputs per leg. Registration also reserves three recipients per leg.
+  An ordinary bundle of N legs holds `1 + 8N` replicated rows including
+  its bundle row. An account bridge also pins one funding lock per
+  debit, for `1 + 9N` rows. Debit order does not identify leg order.
+  A priced bundle holds sixteen note resource rows
+  (`PRICED_SETTLEMENT_RESOURCE_LOCKS_V1`) and retains the swap book's
+  head lock. Neither family reserves a note-pool head.
+- **Capacity at registration.** Each bundle has at most one leg per pool.
+  The ledger counts outstanding legs of both families in each pool from
+  their output rows, three per leg. Including the new leg, the count must
+  stay at or below `PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1`
+  (4096) and satisfy `tree_size + 3 * registered_legs <= 2^32`. Otherwise
+  registration returns `Capacity`. A leg continues to count until its
+  rows are released, preserving space for every registered append.
+- **Finalization.** Validators append each leg's outputs to the current
+  frontier in block transaction order. The new head gets the next epoch
+  and a `Settlement` provenance record naming the finalization. Changing
+  transaction order can change the roots. Every replica applying the same
+  blocks derives the same bytes.
+- **Rotation.** A pool policy cannot rotate while an output row of either
+  family remains registered in that pool (`pool_output_lock_range_v1`).
+- **Restore.** Each pool must retain exactly one root per epoch from the
+  governed origin at epoch 1 through the current head. Each later root
+  must correspond to exactly one finalized leg, in nondecreasing order
+  of finalization height. Each finalized leg must have a retained anchor
+  earlier than its own append. Each registered leg must have a retained
+  anchor no later than the head, and the pool's outstanding output rows
+  must fit the capacity rule. Authenticated State or certified replay
+  establishes the historical root bytes and exact order within a block.
+  V1 retains the full history beyond the admission window. Restore refuses
+  a pruned history. Any future pruning rule must preserve anchors of
+  outstanding registrations and committee reservations and define how to
+  authenticate the remaining history on restore.
+
 ## Governed pool activation and policy rotation
 
 `ActivatePrivateSettlementPoolV1` creates the public projection of one
@@ -828,7 +905,8 @@ route. The precomputed routing-plan comparison remains exact; stale plans are
 rejected rather than repaired during admission.
 
 `RotatePrivateSettlementPoolPolicyV1` is the privacy-governance-authorized
-replacement boundary for its auditor policy and key epoch. A rotation must name
+replacement boundary for its auditor policy and key epoch. A rotation is
+refused while any leg of either family is registered on the pool. A rotation must name
 the exact current `governance_digest`, preserve the route, pool, asset-binding
 commitment, frontier, roots, nullifiers, outputs, and receipts, advance the
 governance revision by exactly one, use a strictly newer key epoch and different
@@ -918,9 +996,9 @@ It can discard one excess vacant slot from interrupted growth, resolve a
 creation intent from the absence or presence of its validated initial record,
 or vacate a held slot whose exact record is durably terminal. A missing held
 record, an unaccounted nonterminal record, or a missing or malformed inventory
-in a populated store returns `Corrupt`. A successful scan reconstructs pool-head,
+in a populated store returns `Corrupt`. A successful scan reconstructs
 nullifier and output reservations from the verified `Prepared` and
-`CommitCertified` legs.
+`CommitCertified` legs. No reservation names a pool head.
 
 The inventory and records share the Kura store root. Wiping that root for a
 resync erases both. A fresh root opens empty, and replaying the public chain
@@ -941,8 +1019,7 @@ restricted material through its retention height. A populated pre-inventory
 store is refused. Drain it using its existing software, meet its retention
 obligations, and provision a fresh store before activating the new signer.
 
-Those locks use exact-route keys: pool heads are reserved by
-`(route, pool_id, old_epoch, old_root)`, nullifiers by
+Those locks use exact-route keys: nullifiers are reserved by
 `(route, pool_id, nullifier)`, and outputs by
 `(route, pool_id, commitment)`. Equal opaque values on different routes do not
 alias, while a conflict on the same full route cannot be bypassed by reusing a
@@ -960,20 +1037,28 @@ optional governed APS configuration remains disabled by default.
 Access views are least privilege:
 
 - the exact four-validator authority may fetch proof, approvals, and opaque
-  delta material of a promoted (certified) record while the current
-  private-settlement configuration is active;
+  delta material of a promoted (certified) record until its signed retention,
+  whether or not new admissions are open;
 - a currently governed auditor may fetch the padded encrypted capsule of a
   promoted record through the exact state-bound policy and stable-identity
-  authorization described above, under the same active configuration;
-  decryption additionally requires the exact historical key retained by that
-  identity;
+  authorization described above, until the same retention; decryption
+  additionally requires the exact historical key retained by that identity;
+- a validator that signed an availability share keeps serving exactly the
+  bytes that share covers until its signed retention, promoted or not, through
+  the retained-leg reads: the exact four-validator authority may fetch proof
+  and opaque delta material, and a currently governed auditor the padded
+  encrypted capsule under the same authorization, by naming the final manifest
+  and the complete availability certificate it binds for the leg. These views
+  carry no approvals or lifecycle. Rust, Swift, Kotlin, JavaScript and Python
+  clients sign the exact POST body and verify the returned view against that
+  body, the configured network and the requested payload digest. The Swift,
+  Kotlin, JavaScript and Python clients require matching native verifiers.
 - public and authenticated client status views expose only lifecycle metadata;
-- once a request passes authentication, configuration and request
-  admission, missing, unauthorized, and retention-expired restricted reads
-  share one unavailable result class. That is one response class, not timing
-  indistinguishability: a refusal from the in-memory index and one after a
-  record read take different time. Nor is it a promise of service until the
-  retention height (see the retention TODO below).
+- once a request passes authentication and request admission, missing,
+  unauthorized, and retention-expired restricted reads share one unavailable
+  result class. That is one response class, not timing indistinguishability:
+  a refusal from the in-memory index and one after a record read take
+  different time.
 
 Custody starts only at the availability-share route: `persist_and_sign` writes
 the sole new record, a provisional one. The leg-upload route promotes an
@@ -1016,13 +1101,12 @@ The share route runs these steps in order:
 4. In the same job, `persist_and_sign` takes the verified upload that step 3
    returned, writes its provisional record and only then signs the share. An
    exact retry of material already durable here reuses the existing record
-   instead of writing a new one. It accepts no other input. Its last step before the write takes a fresh
-   committed view and repeats the network check and committed-state
-   entitlement, padding mask included, of step 2 below
-   (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
-   abort committed since step 3 released its view, or a mask brought into
-   force since then that excludes the class of the leg's audit policy,
-   refuses the write and the share with 403
+   instead of writing a new one. It accepts no other input. Immediately
+   before the write it takes a fresh committed view and repeats the network
+   and entitlement checks, including the padding mask, of step 2 below
+   (`recheck_private_settlement_provisional_upload_v1`). A committed receipt
+   or abort, an anchor outside the window, a spent resource or an excluded
+   audit class now refuses the write and the share with 403
    `private_settlement_upload_not_admissible`. The write
    repeats the identity and capacity checks under the store lock and takes
    over exactly that upload's reservation, by digest and ticket. An upload
@@ -1036,7 +1120,8 @@ The share route runs these steps in order:
    commit, and the store lock does not order against it either, so no local
    guard closes this window. Class membership is decided at the last
    committed view used by the check. A terminal receipt or Abort defeats
-   subsequent use of that bundle, and a changed head can defeat Prepare. A
+   subsequent use of that bundle, but a head advance leaves Prepare possible while the anchor stays
+   within the window and the required resources stay available. A
    mask change after that view does not invalidate the signature or release
    retained custody. Fresh promotion still checks the current mask.
    Registration, Prepare and finalization retain their own height and state
@@ -1058,7 +1143,7 @@ The share route runs these steps in order:
 2. The current committed World entitles the leg to custody. Otherwise Torii
    answers 403 `private_settlement_upload_not_admissible`. Entitlement means:
    - the bundle has no committed receipt and no committed abort or expiry
-     marker. An abort need not move the pool head, so the head gates below
+     marker. An abort need not move the pool head, so the anchor gates below
      would still admit the legs of an aborted bundle. The refusal covers new
      custody and new shares only. It removes nothing already retained:
      pruning keeps a record until its signed retention passes;
@@ -1080,11 +1165,13 @@ The share route runs these steps in order:
      mask-permitted class alone is never an entitlement;
    - route, pool and asset binding match;
    - the pool does not retire at or before the leg's expiry;
-   - the statement spends the current committed head (`old_epoch`, `old_root`);
+   - the statement's anchor (`anchor_epoch`, `anchor_root`) is a retained root
+     of the pool inside the anchor window of the committed head, and is the
+     head root at the head's own epoch;
    - no nullifier is spent, no output commitment exists, and no output
-     recipient is already indexed;
-   - statement and delta both name the successor frontier that the committed
-     pool derives from the leg's outputs.
+     recipient is already indexed. A funded commitment must also be fresh
+     and its temporary append must authenticate at the retained anchor;
+   - the committed pool can still append the leg's three outputs.
 
    These are the public gates of Prepare, evaluated at the current head.
    Auditor approvals and durable availability do not exist yet; Prepare
@@ -1156,12 +1243,13 @@ request-admission permits of the sponsor's account pool bound how many
 distinct inputs run at once.
 
 **What the proof check establishes.** The native verifier accepts the leg's
-proof for its exact statement (the committed head it spends, its nullifiers,
-output commitments and successor frontier), bound to the manifest's proof
-intent, the network and the authoritative height. Together with the World
-gates this shows that the leg is a relation-valid transition from the current
-committed head that nothing committed has already spent or created. It does
-not show that the leg moves value: the settlement relation balances inputs
+proof for its exact statement (the retained anchor, any temporary funding
+append, nullifiers and output commitments), bound to the manifest's proof intent, the
+network and the authoritative height. Together with the World gates this shows
+that the leg uses a retained root or its authenticated temporary funding
+append and that nothing committed has already spent or created its
+nullifiers and outputs. For a note-only leg this does not show that the
+leg moves value. The settlement relation balances inputs
 against outputs and accepts a leg whose inputs are all zero-value padding, so
 proof acceptance is no evidence of a funded input, of note ownership by the
 sponsor, or that the bundle will reach Prepare. What entitles a sponsor to
@@ -1286,27 +1374,52 @@ are never pruned. No record is reclaimed at manifest expiry, whatever its
 lifecycle or certificates. Only material this validator never attested to
 could be reclaimed earlier, and the store cannot tell such material apart:
 `persist_and_sign` writes a record immediately before signing it. Committee
-and auditor reads of a record end at its retention height at the latest;
-until then they also need a promoted record and an active configuration (see
-the TODO below).
+and auditor reads of a record end at its retention height at the latest.
 
-TODO: retained custody is not yet fully servable through retention. Committee
-and auditor reads consult only certified (promoted) records, so a validator
-that signed a share but missed promotion keeps the provisional record until
-its signed retention yet answers `private_settlement_unavailable` for it;
-after expiry the promotion route refuses even a requester holding the exact
-final certificate. The committee and auditor read routes also require the
-current private-settlement configuration to be active, so closing new
-admissions during a retention window refuses otherwise authorized historical
-reads. The intended fix is authenticated retrieval of the exact retained
-signed body (or certificate-backed recovery promotion) through retention
-without reopening voting, under a release-time access policy that does not
-depend on whether new settlements may start. Revoked auditor authority remains
-a legitimate refusal.
+Admission and custody have separate lifetimes. Committed policy decides
+whether new work may start (Torii's `private_settlement_admission_open_at_view_v1`,
+core's `ensure_private_settlement_admitted_v1`): the share, promotion, vote,
+certificate-handoff, auditor-approval and Register paths. Reads of existing
+custody never consult it: committee-proof, auditor-capsule, the retained-leg
+reads, leg-status and sponsor certificate recovery serve a record through its
+signed retention under
+the record's committed access policy, and Finalize, Abort, expiry,
+reconciliation and pruning likewise continue after a closure. A closure takes
+effect only after every previously admissible expiry; custody obligations then
+drain as reconciliation resolves records and pruning removes them after their
+signed retention. `PrivateSettlementFileSidecarStoreV1::obligations_v1` reports
+this validator's remaining unresolved and retained records. A route answers
+`private_settlement_unavailable` only because the record is absent, outside
+retention or not authorized; node configuration holds only capacity and
+request permits and can end no obligation early. Revoked auditor authority
+remains a legitimate refusal.
+
+A validator that signed an availability share but missed promotion keeps the
+provisional record until its signed retention and serves it through the
+retained-leg reads (`retained-proof` for the leg committee, `retained-capsule`
+for governed auditors). The request names the final manifest and the complete
+availability certificate. The store refuses, from its index before reading any
+record, an unknown digest, a provisional record reconciliation set aside, a
+height past signed retention, a certificate the manifest does not name for the
+leg, and a committee reader outside the leg committee. It then reads the
+certified record or, if none, the provisional one, and requires the record's
+signed body to equal the certificate's byte for byte, the record's manifest
+projection (certificate digests cleared) to equal the presented manifest's, and
+the certificate to verify under the record's committee authority with this
+validator's signer bit set. Core also refuses a manifest that a committed
+receipt for the bundle contradicts, which covers the window after a restart
+before reconciliation marks the record set aside again. The read writes
+nothing, reserves nothing, charges no quota and changes no lifecycle, so it
+reopens no voting; promotion after expiry stays refused. A requester can name
+stored bytes only by holding a certificate over them that carries this
+validator's signature, so the route answers nothing a certificate holder could
+not already verify, and both responses authenticate themselves against the
+request (`validate_private_settlement_retained_proof_response_v1`,
+`validate_private_settlement_retained_capsule_response_v1`).
 
 Reconciliation moves an unresolved `Collecting`, `Audited`, `Prepared` or
 `CommitCertified` record to `Expired` once the height passes its expiry. The
-transition releases the record's pool-head, nullifier and output reservations;
+transition releases the record's nullifier and output reservations;
 the record, and its quota charge if it is unbound, remain until pruning
 removes the record.
 
@@ -1731,12 +1844,14 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
 2. An authorized auditor fetches and decrypts its capsule, recomputes all
    bindings, applies local policy, and submits a signed approval.
 3. Every committee validator independently verifies the proof, approvals,
-   current governed pool head, nullifier/output uniqueness, expiry, fixed shape,
+   retained anchor inside the window of the current governed pool head,
+   nullifier/output uniqueness, expiry, fixed shape,
    and durable availability. It fsyncs the verified delta and reservations
    before returning its Prepare vote. The gates that read only public state and
-   the leg's own bytes run first, with keyed reads of exactly the leg's two
-   nullifiers and three output commitments. A stale committed parent, spent
-   nullifier or existing output is refused before the proof check.
+   the leg's own bytes run first. Validators look up the leg's two nullifiers
+   and three output commitments by key, plus the funding commitment for an
+   account leg. An unretained or out-of-window anchor, a spent nullifier or
+   an existing output fails these checks before proof verification.
    For an ordinary leg, Prepare checks the complete certified manifest.
    The validator can reuse its own positive in-memory admission verdict only
    for the same proof intent, statement, proof bytes, genesis hash and
@@ -1782,8 +1897,9 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
 5. The sponsor submits that complete barrier in one exact
    `RegisterAtomicPrivateSettlementPrepareV1` control carrier through the
    ordinary bounded public-fee path. Global consensus atomically installs one
-   bundle row plus opaque pool-head, nullifier, output, and recipient resource
-   rows in WSV. Certified-body-equivalent barrier retries are
+   bundle row plus opaque nullifier, output, and recipient resource rows in
+   WSV, after the anchor and capacity gates of
+   [anchored spends](#anchored-spends-and-deferred-append). Certified-body-equivalent barrier retries are
    WSV-write-idempotent even when valid signer subsets differ (each accepted
    transaction remains subject to ordinary fee admission); substituted,
    conflicting, terminal, or expired barriers fail closed. Registration must
@@ -1927,7 +2043,8 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    confidential sidecar material.
 8. Global receipt planning verifies every authority/QC/delta, the registered
    certified-body identity and exact resource rows, and every current
-   WSV invariant. Only after all fallible checks succeed are all pool heads,
+   WSV invariant. Only after all fallible checks succeed are all pool heads
+   (each leg's outputs appended to the head current at that transaction),
    root provenance entries, nullifiers, encrypted outputs, replay receipt, and
    public receipt inserted and the complete replicated lock set removed in one
    overlay. Dropping or rejecting the transaction leaves the parent state
@@ -2067,7 +2184,9 @@ The canonical route catalog is
 | `GET .../legs/{payload_digest}/phase-certificates` | canonical sponsor signature | locally durable Prepare/Commit QCs for recovery |
 | `GET .../legs/{payload_digest}/status` | canonical account signature | redacted leg lifecycle |
 | `GET .../legs/{payload_digest}/committee-proof` | identity-bound exact validator | proof, approvals, opaque delta |
+| `POST .../legs/{payload_digest}/retained-proof` | identity-bound exact validator plus the final manifest and certificate | share-covered proof and opaque delta, promoted or not |
 | `POST .../legs/{payload_digest}/audit-capsule` | identity-bound governed auditor plus exact governed-policy body | padded encrypted capsule plus historical/access-policy bindings |
+| `POST .../legs/{payload_digest}/retained-capsule` | identity-bound governed auditor plus the final manifest, certificate and governed-policy body | share-covered padded encrypted capsule, promoted or not |
 | `POST .../legs/{payload_digest}/audit-approvals` | identity-bound governed auditor | record approval |
 | `POST /v1/nexus/private-settlements/bundles` | canonical sponsor signature | submit exact Prepare-lock registration, finalization, or abort carrier |
 | `GET .../bundles/{bundle_id}` | public | redacted bundle status |
@@ -2152,8 +2271,8 @@ Bodies are bounded before they are buffered:
   answers 413 `request_payload_too_large` above that.
 - The identity-bound routes give their signature middleware
   (`enforce_identity_bound_signature`) an outer limit, applied while it reads
-  the body and before any signature work: 12 MiB for the auditor capsule and
-  approval `POST`s, and 0 bytes for the committee-proof `GET` and the
+  the body and before any signature work: 12 MiB for the retained-leg, auditor
+  capsule and approval `POST`s, and 0 bytes for the committee-proof `GET` and the
   test-network state-commitment `GET`. The limit never exceeds the
   operator-wide `max_body_bytes`. A longer body, chunked or not, is refused as
   soon as the read passes the limit with 413
@@ -2366,9 +2485,10 @@ records. Ordinary admission and priced staging apply the same check, which
 also counts uploads admitted but not yet written and the growth reserve of
 every live ordinary record; a priced record is written once and takes no
 reserve, and is not yet charged to a sponsor quota (TODO). A staged leg of
-either kind holds its parent head, nullifiers and output commitments against
-the other kind in the same note pool; a priced leg holds them only while its
-Prepare body has not expired.
+either kind reserves its nullifiers and output commitments against the
+other kind in the same note pool. A priced leg holds these reservations
+only while its Prepare body remains unexpired. Disjoint legs can share a
+retained anchor.
 
 The SDK checks the original sponsor, payload and certificate once for each
 leg in a promotion pass and encodes one Norito JSON body. Member requests
@@ -2566,9 +2686,9 @@ Emergency Fast keeps the store and signers absent until a Strict restart.
   bounded version output. Independent release review must match that runtime
   identity to the declared builder environment; recording it is not itself a
   trusted-runtime attestation.
-- Independent review must cover the revised AIR, dummy selectors, asset/capsule
-  bindings, reimbursement relation, hybrid encryption, approval/QC domains,
-  and state machine.
+- Independent review must cover the revised AIR, its binding to the retained
+  anchor, dummy selectors, asset/capsule bindings, reimbursement relation,
+  hybrid encryption, approval/QC domains, and state machine.
 
 ### Real-network fault matrix
 
@@ -2612,12 +2732,12 @@ controller and a read-only state-commitment route, and the harness's
 crash-boundary list is empty.
 For every trial whose nonfinalized checkpoint is after Prepare registration
 (all route-loss/phase-cut trials, Commit-QC cuts, both registration cuts, and
-all finalization cuts), the retained snapshot must show the complete `1 + 9N`
+all finalization cuts), the retained snapshot must show the complete `1 + 8N`
 replicated reservation rows with one identical commitment on every validator.
 Global validators must have an empty committee-local lock plane; every one of
-the four validators in each participant committee must expose exactly one pool
-head, two nullifiers, and three output reservations with an identical
-committee-local commitment. Sidecar, staged-delta, and Prepare-QC cuts occur
+the four validators in each participant committee must expose exactly two
+nullifier and three output reservations with an identical committee-local
+commitment. Sidecar, staged-delta, and Prepare-QC cuts occur
 before global registration and therefore retain the empty replicated plane.
 Every terminal snapshot must restore both lock planes to their exact empty
 commitments. At this revision only the route-loss and phase-cut trials exist:
@@ -2638,7 +2758,7 @@ validator tests do not satisfy this prerequisite.
 
 The smoke waits for sponsor-side `Applied` registration, then for every
 validator's replicated reservation plane to match the sponsor's complete
-`1 + 9N` map before requesting Commit certificates. The bounded wait requires
+`1 + 8N` map before requesting Commit certificates. The bounded wait requires
 the exact original peer inventory, an empty replicated baseline and unchanged
 financial state throughout convergence; partial or different maps fail.
 It preserves three-of-four committee-local Prepare semantics and does not
@@ -3253,7 +3373,7 @@ across both left runs alone. Some fixture openings are derived from public
 context, so this comparison does not establish size independence from the
 planted amount or asset. The carrier itself carries values of these kinds: each
 `PrivateSettlementLegReceiptV1` row of the Finalize bundle holds the leg's
-`PrivateSettlementDeltaV1` with `old_root`, `new_root`, `nullifiers`,
+`PrivateSettlementDeltaV1` with `anchor_root`, `anchor_epoch`, `nullifiers`,
 `output_commitments` and `encrypted_outputs` (recipient, ephemeral key,
 commitment and ciphertext), and its Prepare and Commit
 `PrivateSettlementPhaseCertificateV1` with `aggregate_signature`
@@ -3287,7 +3407,7 @@ from public context (:1723,
 `crates/iroha_data_model/src/nexus/private_settlement.rs:266,1645`); the
 real-process harness selects the private leg at
 `integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs:12524`.
-Given that public context, the old root and the nullifiers depend
+Given that public context, the anchor root and the nullifiers depend
 deterministically on the selected private input, and the fresh
 output-encryption and capsule randomness does not re-randomize the funded leaf.
 A prospective claim about honest-wallet privacy needs independently sampled
@@ -3445,8 +3565,8 @@ checkpoint for every validator, captured only after the exact registration
 transaction reaches state-resolved finality. Independent replay requires the
 checkpoint height to lie within that validator's retained observation interval,
 the financial ledger to remain byte-identical to baseline, the same complete
-`1 + 9N` replicated lock on all validators, no local locks on global validators,
-and one exact six-row local leg lock on every member of each participant
+`1 + 8N` replicated lock on all validators, no local locks on global validators,
+and one exact five-row local leg lock on every member of each participant
 committee. State responses must be canonical compact JSON and every Iroha hash
 literal must have a valid checksum; syntactically shaped but noncanonical or
 checksum-corrupted evidence is rejected.

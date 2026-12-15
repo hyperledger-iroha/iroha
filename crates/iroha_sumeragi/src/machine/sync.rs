@@ -71,6 +71,13 @@ pub(super) struct SyncState {
 }
 
 impl SyncState {
+    /// The height and block hash of every buffered committed entry.
+    pub(super) fn buffered_commits(&self) -> impl Iterator<Item = (u64, Hash32)> + '_ {
+        self.buffer
+            .iter()
+            .map(|(height, buffered)| (*height, buffered.entry.commit_qc.block_hash))
+    }
+
     /// `sync.target` (0 = none).
     pub(super) fn target(&self) -> u64 {
         self.verified.max(self.hint)

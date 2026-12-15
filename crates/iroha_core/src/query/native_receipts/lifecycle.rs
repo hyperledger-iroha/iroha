@@ -740,7 +740,9 @@ mod tests {
 
     /// Stage approved records while the fixture still has a World-only commitment. Each
     /// native activation updates its own certified cut, including the keyed State import.
-    fn certified_taira_bootstrap(activate_spartan: bool) -> (CertifiedTestChain, RootSelectionV1) {
+    fn certified_candidate_bootstrap(
+        activate_spartan: bool,
+    ) -> (CertifiedTestChain, RootSelectionV1) {
         use crate::runtime::{
             catalog::additions, ironwood::test_activation::schedule_change, keyed_state,
             state_scope_permission,
@@ -778,8 +780,8 @@ mod tests {
                 .unwrap(),
                 7 => {
                     assert_eq!(
-                        selection.id().unwrap(),
-                        iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+                        selection.id().unwrap().to_string(),
+                        crate::runtime::catalog::tests::CANDIDATE_SCOPED
                     );
                     catalog
                         .activation(
@@ -816,11 +818,11 @@ mod tests {
     }
 
     #[test]
-    fn scoped_taira_bootstrap_produces_a_lifecycle_witness_with_the_parliament_owner() {
+    fn scoped_candidate_bootstrap_produces_a_lifecycle_witness_with_the_parliament_owner() {
         use iroha_data_model::runtime::lifecycle_binding_owners;
 
         let catalog = crate::runtime::release_catalog().unwrap();
-        let (chain, selection) = certified_taira_bootstrap(false);
+        let (chain, selection) = certified_candidate_bootstrap(false);
         let owners = lifecycle_binding_owners(&selection).unwrap();
         let owner = owners.lifecycle;
         let parliament = owners.parliament.unwrap();
@@ -872,7 +874,7 @@ mod tests {
 
     #[test]
     fn scoped_spartan_produces_a_lifecycle_witness_with_the_exact_compiled_owner() {
-        let (chain, selection) = certified_taira_bootstrap(true);
+        let (chain, selection) = certified_candidate_bootstrap(true);
         let owners = iroha_data_model::runtime::lifecycle_binding_owners(&selection).unwrap();
         let spartan = owners.spartan.unwrap();
         assert_eq!(lifecycle_implementation(&selection), Some(owners.lifecycle));

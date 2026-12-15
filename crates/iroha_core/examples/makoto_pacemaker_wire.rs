@@ -348,8 +348,8 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
             let digest = att_digest(&net.crypto, justify, parent);
             lines.push(format!(
                 "att {n} {} {} = {}",
-                justify.map_or("-".to_owned(), |tc| hex(&enc(tc))),
-                parent.map_or("-".to_owned(), |qc| hex(&enc(qc))),
+                justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc))),
+                parent.map_or_else(|| "-".to_owned(), |qc| hex(&enc(qc))),
                 hex(digest.as_bytes())
             ));
         }
@@ -386,7 +386,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         };
         lines.push(format!(
             "justify {n} {view} {} = {defect}",
-            justify.map_or("-".to_owned(), |tc| hex(&enc(tc)))
+            justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc)))
         ));
     }
 }
@@ -470,7 +470,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let full = r;
     let mut bad: Vec<SafetyRecord> = Vec::new();
     let mut x = fresh.clone();
-    x.prepare_signature = full.prepare_signature;
+    x.prepare_signature = full.prepare_signature.clone();
     bad.push(x);
     let mut x = full.clone();
     x.lock.as_mut().unwrap().kind = VoteKind::Commit;
@@ -507,7 +507,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.prepare.as_mut().unwrap().result = Hash32([0x54; 32]);
     bad.push(x);
     let mut x = full.clone();
-    x.proposal_signature = x.prepare_signature;
+    x.proposal_signature = x.prepare_signature.clone();
     bad.push(x);
     let mut inputs: Vec<Vec<u8>> = good
         .iter()
@@ -607,4 +607,15 @@ fn main() {
     }
     fs::write(out.join("vectors.txt"), lines.join("\n") + "\n").unwrap();
     eprintln!("{} vectors", lines.len());
+}
+
+#[test]
+fn missing_certificates_use_dash_in_wire_vectors() {
+    let out = tempfile::tempdir().unwrap();
+    let net = Net::new(4, out.path());
+    let mut lines = Vec::new();
+    let formed = form_lines(&net, &mut lines);
+    tc_lines(&net, &formed, &mut lines);
+    assert!(lines.iter().any(|line| line.starts_with("att 4 - - = ")));
+    assert!(lines.iter().any(|line| line == "justify 4 0 - = None"));
 }

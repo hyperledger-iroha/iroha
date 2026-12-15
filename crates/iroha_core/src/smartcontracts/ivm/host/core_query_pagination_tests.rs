@@ -268,12 +268,27 @@ fn execute_query_syscall_charges_sorted_queries_by_scanned_items() {
     .expect("measure sorted query execution");
     let ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
     vm.set_register(10, ptr);
+    let before_gas = vm.remaining_gas();
+    let cause = crate::execution_attempt::with_refused_execution_reservations(|| {
+        host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
+    })
+    .expect_err("refusing the sorted result buffer must defer the syscall");
+    assert_eq!(cause.metered_gas(), None);
+    assert!(matches!(
+        cause,
+        ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
+            ivm::error::ExecutionDeferral::AllocationUnavailable
+        ))
+    ));
+    assert_eq!(vm.register(10), ptr);
+    assert_eq!(vm.remaining_gas(), before_gas);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
         .expect("query syscall");
     let out_ptr = vm.register(10);
     let tlv = vm.memory.validate_tlv(out_ptr).expect("output tlv");
     let response: QueryResponse = norito::decode_from_bytes(tlv.payload).expect("decode response");
+    assert_eq!(response, expected_execution.response);
     let QueryResponse::Iterable(output) = response else {
         panic!("expected iterable query response");
     };

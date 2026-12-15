@@ -134,7 +134,7 @@ entrypoint's exact typed permission before argument decoding, VM execution, or
 proof verification. The authorization context binds the authority, permission,
 contract address, code hash, and complete alias record. This rule is identical
 for direct `ContractCall`, raw-IVM and `ContractCall` trigger callbacks, nested
-contract calls, transaction overlays, and proved-overlay replay.
+contract calls and transaction overlays.
 
 Authorization at dispatch is not a durable-write lease. Before each queued
 instruction or state write is applied, the overlay revalidates the permission

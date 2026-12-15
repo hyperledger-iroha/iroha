@@ -6,9 +6,8 @@ mode, the QR payload of every account class. Torii renders that code with the in
 (`crates/iroha_torii_shared/src/qr.rs`); this script is the independent reading side. It takes
 the SVG document that `GET /v1/explorer/accounts/{account_id}/qr` returns, rebuilds the module
 matrix, and reads the symbol by the rules of ISO/IEC 18004: format information, mask removal,
-codeword placement, block de-interleaving, a Reed-Solomon syndrome check of every block, and
-the byte-mode segments. It corrects nothing: a rendered symbol has no damage, so any symbol
-that is not exactly valid is refused.
+codeword placement, block de-interleaving, a Reed-Solomon syndrome check of every block,
+the UTF-8 ECI and a single byte segment. The reader rejects any damage.
 
 Usage:
     account_qr_roundtrip.py --svg FILE --expect LITERAL
@@ -31,6 +30,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import account_id_commitment_vectors as reference  # noqa: E402
 
 QUIET_ZONE_MODULES = 4
 LEVELS = "LMQH"
@@ -71,13 +77,38 @@ MASKS = (
     lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
 )
 
-_SVG_VIEW_BOX = re.compile(r'viewBox="0 0 (\d+) (\d+)"')
+_SVG_VIEW_BOX = re.compile(r'viewBox="0 0 ([0-9]{1,3}) ([0-9]{1,3})"')
 _SVG_PATH = re.compile(r'<path d="([^"]*)"')
-_SVG_MODULE = re.compile(r"M(\d+),(\d+)h1v1h-1z")
+_SVG_MODULE = re.compile(r"M([0-9]{1,3}),([0-9]{1,3})h1v1h-1z")
+_ACCOUNT_SVG = re.compile(
+    r'<svg xmlns="http://www\.w3\.org/2000/svg" width="192" height="192" '
+    r'viewBox="0 0 [0-9]+ [0-9]+" shape-rendering="crispEdges">'
+    r'<rect width="100%" height="100%" fill="#FFFFFF"/><path d="[^"]*" fill="#000000"/></svg>'
+)
+RESPONSE_FIELDS = {
+    "canonical_id": str, "literal": str, "network_prefix": int, "error_correction": str,
+    "modules": int, "qr_version": int, "svg": str,
+}
+
+
+def sentinel_for(network_prefix: int) -> str:
+    """Return the exact I105 sentinel for a chain discriminant."""
+    return {753: "sora", 369: "test", 0: "dev"}.get(network_prefix, f"n{network_prefix}")
 
 
 class QrReadError(ValueError):
     """The input is not an exactly valid byte-mode QR Code symbol."""
+
+
+def parse_response(raw: bytes) -> dict:
+    """Read a response without silently overwriting repeated fields."""
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise QrReadError("duplicate account QR response field")
+        return record
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
 
 
 @dataclass(frozen=True)
@@ -107,7 +138,7 @@ def modules_from_svg(svg: str) -> list[list[bool]]:
     squares = _SVG_MODULE.findall(data)
     if "".join(f"M{x},{y}h1v1h-1z" for x, y in squares) != data:
         raise QrReadError("the SVG path holds something other than unit module squares")
-    if width < 21:
+    if not 21 <= width <= 177 or (width - 17) % 4:
         raise QrReadError(f"the SVG view box leaves a symbol of width {width}")
     modules = [[False] * width for _ in range(width)]
     for column, row in squares:
@@ -334,26 +365,30 @@ def read_symbol(modules: list[list[bool]]) -> Symbol:
         if not _syndromes_are_zero(data[index] + checks[index], check):
             raise QrReadError(f"error-correction block {index} is not a code word")
 
-    payload_bits = "".join(f"{codeword:08b}" for block in data for codeword in block)
-    count_bits = 8 if version <= 9 else 16
-    payload = bytearray()
-    cursor = 0
-    while len(payload_bits) - cursor >= 4:
-        mode = payload_bits[cursor:cursor + 4]
-        cursor += 4
-        if mode == "0000":
-            break
-        if mode != "0100":
-            raise QrReadError(f"segment mode {mode} is not byte mode")
-        if len(payload_bits) - cursor < count_bits:
-            raise QrReadError("a byte segment has no character count")
-        count = int(payload_bits[cursor:cursor + count_bits], 2)
-        cursor += count_bits
-        if len(payload_bits) - cursor < count * 8:
-            raise QrReadError("a byte segment is longer than the symbol")
-        payload += int(payload_bits[cursor:cursor + count * 8] or "0", 2).to_bytes(count, "big")
-        cursor += count * 8
-    return Symbol(version=version, level=level, mask=mask, payload=bytes(payload))
+    words = bytes(codeword for block in data for codeword in block)
+    return Symbol(version=version, level=level, mask=mask, payload=_account_segment(words, version))
+
+
+def _account_segment(words: bytes, version: int) -> bytes:
+    """Read the sole text segment and verify the remainder of the data region."""
+    # ECI mode 0111, assignment 26, byte mode 0100. This makes the count byte-aligned.
+    start = 3 if version <= 9 else 4
+    if words[:2] != b"\x71\xa4" or len(words) < start:
+        raise QrReadError("expected UTF-8 ECI followed by a byte segment")
+    end = start + int.from_bytes(words[2:start], "big")
+    if end > len(words):
+        raise QrReadError("byte segment exceeds the symbol")
+    # If any room remains the terminator and byte alignment fill a zero byte.
+    if end < len(words) and (words[end] != 0 or any(
+        byte != (0xEC, 0x11)[index % 2] for index, byte in enumerate(words[end + 1:])
+    )):
+        raise QrReadError("unexpected additional segment or invalid padding")
+    payload = words[start:end]
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise QrReadError("invalid UTF-8 payload") from error
+    return payload
 
 
 def read_svg(svg: str) -> Symbol:
@@ -374,8 +409,35 @@ def check_round_trip(svg: str, literal: str) -> tuple[Symbol, list[str]]:
 
 def check_response(body: dict) -> tuple[Symbol, list[str]]:
     """Check the JSON body of `GET /v1/explorer/accounts/{account_id}/qr`."""
+    if not isinstance(body, dict):
+        raise QrReadError("expected a response object")
+    for key, kind in RESPONSE_FIELDS.items():
+        if type(body.get(key)) is not kind:
+            raise QrReadError(f"missing or invalid {key}")
+    if body.keys() != RESPONSE_FIELDS.keys():
+        raise QrReadError("unexpected account QR fields")
+    if not 0 <= body["network_prefix"] <= 65535:
+        raise QrReadError("invalid network_prefix")
     literal = body["literal"]
-    symbol, problems = check_round_trip(body["svg"], literal)
+    try:
+        symbol, problems = check_round_trip(body["svg"], literal)
+    except UnicodeEncodeError as error:
+        raise QrReadError("invalid Unicode in account literal") from error
+    if body["modules"] != 192 or not _ACCOUNT_SVG.fullmatch(body["svg"]):
+        problems.append("expected the 192-pixel account SVG with one black path on white")
+    sentinel = sentinel_for(body["network_prefix"])
+    if not 67 <= len(literal) <= 72:
+        problems.append("invalid I105 commitment length")
+    elif not literal.startswith(sentinel):
+        problems.append(f"the literal does not start with the sentinel {sentinel!r}")
+    else:
+        try:
+            identifier = reference.i105_decode(literal, sentinel)
+        except (reference.IdError, KeyError, ValueError):
+            problems.append(f"invalid I105 commitment for sentinel {sentinel!r}")
+        else:
+            if reference.i105_encode(identifier, sentinel) != literal:
+                problems.append("noncanonical I105 commitment")
     if body["canonical_id"] != literal:
         problems.append("the literal is not the canonical account ID")
     if symbol.version != body["qr_version"]:
@@ -386,6 +448,12 @@ def check_response(body: dict) -> tuple[Symbol, list[str]]:
         problems.append(
             f"the symbol has level {symbol.level}, the response says {body['error_correction']}"
         )
+    if body["error_correction"] != "M":
+        problems.append(f"the response says level {body['error_correction']!r}, not M")
+    if symbol.level != "M":
+        problems.append(f"the symbol has level {symbol.level}, not M")
+    elif symbol.version != reference.qr_version_m(len(symbol.payload)):
+        problems.append("the symbol is not the smallest level M version for UTF-8 ECI")
     return symbol, problems
 
 
@@ -394,7 +462,7 @@ def fetch_response(torii: str, account: str, timeout: float) -> dict:
     url = f"{torii.rstrip('/')}/v1/explorer/accounts/{urllib.parse.quote(account, safe='')}/qr"
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        return json.loads(response.read().decode("utf-8"))
+        return parse_response(response.read())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -416,8 +484,7 @@ def main(argv: list[str] | None = None) -> int:
             literal = args.expect
         else:
             if args.response is not None:
-                with open(args.response, encoding="utf-8") as handle:
-                    body = json.load(handle)
+                body = parse_response(Path(args.response).read_bytes())
             else:
                 if args.account is None:
                     parser.error("--torii needs --account")
@@ -427,12 +494,14 @@ def main(argv: list[str] | None = None) -> int:
                     detail = error.read().decode("utf-8", errors="replace").strip()
                     print(f"FAIL: the node answered HTTP {error.code}: {detail}", file=sys.stderr)
                     return 1
+                if not isinstance(body, dict):
+                    raise QrReadError("expected a response object")
                 if body.get("literal") != args.account:
                     print(f"FAIL: the node answered for {body.get('literal')!r}", file=sys.stderr)
                     return 1
             symbol, problems = check_response(body)
             literal = body["literal"]
-    except QrReadError as error:
+    except (QrReadError, json.JSONDecodeError, UnicodeDecodeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     for problem in problems:

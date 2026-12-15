@@ -504,7 +504,13 @@ impl<'a> DeserializePayload<'a> for BigInt {
     }
     fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, NoritoError> {
         let slice = ncore::payload_slice(archived)?;
-        let (value, _) = <BigInt as DecodeFromSlice>::decode_from_slice(slice)?;
+        let (value, used) = <BigInt as DecodeFromSlice>::decode_from_slice(slice)?;
+        // The fixed u32 length and minimal signed bytes were both checked above.
+        // Record a complete field so Norito need not serialize it again. Keep the
+        // original comparison and its charges under any encoder work accounting.
+        if used == slice.len() && !ncore::encode_work_accounting_active() {
+            ncore::note_payload_access(slice, used);
+        }
         Ok(value)
     }
 }
@@ -646,28 +652,24 @@ pub(crate) struct CanonicalNativeDigits {
 impl CanonicalNativeDigits {
     pub(crate) fn from_payload(payload: &[u8]) -> Self {
         let negative = payload.last().is_some_and(|byte| *byte & 0x80 != 0);
-        let mut scratch = [0_u8; MAX_ENCODED_BYTES];
-        scratch[..payload.len()].copy_from_slice(payload);
-        if negative {
-            let mut carry = true;
-            for byte in &mut scratch[..payload.len()] {
-                let (next, overflow) = (!*byte).overflowing_add(u8::from(carry));
-                *byte = next;
-                carry = overflow;
+        const WIDTH: usize = core::mem::size_of::<NativeBigDigit>();
+        let mut digits = [0; MAX_ENCODED_BYTES / WIDTH];
+        let mut len = 0;
+        let mut carry = negative;
+        // Sign-extend the partial high digit before taking the magnitude. The add-one
+        // carry crosses whole native digits for negative multiples of the radix.
+        // Track the last nonzero digit as we go, so short mantissas never scan 4096 bits.
+        for (index, chunk) in payload.chunks(WIDTH).enumerate() {
+            let mut bytes = [if negative { 0xff } else { 0 }; WIDTH];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            let mut digit = NativeBigDigit::from_le_bytes(bytes);
+            if negative {
+                (digit, carry) = (!digit).overflowing_add(NativeBigDigit::from(carry));
             }
-        }
-        let magnitude_bytes = scratch
-            .iter()
-            .rposition(|&byte| byte != 0)
-            .map_or(0, |index| index + 1);
-        let digit_bytes = core::mem::size_of::<NativeBigDigit>();
-        let len = magnitude_bytes.div_ceil(digit_bytes);
-        let mut digits = [0; MAX_ENCODED_BYTES / core::mem::size_of::<NativeBigDigit>()];
-        for (digit, chunk) in digits[..len]
-            .iter_mut()
-            .zip(scratch.chunks_exact(digit_bytes))
-        {
-            *digit = NativeBigDigit::from_le_bytes(chunk.try_into().expect("fixed native digit"));
+            digits[index] = digit;
+            if digit != 0 {
+                len = index + 1;
+            }
         }
         Self {
             digits,
@@ -688,10 +690,23 @@ impl CanonicalNativeDigits {
     }
     #[allow(unsafe_code)]
     fn materialize(self) -> Result<BigInt, ncore::Error> {
+        // Ordinary decoding charges the same native magnitude even when
+        // num-bigint can store its only digit inline. Prepared quantities
+        // continue to allocate their separately admitted exact backing.
         self.reserve_decode_backing()?;
         let layout = self.allocation_layout();
         if layout.size() == 0 {
             return Ok(BigInt::zero());
+        }
+        let sign = if self.negative {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        if let &[digit] = self.as_slice() {
+            return Ok(BigInt {
+                inner: InnerBigInt::from_biguint(sign, InnerBigUint::from(digit)),
+            });
         }
         // SAFETY: exact nonzero native layout, null is retained as allocator refusal.
         let pointer = unsafe { std::alloc::alloc(layout) };
@@ -708,11 +723,6 @@ impl CanonicalNativeDigits {
         }
         debug_assert_eq!(digits.len(), digits.capacity());
         debug_assert_ne!(digits.last(), Some(&0));
-        let sign = if self.negative {
-            num_bigint::Sign::Minus
-        } else {
-            num_bigint::Sign::Plus
-        };
         let inner = InnerBigInt::from_biguint(sign, InnerBigUint::from_native_digits(digits));
         Ok(BigInt { inner })
     }
@@ -728,6 +738,126 @@ impl<'a> DecodeFromSlice<'a> for BigInt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_bigint_fields_preserve_prefix_checks_and_metered_comparisons() {
+        for value in [BigInt::zero(), BigInt::one(), BigInt::from(-129_i64)] {
+            let mut bytes = norito::codec::Encode::encode(&value);
+            let used = bytes.len();
+            assert_eq!(
+                ncore::decode_field_canonical::<BigInt>(&bytes).unwrap(),
+                (value.clone(), used)
+            );
+            let limits = ncore::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: 0,
+                max_operations: usize::MAX,
+                max_depth: usize::MAX,
+            };
+            assert!(matches!(
+                ncore::with_bounded_encode_work(
+                    limits,
+                    || ncore::decode_field_canonical::<BigInt>(&bytes)
+                ),
+                Err(ncore::BoundedEncodeWorkError::Refused(
+                    ncore::EncodeWorkRefusal::ByteVisits
+                ))
+            ));
+            bytes.push(0);
+            assert!(matches!(
+                ncore::decode_field_canonical::<BigInt>(&bytes),
+                Err(ncore::Error::LengthMismatch)
+            ));
+            assert_eq!(
+                ncore::decode_field_prefix::<BigInt>(&bytes).unwrap(),
+                (value, used)
+            );
+        }
+        for bytes in [[2, 0, 0, 0, 1, 0], [2, 0, 0, 0, 0xff, 0xff]] {
+            assert!(ncore::decode_field_canonical::<BigInt>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_decode_keeps_native_digit_charges_at_signed_boundaries() {
+        let radix = i128::from(NativeBigDigit::MAX) + 1;
+        let limits =
+            |bytes| ncore::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+        for value in [
+            -radix,
+            1 - radix,
+            -radix / 2,
+            -129,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            radix / 2,
+            radix - 1,
+            radix,
+        ] {
+            let expected = BigInt::from(value);
+            let bytes = norito::codec::Encode::encode(&expected);
+            let charge = expected.admission_clone_layout().unwrap().size();
+            let decode = || BigInt::decode_from_slice(&bytes);
+            let ((result, inner), outer) =
+                ncore::with_decode_limits_measured(limits(charge), || {
+                    ncore::with_decode_limits_measured(limits(charge), decode)
+                });
+            assert_eq!(result.unwrap(), (expected, bytes.len()));
+            assert_eq!(inner.total_allocated_bytes(), charge);
+            assert_eq!(outer.total_allocated_bytes(), charge);
+            if charge != 0 {
+                let (result, usage) =
+                    ncore::with_decode_limits_measured(limits(charge - 1), decode);
+                assert!(matches!(
+                    result,
+                    Err(ncore::Error::TotalAllocationExceeded { attempted, limit })
+                    if attempted == charge as u64 && limit == attempted - 1
+                ));
+                assert_eq!(usage.total_allocated_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn native_magnitudes_match_signed_bytes_and_exact_allocation_at_every_width() {
+        // In particular, test empty input, high sign-only bytes, carries across zero
+        // digits, partial high digits, and both signed endpoints at the protocol cap.
+        for width in 0..=MAX_ENCODED_BYTES {
+            for (fill, top) in [
+                (0, 1),
+                (0xff, 0),
+                (0xff, 0x7f),
+                (0, 0x80),
+                (0, 0xff),
+                (0xaa, 0xa5),
+            ] {
+                let mut bytes = vec![fill; width];
+                if let Some(last) = bytes.last_mut() {
+                    *last = top;
+                }
+                let expected = BigInt::from_twos_bytes(&bytes).unwrap();
+                let payload = expected.to_twos_bytes();
+                let digits = CanonicalNativeDigits::from_payload(&payload);
+                let layout = expected.admission_clone_layout().unwrap();
+                assert_eq!(digits.allocation_layout(), layout);
+                let limits = ncore::DecodeLimits::new(
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                    layout.size(),
+                    usize::MAX,
+                );
+                let (actual, usage) =
+                    ncore::with_decode_limits_measured(limits, || digits.materialize());
+                assert_eq!(usage.total_allocated_bytes(), layout.size());
+                assert_eq!(actual.unwrap(), expected);
+            }
+        }
+    }
+
     #[test]
     #[allow(unsafe_code)]
     fn admitted_clone_uses_exact_native_digit_layout_and_refuses_allocator() {

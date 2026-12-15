@@ -743,7 +743,6 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/state_value.rs",
         SyscallTrap: [DecodeError, NoritoInvalid, OutOfMemory],
-        LocalDeferral: [ExecutionDeferred],
     ),
     producer!(
         "crates/ivm/src/sum.rs",

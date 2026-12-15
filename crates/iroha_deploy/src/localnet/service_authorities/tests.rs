@@ -15,6 +15,26 @@ fn prepared(root: &Path) -> PreparedLocalnet {
 }
 
 #[test]
+fn configured_execution_policy_binds_the_chain_and_tle_limits() {
+    let mut config = crate::sora_network::parse_localnet_peer_config(
+        include_str!("../../../../iroha_config/tests/fixtures/base.toml"),
+        None,
+    )
+    .expect("parse the shared node fixture");
+    let fees = &config.nexus.fees;
+    let signed = configured_execution_policy(&config, fees).unwrap();
+    let original = config.common.chain.clone();
+    config.common.chain = iroha_model_base::chain::ChainId::from("relabeled");
+    assert_ne!(configured_execution_policy(&config, fees).unwrap(), signed);
+    config.common.chain = original;
+    config
+        .gov
+        .parliament_tle_key_lifecycle
+        .session_lifetime_blocks += 1;
+    assert_ne!(configured_execution_policy(&config, fees).unwrap(), signed);
+}
+
+#[test]
 fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_operations() {
     let seed = [0x73; 32];
     let pair = KeyPair::try_from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519).unwrap();

@@ -247,10 +247,8 @@ fn prove_leg(
         secrets,
     )
     .unwrap();
-    statement.old_root = plan.old_root;
-    statement.new_root = plan.new_root;
-    statement.old_epoch = plan.old_epoch;
-    statement.new_epoch = plan.new_epoch;
+    statement.anchor_root = plan.anchor_root;
+    statement.anchor_epoch = plan.anchor_epoch;
     fixture
         .ledger
         .notes
@@ -323,10 +321,8 @@ fn prove_leg(
         }
     };
     let delta = &mut evidence.deltas[index];
-    delta.old_root = statement.old_root;
-    delta.new_root = statement.new_root;
-    delta.old_epoch = statement.old_epoch;
-    delta.new_epoch = statement.new_epoch;
+    delta.anchor_root = statement.anchor_root;
+    delta.anchor_epoch = statement.anchor_epoch;
     delta.nullifiers.clone_from(&statement.nullifiers);
     delta
         .output_commitments
@@ -537,8 +533,8 @@ fn check_upload_refusals(
     root: &Path,
     height: u64,
 ) {
-    // Isolate admission from proof binding. Vary the sponsor and its bound
-    // policy together while retaining the original priced bundle identifier.
+    // Keep the original bundle ID and leg proofs fixed. Rebuild only the
+    // material so each threshold has a correctly bound sponsor and policy.
     {
         use crate::state::private_swap_execution::PricedCommitteeViewV1;
         use iroha_data_model::{
@@ -559,21 +555,21 @@ fn check_upload_refusals(
                 })
                 .collect();
             let policy = MultisigPolicy::new(threshold, members).unwrap();
-            let original = &upload.intent.material;
+            let material = &upload.intent.material;
             intent.material = PrivateSettlementProofIntentV1::new(
-                original.network_id,
-                original.authority_context_height,
-                original.expiry_height,
+                material.network_id,
+                material.authority_context_height,
+                material.expiry_height,
                 AccountId::new_multisig(policy.clone()),
                 Some(policy.clone()),
                 upload.intent.public_fee_intent.clone(),
-                original.reimbursement_terms_commitment,
-                original.reimbursement_leg_ordinal,
-                original.legs.clone(),
+                material.reimbursement_terms_commitment,
+                material.reimbursement_leg_ordinal,
+                material.legs.clone(),
             )
-            .unwrap()
+            .expect("both thresholds bind their sponsor")
             .material;
-            assert_eq!(intent.material.sponsor_policy().unwrap(), Some(&policy));
+            assert_eq!(intent.material.sponsor_policy(), Ok(Some(&policy)));
             let changed = PricedAvailabilityRequestV1 {
                 intent: &intent,
                 ..upload

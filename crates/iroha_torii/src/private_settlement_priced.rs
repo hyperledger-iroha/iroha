@@ -204,7 +204,7 @@ fn new_work(
     {
         return Err(invalid());
     }
-    active_config_at_view(height, view)?;
+    private_settlement_admission_open_at_view_v1(height, view)?;
     Ok(())
 }
 

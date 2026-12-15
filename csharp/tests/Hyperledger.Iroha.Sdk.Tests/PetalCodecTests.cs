@@ -392,7 +392,7 @@ public sealed class PetalCodecTests
         Assert.Equal((19, 83), (PetalLanes.DDataLength, PetalLanes.FieldDataLength));
         Assert.Equal(105, PetalLanes.FieldWordLength);
         Assert.Equal(4, PetalLanes.SpareSectorCells);
-        Assert.Equal(21, PetalLanes.AtomsPerFrame);
+        Assert.Equal(20, PetalLanes.AtomsPerFrame);
         foreach (var lane in PetalLanes.DecodeOrder)
             Assert.Equal(PetalLanes.LaneHeaderLength + PetalLanes.AtomLength * PetalLanes.Atoms(lane), PetalLanes.DataLength(lane));
         Assert.Equal([PetalLane.D, PetalLane.F0, PetalLane.F1, PetalLane.F2, PetalLane.F3], PetalLanes.DecodeOrder);

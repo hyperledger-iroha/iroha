@@ -30,8 +30,8 @@ public struct PetalFrameView: View {
 /// Plays a Petal stream: shows frame `startFrame`, `startFrame + 1`, … at
 /// `framesPerSecond`, looping over the 16-bit frame counter forever.
 ///
-/// Any receiver can join at any moment: lane `D` repeats the beacon every
-/// fourth frame and every other frame carries fresh fountain atoms. Keep the
+/// Each frame sends fresh atoms and a rotating field beacon. Lane `D`
+/// repeats the beacon every fourth frame. Keep the
 /// rate well below the camera rate so each frame is captured whole at least
 /// once; the default suits 30 fps phone cameras.
 public struct PetalStreamView: View {

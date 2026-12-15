@@ -50,7 +50,7 @@ const FROZEN_INPUTS: &str = include_str!("apz1_pinned_inputs_v1.hex");
 const PINNED_SEED: u64 = 741;
 /// SHA-256 of the entire canonical seed-741 proof over [`FROZEN_INPUTS`].
 const PINNED_PROOF_SHA256: &str =
-    "15599cb50481b1faf68752d70f3d19ad3e97d224d8175f6fde033e572b1a680a";
+    "2ff25a6d6dce26286c1f08ef00ee6e0aa8c3324855cc9ffdb7737e73ea5aaa3d";
 /// Canonical APZ1 proof length under the 138-coefficient profile.
 const PINNED_PROOF_BYTES: usize = 2_527_280;
 

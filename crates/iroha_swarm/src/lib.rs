@@ -2,6 +2,7 @@
 mod base64_standard;
 #[cfg(test)]
 mod error_tests;
+mod first_boot;
 mod path;
 mod peer;
 mod schema;
@@ -14,6 +15,9 @@ pub const CONTAINER_DATA_DIR: &str = "/var/lib/iroha";
 pub const CONTAINER_SECRETS_DIR: &str = "/var/lib/iroha/secrets";
 /// Name of the secrets directory in the fixed `data_dir` layout.
 const DATA_DIR_SECRETS: &str = "secrets";
+/// State directory of a prepared validator inside its container (`<data_dir>/state`), where the
+/// bundle generator arms its first-boot token.
+const CONTAINER_STATE_DIR: &str = "/var/lib/iroha/state";
 const CHAIN_ID: &str = "00000000-0000-0000-0000-000000000000";
 const BASE_PORT_P2P: u16 = 1337;
 const BASE_PORT_API: u16 = 8080;
@@ -105,6 +109,13 @@ pub enum Error {
     },
     /// Prepared validator {index} safety-record directory `{path}` must be a normalized portable path below the container data directory and outside its secrets.
     InvalidPreparedRecordsDir {
+        /// Zero-based validator index.
+        index: usize,
+        /// Invalid container path.
+        path: String,
+    },
+    /// Prepared validator {index} installation log `{path}` must be a normalized portable path below the container data directory and outside its secrets.
+    InvalidPreparedInstallationLog {
         /// Zero-based validator index.
         index: usize,
         /// Invalid container path.
@@ -221,6 +232,10 @@ impl std::fmt::Display for Error {
                 formatter,
                 "Prepared validator {index} safety-record directory `{path}` must be a normalized portable path below the container data directory and outside its secrets."
             ),
+            Self::InvalidPreparedInstallationLog { index, path } => write!(
+                formatter,
+                "Prepared validator {index} installation log `{path}` must be a normalized portable path below the container data directory and outside its secrets."
+            ),
             Self::DuplicatePreparedDataDir { index } => write!(
                 formatter,
                 "Prepared validator {index} shares its node data directory with another validator."
@@ -321,10 +336,16 @@ pub struct PreparedDataDir {
     /// The validator's safety-record directory inside the container, below
     /// [`CONTAINER_DATA_DIR`] and outside [`CONTAINER_SECRETS_DIR`].
     ///
-    /// The launcher passes `--sumeragi-assert-fresh-key` exactly while this directory does not
-    /// exist, as the generated localnet `start.sh` does: on the first start of a fresh network
-    /// and never once the validator has safety records.
+    /// With [`Self::installation_log`] it is the consensus history the launcher checks before
+    /// it consumes the validator's first-boot token. As the generated localnet `start.sh` does,
+    /// the launcher passes `--sumeragi-assert-fresh-key` only by consuming the empty token
+    /// `state/sumeragi-first-boot` the bundle generator armed, before any history exists.
+    /// Missing history alone never asserts freshness: without history and without a token the
+    /// container refuses to start and names the quarantine and key-rotation choices.
     pub records_dir: String,
+    /// The validator's key installation log inside the container, below
+    /// [`CONTAINER_DATA_DIR`] and outside [`CONTAINER_SECRETS_DIR`].
+    pub installation_log: String,
 }
 /// One byte-exact runtime file materialized through a Compose config.
 #[derive(Debug)]
@@ -404,6 +425,7 @@ struct PreparedDataDirSource {
     source: path::RelativePath,
     secrets: path::RelativePath,
     records_dir: String,
+    installation_log: String,
 }
 #[derive(Debug)]
 struct PreparedRuntimeSource {
@@ -449,9 +471,9 @@ impl PeerSettings {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     }
-    /// A safety-record directory the launcher may test in its shell command: a normalized
+    /// A consensus-history path the launcher may test in its shell command: a normalized
     /// path of portable segments below the container data directory and outside its secrets.
-    fn is_valid_records_dir(path: &str) -> bool {
+    fn is_valid_history_path(path: &str) -> bool {
         let Some(relative) = path
             .strip_prefix(CONTAINER_DATA_DIR)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -718,10 +740,16 @@ impl PeerSettings {
                     if !secret_files.is_empty() {
                         return Err(Error::PreparedDataDirWithSecretFiles { index });
                     }
-                    if !Self::is_valid_records_dir(&data_dir.records_dir) {
+                    if !Self::is_valid_history_path(&data_dir.records_dir) {
                         return Err(Error::InvalidPreparedRecordsDir {
                             index,
                             path: data_dir.records_dir,
+                        });
+                    }
+                    if !Self::is_valid_history_path(&data_dir.installation_log) {
+                        return Err(Error::InvalidPreparedInstallationLog {
+                            index,
+                            path: data_dir.installation_log,
                         });
                     }
                     let source = path::AbsolutePath::new(&data_dir.source_path)?;
@@ -734,6 +762,7 @@ impl PeerSettings {
                         source: source.relative_to(target_dir)?,
                         secrets: secrets.relative_to(target_dir)?,
                         records_dir: data_dir.records_dir,
+                        installation_log: data_dir.installation_log,
                     })
                 })
                 .transpose()?;
@@ -903,8 +932,9 @@ impl From<path::Error> for Error {
 mod tests {
     #![allow(clippy::too_many_lines, clippy::needless_raw_string_hashes)]
     use crate::{
-        CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, PreparedDataDir, PreparedGenesisArtifacts,
-        PreparedRuntimeFile, PreparedSecretFile, PreparedValidator, Swarm, base64_standard,
+        CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, CONTAINER_STATE_DIR, PreparedDataDir,
+        PreparedGenesisArtifacts, PreparedRuntimeFile, PreparedSecretFile, PreparedValidator,
+        Swarm, base64_standard,
         peer::{self, PeerOverride},
     };
     const IMAGE: &str = "hyperledger/iroha:dev";
@@ -2073,6 +2103,7 @@ mod tests {
         );
     }
     const RECORDS_DIR: &str = "/var/lib/iroha/state/kura-sumeragi-records";
+    const INSTALLATION_LOG: &str = "/var/lib/iroha/state/kura-sumeragi-installation.log";
     fn data_dir_validators(bundle: &std::path::Path) -> Vec<PreparedValidator> {
         (0_u16..4)
             .map(|index| {
@@ -2081,6 +2112,7 @@ mod tests {
                 validator.data_dir = Some(PreparedDataDir {
                     source_path: bundle.join("nodes").join(format!("peer{index}")),
                     records_dir: RECORDS_DIR.to_owned(),
+                    installation_log: INSTALLATION_LOG.to_owned(),
                 });
                 validator
             })
@@ -2125,13 +2157,19 @@ mod tests {
             crate::DATA_DIR_SECRETS,
             iroha_config::parameters::defaults::data_dir::SECRETS_DIR
         );
-        assert!(
-            RECORDS_DIR.starts_with(&format!(
-                "{CONTAINER_DATA_DIR}/{}/",
+        assert_eq!(
+            CONTAINER_STATE_DIR,
+            format!(
+                "{CONTAINER_DATA_DIR}/{}",
                 iroha_config::parameters::defaults::data_dir::STATE_DIR
-            )),
-            "safety records live in the node state directory"
+            )
         );
+        for history in [RECORDS_DIR, INSTALLATION_LOG] {
+            assert!(
+                history.starts_with(&format!("{CONTAINER_STATE_DIR}/")),
+                "consensus history lives in the node state directory"
+            );
+        }
     }
     #[test]
     fn prepared_mode_mounts_each_node_data_dir_with_its_secrets_as_read_only_files() {
@@ -2188,18 +2226,27 @@ mod tests {
                 .count(),
             4
         );
-        // The launcher mirrors the generated `start.sh`.
+        // The launcher mirrors the generated `start.sh`: only the consumed first-boot token
+        // asserts key freshness, and missing history alone refuses.
+        let decision =
+            crate::first_boot::start_decision(CONTAINER_STATE_DIR, RECORDS_DIR, INSTALLATION_LOG)
+                .replace('$', "$$");
         assert_eq!(
             output
                 .matches(&format!(
-                    "umask 077 && cd {CONTAINER_DATA_DIR} && FRESH_KEY= && \
-                     if [ ! -d {RECORDS_DIR} ]; then FRESH_KEY=--sumeragi-assert-fresh-key; fi && \
-                     exec env -i "
+                    "umask 077 && cd {CONTAINER_DATA_DIR} && {decision}exec env -i "
                 ))
                 .count(),
             4,
             "{output}"
         );
+        assert_eq!(
+            output
+                .matches("rm -f /var/lib/iroha/state/sumeragi-first-boot && sync")
+                .count(),
+            4
+        );
+        assert!(!output.contains("if [ ! -d"), "{output}");
         assert_eq!(output.matches(" $$FRESH_KEY").count(), 4);
         assert_eq!(output.matches("--config /config/peer.toml").count(), 4);
         assert_eq!(output.matches("--config-blake3 ").count(), 4);
@@ -2220,7 +2267,13 @@ mod tests {
             "{output}"
         );
         assert!(!output.contains("irohad0_data"));
-        assert_eq!(output.matches("--sumeragi-assert-fresh-key").count(), 3);
+        // Only the three prepared data directories carry the first-boot rule.
+        assert_eq!(
+            output
+                .matches("FRESH_KEY=--sumeragi-assert-fresh-key;")
+                .count(),
+            3
+        );
         assert_eq!(
             output
                 .matches(&format!("target: {CONTAINER_SECRETS_DIR}"))
@@ -2260,6 +2313,28 @@ mod tests {
                         if path == records_dir
                 ),
                 "safety-record directory {records_dir:?} must be refused"
+            );
+        }
+        for installation_log in [
+            "",
+            "/var/lib/iroha",
+            "/var/lib/iroha/secrets/log",
+            "/var/lib/iroha/state/log; rm -rf /",
+            "/storage/kura-sumeragi-installation.log",
+        ] {
+            let mut validators = data_dir_validators(&bundle);
+            validators[2]
+                .data_dir
+                .as_mut()
+                .expect("data_dir fixture")
+                .installation_log = installation_log.to_owned();
+            assert!(
+                matches!(
+                    render_prepared(validators, &bundle, &deployment),
+                    Err(crate::Error::InvalidPreparedInstallationLog { index: 2, ref path })
+                        if path == installation_log
+                ),
+                "installation log {installation_log:?} must be refused"
             );
         }
         let mut shared = data_dir_validators(&bundle);

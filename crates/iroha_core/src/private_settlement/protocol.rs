@@ -170,6 +170,66 @@ pub fn native_private_settlement_route_v1(
         .map_err(|_| PrivateSettlementCommitteeAuthorityErrorV1)
 }
 
+/// Resolve the exact native incarnation a registered bundle names, whether or not it still
+/// admits new anchors.
+///
+/// Finalize continues a bundle whose Register checked [`native_private_settlement_route_v1`];
+/// it needs the incarnation to exist, not to be open. A closing lane keeps its record, and the
+/// lane step holds its retirement while a registered bundle references it
+/// (`private_settlement_registered_incarnations_v1`). The conditions are those of the native
+/// route without the anchor window.
+///
+/// # Errors
+///
+/// Missing, universal, wrong-dataspace or substituted incarnation.
+pub fn private_settlement_route_incarnation_v1(
+    lanes: &SumeragiLaneState,
+    route: PrivateSettlementRouteV1,
+) -> Result<&SumeragiLaneRecord, PrivateSettlementCommitteeAuthorityErrorV1> {
+    lanes
+        .lane(route.lane_id)
+        .filter(|record| {
+            record.lane != iroha_model_base::topology::LaneId::SINGLE
+                && record.dataspace == route.dataspace_id
+                && Hash::from_marked_bytes(record.incarnation) == Some(route.lane_incarnation)
+        })
+        .ok_or(PrivateSettlementCommitteeAuthorityErrorV1)
+}
+
+/// The lane incarnations that registered private-settlement bundles reference.
+///
+/// Every leg of a registered bundle names its exact incarnation. While a bundle is registered
+/// (its Prepare locks are staged and neither Finalize, Abort nor expiry released them), the
+/// lane step keeps that incarnation's record past its retirement height so Finalize can still
+/// apply. The hold ends by the bundle's expiry, which Register bounded by the committed
+/// `max_expiry_blocks`, and the incarnation can no longer admit new bundles once it closes.
+pub(crate) fn private_settlement_registered_incarnations_v1(
+    staged_locks: &impl mv::storage::StorageReadOnly<
+        crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
+        crate::private_settlement::global_state::PrivateSettlementStagedLockRecordV1,
+    >,
+    lock_counts: &impl mv::storage::StorageReadOnly<Hash, usize>,
+) -> std::collections::BTreeSet<Hash> {
+    use crate::private_settlement::global_state::{
+        PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1,
+    };
+    let mut incarnations = std::collections::BTreeSet::new();
+    for (bundle_id, _) in lock_counts.iter() {
+        if let Some(PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. }) =
+            staged_locks.get(&PrivateSettlementStagedLockKeyV1::Bundle(*bundle_id))
+        {
+            incarnations.extend(
+                barrier
+                    .manifest
+                    .legs
+                    .iter()
+                    .map(|leg| leg.route.lane_incarnation),
+            );
+        }
+    }
+    incarnations
+}
+
 /// Validate one private-settlement authority against the consensus state.
 ///
 /// This is the authorization boundary behind restricted upload, Prepare, and

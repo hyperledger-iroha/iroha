@@ -562,11 +562,13 @@ private_root.anchor.read	GET	/v1/private-root/anchors/{height}	public	private_ro
 private_root.registration.read	GET	/v1/private-root/registration	public	private_root_owner_token	authenticated_protocol_principal	read	http	always	true	false	false	true
 private_settlement.auditor.approval	POST	/v1/nexus/private-settlements/legs/{payload_digest}/audit-approvals	public	identity_bound_signature	governed_auditor	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.auditor.capsule	POST	/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule	public	identity_bound_signature	governed_auditor	read	http	feature(app_api)	true	true	false	true
+private_settlement.auditor.retained_capsule	POST	/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule	public	identity_bound_signature	governed_auditor	read	http	feature(app_api)	true	true	false	true
 private_settlement.availability.share	POST	/v1/nexus/private-settlements/legs/availability-shares	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.bundle.receipt	GET	/v1/nexus/private-settlements/bundles/{bundle_id}/receipt	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 private_settlement.bundle.status	GET	/v1/nexus/private-settlements/bundles/{bundle_id}	public	torii_default	public	read	http	feature(app_api)	true	true	false	false
 private_settlement.bundle.submit	POST	/v1/nexus/private-settlements/bundles	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
 private_settlement.committee.proof	GET	/v1/nexus/private-settlements/legs/{payload_digest}/committee-proof	public	identity_bound_signature	validator_roster_member	read	http	feature(app_api)	true	true	false	true
+private_settlement.committee.retained_proof	POST	/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof	public	identity_bound_signature	validator_roster_member	read	http	feature(app_api)	true	true	false	true
 private_settlement.context	POST	/v1/nexus/private-settlements/context/{height}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 private_settlement.leg.status	GET	/v1/nexus/private-settlements/legs/{payload_digest}/status	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 private_settlement.leg.upload	POST	/v1/nexus/private-settlements/legs	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true

@@ -76,7 +76,7 @@ enum class PetalKanaLane(
  * | `P0`, `P1` polarity | 296 data tiles × 1 bit (light or dark) | 37 B | 20 B | 17 B |
  * | `K0`, `K1` glyph | 298 data tiles × 4 bits (one of sixteen katakana) | 149 B | 116 B | 33 B |
  *
- * A light tile is filled light with its glyph in ink; a dark tile is black with its glyph in pink.
+ * Light tiles use ink glyphs. Dark tiles use pink-to-ice glyphs on black.
  * Data tile `i` of a band (its tiles that are not pilots, in reading order) shows bit `i` of the
  * band's polarity codeword (most significant bit first; the last two data tiles, beyond the
  * codeword, are light) and nibble `i` of its glyph codeword (the high nibble of byte `i / 2` for

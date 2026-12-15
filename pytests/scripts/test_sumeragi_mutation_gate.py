@@ -497,15 +497,17 @@ def test_mutation_ids_select_one_rule_across_all_implementation_owners():
                  *gate.SDK_MUTATIONS, *gate.DEPLOY_MUTATIONS, *gate.TORII_MUTATIONS,
                  *gate.NORITO_MUTATIONS, *gate.P2P_MUTATIONS]
     assert len(gate.index_mutations(mutations)) == len(mutations)
-    core_and_daemon = gate.index_mutations([*gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS])
+    handshake_and_consensus = gate.index_mutations(
+        [*gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.P2P_MUTATIONS]
+    )
     rows = re.findall(
-        r"^\| (HC\d+|SC4) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE
+        r"^\| (HC\d+|SC4|NET\d+) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE
     )
     identifiers = [identifier for identifier, _ in rows]
     assert len(identifiers) == len(set(identifiers))
-    assert set(identifiers) == set(core_and_daemon)
+    assert set(identifiers) == set(handshake_and_consensus)
     for identifier, row in rows:
-        for name in core_and_daemon[identifier].tests:
+        for name in handshake_and_consensus[identifier].tests:
             assert name.rsplit("::", 1)[-1] in row, (identifier, name)
 
 
@@ -1533,11 +1535,10 @@ def test_physical_history_contention_ignores_logical_membership_release():
     assert 'sumeragi_core_mutation = "HC73"' in source.read_text()
 
 
-def test_opaque_host_and_replay_preserve_signed_staking_and_selected_sorafs_authority():
+def test_opaque_host_effects_preserve_signed_staking_and_selected_sorafs_authority():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC66"]
     assert rule.tests == (
         'executor::opaque_monetary_tests::raw_ivm_staking_trigger_requires_signed_monetary_plan',
-        'executor::opaque_monetary_tests::supplied_proved_staking_effects_require_signed_monetary_plan',
         'smartcontracts::isi::sorafs_authority::tests::delegated_trigger_cannot_exercise_selected_holder_credit_authority',
     )
     assert not rule.scenarios
@@ -6149,9 +6150,13 @@ def test_account_parser_carries_its_refusal_without_a_mutation_hook():
     assert 'Self::parse_encoded(input)?' in canonicalize
     assert '.map_err(AccountIdParseError::Address)' in canonicalize
     json_reader = named_rust_function(source, "account_id_from_json_str")
-    assert json_reader.index("reserve_account_literal_json_decode(value)?") < json_reader.index("AccountId::parse_encoded(value)")
-    reserve = named_rust_function(source, "reserve_account_literal_json_decode")
-    assert reserve.index("i105_decode_scratch(literal)") < reserve.index("reserve_decode_allocation(bytes)")
+    assert json_reader.index("reserve_account_literal_json_decode(value)?") < json_reader.index(
+        "AccountId::parse_encoded(value)"
+    )
+    reservation = named_rust_function(source, "reserve_account_literal_json_decode")
+    assert reservation.index("commitment::i105_decode_scratch(literal)") < reservation.index(
+        "norito::core::reserve_decode_allocation(bytes)"
+    )
     assert "DM22" not in gate.index_mutations(gate.MODEL_MUTATIONS)
 
 
@@ -10096,9 +10101,22 @@ def test_artifact_custody_retains_non_utf8_raw_bytes_and_refuses_classification(
     assert (tmp_path / "raw.log").read_bytes() == raw
     assert step.custody["build"]["errors"]
 
+
+def test_p2p_handshake_policy_mutation_has_exact_signed_hello_control():
+    rule = gate.index_mutations(gate.P2P_MUTATIONS)["HC840"]
+    assert rule.tests == ("peer::tests::signed_peer_policy_mismatch_stops_before_ready",)
+    assert not rule.scenarios
+    assert rule.causes == (gate.ExpectedFailure(
+        "different signed execution policy reached Ready", "crates/iroha_p2p/src/peer_tests.rs"
+    ),)
+    assert gate.has_switch(rule.id, p2p=True)
+    for owner in (None, "core", "daemon", "model", "sdk", "deploy", "torii", "norito"):
+        assert not gate.has_switch(rule.id, **({owner: True} if owner else {}))
+
+
 def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order():
     rules = gate.index_mutations(gate.P2P_MUTATIONS)
-    assert set(rules) == {"NET1"}
+    assert set(rules) == {"NET1", "HC840"}
     rule = rules["NET1"]
     prefix = "peer::receive_credit::stream::constructor_tests::"
     names = (
@@ -10158,7 +10176,7 @@ def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order()
     assert '#[cfg(all(feature = "mutation-testing", not(test)))]' in guard
     assert "compile_error!" in guard and "mutation-testing is test-only" in guard
     assert "mod p2p_mutation_guard;" in (root / "src/lib.rs").read_text()
-    rows = re.findall(r"^\| (NET\d+) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
+    rows = re.findall(r"^\| (NET\d+|HC840) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
     assert len(rows) == len(rules) and {identifier for identifier, _ in rows} == set(rules)
     for identifier, row in rows:
         assert all(name in row for name in rules[identifier].tests)
@@ -12246,6 +12264,10 @@ def test_parent_service_signer_rules_bind_original_custody_and_exact_native_caus
     assert "try_clone_from_charge" in source and "reserve_from_charge" in source
     relation = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/state_certificate.rs").read_text()
     assert "signers: Vec<" not in relation
+    original = named_rust_function(relation, "prepare_original_proposal_qc")
+    assert original.index("section.merged_count != 0") < original.index(
+        "self.prepare_proposal_qc(view, proposal, inputs)"
+    )
     for name in ("verify_parent_service_at", "authenticate"):
         body = named_rust_function(relation, name)
         assert "verify_parent_service_relation" in body

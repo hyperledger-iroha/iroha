@@ -1,22 +1,20 @@
 // Payload streams: the sender-side encoder and the receiver-side assembler.
 //
-// Every frame carries a handful of fountain atoms, one lane at a time: each of
-// the four field lanes five atoms, and lane D one atom, except on every fourth
-// frame (`frame % 4 == 0`), when lane D carries the stream beacon instead, so a
-// receiver can join at any frame within a fraction of a second. Atom ids run
-// contiguously over the atoms actually sent (see `firstAtomId`). Any single
-// readable lane is useful on its own. On top of every field lane, the turns of
-// its lit petals carry four more atoms from the repair range (see `turns.js`),
-// so a sharp camera reads up to 37 atoms (592 bytes) from the square. The
-// katakana bands above and below the square add eight atoms each (see
-// `kana.js`): up to 53 atoms (848 bytes) a frame.
+// Each frame carries 19 fountain atoms in the four field lanes and a beacon
+// in the last slot of a rotating sector. Lane D carries another atom except
+// on every fourth frame, when it carries a beacon too. Atom ids run
+// contiguously over the atoms actually sent (see `firstAtomId`). The turns
+// of each sector's petals add four repair atoms (see `turns.js`). The two
+// katakana bands add eight atoms each (see `kana.js`), bringing the total
+// to as many as 52 atoms (832 bytes) a frame.
 //
 // Lane data layouts (all big-endian):
 //
 // * every lane but the turn and kana lanes starts with `tag:u8, frame:u16`;
 //   `tag` is the low byte of the payload CRC-32C.
-// * field lanes and non-beacon D: `atoms...` (16 bytes each).
-// * beacon D: `version:u8, kind:u8, len:u24, crc:u32`, zero padded.
+// * field lanes and D: atom slots (16 bytes each).
+// * beacon slot: `version:u8, kind:u8, len:u24, crc:u32, check:u32`, then three
+//   zeros. The check covers the header, lane index and first nine slot bytes.
 // * turn lanes: `atoms... check:u32`, where the check binds the atoms to the
 //   header of the field lane they ride on.
 // * kana lanes: `atoms... check:u32`, where the check binds the atoms to the
@@ -41,12 +39,8 @@ import { SECTORS } from "./layout.js";
 import { PetalError, requireIndex, toBytes } from "./support.js";
 import { TURN_ATOMS, encodeTurnLane, turnData, turnFirstId } from "./turns.js";
 
-/**
- * Version/profile byte of the beacon: format version 5, layout profile 0. Beacons of the retired
- * formats 3 (`0x30`, no katakana bands), 2 (`0x20`, unturned petals) and 1 (`0x10`, katakana tiles
- * only) are refused.
- */
-export const FORMAT_VERSION = 0x50;
+/** The only accepted beacon version and profile, format 6, profile 0. */
+export const FORMAT_VERSION = 0x60;
 /** Largest payload a beacon can describe (`u24`). */
 export const MAX_PAYLOAD_LEN = 2 ** 24 - 1;
 /** Default receiver payload limit; override with the assembler limits. */
@@ -70,7 +64,13 @@ export function isBeaconFrame(frame) {
   return frameNumber(frame) % BEACON_INTERVAL === 0;
 }
 
-/** Fountain atoms carried by `frame`. */
+/** Sector carrying this frame's field beacon, including across counter wrap. */
+export function fieldBeaconSector(frame) {
+  const f = frameNumber(frame);
+  return 3 - ((f ^ (f >>> 2)) & 3);
+}
+
+/** Fountain atoms carried by the field and lane D together. */
 export function atomsInFrame(frame) {
   return isBeaconFrame(frame) ? ATOMS_PER_FRAME - D_ATOMS : ATOMS_PER_FRAME;
 }
@@ -93,7 +93,8 @@ export function firstAtomId(frame) {
 export function laneFirstId(lane, frame) {
   const spec = laneSpec(lane);
   const base = firstAtomId(frame);
-  return spec.sector === null ? base + SECTORS * FIELD_ATOMS : base + spec.sector * FIELD_ATOMS;
+  const sector = spec.sector ?? SECTORS;
+  return base + sector * FIELD_ATOMS - Number(sector > fieldBeaconSector(frame));
 }
 
 /**
@@ -113,20 +114,54 @@ function parseHeader(data) {
   return Object.freeze({ tag: data[0], frame: (data[1] << 8) | data[2] });
 }
 
-function parseAtoms(lane, data, header, count) {
+// Beacon checks bind each copy to its frame and lane, including lane D (index 4).
+function beaconCheck(data, sector, body) {
+  const bytes = new Uint8Array(LANE_HEADER_LEN + 1 + BEACON_BODY_LEN);
+  bytes.set(data.subarray(0, LANE_HEADER_LEN));
+  bytes[LANE_HEADER_LEN] = sector;
+  bytes.set(body.subarray(0, BEACON_BODY_LEN), LANE_HEADER_LEN + 1);
+  return crc32c(bytes);
+}
+
+/** Write the last slot of a fresh, zero-filled lane. */
+function writeBeacon(data, sector, { kind, len, crc }) {
+  const body = data.subarray(-ATOM_LEN);
+  const view = new DataView(body.buffer, body.byteOffset, ATOM_LEN);
+  body[0] = FORMAT_VERSION;
+  body[1] = kind;
+  body[2] = len >>> 16;
+  view.setUint16(3, len);
+  view.setUint32(5, crc);
+  view.setUint32(BEACON_BODY_LEN, beaconCheck(data, sector, body));
+}
+
+function parseBeacon(data, sector, header) {
+  const body = data.subarray(-ATOM_LEN);
+  const view = new DataView(body.buffer, body.byteOffset, ATOM_LEN);
+  const len = (body[2] << 16) | view.getUint16(3);
+  const crc = view.getUint32(5);
+  if (
+    body[0] !== FORMAT_VERSION || len === 0 || header.tag !== (crc & 0xff) ||
+    body.subarray(BEACON_BODY_LEN + 4).some((byte) => byte !== 0) ||
+    view.getUint32(BEACON_BODY_LEN) !== beaconCheck(data, sector, body)
+  ) {
+    return null;
+  }
+  return Object.freeze({ header, meta: streamMeta(body[1], len, crc) });
+}
+
+function parseAtoms(lane, data, header, count, beacon = null) {
   const atoms = [];
   for (let index = 0; index < count; index += 1) {
     const start = LANE_HEADER_LEN + index * ATOM_LEN;
     atoms.push(data.slice(start, start + ATOM_LEN));
   }
-  return Object.freeze({ header, firstId: laneFirstId(lane, header.frame), atoms: Object.freeze(atoms) });
+  return Object.freeze({ header, firstId: laneFirstId(lane, header.frame), atoms: Object.freeze(atoms), beacon });
 }
 
 /**
  * Parses the data bytes of a field lane (`"F0"` ... `"F3"`); `null` for lane D
- * or a wrong length.
- *
- * @returns {{header: {tag: number, frame: number}, firstId: number, atoms: Uint8Array[]} | null}
+ * or a wrong length. A malformed rotating beacon rejects its entire field lane.
  */
 export function parseAtomLane(lane, data) {
   const spec = laneSpec(lane);
@@ -137,7 +172,12 @@ export function parseAtomLane(lane, data) {
   if (bytes.length !== spec.dataLen) {
     return null;
   }
-  return parseAtoms(lane, bytes, parseHeader(bytes), FIELD_ATOMS);
+  const header = parseHeader(bytes);
+  if (spec.sector !== fieldBeaconSector(header.frame)) {
+    return parseAtoms(lane, bytes, header, FIELD_ATOMS);
+  }
+  const beacon = parseBeacon(bytes, spec.sector, header);
+  return beacon === null ? null : parseAtoms(lane, bytes, header, FIELD_ATOMS - 1, beacon);
 }
 
 /**
@@ -153,19 +193,8 @@ export function parseDLane(data) {
   if (header.frame % BEACON_INTERVAL !== 0) {
     return Object.freeze({ type: "atoms", packet: parseAtoms("D", bytes, header, D_ATOMS) });
   }
-  const body = bytes.subarray(LANE_HEADER_LEN);
-  if (body[0] !== FORMAT_VERSION) {
-    return null;
-  }
-  const len = (body[2] << 16) | (body[3] << 8) | body[4];
-  if (len === 0) {
-    return null;
-  }
-  const crc = ((body[5] << 24) | (body[6] << 16) | (body[7] << 8) | body[8]) >>> 0;
-  return Object.freeze({
-    type: "beacon",
-    beacon: Object.freeze({ header, meta: streamMeta(body[1], len, crc) }),
-  });
+  const beacon = parseBeacon(bytes, SECTORS, header);
+  return beacon === null ? null : Object.freeze({ type: "beacon", beacon });
 }
 
 /** Sender side: turns one payload into an endless sequence of frames. */
@@ -206,6 +235,12 @@ export class PetalStreamEncoder {
     return frames;
   }
 
+  /** A finite loop leaves 16 spare equations even with one sector, rounded up to a full beacon cycle. */
+  recommendedLoopFrames() {
+    const cycle = 16;
+    return Math.ceil((this._source.length + 16) / (cycle * (FIELD_ATOMS - 1))) * cycle;
+  }
+
   _atoms(firstId, count, out, offset) {
     for (let index = 0; index < count; index += 1) {
       out.set(encodeAtom(this._source, this._meta.crc, firstId + index), offset + index * ATOM_LEN);
@@ -227,29 +262,17 @@ export class PetalStreamEncoder {
       data.set(header);
       return data;
     };
-    const fields = FIELD_LANES.map((lane) => {
+    const beaconSector = fieldBeaconSector(f);
+    const fields = FIELD_LANES.map((lane, sector) => {
       const data = build(lane);
-      this._atoms(laneFirstId(lane, f), FIELD_ATOMS, data, LANE_HEADER_LEN);
+      const count = sector === beaconSector ? FIELD_ATOMS - 1 : FIELD_ATOMS;
+      this._atoms(laneFirstId(lane, f), count, data, LANE_HEADER_LEN);
+      if (sector === beaconSector) writeBeacon(data, sector, this._meta);
       return data;
     });
     const d = build("D");
     if (f % BEACON_INTERVAL === 0) {
-      const { kind, len, crc } = this._meta;
-      const body = [
-        FORMAT_VERSION,
-        kind,
-        len >>> 16,
-        (len >>> 8) & 0xff,
-        len & 0xff,
-        crc >>> 24,
-        (crc >>> 16) & 0xff,
-        (crc >>> 8) & 0xff,
-        crc & 0xff,
-      ];
-      d.set(body, LANE_HEADER_LEN);
-      if (D_DATA - LANE_HEADER_LEN < BEACON_BODY_LEN) {
-        throw new Error("beacon does not fit lane D");
-      }
+      writeBeacon(d, SECTORS, this._meta);
     } else {
       this._atoms(laneFirstId("D", f), D_ATOMS, d, LANE_HEADER_LEN);
     }
@@ -312,8 +335,8 @@ function resolveLimits(limits) {
 export class PetalStreamAssembler {
   /**
    * @param {{maxPayloadLen?: number, maxPendingAtoms?: number}} [limits]
-   *   largest accepted payload (default 65536) and atoms buffered while
-   *   waiting for the first beacon (default 512; zero buffers nothing)
+   *   largest accepted payload (default 65536) and distinct atoms buffered
+   *   while waiting for the first beacon (default 512, zero buffers nothing)
    */
   constructor(limits) {
     this._limits = Object.freeze(resolveLimits(limits));
@@ -384,7 +407,7 @@ export class PetalStreamAssembler {
     }
   }
 
-  /** Offers a beacon read from lane D. */
+  /** Offers a beacon from lane D or the rotating field sector. */
   pushBeacon(beacon) {
     const meta = beacon.meta;
     if (meta.len === 0 || meta.len > this._limits.maxPayloadLen) {
@@ -397,19 +420,39 @@ export class PetalStreamAssembler {
     } else if (sameMeta(active.meta, normalized)) {
       this._conflicting = null;
     } else {
-      // A different stream: switch only after two consecutive sightings.
+      // Two copies from one frame or repeated camera captures count as one sighting.
       const conflicting = this._conflicting;
-      const seen = conflicting !== null && sameMeta(conflicting.meta, normalized) ? conflicting.seen + 1 : 1;
-      if (seen >= 2) {
+      const frame = beacon.header.frame;
+      if (conflicting !== null && sameMeta(conflicting.meta, normalized) && conflicting.frame !== frame) {
         this._start(normalized);
       } else {
-        this._conflicting = { meta: normalized, seen };
+        this._conflicting = { meta: normalized, frame };
       }
     }
   }
 
-  /** Offers atoms read from a lane (`{header, firstId, atoms}`). */
+  /** Offers a lane's beacon, if present, before its atoms. */
   pushAtoms(packet) {
+    this._pushPackets(null, [packet]);
+  }
+
+  // Lock before processing the capture's atoms, even with a zero pending limit.
+  // A torn capture can include multiple counters. Prefer the ring beacon and
+  // count only one checked identity per capture.
+  _pushPackets(ring, packets) {
+    const beacon = ring ?? packets.find((packet) => packet.beacon)?.beacon;
+    if (beacon) {
+      this.pushBeacon(beacon);
+      if (this._active === null || !sameMeta(this._active.meta, beacon.meta)) return false;
+    }
+    for (const packet of packets) {
+      if (packet.beacon && !sameMeta(packet.beacon.meta, this._active.meta)) continue;
+      this._pushPacketAtoms(packet);
+    }
+    return true;
+  }
+
+  _pushPacketAtoms(packet) {
     const tag = packet.header.tag;
     for (let index = 0; index < packet.atoms.length; index += 1) {
       const id = (packet.firstId + index) >>> 0;
@@ -420,9 +463,18 @@ export class PetalStreamAssembler {
           this._addAtom(id, atom);
         }
       } else {
-        // Bounded FIFO of atoms seen before the first beacon; a zero limit
-        // buffers nothing.
+        // Repeated camera captures must not evict distinct atoms while waiting for the beacon.
         if (this._limits.maxPendingAtoms === 0) {
+          continue;
+        }
+        const duplicate = this._pending.some(
+          (entry) =>
+            entry.tag === tag &&
+            entry.id === id &&
+            entry.atom.length === atom.length &&
+            entry.atom.every((byte, i) => byte === atom[i]),
+        );
+        if (duplicate) {
           continue;
         }
         if (this._pending.length >= this._limits.maxPendingAtoms) {

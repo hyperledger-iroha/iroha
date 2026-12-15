@@ -16,6 +16,10 @@ impl DurablePricedLocalV1 {
             .validate_against(&self.policy)
             .map_err(|_| invalid)?;
         leg.delta.validate_against(statement).map_err(|_| invalid)?;
+        #[expect(
+            clippy::suspicious_operation_groupings,
+            reason = "the capsule's plaintext_commitment binds the statement's audit_plaintext_commitment"
+        )]
         if self.magic != PRICED_LOCAL_MAGIC_V1
             || self.version != PRICED_RECORD_VERSION_V1
             || priced_staged_leg_key_v1(body.bundle_id, body.leg_ordinal) != key

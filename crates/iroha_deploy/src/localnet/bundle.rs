@@ -214,6 +214,11 @@ fn start_script(peers: u16) -> Result<String> {
     let records = records
         .to_str()
         .ok_or_else(|| eyre!("the safety-record directory name is not UTF-8"))?;
+    let log = config::installation_log_in_data_dir();
+    let log = log
+        .to_str()
+        .ok_or_else(|| eyre!("the installation log name is not UTF-8"))?;
+    let decision = crate::first_boot::start_decision_function();
     Ok(format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -249,7 +254,7 @@ if [ -z "$IROHAD_BIN_RESOLVED" ] || [ ! -x "$IROHAD_BIN_RESOLVED" ]; then
   exit 1
 fi
 echo "Using IROHAD_BIN=$IROHAD_BIN_RESOLVED" >&2
-for i in $SELECTED_PEERS; do
+{decision}for i in $SELECTED_PEERS; do
   PIDFILE="$DIR/peer${{i}}.pid"
   if [ -f "$PIDFILE" ]; then
     existing_pid="$(cat "$PIDFILE" 2>/dev/null || true)"
@@ -263,9 +268,10 @@ for i in $SELECTED_PEERS; do
   # Each validator owns the node data directory its config names as data_dir: keys in
   # secrets/, state in state/.
   NODE_DIR="$DIR/{nodes}/peer${{i}}"
-  # A fresh key is asserted only on the first start, before safety records exist.
-  if [ ! -d "$NODE_DIR/{records}" ]; then
-    set -- "$@" --sumeragi-assert-fresh-key
+  # Only the validator's consumed first-boot token asserts that its key never signed (§7.4).
+  sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/{records}" "$NODE_DIR/{log}" || exit 1
+  if [ -n "$SUMERAGI_FRESH_KEY_ARG" ]; then
+    set -- "$@" "$SUMERAGI_FRESH_KEY_ARG"
   fi
   # Each validator runs from its own data directory, so node defaults that name relative
   # paths stay isolated per peer.

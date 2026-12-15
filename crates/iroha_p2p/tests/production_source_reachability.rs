@@ -18,6 +18,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "src/peer/receive_credit/negotiation.rs",
     "src/peer/receive_credit/record.rs",
     "src/peer/receive_credit/stream.rs",
+    "src/peer/receive_credit/stream/path_delay.rs",
     "src/peer/run/granted.rs",
     "src/peer/tenure.rs",
     "src/preauth.rs",
@@ -204,6 +205,12 @@ const PRODUCTION_EDGES: &[ProductionEdge<'_>] = &[
         parent: "src/peer/receive_credit.rs",
         declaration: "pub(super) mod stream;",
         child: "src/peer/receive_credit/stream.rs",
+        gate: ProductionGate::Unconditional,
+    },
+    ProductionEdge {
+        parent: "src/peer/receive_credit/stream.rs",
+        declaration: "mod path_delay;",
+        child: "src/peer/receive_credit/stream/path_delay.rs",
         gate: ProductionGate::Unconditional,
     },
 ];

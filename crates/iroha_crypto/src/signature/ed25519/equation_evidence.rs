@@ -30,6 +30,76 @@ impl Ed25519ParsedPublicKey {
             signature: *signature,
         })
     }
+
+    /// Check independent strict equations for one admitted key, replacing
+    /// each destination with its own evidence or `None`. Only the table and
+    /// conversion to affine coordinates are shared. No weighted equation or
+    /// signature success cache participates.
+    pub fn verify_equations_for_evidence<'a>(
+        &self,
+        inputs: impl ExactSizeIterator<
+            Item = (&'a [u8], &'a [u8], &'a mut Option<Ed25519EquationEvidence>),
+        >,
+    ) {
+        use curve25519_dalek::{edwards::EdwardsPoint, traits::Identity};
+
+        // A short run cannot reliably amortize a new table. It can still
+        // benefit from a warm key in the ordinary individual verifier.
+        if inputs.len() < 8 {
+            for (message, signature, slot) in inputs {
+                *slot = message
+                    .try_into()
+                    .ok()
+                    .and_then(|message| self.verify_equation_for_evidence(message, signature));
+            }
+            return;
+        }
+
+        // Keep this run's table local. A repeated public key is enough to
+        // amortize it, but a speculative job must not populate retained
+        // tables with unverified keys.
+        let key = self.verification_point();
+        let table = std::cell::OnceCell::new();
+        let mut pending = inputs.fuse().peekable();
+        while pending.peek().is_some() {
+            // Dalek uses a single field inversion for all sixteen nonzero
+            // projective Z coordinates. Padding uses the identity (Z=1),
+            // which has no associated output and cannot grant evidence.
+            let mut points = [EdwardsPoint::identity(); 16];
+            let rows: [Option<_>; 16] = std::array::from_fn(|i| {
+                let (message, bytes, slot) = pending.next()?;
+                *slot = None;
+                let message: &[u8; 32] = message.try_into().ok()?;
+                let bytes: &[u8; 64] = bytes.try_into().ok()?;
+                let signature = Signature::from_bytes(bytes);
+                let terms = key.equation_terms(message, &signature).ok()?;
+                // Try at most one reservation per run. Denied scratch can
+                // change the multiplication algorithm, never the evidence.
+                let comb = table.get_or_init(|| super::comb::Comb::try_new(-key.point));
+                points[i] = if let Some(comb) = comb {
+                    comb.double_scalar(&terms.challenge, &terms.scalar)
+                } else {
+                    EdwardsPoint::vartime_double_scalar_mul_basepoint(
+                        &terms.challenge,
+                        &-key.point,
+                        &terms.scalar,
+                    )
+                };
+                Some((message, bytes, slot))
+            });
+            for (row, encoded) in rows.into_iter().zip(EdwardsPoint::compress_batch(&points)) {
+                if let Some((message, signature, slot)) = row
+                    && encoded.as_bytes() == &signature[..32]
+                {
+                    *slot = Some(Ed25519EquationEvidence {
+                        key: *self.as_bytes(),
+                        message: *message,
+                        signature: *signature,
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl Ed25519EquationEvidence {
@@ -123,6 +193,57 @@ mod tests {
                     (cached, first)
                 };
                 assert_eq!(run(false), run(true), "invalid={invalid}, mask={mask}");
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_inversions_preserve_individual_proofs_and_clear_bad_slots() {
+        let (pk, sk) = Ed25519Sha512::keypair_from_seed(vec![0x41; 32]).unwrap();
+        let key = Ed25519ParsedPublicKey::parse_cached(pk.as_bytes()).unwrap();
+        let (_, other_sk) = Ed25519Sha512::keypair_from_seed(vec![0x42; 32]).unwrap();
+        let messages: Vec<_> = (0..65u8).map(|i| vec![i; 32]).collect();
+        let signatures: Vec<_> = messages
+            .iter()
+            .map(|m| Ed25519Sha512::sign(m, &sk).to_vec())
+            .collect();
+        let seed = key
+            .verify_equation_for_evidence(&[0; 32], &signatures[0])
+            .unwrap();
+        for malformed in [false, true] {
+            let mut messages = messages.clone();
+            let mut signatures = signatures.clone();
+            if malformed {
+                signatures[0].truncate(63);
+                messages[6].push(1);
+                signatures[7][32..].fill(255);
+                signatures[9][..32].fill(0);
+                signatures[9][0] = 1;
+                signatures[15] = Ed25519Sha512::sign(&messages[15], &other_sk).to_vec();
+                signatures.swap(16, 17);
+                signatures[31][0] ^= 1;
+                signatures[32].push(0);
+                signatures[48..64].iter_mut().for_each(Vec::clear);
+                messages[64].clear();
+            }
+            let expected: Vec<_> = messages
+                .iter()
+                .zip(&signatures)
+                .map(|(m, s)| key.verify_equation_for_evidence(m.as_slice().try_into().ok()?, s))
+                .collect();
+            if !malformed {
+                assert!(expected.iter().all(Option::is_some));
+            }
+            for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65] {
+                reset_verify_ok_cache_for_tests();
+                let mut got = vec![Some(seed); n];
+                key.verify_equations_for_evidence(
+                    got.iter_mut()
+                        .enumerate()
+                        .map(|(i, out)| (messages[i].as_slice(), signatures[i].as_slice(), out)),
+                );
+                assert_eq!(got, expected[..n], "malformed={malformed}, n={n}");
+                assert!(!is_verify_ok_cached(&pk, &messages[1], &signatures[1]));
             }
         }
     }

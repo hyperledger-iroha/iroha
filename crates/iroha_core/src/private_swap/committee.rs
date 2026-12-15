@@ -19,8 +19,8 @@
 //!    wire;
 //! 3. each role's slot-zero pair against the swap statement, the shared swap
 //!    statement against the manifest, and the proof digest `P`;
-//! 4. the local leg's parent, replay state, recipients and independently
-//!    derived successor, exactly as registration later plans them;
+//! 4. the local leg's retained anchor, freshness, replay state, recipients
+//!    and ability to append at the current note frontier;
 //! 5. the APX1 wire against the resolved swap statement, then the APZ1 proof
 //!    of the local leg. Only the native signer can reuse this store's
 //!    successful check of the identical pair at this height. The public
@@ -49,8 +49,9 @@ use iroha_data_model::nexus::{
     PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1, PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedBundleIdV1,
     PricedPhaseBodyV1, PricedPrivateSettlementV1, PricedSettlementIntentV1,
     PrivateSettlementAuthorityCatalogV1, PrivateSettlementDeltaV1, PrivateSettlementPhaseV1,
-    PrivateSettlementProofStatementV1, PrivateSettlementRouteV1, SwapSlotV1,
-    priced_authority_for_leg_v1, priced_phase_body_v1, private_settlement_proof_digest_v1,
+    PrivateSettlementPoolStateV1, PrivateSettlementProofStatementV1, PrivateSettlementRouteV1,
+    SwapSlotV1, priced_authority_for_leg_v1, priced_phase_body_v1,
+    private_settlement_anchor_in_window_v1, private_settlement_proof_digest_v1,
     private_swap_proof_digest_v1, validate_priced_authority_catalog_v1,
 };
 use iroha_data_model::privacy::{
@@ -239,7 +240,7 @@ impl PricedLegProofSystemV1 for Apz1PricedLegProofSystemV1 {
     }
 }
 
-/// The parent note-pool head, replay keys and successor of one verified leg.
+/// The anchor and replay keys of one verified leg.
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::private_swap::committee::PricedVerifiedLegKeysV1")]
 pub struct PricedVerifiedLegKeysV1 {
@@ -247,18 +248,14 @@ pub struct PricedVerifiedLegKeysV1 {
     pub route: PrivateSettlementRouteV1,
     /// The leg's note pool.
     pub pool_id: PrivacyPoolIdV1,
-    /// Epoch of the parent head the leg spends from.
-    pub parent_epoch: u64,
-    /// Root of the parent head the leg spends from.
-    pub parent_root: PrivacyRootV1,
+    /// Epoch of the retained root the leg proves membership under.
+    pub anchor_epoch: u64,
+    /// The retained root the leg proves membership under.
+    pub anchor_root: PrivacyRootV1,
     /// The leg's two nullifiers.
     pub nullifiers: Vec<PrivacyNullifierV1>,
     /// The leg's three output commitments.
     pub output_commitments: Vec<PrivacyCommitmentV1>,
-    /// Epoch of the independently derived successor head.
-    pub successor_epoch: u64,
-    /// Root of the independently derived successor head.
-    pub successor_root: PrivacyRootV1,
 }
 
 impl From<&PrivateSettlementDeltaV1> for PricedVerifiedLegKeysV1 {
@@ -266,12 +263,10 @@ impl From<&PrivateSettlementDeltaV1> for PricedVerifiedLegKeysV1 {
         Self {
             route: delta.route,
             pool_id: delta.pool_id,
-            parent_epoch: delta.old_epoch,
-            parent_root: delta.old_root,
+            anchor_epoch: delta.anchor_epoch,
+            anchor_root: delta.anchor_root,
             nullifiers: delta.nullifiers.clone(),
             output_commitments: delta.output_commitments.clone(),
-            successor_epoch: delta.new_epoch,
-            successor_root: delta.new_root,
         }
     }
 }
@@ -321,7 +316,7 @@ impl PricedVerifiedLegV1 {
         self.local_leg_digest
     }
 
-    /// The parent head, replay keys and successor of the leg.
+    /// The leg's membership anchor and its route-scoped nullifier and output reservations.
     #[must_use]
     pub fn keys(&self) -> &PricedVerifiedLegKeysV1 {
         &self.keys
@@ -343,18 +338,16 @@ impl PricedVerifiedLegV1 {
     }
 
     /// Whether the leg spends or creates anything `other` spends or creates:
-    /// the same parent head, a nullifier or an output commitment of the same
-    /// note pool.
+    /// a nullifier or an output commitment of the same note pool. Legs
+    /// anchored at the same root do not overlap: completion appends each.
     pub(crate) fn overlaps(&self, other: &PricedVerifiedLegKeysV1) -> bool {
         let keys = &self.keys;
         if (keys.route, keys.pool_id) != (other.route, other.pool_id) {
             return false;
         }
-        (keys.parent_epoch, keys.parent_root) == (other.parent_epoch, other.parent_root)
-            || keys
-                .nullifiers
-                .iter()
-                .any(|nullifier| other.nullifiers.contains(nullifier))
+        keys.nullifiers
+            .iter()
+            .any(|nullifier| other.nullifiers.contains(nullifier))
             || keys
                 .output_commitments
                 .iter()
@@ -373,7 +366,7 @@ impl PricedVerifiedLegV1 {
             && self.local_leg_digest != zero
             && self.prepare_body.authority_context_height <= self.verified_at_height
             && self.verified_at_height <= self.prepare_body.expiry_height
-            && self.keys.parent_epoch.checked_add(1) == Some(self.keys.successor_epoch)
+            && self.keys.anchor_epoch != 0
     }
 }
 
@@ -418,8 +411,6 @@ pub enum PricedCommitteeRefusalV1 {
     Slot,
     /// The shared swap statement or the proof digest `P` differs from the manifest.
     SwapBinding,
-    /// The local leg's derived successor differs from its statement.
-    Successor,
     /// The APX1 check of the swap proof.
     SwapProof(PrivateSwapProofErrorV1),
     /// The APZ1 check of the local leg proof.
@@ -452,7 +443,6 @@ impl PricedCommitteeRefusalV1 {
             | Self::Statement
             | Self::Slot
             | Self::SwapBinding
-            | Self::Successor
             | Self::SwapProof(
                 PrivateSwapProofErrorV1::Statement | PrivateSwapProofErrorV1::Proof,
             )
@@ -525,6 +515,35 @@ pub(super) fn slot_zero_of_v1(statement: &PrivateSettlementProofStatementV1) -> 
         commitment: *statement.output_commitments.first()?,
         memo: *AsRef::<[u8; 32]>::as_ref(&statement.audit_plaintext_commitment),
     })
+}
+
+/// Both availability and Prepare require a retained anchor inside the window.
+/// The dry-run plan alone checks retention, as completion must still succeed
+/// when the anchor of an already registered payment has aged out.
+pub(super) fn check_priced_note_for_vote_v1(
+    ledger: &impl PrivateSwapLedgerReadV1,
+    intent: &PricedSettlementIntentV1,
+    delta: &PrivateSettlementDeltaV1,
+    height: u64,
+) -> Result<(), PrivateSwapLedgerErrorV1> {
+    let (plan, _) = plan_note_leg_v1(
+        ledger,
+        &intent.material,
+        intent.bundle_id.0,
+        delta.leg_ordinal,
+        delta,
+        height,
+        Hash::prehashed([0; Hash::LENGTH]),
+        &mut PricedLegKeysSeenV1::default(),
+    )?;
+    let head_epoch = ledger
+        .note_pool(&plan.key)
+        .map(PrivateSettlementPoolStateV1::epoch)
+        .ok_or(PrivateSwapLedgerErrorV1::NotePool)?;
+    if !private_settlement_anchor_in_window_v1(head_epoch, delta.anchor_epoch) {
+        return Err(PrivateSwapLedgerErrorV1::Anchor);
+    }
+    Ok(())
 }
 
 /// Verify one priced leg the way a member of its committee must before its
@@ -691,21 +710,9 @@ fn verify_prepare_inner(
         return Err(PricedCommitteeRefusalV1::SwapBinding);
     }
 
-    // 4. The local leg as registration later plans it: parent, replay keys,
-    // recipients and the successor derived from the note pool alone.
-    let (planned, _) = plan_note_leg_v1(
-        ledger,
-        material,
-        bundle_id.0,
-        request.leg_ordinal,
-        delta,
-        height,
-        Hash::prehashed([0; Hash::LENGTH]),
-        &mut PricedLegKeysSeenV1::default(),
-    )?;
-    if planned.root_key.epoch != delta.new_epoch || planned.root_key.root != delta.new_root {
-        return Err(PricedCommitteeRefusalV1::Successor);
-    }
+    // 4. The local leg as registration later plans it: a retained anchor
+    // inside the window of the pool's head, replay keys and recipients.
+    check_priced_note_for_vote_v1(ledger, intent, delta, height)?;
 
     // 5. The gates above recomputed the statement digest, bound each leg
     // digest and checked both statements. Reuse only an exact positive pair.

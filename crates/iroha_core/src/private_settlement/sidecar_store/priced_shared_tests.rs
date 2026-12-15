@@ -13,7 +13,10 @@ use crate::private_swap::{
         three_proof_tests::{AuditLegV1, ExchangeProofsV1, exchange_with_proofs, fixture_upload},
     },
 };
-use iroha_data_model::nexus::{PrivateSettlementPhaseV1, priced_phase_body_v1};
+use iroha_data_model::{
+    nexus::{PrivateSettlementPhaseV1, priced_phase_body_v1},
+    privacy::PrivacyRootV1,
+};
 
 use PrivateSettlementSidecarStoreErrorV1 as StoreError;
 
@@ -77,26 +80,14 @@ fn priced_leg_v1(
     leg
 }
 
-/// The keys of the ordinary leg `verified`: a priced leg over them takes the
-/// same parent head, nullifiers and output commitments of the same note pool.
+/// The priced leg's reservation keys for the ordinary leg's pool and anchor.
 fn ordinary_keys_v1(verified: &ValidatedPrivateSettlementLegV1) -> PricedVerifiedLegKeysV1 {
-    let (parent_epoch, parent_root) = verified.parent_head();
-    PricedVerifiedLegKeysV1 {
-        route: verified.delta().route,
-        pool_id: verified.pool_id(),
-        parent_epoch,
-        parent_root,
-        nullifiers: verified.nullifiers().to_vec(),
-        output_commitments: verified.output_commitments().to_vec(),
-        successor_epoch: parent_epoch + 1,
-        successor_root: PrivacyRootV1::new([0x5A; 32]),
-    }
+    PricedVerifiedLegKeysV1::from(verified.delta())
 }
 
-/// Keys of the same note pool that share nothing with `keys`.
+/// Disjoint keys under the same note pool anchor as `keys`.
 fn disjoint_keys_v1(keys: &PricedVerifiedLegKeysV1, tag: u8) -> PricedVerifiedLegKeysV1 {
     PricedVerifiedLegKeysV1 {
-        parent_root: PrivacyRootV1::new([tag; 32]),
         nullifiers: vec![
             PrivacyNullifierV1::new([tag ^ 0x11; 32]),
             PrivacyNullifierV1::new([tag ^ 0x12; 32]),
@@ -171,45 +162,50 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
     let (evidence, shared, audits) = priced_evidence_v1();
     let tmp = tempfile::tempdir().expect("tempdir");
 
-    // A priced leg settleable at the staging height holds the parent head:
-    // the ordinary leg is refused, before and after a restart.
+    // A priced leg and an ordinary leg on the same anchor can both stage
+    // when they have no nullifier or output in common, also across a restart.
     let root = tmp.path().join("live");
     let store = open_default(&root);
     let (digest, verified) = audited_ordinary_v1(&store, &fixture);
     let keys = ordinary_keys_v1(&verified());
-    let head_only = PricedVerifiedLegKeysV1 {
-        nullifiers: disjoint_keys_v1(&keys, 0x40).nullifiers,
-        output_commitments: disjoint_keys_v1(&keys, 0x40).output_commitments,
-        ..keys.clone()
-    };
-    let live = priced_leg_v1(&evidence, &shared, 0, head_only, 10, STAGE_HEIGHT);
+    let live = priced_leg_v1(
+        &evidence,
+        &shared,
+        0,
+        disjoint_keys_v1(&keys, 0x40),
+        10,
+        STAGE_HEIGHT,
+    );
     retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
-    assert_eq!(
-        store.stage_verified(digest, verified(), STAGE_HEIGHT),
-        Err(StoreError::Conflict)
-    );
     drop(store);
     let store = open_default(&root);
-    assert_eq!(
-        store.stage_verified(digest, verified(), STAGE_HEIGHT),
-        Err(StoreError::Conflict)
-    );
+    store
+        .stage_verified(digest, verified(), STAGE_HEIGHT)
+        .expect("a common anchor is not a reservation");
     drop(store);
 
-    // A shared nullifier alone holds it as well.
+    // A shared nullifier still excludes an ordinary leg even when its
+    // anchor is different, before and after reopening the priced store.
     let root = tmp.path().join("nullifier");
     let store = open_default(&root);
     let (digest, verified) = audited_ordinary_v1(&store, &fixture);
     let mut one_nullifier = disjoint_keys_v1(&keys, 0x50);
     one_nullifier.nullifiers[1] = keys.nullifiers[0];
-    let live = priced_leg_v1(&evidence, &shared, 1, one_nullifier, 10, STAGE_HEIGHT + 5);
+    one_nullifier.anchor_root = PrivacyRootV1::new([0x50; 32]);
+    let live = priced_leg_v1(&evidence, &shared, 1, one_nullifier, 10, STAGE_HEIGHT);
     retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
+    assert_eq!(
+        store.stage_verified(digest, verified(), STAGE_HEIGHT),
+        Err(StoreError::Conflict)
+    );
+    drop(store);
+    let store = open_default(&root);
     assert_eq!(
         store.stage_verified(digest, verified(), STAGE_HEIGHT),
         Err(StoreError::Conflict)
@@ -298,12 +294,10 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     let keys = PricedVerifiedLegKeysV1 {
         route: fixture.sidecar.payload.statement.route,
         pool_id: fixture.sidecar.payload.statement.pool_id,
-        parent_epoch: 7,
-        parent_root: PrivacyRootV1::new([0x31; 32]),
+        anchor_epoch: 7,
+        anchor_root: PrivacyRootV1::new([0x31; 32]),
         nullifiers: Vec::new(),
         output_commitments: Vec::new(),
-        successor_epoch: 8,
-        successor_root: PrivacyRootV1::new([0x32; 32]),
     };
     let leg = priced_leg_v1(
         &evidence,

@@ -348,7 +348,7 @@ pub fn committed_policy(
         if record.change_set.network != network
             || record.change_set.root != foundation.root
             || record.change_set.id().map_err(|error| error.to_string())? != *id
-            || activated_height != record.change_set.effective_height
+            || !record.in_support_window(activated_height)
             || activated_height < 2
             || activated_height > height
         {
@@ -361,7 +361,9 @@ pub fn committed_policy(
     let mut activation = None;
     let mut previous_order = None;
     for (id, activated_height, change) in lineage.into_iter().rev() {
-        let order = (activated_height, id);
+        // One block may drain several scheduled heights. Their original order
+        // precedes identity even though they share an actual activation height.
+        let order = (activated_height, change.effective_height, id);
         if previous_order.is_some_and(|previous| previous >= order) {
             return Err("unordered committed runtime activation lineage".into());
         }

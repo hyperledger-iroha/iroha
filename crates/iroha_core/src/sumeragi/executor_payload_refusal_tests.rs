@@ -24,10 +24,16 @@ fn original_available_payload_global_archive_cap_is_invalid_inside_wider_scope()
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
             || {
+                // The generic view checks the envelope first. The signed-block
+                // decoder checks the declared archive bound in its header preflight.
+                assert!(matches!(
+                    norito::core::from_bytes_view(&block.payload().as_slice()[1..]),
+                    Err(norito::Error::LengthMismatch)
+                ));
                 let original_error =
-                    norito::core::from_bytes_view(&block.payload().as_slice()[1..])
-                        .err()
-                        .unwrap();
+                    iroha_data_model::block::decode_framed_signed_block(block.payload().as_slice())
+                        .unwrap_err()
+                        .into_error();
                 assert!(
                     matches!(original_error, norito::Error::ArchiveLengthExceeded {
                     length, limit: actual_limit

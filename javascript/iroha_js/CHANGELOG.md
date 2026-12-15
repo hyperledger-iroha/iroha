@@ -92,7 +92,7 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 - Runtime upgrades use governed change sets (`specs/live_runtime_upgrades.md` §6) and the manifest API is
   removed. `listRuntimeUpgrades()` returns the `/v1/runtime/upgrades` snapshot (`ToriiRuntimeUpgradesSnapshot`):
-  the committed `selectionIdHex` and `selection`, the attesting `committee` and `committeeDigestHex`, and
+  the committed `selectionIdHex` and `selection`, the attesting `committee`, and
   items typing `idHex`, `effectiveHeight`, `predecessorHex`, `successorHex`, `status` (`Scheduled`, or
   `Activated`, `Lapsed`, `Cancelled` with a height) and `notice`, with the complete record kept losslessly
   as `record`. `proposeRuntimeUpgrade(changeSet, { provenance })` posts `{ change_set, provenance }`: an exact

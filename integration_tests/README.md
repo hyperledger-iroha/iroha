@@ -98,15 +98,14 @@ This crate hosts cross-component tests for Iroha.
   `cargo test --locked -p integration_tests --test core_api contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state -- --exact --ignored --nocapture --test-threads=1`
   with the same mandatory-network and same-candidate artifact environment. It
   deploys a real Kotodama counter and requires an ordinary authenticated call to
-  increment it on all four validators. Each peer must reject IvmProved with the
-  exact unavailable-execution-relation reason for empty and nonempty claimed
-  overlays and different caller-supplied commitments. Each signed request uses
-  its exact fee quote. Typed admission refusals are distinguished from committed
-  rejections, whose exact signed transaction and result must converge on every
-  peer. A separately Applied barrier and unchanged counter distinguish rejection from
-  transport failure or a stalled network. This does not qualify proof-backed
-  IVM execution: the complete native execution relation and State-owned anchor
-  remain unfinished, and no derive or commitment-binding producer is restored.
+  increment it on all four validators. For empty and nonempty claimed overlays
+  and different caller-supplied commitments, each peer receives a fresh
+  `IvmProved` transaction signed with its exact fee quote. The response must have status
+  400 and exactly one `x-iroha-reject-code` header equal to
+  `PRTRY:PROVED_EXECUTION_UNAVAILABLE`. All four validators must then report the
+  same Applied height for a separate barrier transaction and the counter must
+  still equal one. The complete native execution relation and State-owned
+  finalized anchor remain open.
 - Feature flags: `telemetry` (default), `fault_injection`, `js_host_parity`, `stark-network-tests` (the opt-in STARK and ZK-ACE network suites; it adds their prover and conformance-fixture dependencies and no daemon feature, because native STARK/FRI verification is compiled into every build), and the non-shipping `privacy-release-evidence` gate. Enable with `cargo test -p integration_tests --features "<feature list>"`.
 - The `js_host_parity` local test runs the Rust fetch owner, the actual Node module through the SDK's authenticated native loader, and the actual C ABI through `ctypes`. Build the current JavaScript native artifact first, then select the rebuilt host bridge directory with `IROHA_NATIVE_LIBRARY_PATH=/absolute/bridge/directory cargo test -p integration_tests --features js_host_parity --test nexus_and_streaming orchestrator_parity_across_runtimes`. `IROHA_PARITY_NODE` and `IROHA_PARITY_PYTHON` can select installed runtimes; absent or stale native artifacts fail the test. Comparisons cover payload bytes, scoreboard weights/eligibility, provider reports, receipts and native-call timing, excluding process startup.
 - Norito FEC parity, missing-chunk recovery and corruption tests run in the ordinary `nexus_and_streaming` harness using its local GF(256) helpers; no optional external Reed–Solomon dependency is needed.

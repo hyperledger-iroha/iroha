@@ -2641,7 +2641,7 @@ impl<'s> Worker<'s> {
         let original = self.finishing.as_mut().unwrap();
         let verified = original
             .overlay
-            .verified_execution_output(original.valid.as_ref())
+            .verified_valid_execution_output(&original.valid)
             .map_err(|error| {
                 let reason = format!("original sealed finality header requires recovery: {error}");
                 self.recovery = Some(reason.clone());

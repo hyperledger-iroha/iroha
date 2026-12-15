@@ -63,6 +63,122 @@ fn original_genesis_and_successor_have_exact_native_execution_authority() {
     assert_eq!(state.latest_block_hash_fast(), Some(second.block().hash()));
 }
 
+/// A keyed H1 commits the governance cell. Changing a public TLE input after
+/// signing must never publish a different result for that same network.
+#[test]
+fn keyed_genesis_refuses_local_tle_policy_drift_before_publication() {
+    use iroha_config::parameters::actual::Governance;
+
+    let prepare = || {
+        let mut world = World::new();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1_000);
+        let mut governance = Governance::default();
+        governance
+            .parliament_tle_key_lifecycle
+            .session_lifetime_blocks = 1;
+        governance.parliament_tle_partial_release_signer_provider_handle =
+            Some("software://iroha/parliament-tle/primary".into());
+        governance.parliament_tle_partial_release_signer_provider_revision = Some(1);
+        governance.parliament_tle_partial_release_signer_provider_policy_digest = Some([7; 32]);
+        config.governance = Some(governance);
+        CertifiedTestChain::prepare(config).unwrap()
+    };
+    let original = CertifiedTestChain::from_prepared(prepare()).expect("matching TLE policy");
+    assert_eq!(original.height(), 1);
+    original.state().verify_replayed_state_commitment().unwrap();
+    let refuse = |alter: fn(&mut Governance)| {
+        let mut prepared = prepare();
+        assert_eq!(
+            prepared.genesis.canonical_wire(),
+            original.validated_genesis().canonical_wire()
+        );
+        let state = Arc::get_mut(&mut prepared.state).expect("unshared pre-genesis State");
+        let mut governance = state.governance_snapshot();
+        alter(&mut governance);
+        governance.parliament_tle_key_lifecycle.assert_valid();
+        state.set_gov(governance);
+        let Err(failure) = CertifiedTestChain::from_prepared(prepared) else {
+            panic!("signed genesis must refuse changed TLE policy before publication");
+        };
+        assert_eq!(failure.state.committed_height(), 0);
+        assert_eq!(failure.state.kura().blocks_count(), 0);
+        assert!(failure.state.view().native_execution_tip().is_none());
+        let TestChainError::Startup(startup::StartupError::InvalidGenesis(error)) = failure.error
+        else {
+            panic!("changed TLE policy must fail native genesis validation");
+        };
+        assert!(matches!(
+            *error,
+            crate::block::BlockValidationError::GenesisPolicyMismatch {
+                expected_execution, actual_execution, expected_nexus, actual_nexus, ..
+            } if expected_execution != actual_execution && expected_nexus == actual_nexus
+        ));
+    };
+    refuse(|gov| gov.parliament_tle_key_lifecycle.session_lifetime_blocks = 2);
+    refuse(|gov| gov.parliament_tle_partial_release_signer_provider_revision = Some(2));
+}
+
+#[test]
+fn keyed_genesis_binds_the_configured_chain_id() {
+    let execute = |label: &'static str| {
+        let mut world = World::new();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1_000);
+        config.chain_id = ChainId::from(label);
+        let chain = CertifiedTestChain::start(config).unwrap();
+        chain.state().verify_replayed_state_commitment().unwrap();
+        (chain.network_id(), chain.committed(1).result())
+    };
+    let (first_network, first_result) = execute("first-chain");
+    let (second_network, second_result) = execute("second-chain");
+    assert_ne!(first_result, second_result);
+    assert_ne!(
+        first_network, second_network,
+        "the chain label must participate in signed H1"
+    );
+}
+
+#[test]
+fn keyed_genesis_ignores_local_lane_presentation() {
+    use iroha_config::parameters::actual::Nexus;
+    use iroha_data_model::nexus::LaneCatalog;
+
+    let execute = |annotate| {
+        let mut world = World::new();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1_000);
+        let mut nexus = Nexus::default();
+        if annotate {
+            let mut lanes = nexus.lane_catalog.lanes().to_vec();
+            let lane = &mut lanes[0];
+            lane.description = Some("local display name".into());
+            lane.metadata
+                .insert("operator.owner".into(), "local".into());
+            lane.shard_id = Some(lane.effective_shard_id());
+            nexus.lane_catalog = LaneCatalog::new(nexus.lane_catalog.lane_count(), lanes).unwrap();
+            nexus.configured_lane_catalog = nexus.lane_catalog.clone();
+        }
+        config.nexus = Some(nexus);
+        let chain = CertifiedTestChain::start(config).unwrap();
+        chain.state().verify_replayed_state_commitment().unwrap();
+        let genesis = chain.committed(1);
+        (
+            chain.validated_genesis().canonical_wire().to_vec(),
+            genesis.commitment().execution.world_state_root,
+            genesis.result(),
+        )
+    };
+    let (wire, root, result) = execute(false);
+    let (other_wire, other_root, other_result) = execute(true);
+    assert_eq!(wire, other_wire);
+    assert_eq!(
+        root, other_root,
+        "lane presentation must not change keyed H1"
+    );
+    assert_eq!(result, other_result);
+}
+
 #[test]
 fn foreign_execution_certificate_cannot_prepare_original_worker() {
     let mut source = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();

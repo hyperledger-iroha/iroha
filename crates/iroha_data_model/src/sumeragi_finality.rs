@@ -13,6 +13,7 @@
 //! resulting commit-finality chain without introducing another result layout or authority source.
 
 mod checked_wire;
+pub use checked_wire::{CheckedWire, MeasuredBlockWire};
 mod schedule;
 pub use schedule::{
     GenesisCommitteeError, ScheduleError, ScheduleSourceError, consensus_key,

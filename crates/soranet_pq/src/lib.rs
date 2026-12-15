@@ -18,14 +18,17 @@ mod nistkat_sha256;
 mod rng;
 #[cfg(not(feature = "pqc"))]
 mod wire;
+#[cfg(all(feature = "pqc", feature = "rayon"))]
+pub use crate::mldsa::verify_mldsa_batch_split;
 #[cfg(feature = "pqc")]
 pub use crate::mldsa::{
-    MlDsaError, MlDsaFipsSeed, MlDsaKeyPair, MlDsaPreparedVerifyingKey, MlDsaSignature, MlDsaSuite,
-    generate_mldsa_fips_seed, generate_mldsa_keypair, generate_mldsa_keypair_from_fips_seed,
-    generate_mldsa_keypair_from_os, generate_mldsa_keypair_from_rng,
-    generate_mldsa_keypair_from_seed, mldsa_public_key_from_secret_key, sign_mldsa,
-    sign_mldsa_deterministic, sign_mldsa_from_os, sign_mldsa_from_rng, sign_mldsa65_detached,
-    validate_mldsa_public_key, validate_mldsa_secret_key, validate_mldsa_signature, verify_mldsa,
+    MlDsa87Verifier, MlDsaError, MlDsaFipsSeed, MlDsaKeyPair, MlDsaPreparedVerifyingKey,
+    MlDsaSignature, MlDsaSuite, generate_mldsa_fips_seed, generate_mldsa_keypair,
+    generate_mldsa_keypair_from_fips_seed, generate_mldsa_keypair_from_os,
+    generate_mldsa_keypair_from_rng, generate_mldsa_keypair_from_seed,
+    mldsa_public_key_from_secret_key, sign_mldsa, sign_mldsa_deterministic, sign_mldsa_from_os,
+    sign_mldsa_from_rng, sign_mldsa65_detached, validate_mldsa_public_key,
+    validate_mldsa_secret_key, validate_mldsa_signature, verify_mldsa, verify_mldsa_pair,
     verify_mldsa65_detached,
 };
 #[cfg(feature = "test-vectors")]

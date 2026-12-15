@@ -514,7 +514,9 @@ pub enum HaltReason {
     /// §7.4 step 4 (E2), the
     /// record of some key at `tip.height + 1` has a `parent_commit_qc` that is not a valid
     /// `CommitQC` of the block-store tip (or one is present at `g + 1` or absent above it);
-    /// §6.9 rule 6, a committed body does not extend the committed parent.
+    /// §6.9 rule 6, a committed body does not extend the committed parent; SR46, a verified
+    /// signature of the signing key that its safety record does not cover (a rolled-back
+    /// record or a key that signs elsewhere), reported with `LocalFault::RecordContradicted`.
     SafetyRecordInconsistent,
     /// §7.6: a valid `CommitQC` conflicts with a committed block.
     SafetyViolation {
@@ -620,6 +622,17 @@ pub enum LocalFault {
         /// The new `T_req(nominal)`.
         t_req: Millis,
     },
+    /// SR46: a verified signature of the signing key that its safety record does not cover;
+    /// reported beside `Halt(SafetyRecordInconsistent)`. The operator stops every other holder
+    /// of the key, then quarantines restored storage or rotates the key (§7.4 rule 5).
+    RecordContradicted {
+        /// Kind of the uncovered signature.
+        kind: SigningKind,
+        /// Its height.
+        height: u64,
+        /// Its view.
+        view: u64,
+    },
 }
 
 /// Memory footprint counters of a core (§8.4), checked by the O-MEM oracle.
@@ -703,6 +716,22 @@ impl Footprint {
             && self.evidence_keys <= bound.evidence_keys
             && self.probe <= bound.probe
     }
+}
+
+/// Why a body may enter the driver's body store before the core sees it (§7.4 body
+/// durability): the core's answer to [`Core::custody_class`](crate::Core::custody_class).
+/// The driver admits a body only within its node-local capacity; this class decides which
+/// share of that capacity the body may use. It grants no custody and is never signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CustodyClass {
+    /// Wanted (the current proposal, or a body named by no certificate the core holds).
+    Proposal,
+    /// Named by a `PrepareQC` the core holds: its lock, `high_tc.high_pqc`, or the
+    /// certificate justifying the current re-proposal.
+    Certified,
+    /// Named by a `CommitQC` the core holds: the committed tip, a `pending_apply` entry or a
+    /// buffered sync entry, at a height not applied yet.
+    Committed,
 }
 
 /// Read-only diagnostics of a core (§12.1 `status()`).

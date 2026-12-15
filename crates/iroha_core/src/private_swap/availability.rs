@@ -23,11 +23,9 @@ use super::{
     auditor::priced_approval_body_v1,
     committee::{
         PricedCommitteeRefusalV1, PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1,
-        check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
+        check_priced_note_for_vote_v1, check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
     },
-    planner::{
-        PricedExecutionContextV1, PricedLegKeysSeenV1, PrivateSwapLedgerReadV1, plan_note_leg_v1,
-    },
+    planner::{PricedExecutionContextV1, PrivateSwapLedgerReadV1},
     protocol::{Apx1PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
@@ -430,7 +428,7 @@ impl PricedAvailabilityRequestV1<'_> {
         Ok((body, authority))
     }
 
-    /// Only issue shares over a live predecessor and unspent payment inputs.
+    /// Require a live book predecessor, a fresh retained anchor and unspent inputs.
     pub(crate) fn check_head(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
         let refused = Error::Rejected;
         let material = &self.intent.material;
@@ -455,6 +453,10 @@ impl PricedAvailabilityRequestV1<'_> {
         self.intent
             .validate_against_config(&pool.config)
             .map_err(|_| refused)?;
+        #[expect(
+            clippy::suspicious_operation_groupings,
+            reason = "the committed book head must equal the swap's declared predecessor"
+        )]
         if pool.head != swap.predecessor
             || pool.config_digest != swap.config_digest
             || ledger.swap_head_lock(&swap.pool_id).is_some()
@@ -467,18 +469,8 @@ impl PricedAvailabilityRequestV1<'_> {
         {
             return Err(refused);
         }
-        plan_note_leg_v1(
-            ledger,
-            material,
-            self.intent.bundle_id.0,
-            self.local.statement.leg_ordinal,
-            &self.local.delta,
-            height,
-            Hash::prehashed([0; Hash::LENGTH]),
-            &mut PricedLegKeysSeenV1::default(),
-        )
-        .map_err(|_| refused)?;
-        Ok(())
+        check_priced_note_for_vote_v1(ledger, self.intent, &self.local.delta, height)
+            .map_err(|_| refused)
     }
 
     pub(crate) fn verify_proofs(

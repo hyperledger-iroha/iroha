@@ -300,12 +300,12 @@ pub async fn double_sign(
         );
 
         let transport = P2pNet::new(endpoint.clone());
-        for vote in [first, second] {
+        for vote in [&first, &second] {
             let frame = Frame {
                 instance: vote.instance,
                 class: TrafficClass::Control,
                 bytes: Arc::from(
-                    WireMessage::Vote(vote)
+                    WireMessage::Vote(vote.clone())
                         .encode()
                         .map_err(|error| eyre!("encode the signed vote: {error}"))?,
                 ),
@@ -424,7 +424,8 @@ async fn committed_record(
         return Err(eyre!("double-sign was recorded as a different offence"));
     };
     ensure!(
-        ((left, right) == (sign.first, sign.second) || (left, right) == (sign.second, sign.first))
+        ((left == sign.first && right == sign.second)
+            || (left == sign.second && right == sign.first))
             && record.attribution.scope == EvidenceScope::Root
             && record.attribution.instance == sign.first.instance.0
             && record.attribution.epoch == sign.first.epoch.epoch

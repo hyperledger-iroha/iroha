@@ -942,8 +942,10 @@ def _sample_world() -> dict[str, object]:
     output["reference"]["leg_ordinal"] = delta["leg_ordinal"]  # type: ignore[index]
     output["encrypted_output"] = delta["encrypted_outputs"][0]  # type: ignore[index]
     bundle_key = "00" * 40 + "00000000" + "AB" * 33
-    resource_key = "00" * 40 + "02000000" + "CD" * 120
+    # Discriminant 1 is a nullifier reservation; no variant names a pool head.
+    resource_key = "00" * 40 + "01000000" + "CD" * 120
     bundle = {"kind": "Bundle", "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Bundle"])}
+    bundle["record"]["pinned_locks"] = []  # type: ignore[index]
     resource = {
         "kind": "Resource",
         "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Resource"]),
@@ -1004,6 +1006,44 @@ class SettlementStateStructureTests(unittest.TestCase):
             {"peer-000.json": []}, {"peer-000.json": []}
         )
         self.assertFalse(report["passed"])
+
+    def test_account_batch_and_pinned_lock_shape(self) -> None:
+        world = _sample_world()
+        locks = world["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+        bundle = next(row["record"] for row in locks.values() if row["kind"] == "Bundle")
+        digest = _SAMPLE_CANONICAL["hash_literal"]
+        bundle["barrier"]["deltas"][0]["account_batch_digest"] = digest
+        bundle["pinned_locks"] = [digest]
+        receipt = next(iter(world["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+        receipt["legs"][0]["delta"]["account_batch_digest"] = digest
+        pin_key = "00" * 40 + "04000000" + "AB" * 33
+        locks[pin_key] = {
+            "kind": "Resource",
+            "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Resource"]),
+        }
+        self.assertEqual(MODULE._staged_lock_variant(pin_key), "AccountLock")
+        self.assertTrue(self.compare(world, world)["passed"])
+        self.assertFalse(self.compare(_sample_world(), world)["passed"])
+        # A nested wrapper would change the scalar EscrowId JSON layout.
+        bundle["pinned_locks"] = [[digest]]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "pinned_locks.*canonical"):
+            self.compare(world, world)
+        bundle["pinned_locks"] = [digest]
+        receipt["legs"][0]["delta"]["account_batch_digest"] = "invalid"
+        with self.assertRaisesRegex(MODULE.AuditInputError, "account_batch_digest.*canonical"):
+            self.compare(world, world)
+
+    def test_note_only_records_still_require_account_fields(self) -> None:
+        world = _sample_world()
+        locks = world["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+        bundle = next(row["record"] for row in locks.values() if row["kind"] == "Bundle")
+        del bundle["pinned_locks"]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
+            self.compare(world, world)
+        bundle["pinned_locks"] = []
+        del bundle["barrier"]["deltas"][0]["account_batch_digest"]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
+            self.compare(world, world)
 
     def test_every_validator_needs_a_compared_generation(self) -> None:
         document = json.dumps({"block_hashes": ["h"] * 9, "world": _sample_world()}).encode()
@@ -1107,6 +1147,13 @@ class SettlementStateStructureTests(unittest.TestCase):
         ] = {"kind": "Resource", "record": {}}
         with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
             self.compare(_sample_world(), locks)
+        # Discriminant 4 names a funding lock. There is no sixth variant.
+        past_last = _sample_world()
+        past_last["private_settlement_staged_locks"]["blocks"][  # type: ignore[index]
+            "00" * 40 + "05000000"
+        ] = {"kind": "Resource", "record": {}}
+        with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
+            self.compare(_sample_world(), past_last)
 
 
 

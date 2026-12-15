@@ -10,6 +10,8 @@ import android.view.View
  * [PetalStreamEncoder] at [framesPerSecond], wrapping after frame 65535. Each
  * frame is a card of 1024 × 1668 design units: the square code with a band of
  * katakana tiles above and below it, as large as the view's content area allows.
+ * Each frame sends fresh atoms and a rotating field beacon. Lane `D` repeats
+ * the beacon every fourth frame.
  *
  * It is framework-agnostic: use it from XML layouts, from code, or from
  * Jetpack Compose through `AndroidView`. Call [setStream], then [start]; the

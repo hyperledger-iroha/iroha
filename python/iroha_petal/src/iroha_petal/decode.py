@@ -174,9 +174,11 @@ class DecodedFrame:
         return parse_d_lane(self.d.data)
 
     def beacon(self) -> Optional[Beacon]:
-        """The beacon, when lane ``D`` decoded on a beacon frame."""
+        """The first valid beacon, preferring the ring when both are available."""
         lane = self.d_lane()
-        return lane if isinstance(lane, Beacon) else None
+        if isinstance(lane, Beacon):
+            return lane
+        return next((p.beacon for p in self.atom_packets() if p.beacon is not None), None)
 
     def atom_packets(self) -> List[AtomPacket]:
         """Atom packets from every lane that decoded."""
@@ -193,14 +195,13 @@ class DecodedFrame:
 
     def feed(self, assembler: StreamAssembler) -> None:
         """Offer everything this frame carries to ``assembler``."""
+        self._try_feed(assembler)
+
+    def _try_feed(self, assembler: StreamAssembler) -> bool:
+        """Return whether the capture can supply additional repair atoms."""
         d_lane = self.d_lane()
-        if d_lane is not None:
-            assembler.push_d_lane(d_lane)
-        for lane, result in zip(FIELD_LANES, self.fields):
-            if result is not None:
-                packet = parse_atom_lane(lane, result.data)
-                if packet is not None:
-                    assembler.push_atoms(packet)
+        ring = d_lane if isinstance(d_lane, Beacon) else None
+        return assembler._push_packets(ring, self.atom_packets())
 
 
 class DecodeErrorKind(enum.Enum):
@@ -964,8 +965,8 @@ def _decode_candidate(
     image: Luma, options: DecodeOptions, finder_set: FinderSet
 ) -> Optional[DecodedFrame]:
     """One candidate finder set: orientation hypotheses ranked by gate score; lane ``D``
-    under the best three whose gate score is at least 0.2, then the field lanes under the
-    best four."""
+    under the best three whose gate score is at least 0.2, then the field lanes under all orientations
+    in score order."""
     index = finder_set.inferred
     corners = finder_set.corners
     if index is not None:
@@ -999,12 +1000,12 @@ def _decode_candidate(
                 fields=_NO_FIELDS if read is None else tuple(read.fields),
                 inferred_corner=inferred,
             )
-    # 2. fall back to the field lanes under the most promising orientations: a wrong
+    # 2. fall back to the field lanes under all orientations in score order: a wrong
     #    orientation reads permuted petals, which no field codeword accepts. Strong lens
     #    distortion can hide both lane D and the field from a plain pose, so the distortion
     #    is searched under the best orientation whose gates line up even when its plain
     #    pose reads nothing.
-    for position, (gate, rotation, mirrored, dst, _, _, _, inferred) in enumerate(scored[:4]):
+    for position, (gate, rotation, mirrored, dst, _, _, _, inferred) in enumerate(scored):
         plain = _read_field_at(image, dst, 0.0, inferred)
         if plain is None:
             continue
@@ -1123,7 +1124,7 @@ def decode_frame(
     quarter turns, optionally mirrored) are ranked by the ring gates; lane ``D``
     is tried under the best three whose gate score is at least 0.2 (the field is
     then read under the winner, with a lens-distortion search when a field lane
-    stays unread), then the field lanes under the best four. A candidate with a
+    stays unread), then the field lanes under all orientations in score order. A candidate with a
     hidden corner blossom reports it in :attr:`DecodedFrame.inferred_corner`.
 
     Raises :class:`DecodeError` with :attr:`DecodeErrorKind.UNSUPPORTED_IMAGE`

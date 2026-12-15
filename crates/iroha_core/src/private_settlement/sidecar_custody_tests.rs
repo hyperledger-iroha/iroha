@@ -188,7 +188,7 @@ fn sidecar_inventory_releases_a_terminal_record_across_restart_and_loss() {
     let digest = fixture.sidecar.payload_digest();
     let store = open_inventory_test_store(&root);
     stage_fixture(&store, &fixture, digest);
-    assert_eq!(store.staged_lock_evidence_v1().unwrap().counts.total, 6);
+    assert_eq!(store.staged_lock_evidence_v1().unwrap().counts.total, 5);
     let held = slot_zero(&store);
     assert_eq!(held, SidecarInventorySlotV1::Held(digest));
     let height = fixture.sidecar.manifest.expiry_height + 1;

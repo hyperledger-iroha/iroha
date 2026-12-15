@@ -2428,6 +2428,65 @@ fn transaction_signature_decode_rejects_all_zero_signature_material() {
     );
 }
 #[test]
+fn signed_fields_keep_declared_layout_and_nested_decode_charges() {
+    use norito::core::{
+        WireLayout, WireLayoutGuard, effective_layout, with_decode_limits_measured,
+    };
+    let signed = sample_signed_transaction();
+    let limits =
+        |capacity| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, capacity, 128);
+    for layout in [WireLayout::Compact, WireLayout::Fixed, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let bytes = norito::codec::encode_bare_with_layout(&signed, layout).unwrap();
+        let read = || SignedTransaction::decode_from_slice(&bytes);
+        let (decoded, usage) = with_decode_limits_measured(limits(usize::MAX), read);
+        let (value, used) = decoded.unwrap();
+        assert_eq!(value, signed);
+        assert_eq!(used, bytes.len());
+        assert_eq!(effective_layout(), layout);
+        let capacity = usage.total_allocated_bytes();
+        assert!(capacity > 0);
+        let ((decoded, nested), outer) = with_decode_limits_measured(limits(capacity), || {
+            with_decode_limits_measured(limits(capacity), read)
+        });
+        assert_eq!(decoded.unwrap().0, signed);
+        assert_eq!(nested, usage);
+        assert_eq!(outer, usage);
+        let (refused, _) = with_decode_limits_measured(limits(capacity - 1), read);
+        assert!(refused.is_err());
+        assert_eq!(effective_layout(), layout);
+    }
+}
+
+#[test]
+fn transaction_payload_preserves_prefix_refusal_and_rejects_partial_field_consumption() {
+    use norito::core::{Error, WireLayout, WireLayoutGuard, effective_layout};
+    let signed = sample_signed_transaction();
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let bytes =
+        norito::codec::encode_bare_with_layout(signed.payload(), WireLayout::Compact).unwrap();
+    let mut fields = split_default_norito_fields(&bytes, 9);
+    // The u64 decoder reads eight bytes; a ninth byte in its field must fail.
+    fields[2].push(0);
+    assert!(matches!(
+        TransactionPayload::decode_from_slice(&encode_default_norito_fields(&fields)),
+        Err(Error::LengthMismatch)
+    ));
+    // A charged length is refused before inspecting its truncated body.
+    let limit = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 128);
+    let result =
+        norito::with_decode_limits_scope(limit, || TransactionPayload::decode_from_slice(&[1]));
+    assert!(matches!(
+        result,
+        Err(Error::TotalAllocationExceeded {
+            attempted: 1,
+            limit: 0
+        })
+    ));
+    assert_eq!(effective_layout(), WireLayout::Compact);
+}
+
+#[test]
 fn signed_transaction_decode_from_slice_rejects_trailing_bytes() {
     let signed_tx = sample_signed_transaction();
     let mut bytes = norito::codec::encode_adaptive(&signed_tx);
@@ -3014,6 +3073,9 @@ fn canonical_identities_equal_their_independent_derivations() {
         let envelope_len =
             norito::codec::encode_adaptive_into(&signed, &mut envelope).expect("envelope encodes");
         assert_eq!(envelope.len(), envelope_len);
+        // Bare transaction identities always use compact V1, even when the
+        // surrounding operation is encoding an explicitly dense value.
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
         let cold = signed.clone();
         let identities = cold.canonical_identities().expect("derive identities");
         assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
@@ -3036,6 +3098,10 @@ fn canonical_identities_equal_their_independent_derivations() {
         assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
         assert_eq!(warm.envelope_hash, identities.envelope_hash);
         assert_eq!(warm.payload_hash, identities.payload_hash);
+        assert_eq!(
+            norito::core::effective_layout(),
+            norito::core::WireLayout::Dense
+        );
     }
 }
 

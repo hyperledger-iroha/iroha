@@ -231,6 +231,55 @@ fn admitted_source_frame_refusal_retains_the_original_state_pool_before_body_io(
 }
 
 #[test]
+fn receipt_reuses_the_source_budget_after_releasing_the_frame() {
+    use crate::sumeragi::certified_chain::CommittedBlock;
+    use iroha_data_model::sumeragi_finality::CertifiedResultV1;
+
+    let _retirement_pin = crossbeam_epoch::pin();
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let view = chain.state().view();
+    let source = view.canonical_history();
+    let budget = chain.state().ivm_execution_budget();
+    let height = NonZeroUsize::MIN;
+    let wire_len = chain
+        .kura()
+        .canonical_block_wire_bytes_for_testing(height)
+        .unwrap()
+        .len();
+    let baseline = budget.reserved_bytes();
+    let original_limit = budget.limit_bytes();
+    // One shell survives both stages. Only the larger transient charge must fit.
+    let slots = size_of::<CommittedBlock>() + size_of::<CertifiedResultV1>();
+    let peak = baseline + SharedSignedBlock::allocation_layout().size() + wire_len.max(slots);
+    budget.set_limit_bytes(peak - 1);
+    let error = source.executed_receipt(height, |_, _| Ok(())).unwrap_err();
+    let ExecutionAttemptError::Deferred(local) = error else {
+        panic!("receipt capacity refusal became a rejection: {error:?}");
+    };
+    assert!(matches!(
+        local.allocation_refusal(),
+        Some(AllocationRefusal::Capacity { .. })
+    ));
+    assert_eq!(budget.reserved_bytes(), baseline);
+
+    budget.set_limit_bytes(peak);
+    let mut calls = 0;
+    let receipt = source
+        .executed_receipt(height, |frames, bytes| {
+            calls += 1;
+            assert_eq!((frames, bytes), (1, wire_len as u64));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(receipt.block().belongs_to(&budget));
+    assert_eq!(receipt.block_hash(), chain.genesis().hash());
+    drop(receipt);
+    assert_eq!(budget.reserved_bytes(), baseline);
+    budget.set_limit_bytes(original_limit);
+}
+
+#[test]
 fn authenticated_receipt_visitors_keep_semantic_and_original_local_outcomes() {
     // Separate each receipt-shell refund from deferred reclamation of older State generations.
     let _retirement_pin = crossbeam_epoch::pin();

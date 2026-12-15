@@ -496,22 +496,35 @@ fn real_business_rejection_wins_after_oversized_callback_and_discards_capture() 
     }
 }
 
+/// Alice's first signed input reserves the missing controller record separately
+/// from its instruction or VM work (`specs/account_id_commitment.md` section 7.1, write 3).
+fn alice_controller_record_gas(world: &impl WorldReadOnly) -> u64 {
+    assert!(world.account_controller(&ALICE_ID).is_none());
+    crate::gas::account_controller_record_gas(
+        &iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone()),
+    )
+}
+
 #[test]
 fn block_gas_admission_rejects_before_business_or_transaction_gas() {
     let state = fixture(65_536, Some(1024));
+    let body = vec![ExecuteTrigger::new("network_callback".parse().unwrap()).into()];
+    let gas = crate::gas::meter_instructions(&body, &state.zk_snapshot().gas)
+        .expect("gas quote must complete for this fixture");
     let source = carrier(
         &state,
         vec![input(
             &state,
-            vec![ExecuteTrigger::new("network_callback".parse().unwrap()).into()],
+            body,
             FeePaymentIntent::authority(vec![], None),
             false,
         )],
     );
     let (mut block, _recording) = recorded_network_block(&state, &source);
-    // ExecuteTrigger is rejected by the real pre-body gas admission guard.
-    // This does not exercise the owner's final post-success gas fallback.
-    block.gas_limit_per_block = 1;
+    // Admit the controller reservation, then reject ExecuteTrigger itself at
+    // the pre-body gas guard, one unit short of the direct instruction cost.
+    assert!(gas > alice_controller_record_gas(&block.world));
+    block.gas_limit_per_block = gas - 1;
     let fragments = block.committed_fragment_count();
     execute(&mut block, &source).unwrap();
     assert!(

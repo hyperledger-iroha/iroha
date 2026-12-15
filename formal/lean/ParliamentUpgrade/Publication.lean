@@ -12,6 +12,8 @@ open Iroha.Isi.Runtime.ChangeSets
 
 /-- Native checks evaluated for the scheduled descriptor in the current World. -/
 structure NativeChecks where
+  /-- The identity of the current selection could be computed. -/
+  known : Bool
   accepted : Bool
   stranded : Bool
   supported : Option Bool
@@ -28,7 +30,8 @@ structure Release where
 
 def Release.checks (release : Release) (cs : ChangeSet) (store : Upgrade.Store) : Upgrade.Checks :=
   let native := release.remaining cs store
-  ⟨release.publications cs, release.resolve cs store, native.accepted, native.stranded, native.supported⟩
+  ⟨native.known, release.publications cs, release.resolve cs store, native.accepted, native.stranded,
+    native.supported⟩
 
 /-- Observe the event and the new World only on successful completion of this block. -/
 def commitLast (after : Enactment.Rows) (votes : List Attestation) (block : Upgrade.Block)
@@ -63,20 +66,20 @@ bound to its network, root and selection pair. -/
 theorem certified_publication {p c before after cs proposed notice votes block store release next}
     (action : p.action = .schedule cs proposed notice)
     (run : enactCertified p c before = some after) (enacted : after.terminal = some .enacted)
-    (signed : Recorded (Enactment.scheduled c.atPass cs proposed notice) votes)
+    (signed : Recorded (Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs)) votes)
     (committed : commitLast after votes block store release = some (.activated, next)) :
     Parliament.ApprovalRule .policy p.emergency p.evidence.policy.tally ∧
     release.complete next = true ∧ next.selection = cs.successor ∧
     (∀ k d, (k, d) ∈ release.publications cs → next.definitions k = some d) ∧
     (∀ k d, store.definitions k = some d → next.definitions k = some d) ∧
-    ∃ digest, block.digest = some digest ∧ ∀ v ∈ block.committee, ∃ a ∈ votes,
-      Upgrade.Counted block.verify v cs.id block.height digest a ∧ BoundTo a cs := by
+    ∀ v ∈ block.committee, ∃ a ∈ votes,
+      Upgrade.Counted block.verify v cs.id block.height a ∧ BoundTo a cs := by
   obtain ⟨_, _, _, _, _, _, _, row, _⟩ := enacted_schedule action run enacted
   obtain ⟨r, lookup, iter, finished⟩ := committed_last_iff.mp committed
   rw [row] at lookup
   cases lookup
   have source := certified_activation action run enacted signed iter
-  obtain ⟨approval, _, _, _, _, _, _, _, _, _, selection, _, _, _, witnesses⟩ := source
+  obtain ⟨approval, _, _, _, _, _, _, _, _, _, selection, _, _, _, _, witnesses⟩ := source
   simp only [activateScheduled, row] at iter
   obtain ⟨valid, rfl⟩ := Upgrade.activated_iff.mp iter
   exact ⟨approval, finished, selection,
@@ -97,14 +100,14 @@ theorem approved_schedule_completes (p : Proposal) (c : BallotBinding.Authentica
     (later : Iroha.Isi.Runtime.satAdd c.atPass.height 1 ≤ cs.effective)
     (admission : c.admitSchedule cs = .accept) (height : c.atPass.height ≠ 0)
     (receipt : c.admitReceipt ⟨p.attempt, c.atPass, .enacted⟩ = true)
-    (ready : Upgrade.Activation block cs.id { Enactment.scheduled c.atPass cs proposed notice with
+    (ready : Upgrade.Activation block cs.id { Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs) with
       attestations := votes } store (release.checks cs store))
     (complete : release.complete ⟨cs.successor, Upgrade.publish store.definitions (release.publications cs)⟩ = true) :
     ∃ after, enactCertified p c ⟨none, none, none⟩ = some after ∧
       after.receipt = some ⟨p.attempt, c.atPass, .enacted⟩ ∧
       commitLast after votes block store release =
         some (.activated, ⟨cs.successor, Upgrade.publish store.definitions (release.publications cs)⟩) := by
-  let r := Enactment.scheduled c.atPass cs proposed notice
+  let r := Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs)
   let after : Enactment.Rows := ⟨some r, some .enacted, some ⟨p.attempt, c.atPass, .enacted⟩⟩
   refine ⟨after, ?_, rfl, ?_⟩
   · simp only [enactCertified, BallotBinding.check_iff.mpr bound, decision, Bool.and_self, if_true]

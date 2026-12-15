@@ -49,6 +49,7 @@ def test_live_driver_correspondence(gate, live, lean):
     ("executorCommitInner", "!certificate.admitted_to(&self.state.ivm_execution_budget())", "false"),
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
     ("kuraWrite", "original_qc != *qc", "false"),
+    ("kuraWitnessedFrame", "overlay.verify_valid_execution_witness(valid, witness)?", "unchecked_identity(valid)"),
     ("kuraCompareProposal", "compare.position == compare.expected.len()", "true"),
     ("kuraValidateExecuted", "validate_with(block, root_scope, || None)", "validate_with(block, root_scope, || Some(wrong_identity()))"),
     ("kuraValidateIdentity", "result.execution.transaction_input_commitment != input_commitment()", "false"),
@@ -115,6 +116,9 @@ def test_live_driver_correspondence(gate, live, lean):
     ("feedbackCollect", "self.core.handle(self.now, event)", "self.core.handle(self.now, Event::Tick)"),
     ("feedbackHandle", "self.core.handle(now, event)", "self.core.handle(now, Event::Tick)"),
     ("feedbackLoop", "kernel.handle(now, event)", "drop(event)"),
+    ("feedbackLoop", "let first_output = kernel.out.len();", "let first_output = 0;"),
+    ("feedbackLoop", "commit_contradiction(&kernel, first_output)", "commit_contradiction(&kernel, kernel.out.len())"),
+    ("feedbackLoop", "return Err(Worker::Loop);", "continue;"),
     ("feedbackHalted", "self.halted.is_some()", "self.halted.is_none()"),
     ("feedbackServeOnly", "msg.instance() == &self.instance", "true"),
     ("feedbackRecovery", "!cfg!", "cfg!"),
@@ -359,6 +363,28 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("handleCore", "self.on_tick()", "self.finish_call()"),
     ("handle", "self.route(actions);", "self.route(actions.into_iter().rev().collect());"),
     ("startNode", "FileRecordStore::open(&config.records_dir", "FileRecordStore::open(&config.installation_log"),
+    ("startNode", "guard_signing_key(&node_gate, &records, &key, &driver)?;", ""),
+    ("laneCreation", "height.saturating_add(2)", "height.saturating_add(1)"),
+    ("spawnLanes", "Self::new(inputs)?", "Self::new(unchecked)?"),
+    ("laneBoot", "applied.max(record.height)", "record.height"),
+    ("laneBoot", "record.instance == inputs.global_instance", "true"),
+    ("laneBoot", "RecordState::Absent => None", "RecordState::Absent => Some(0)"),
+    ("laneReconcile", "record.active_from > applied", "false"),
+    ("laneEligible", "record.incarnation == key.1", "true"),
+    ("prepareLane", "self.boot_height", "Some(0)"),
+    ("laneProvenance", "active_from > height", "active_from >= height"),
+    ("laneProvenance", "Some(false)", "Some(true)"),
+    ("installRecords", "generated || assert_fresh", "true"),
+    ("installUnderLock", "let _installation = store.installation();", ""),
+    ("installUnderLock", "may_seed(&log, key, generated)", "generated"),
+    ("reconcileStore", "generated: false", "generated: true"),
+    ("guardSigningKey", "cause.is::<super::records::ContradictedKey>()", "false"),
+    ("bindSigningKey", "records.check_signing_key(key)?;", ""),
+    ("bindSigningKey", "signing.key != *key", "false"),
+    ("keyContradicted", "load(Ordering::Acquire)", "load(Ordering::Relaxed)"),
+    ("commitContradiction", "LocalFault::RecordContradicted { .. }", "LocalFault::RecordContradicted { height: 0, .. }"),
+    ("commitContradiction", "mark_contradiction(&signing.key)", "check_signing_key(&signing.key)"),
+    ("closeNodeGate", "fetch_or(CLOSED,", "fetch_or(0,"),
     ("startKernel", "kernel.route(actions.clone())", "kernel.route(Vec::new())"),
     ("signTimeout", "self.persist();", "if false { self.persist(); }"),
     ("buildTimeout", "signer: me.index", "signer: 0"),
@@ -371,6 +397,14 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraSyncMarkerAfter", "if !fresh.is_some_and(", "if fresh.is_some_and("),
     ("kuraWriteMarker", "fresh.as_ref())?;", "None)?;"),
     ("kuraBoundSeal", "attachment.verify_binding(sealed).is_ok()", "true"),
+    ("kuraValidWire", "wire.0 <= norito::core::max_archive_len()", "true"),
+    ("kuraValidWire", "!norito::core::encode_work_accounting_active()", "true"),
+    ("kuraValidMutation", "self.sealed_wire = None;", ""),
+    ("kuraValidSign", "self.block_mut()", "self.block"),
+    ("kuraValidReplace", "self.block_mut().replace_signatures(signatures)", "self.block.replace_signatures(signatures)"),
+    ("kuraValidWitness", "|| Ok(measured)", "|| Ok(stale)"),
+    ("kuraVerifiedAttachment", "self.bound_seal(&attachment)?", "self.unchecked_seal()?"),
+    ("kuraSealAfterAttach", "attachment.block.commit_certificate().is_none()", "true"),
     ("kuraSealBoundMeasurement", "std::ptr::eq(measured.block, block)", "true"),
     ("kuraCheckWitnessWith", "if norito::core::decode_limits_active()", "if false"),
     ("kuraValidateSealWith", "appended_outputs_revalidate(block, &limits, wire_bytes)", "true"),
@@ -389,6 +423,11 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("enqueueInput", "self.sender.send(input)?;", "drop(input);"),
     ("perform", "Err(write)", "Ok(())"),
     ("writeRecord", "self.durable_dir(&dir)?;", "let _ = self.durable_dir(&dir);"),
+    ("contradictionPath", 'with_extension("contradicted")', 'with_extension("tmp")'),
+    ("markContradiction", "fs::create_dir(&path)", "Ok(())"),
+    ("markContradiction", "sync_dir(&*self.faults, &self.records_dir)", "Ok(())"),
+    ("checkSigningKey", "fs::symlink_metadata", "fs::metadata"),
+    ("checkSigningKey", "error.kind() == io::ErrorKind::NotFound", "true"),
     ("syncFile", "file.sync_all()", "Ok(())"),
     ("appleSync", "file.sync_all()", "Ok(())"),
     ("appleBarrier", "!= -1", "== -1"),
@@ -407,6 +446,7 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
 
 
 @pytest.mark.parametrize(("key", "old", "new"), [
+    ("kuraValidSign", "pub(crate) mod valid {", "#[cfg(test)] pub(crate) mod valid {"),
     ("qcDigestEntry", "impl Qc {", "#[cfg(test)] impl Qc {"),
     ("wireLimits", "impl WireMessage {", "#[cfg(test)] impl WireMessage {"),
     ("lanePop", "impl Lane {", "#[cfg(any())] impl Lane {"),
@@ -414,6 +454,8 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
     ("runLoop", "fn run_loop(", "mod alternate { fn run_loop("),
     ("spawnWorkers", "impl<N, R, B, K, C, E> WorkerStart", "impl<N, R, B, K, C, E> ShadowWorkers"),
     ("startNode", "impl Prepared {", "#[cfg(test)] impl Prepared {"),
+    ("commitContradiction", "impl NodeGate {", "#[cfg(test)] impl NodeGate {"),
+    ("checkSigningKey", "impl FileRecordStore {", "#[cfg(test)] impl FileRecordStore {"),
     ("writeRecord", "impl RecordStore for FileRecordStore", "impl RecordStore for ShadowRecordStore"),
     ("perform", "pub fn perform<R, B>(", "#[cfg(any())] pub fn perform<R, B>("),
     ("release", "pub fn release(", "#[cfg(test)] pub fn release("),
@@ -426,6 +468,14 @@ def test_conditional_and_shadow_owners_rejected(gate, key, old, new):
     text = replace_one((ROOT / path).read_text(), old, new)
     with pytest.raises(ValueError):
         gate._item(text, gate._source_code(text), key, path, owner, declaration)
+
+
+def test_valid_block_signer_ignores_builder_and_comment_braces(gate):
+    path, owner, declaration = gate._WIRING["kuraValidSign"]
+    source = (ROOT / path).read_text()
+    text = replace_one(source, "pub(crate) mod valid {", "pub(crate) mod valid /* { */ {")
+    item, _ = gate._item(text, gate._source_code(text), "kuraValidSign", path, owner, declaration)
+    assert "self.block_mut()" in item
 
 
 def test_conditional_module_edges_rejected(gate):

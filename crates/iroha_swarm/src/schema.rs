@@ -1,8 +1,8 @@
 //! Docker Compose schema.
 use crate::{
-    CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, GenesisArtifactSettings, ImageSettings,
-    PeerSettings, PreparedDataDirSource, PreparedRuntimeConfig, PreparedRuntimeSource,
-    base64_standard, path, peer,
+    CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, CONTAINER_STATE_DIR, GenesisArtifactSettings,
+    ImageSettings, PeerSettings, PreparedDataDirSource, PreparedRuntimeConfig,
+    PreparedRuntimeSource, base64_standard, path, peer,
 };
 use norito::json::{self, Map, Value};
 use std::fmt::Write as _;
@@ -846,17 +846,20 @@ fn load_signed_genesis_and_run(runtime: Option<&PreparedRuntimeConfig>) -> Strin
             }
             // A `data_dir` validator runs like the generated localnet `start.sh` runs it: from
             // its node data directory, so node defaults that name relative paths stay in it,
-            // creating owner-only state, and asserting fresh keys only before its safety
-            // records exist.
+            // creating owner-only state, and asserting fresh keys only by consuming the
+            // first-boot token the bundle generator armed (Sumeragi §7.4).
             let (enter_data_dir, fresh_key) = runtime.data_dir.as_ref().map_or_else(
                 || (String::new(), ""),
                 |data_dir| {
+                    // Validated portable paths; Compose needs the shell's `$` doubled.
+                    let decision = crate::first_boot::start_decision(
+                        CONTAINER_STATE_DIR,
+                        &data_dir.records_dir,
+                        &data_dir.installation_log,
+                    )
+                    .replace('$', "$$");
                     (
-                        format!(
-                            "umask 077 && cd {CONTAINER_DATA_DIR} && FRESH_KEY= && \
-                             if [ ! -d {} ]; then FRESH_KEY=--sumeragi-assert-fresh-key; fi && ",
-                            data_dir.records_dir
-                        ),
+                        format!("umask 077 && cd {CONTAINER_DATA_DIR} && {decision}"),
                         " $$FRESH_KEY",
                     )
                 },

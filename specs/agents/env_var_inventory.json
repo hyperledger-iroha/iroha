@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1390,
+  "total_refs": 1391,
   "unique_vars": 393,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
@@ -768,7 +768,7 @@
         "build": 4,
         "example": 2,
         "prod": 53,
-        "test": 605,
+        "test": 606,
         "tool": 6
       },
       "paths": [
@@ -2080,6 +2080,11 @@
         {
           "context": "let directory = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_data_model/src/sumeragi_finality/compact/inclusion/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
           "scope": "test"
         },
         {

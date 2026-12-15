@@ -3,8 +3,9 @@
 //! Applying an overlay consumes its original effect owners. Emission graphs retain their
 //! allocation custody through the transaction journal and cannot be cloned for replay.
 #[cfg(any(test, feature = "iroha-core-tests"))]
-use crate::smartcontracts::ivm::cache::{
-    ExecutableProgramSummary, GenericProgramSummary, IvmCache,
+use crate::smartcontracts::ivm::{
+    cache::{ExecutableProgramSummary, GenericProgramSummary, IvmCache},
+    host::QueryStateSource,
 };
 use crate::{
     executor::{
@@ -19,7 +20,7 @@ use crate::{
         },
         ivm::{
             cache::ProgramSummary,
-            host::{AmxBudgetViolation, QueryStateSource, QueuedEffectPayload},
+            host::{AmxBudgetViolation, QueuedEffectPayload},
         },
     },
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
@@ -779,19 +780,6 @@ fn require_ivm_gas_limit(
 fn capped_gas_limit(limit: u64, cap: Option<u64>) -> u64 {
     cap.map_or(limit, |cap| limit.min(cap))
 }
-/// Reject a proved replay whose metered gas exceeds the transaction gas limit.
-pub(crate) fn require_ivm_proved_gas_within_limit(
-    tx: &SignedTransaction,
-    gas_used: u64,
-) -> Result<(), OverlayBuildError> {
-    let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
-    if gas_used > gas_limit {
-        return Err(OverlayBuildError::GasLimit(format!(
-            "proved IVM replay used {gas_used} gas above transaction limit {gas_limit}"
-        )));
-    }
-    Ok(())
-}
 #[cfg(test)]
 const TEST_GAS_LIMIT: u64 = 50_000_000;
 #[cfg(test)]
@@ -1300,7 +1288,6 @@ enum TxOverlaySource {
     #[cfg(any(test, feature = "iroha-core-tests"))]
     ContractCall,
     Ivm,
-    IvmProved,
 }
 impl TxOverlaySource {
     /// Whether this overlay was produced by a live contract/IVM execution at the block height.
@@ -1309,7 +1296,7 @@ impl TxOverlaySource {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             Self::ContractCall => true,
             Self::Ivm => true,
-            Self::Instructions | Self::IvmProved => false,
+            Self::Instructions => false,
         }
     }
 }
@@ -1597,40 +1584,6 @@ impl TxOverlay {
             byte_size: OnceLock::new(),
         }
     }
-    #[cfg(test)]
-    fn from_ivm_proved_instructions(
-        instrs: Vec<InstructionBox>,
-        _authority: &AccountId,
-        contract_runtime_context: &crate::executor::ContractRuntimeExecutionContext,
-        entrypoint_authorization: ContractEntrypointAuthorizationSnapshot,
-    ) -> Self {
-        let execution_contexts: Vec<_> = instrs
-            .iter()
-            .map(|_| OverlayInstructionExecutionContext {
-                authority: contract_runtime_context.contract_subject.clone(),
-                contract_runtime_context: Some(contract_runtime_context.clone()),
-                entrypoint_authorization: Some(entrypoint_authorization.clone()),
-            })
-            .collect();
-        Self {
-            effects: instrs
-                .into_iter()
-                .zip(execution_contexts)
-                .map(|(instruction, context)| OverlayEffect {
-                    payload: QueuedEffectPayload::Instruction(instruction),
-                    execution_context: Some(context),
-                })
-                .collect(),
-            entrypoint_authorization: Some(entrypoint_authorization),
-            lifecycle_completion: None,
-            ivm_gas_used: None,
-            completed_axt: Vec::new(),
-            durable_state_overlay: BTreeMap::new(),
-            durable_state_authorizations: BTreeMap::new(),
-            source: TxOverlaySource::IvmProved,
-            byte_size: OnceLock::new(),
-        }
-    }
     /// Create an overlay from IVM-produced artifacts including durable state writes.
     pub fn from_ivm_execution(
         instrs: Vec<InstructionBox>,
@@ -1688,7 +1641,6 @@ impl TxOverlay {
             completed_axt,
             durable_state_overlay,
             durable_state_authorizations,
-            TxOverlaySource::ContractCall,
         )
     }
     #[cfg(test)]
@@ -1730,7 +1682,6 @@ impl TxOverlay {
             StatePath,
             Option<ContractEntrypointAuthorizationSnapshot>,
         >,
-        source: TxOverlaySource,
     ) -> Self {
         let effects = queued
             .into_iter()
@@ -1751,29 +1702,9 @@ impl TxOverlay {
             completed_axt,
             durable_state_overlay,
             durable_state_authorizations,
-            source,
+            source: TxOverlaySource::ContractCall,
             byte_size: OnceLock::new(),
         }
-    }
-    #[cfg(any(test, feature = "iroha-core-tests"))]
-    fn from_ivm_proved_execution(
-        queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
-        ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
-        durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
-        durable_state_authorizations: BTreeMap<
-            StatePath,
-            Option<ContractEntrypointAuthorizationSnapshot>,
-        >,
-    ) -> Self {
-        Self::from_queued_execution(
-            queued,
-            ivm_gas_used,
-            completed_axt,
-            durable_state_overlay,
-            durable_state_authorizations,
-            TxOverlaySource::IvmProved,
-        )
     }
     /// Is this overlay empty?
     pub fn is_empty(&self) -> bool {
@@ -1921,10 +1852,7 @@ impl TxOverlay {
         .map_err(|error| error.map_rejection(ValidationFail::NotPermitted))?;
         for (path, authorization) in &self.durable_state_authorizations {
             crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(path)?;
-            if (self.source == TxOverlaySource::IvmProved
-                || Self::durable_path_requires_authorization(path))
-                && authorization.is_none()
-            {
+            if Self::durable_path_requires_authorization(path) && authorization.is_none() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "scoped durable state path `{path}` is missing its contract authorization snapshot"
                 )).into());
@@ -1970,12 +1898,6 @@ impl TxOverlay {
                 .source
                 .is_live_execution()
                 .then_some(state_tx.block_height());
-            if self.source == TxOverlaySource::IvmProved {
-                crate::validation_fee::enforce_ivm_proved_completed_axt_admission(
-                    self.completed_axt.len(),
-                    state_tx,
-                )?;
-            }
             let has_contract_effect = self.lifecycle_completion.is_some()
                 || self.effects.iter().any(|effect| {
                     matches!(effect.payload, QueuedEffectPayload::Emission(_))
@@ -2296,30 +2218,6 @@ fn tx_overlay_from_host_queued<R: StateReadOnly>(
     TxOverlay::from_queued_execution(
         queued,
         ivm_gas_used,
-        completed_axt,
-        durable_state_overlay,
-        durable_state_authorizations,
-        TxOverlaySource::ContractCall,
-    )
-}
-#[cfg(any(test, feature = "iroha-core-tests"))]
-fn tx_overlay_from_ivm_proved_replay<R: StateReadOnly>(
-    state_ro: &R,
-    replay: IvmProvedReplay,
-) -> TxOverlay {
-    let IvmProvedReplay {
-        queued: replay_queued,
-        completed_axt,
-        durable_state_overlay,
-        durable_state_authorizations,
-        #[cfg(test)]
-            access_log: _,
-        gas_used,
-    } = replay;
-    let queued = prune_redundant_queued_effects(state_ro, replay_queued);
-    TxOverlay::from_ivm_proved_execution(
-        queued,
-        gas_used,
         completed_axt,
         durable_state_overlay,
         durable_state_authorizations,
@@ -2873,7 +2771,7 @@ where
             let summary = ivm_cache
                 .summarize_program_in_world(state_ro.world(), proved.bytecode.as_ref())
                 .map_err(map_program_summary_error)?;
-            let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
+            require_ivm_gas_limit(tx.fee_payment_intent())?;
             let meta = summary.metadata.clone();
             validate_header_policy_for(summary.profile().engine(), &meta)
                 .map_err(OverlayBuildError::HeaderPolicy)?;
@@ -2903,29 +2801,18 @@ where
                 tx.metadata(),
             )
             .map_err(contract_registry_attempt_error)?;
-            let entrypoint_authorization =
-                crate::executor::authorize_prepared_raw_contract_selector(
-                    state_ro.world(),
-                    tx.authority(),
-                    summary.prepared_contract(),
-                    &selector,
-                    &identity,
-                )
-                .map_err(contract_registry_attempt_error)?;
+            crate::executor::authorize_prepared_raw_contract_selector(
+                state_ro.world(),
+                tx.authority(),
+                summary.prepared_contract(),
+                &selector,
+                &identity,
+            )
+            .map_err(contract_registry_attempt_error)?;
             // Proved executions do not support the implicit manifest registration append;
             // if a manifest is attached and missing from WSV, reject deterministically.
             enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
-            let replay = verify_ivm_proved_execution(
-                state_ro,
-                tx,
-                proved,
-                &summary,
-                &mut IvmProvedReplayWork::default(),
-            )?;
-            require_ivm_proved_gas_within_limit(tx, replay.gas_used)?;
-            let _ = gas_limit; // still required for admission (fees), even when skipping VM.
-            Ok(tx_overlay_from_ivm_proved_replay(state_ro, replay)
-                .with_entrypoint_authorization(Some(entrypoint_authorization)))
+            Err(ivm_proved_execution_unavailable())
         }
     }
 }
@@ -3511,36 +3398,17 @@ where
                 tx.metadata(),
             )
             .map_err(contract_registry_attempt_error)?;
-            let entrypoint_authorization =
-                crate::executor::authorize_prepared_raw_contract_selector(
-                    state_ro.world(),
-                    tx.authority(),
-                    summary.prepared_contract(),
-                    &selector,
-                    &identity,
-                )
-                .map_err(contract_registry_attempt_error)?;
-            let amx_analysis = cached_amx_analysis(ivm_cache, &summary, proved.bytecode.as_ref())?;
-            let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
-            let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
-            enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
-            let replay = verify_ivm_proved_execution(
-                state_ro,
-                tx,
-                proved,
-                &summary,
-                &mut IvmProvedReplayWork::default(),
-            )?;
-            require_ivm_proved_gas_within_limit(tx, replay.gas_used)?;
-            let access_log = replay.access_log.clone();
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_ivm_proved_replay(state_ro, replay)
-                    .with_entrypoint_authorization(Some(entrypoint_authorization)),
-                access_log,
-                access_fence,
-                force_live_rebuild,
+            crate::executor::authorize_prepared_raw_contract_selector(
+                state_ro.world(),
+                tx.authority(),
+                summary.prepared_contract(),
+                &selector,
+                &identity,
             )
-            .with_prepared_contract(summary.prepared_contract()))
+            .map_err(contract_registry_attempt_error)?;
+            cached_amx_analysis(ivm_cache, &summary, proved.bytecode.as_ref())?;
+            enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
+            Err(ivm_proved_execution_unavailable())
         }
     }
 }
@@ -4310,43 +4178,9 @@ mod tests_overlay_manifest {
             .may_change_with_live_state()
         );
         assert!(
-            OverlayBuildError::IvmProvedReplay("state-dependent replay".to_owned())
-                .may_change_with_live_state()
-        );
-        assert!(
             !OverlayBuildError::ZkProof("cryptographic failure".to_owned())
                 .may_change_with_live_state()
         );
-    }
-    #[test]
-    fn proved_replay_gas_must_fit_the_transaction_limit() {
-        use iroha_data_model::prelude::{AccountId, Log, TransactionBuilder};
-        let kp = iroha_crypto::KeyPair::try_random().expect("proved replay gas fixture key");
-        let authority = AccountId::new(kp.public_key().clone());
-        let signed = |fee| {
-            TransactionBuilder::new(
-                overlay_test_network_id(b"proved-replay-gas-limit"),
-                authority.clone(),
-                fee,
-            )
-            .with_instructions([Log::new(iroha_logger::Level::INFO, "gas".to_owned())])
-            .sign(kp.private_key())
-        };
-        let bounded = signed(test_fee_payment());
-        require_ivm_proved_gas_within_limit(&bounded, TEST_GAS_LIMIT)
-            .expect("replay gas equal to the limit fits");
-        assert!(matches!(
-            require_ivm_proved_gas_within_limit(&bounded, TEST_GAS_LIMIT + 1),
-            Err(OverlayBuildError::GasLimit(message)) if message.contains("above transaction limit")
-        ));
-        let unbounded = signed(iroha_data_model::transaction::FeePaymentIntent::authority(
-            Vec::new(),
-            None,
-        ));
-        assert!(matches!(
-            require_ivm_proved_gas_within_limit(&unbounded, 1),
-            Err(OverlayBuildError::GasLimit(message)) if message.contains("missing gas limit")
-        ));
     }
     #[test]
     fn durable_state_read_snapshot_detects_value_and_descendant_changes() {
@@ -6045,75 +5879,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
             let root = overlay.entrypoint_authorization.as_ref().unwrap();
             root.validate(view.world())
                 .expect("fixture retains actual live contract authority");
-            validate_ivm_proved_durable_authorizations(
-                view.world(),
-                &overlay.durable_state_overlay,
-                &overlay.durable_state_authorizations,
-                root,
-            )
-            .expect("the original scoped contract path retains its exact authority");
-            // The activation receipts carry authority, so a proved artifact can never name them,
-            // with or without a valid snapshot of another contract's invocation.
-            for receipt in [
-                "runtime/taira_time_ironwood/certificate",
-                "runtime/taira_keyed_state/kernel_adoption/certificate",
-                "runtime/taira_keyed_state/profile_cutover/certificate",
-                "runtime/taira_read_scope/certificate",
-                "runtime/taira_parliament_bootstrap/certificate",
-                "sorafs/repair/certificate",
-            ] {
-                let receipt: StatePath = receipt.parse().unwrap();
-                for (replacement, authorization) in [
-                    (Some(vec![8]), None),
-                    (None, None),
-                    (Some(vec![8]), Some(root.clone())),
-                    (None, Some(root.clone())),
-                ] {
-                    let error = validate_ivm_proved_durable_authorizations(
-                        view.world(),
-                        &BTreeMap::from([(receipt.clone(), replacement)]),
-                        &BTreeMap::from([(receipt.clone(), authorization)]),
-                        root,
-                    )
-                    .unwrap_err();
-                    assert!(matches!(
-                        error,
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(
-                            ValidationFail::NotPermitted(_)
-                        )
-                    ));
-                }
-            }
-            let native: StatePath = "sorafs_reserve_state_v1".parse().unwrap();
-            for replacement in [Some(vec![8]), None] {
-                let error = validate_ivm_proved_durable_authorizations(
-                    view.world(),
-                    &BTreeMap::from([(native.clone(), replacement)]),
-                    &BTreeMap::from([(native.clone(), Some(root.clone()))]),
-                    root,
-                )
-                .unwrap_err();
-                assert!(matches!(error,
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(
-                        ValidationFail::NotPermitted(reason)
-                    ) if reason.contains("native reserve state")
-                ));
-            }
         }
-        let proved_overlay = TxOverlay::from_ivm_proved_instructions(
-            overlay.instructions().cloned().collect(),
-            &authority,
-            &(crate::executor::ContractRuntimeExecutionContext {
-                contract_subject: contract_address.subject_id(),
-                contract_address: contract_address.clone(),
-                contract_alias: Some(contract_alias.clone()),
-                entrypoint: "main".to_owned(),
-            }),
-            overlay
-                .entrypoint_authorization
-                .clone()
-                .expect("protected overlay authorization"),
-        );
         let mut context_only_overlay = overlay.instruction_fixture();
         context_only_overlay.entrypoint_authorization = None;
         let mut missing_durable_authorization = overlay.instruction_fixture();
@@ -6174,71 +5940,6 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
         );
         drop(revoked_transaction);
         drop(revoked_block);
-        let mut revoked_proved_block = execution_block(&unauthorized_state);
-        let mut revoked_proved_transaction = revoked_proved_block.transaction();
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut revoked_proved_transaction, &authority)
-            .expect_err("a revoked permission must invalidate a proved replay overlay");
-        assert!(
-            revoked_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay authorization must run before any queued instruction"
-        );
-        drop(revoked_proved_transaction);
-        drop(revoked_proved_block);
-        let mut deactivated_proved_block = execution_block(&authorized_state);
-        let mut deactivated_proved_transaction = deactivated_proved_block.transaction();
-        deactivated_proved_transaction
-            .world
-            .contract_instances
-            .remove(contract_address.clone());
-        deactivated_proved_transaction
-            .world
-            .contract_subject_bindings
-            .get_mut(&contract_address)
-            .expect("retained deactivated lifecycle")
-            .lifecycle
-            .active_code_hash = None;
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut deactivated_proved_transaction, &authority)
-            .expect_err("a deactivated contract must invalidate a proved replay overlay");
-        assert!(
-            deactivated_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay binding validation must run before any queued instruction"
-        );
-        drop(deactivated_proved_transaction);
-        drop(deactivated_proved_block);
-        let mut authorized_proved_block = execution_block(&authorized_state);
-        let mut authorized_proved_transaction = authorized_proved_block.transaction();
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut authorized_proved_transaction, &authority)
-            .expect("live permission and binding must allow the proved replay overlay");
-        assert!(
-            authorized_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_some(),
-            "granted proved replay authorization must allow queued instructions"
-        );
-        drop(authorized_proved_transaction);
-        drop(authorized_proved_block);
         let mut revoked_effect_block = execution_block(&authorized_state);
         let mut revoked_effect_transaction = revoked_effect_block.transaction();
         assert!(
@@ -6253,7 +5954,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
                     },
                 ))
         );
-        let error = proved_overlay
+        let error = overlay
             .instruction_fixture()
             .apply(&mut revoked_effect_transaction, &authority)
             .expect_err("live entrypoint permission cannot replace a revoked effect permission");
@@ -7470,60 +7171,6 @@ mod tests {
     }
     include!("overlay_admission_policy_tests.rs");
     #[test]
-    fn ivm_proved_axt_only_replay_is_not_dropped() {
-        use iroha_data_model::block::BlockHeader;
-        use iroha_primitives::nonzero;
-        let (descriptor, binding) = ivm_abi::axt::AxtDescriptor::builder()
-            .dataspace(iroha_model_base::topology::DataSpaceId::UNIVERSAL)
-            .build_with_binding()
-            .expect("AXT descriptor");
-        let mut completed = ivm_abi::axt::HostAxtState::new(descriptor, binding);
-        completed
-            .record_proof(
-                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-                Some(ivm_abi::axt::ProofBlob {
-                    payload: vec![1],
-                    expiry_slot: None,
-                }),
-                None,
-            )
-            .expect("record AXT proof");
-        completed.validate_commit().expect("completed AXT fixture");
-        let state = crate::state::State::new_for_testing(
-            test_support::with_global_root(crate::state::World::default()),
-            crate::kura::Kura::blank_kura_for_testing(),
-            crate::query::store::LiveQueryStore::start_test(),
-        );
-        let overlay = tx_overlay_from_ivm_proved_replay(
-            &state.view(),
-            IvmProvedReplay {
-                queued: Vec::new(),
-                completed_axt: vec![completed],
-                durable_state_overlay: BTreeMap::new(),
-                durable_state_authorizations: BTreeMap::new(),
-                access_log: None,
-                gas_used: 1,
-            },
-        );
-        assert!(
-            !overlay.is_empty(),
-            "AXT-only proved replay must not collapse into an empty overlay"
-        );
-        assert!(overlay.has_durable_state_changes());
-        let authority = AccountId::new(checked_keypair().public_key().clone());
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut state_tx = block.transaction();
-        overlay
-            .apply(&mut state_tx, &authority)
-            .expect("AXT-only proved replay applies without active fee policy");
-        state_tx.apply();
-        let envelopes = block.axt_envelopes();
-        assert_eq!(envelopes.len(), 1, "verified AXT envelope must persist");
-        assert_eq!(envelopes[0].binding.as_bytes(), &binding);
-        assert_eq!(envelopes[0].commit_height, 1);
-    }
-    #[test]
     fn overlay_byte_size_cache_matches_norito_instruction_sum() {
         let instructions: Vec<InstructionBox> = vec![
             iroha_data_model::isi::Log::new(iroha_logger::Level::INFO, "cached-size-a".to_owned())
@@ -7603,154 +7250,6 @@ mod tests {
             OverlayBuildError::ZkProof(message)
                 if message == "IvmProved requires the complete native STARK execution relation"
         ));
-    }
-    #[test]
-    fn ivm_proved_replay_rejects_nested_or_mismatched_authorization_context() {
-        let (authority, _) = gen_account_in("wonderland");
-        let (other_authority, _) = gen_account_in("wonderland");
-        let root_address = ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &authority,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive root contract address");
-        let child_address = ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &authority,
-            2,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive child contract address");
-        let root_authorization = ContractEntrypointAuthorizationSnapshot::new(
-            authority.clone(),
-            "run".to_owned(),
-            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Permission(
-                "RootPermission".parse().unwrap(),
-            ),
-            &code::BoundContractIdentity {
-                lifecycle_revision: 1,
-                contract_address: root_address.clone(),
-                contract_alias: None,
-                contract_alias_binding: None,
-                code_hash: Hash::new(b"proved-root-code"),
-            },
-        );
-        let root_context = crate::executor::ContractRuntimeExecutionContext {
-            contract_address: root_address.clone(),
-            contract_subject: root_address.subject_id(),
-            contract_alias: None,
-            entrypoint: "run".to_owned(),
-        };
-        let instruction: InstructionBox = iroha_data_model::isi::Log::new(
-            iroha_logger::Level::INFO,
-            "proved authorization invariant".to_owned(),
-        )
-        .into();
-        let queued = |
-            effect_authority: AccountId,
-            contract_runtime_context: Option<crate::executor::ContractRuntimeExecutionContext>,
-            entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
-        | crate::smartcontracts::ivm::host::QueuedEffect {
-            payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(instruction.clone()),
-            authority: effect_authority,
-            contract_runtime_context,
-            entrypoint_authorization,
-        };
-        let exact = queued(
-            root_context.contract_subject.clone(),
-            Some(root_context.clone()),
-            Some(root_authorization.clone()),
-        );
-        validate_ivm_proved_queued_authorization(
-            &[exact],
-            &authority,
-            &root_context,
-            &root_authorization,
-        )
-        .expect("exact top-level proved authorization must be retained");
-        let child_authorization = ContractEntrypointAuthorizationSnapshot::new(
-            root_address.subject_id(),
-            "write".to_owned(),
-            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Permission(
-                "ChildPermission".parse().unwrap(),
-            ),
-            &code::BoundContractIdentity {
-                lifecycle_revision: 1,
-                contract_address: child_address.clone(),
-                contract_alias: None,
-                contract_alias_binding: None,
-                code_hash: Hash::new(b"proved-child-code"),
-            },
-        )
-        .with_parent(Some(root_authorization.clone()));
-        let child_context = crate::executor::ContractRuntimeExecutionContext {
-            contract_subject: child_address.subject_id(),
-            contract_address: child_address,
-            contract_alias: None,
-            entrypoint: "write".to_owned(),
-        };
-        let adversarial = [
-            (
-                "nested authorization",
-                queued(
-                    root_address.subject_id(),
-                    Some(child_context),
-                    Some(child_authorization),
-                ),
-            ),
-            (
-                "changed effect authority",
-                queued(
-                    other_authority,
-                    Some(root_context.clone()),
-                    Some(root_authorization.clone()),
-                ),
-            ),
-            (
-                "missing runtime context",
-                queued(
-                    root_context.contract_subject.clone(),
-                    None,
-                    Some(root_authorization.clone()),
-                ),
-            ),
-            (
-                "missing authorization snapshot",
-                queued(
-                    root_context.contract_subject.clone(),
-                    Some(root_context.clone()),
-                    None,
-                ),
-            ),
-        ];
-        for (label, queued) in adversarial {
-            let error = validate_ivm_proved_queued_authorization(
-                &[queued],
-                &authority,
-                &root_context,
-                &root_authorization,
-            )
-            .expect_err(label);
-            assert!(
-                matches!(
-                    &error,
-                    OverlayBuildError::ZkProof(message)
-                        if message.contains("only exact top-level authorization")
-                            && message.contains("nested or mismatched contexts are forbidden")
-                ),
-                "unexpected {label} error: {error:?}"
-            );
-        }
-        let nested_root = root_authorization
-            .clone()
-            .with_parent(Some(root_authorization.clone()));
-        validate_ivm_proved_queued_authorization(&[], &authority, &root_context, &nested_root)
-            .expect_err("proved replay root authorization must itself be top-level");
     }
     #[test]
     fn proved_contract_permission_denies_before_argument_decode_or_proof_validation() {
@@ -9079,9 +8578,6 @@ pub enum OverlayBuildError {
     QuarantineOverflow,
     /// ZK proof-related rejection (missing/invalid/unsupported).
     ZkProof(String),
-    /// A cryptographically valid IVM proof no longer matches deterministic
-    /// replay against the current state view.
-    IvmProvedReplay(String),
     /// Local execution ownership failed; this is not a transaction rejection.
     ExecutionOwner(String),
 }
@@ -9106,13 +8602,12 @@ impl OverlayBuildError {
     #[cfg(test)]
     /// Return whether rebuilding against a later serial state may change the result. Structural,
     /// policy, gas, cryptographic-proof, and quarantine failures are invariant and must remain
-    /// rejected without another execution attempt. A proved replay mismatch is state-dependent
-    /// because an earlier transaction in the block can change the replayed trace.
+    /// rejected without another execution attempt.
     #[must_use]
     pub(crate) const fn may_change_with_live_state(&self) -> bool {
         matches!(
             self,
-            Self::ContractCall(_) | Self::IvmRun(_) | Self::AxtReject(_) | Self::IvmProvedReplay(_)
+            Self::ContractCall(_) | Self::IvmRun(_) | Self::AxtReject(_)
         )
     }
 }
@@ -9137,7 +8632,7 @@ impl core::fmt::Display for OverlayBuildError {
             OverlayBuildError::AxtReject(ctx) => write!(f, "axt_reject: {ctx}"),
             OverlayBuildError::AmxBudgetViolation(v) => write!(f, "{}", amx_timeout_message(v)),
             OverlayBuildError::QuarantineOverflow => write!(f, "quarantine overflow"),
-            OverlayBuildError::ZkProof(msg) | OverlayBuildError::IvmProvedReplay(msg) => {
+            OverlayBuildError::ZkProof(msg) => {
                 write!(f, "zk_proof: {msg}")
             }
         }
@@ -9170,249 +8665,17 @@ pub(crate) fn enforce_manifest_is_pre_registered<R: StateReadOnly>(
             .to_owned(),
     ))
 }
-#[cfg(test)]
-fn sha256_to_hash(bytes: &[u8]) -> Hash {
-    let digest = Sha256::digest(bytes);
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&digest);
-    Hash::prehashed(arr)
-}
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::NoritoSchema,
-)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmTraceBundleV1")]
-#[cfg(test)]
-struct IvmTraceBundleV1 {
-    register_trace: Vec<IvmRegisterStateV1>,
-    memory_log: Vec<IvmMemEventV1>,
-    register_log: Vec<IvmRegEventV1>,
-    step_log: Vec<IvmStepEntryV1>,
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmRegisterStateV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-struct IvmRegisterStateV1 {
-    pc: u64,
-    gpr: Vec<u64>,
-    tags: Vec<u8>,
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmMemEventV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-enum IvmMemEventV1 {
-    Load {
-        addr: u64,
-        value: u128,
-        size: u8,
-        path: Vec<[u8; 32]>,
-        root: [u8; 32],
-    },
-    Store {
-        addr: u64,
-        value: u128,
-        size: u8,
-        path: Vec<[u8; 32]>,
-        root: [u8; 32],
-    },
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmRegEventV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-enum IvmRegEventV1 {
-    Read {
-        index: u16,
-        value: u64,
-        tag: bool,
-        path: [[u8; 32]; ivm::REGISTER_MERKLE_PATH_DEPTH],
-        root: [u8; 32],
-    },
-    Write {
-        index: u16,
-        value: u64,
-        tag: bool,
-        path: [[u8; 32]; ivm::REGISTER_MERKLE_PATH_DEPTH],
-        root: [u8; 32],
-    },
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmStepEntryV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-struct IvmStepEntryV1 {
-    pc: u64,
-    reg_root: [u8; 32],
-    mem_root: [u8; 32],
-}
-#[cfg(test)]
-fn expected_ivm_trace_hash(trace_bundle: &IvmTraceBundleV1) -> Result<Hash, OverlayBuildError> {
-    let trace_bytes = norito::encode_canonical(trace_bundle)
-        .map_err(|_| OverlayBuildError::ZkProof("failed to encode IVM trace bundle".to_owned()))?;
-    Ok(sha256_to_hash(&trace_bytes))
-}
-#[cfg(test)]
-fn validate_ivm_proved_queued_authorization(
-    queued: &[crate::smartcontracts::ivm::host::QueuedEffect],
-    authority: &AccountId,
-    runtime_context: &crate::executor::ContractRuntimeExecutionContext,
-    authorization: &ContractEntrypointAuthorizationSnapshot,
-) -> Result<(), OverlayBuildError> {
-    let invalid = !authorization.is_root()
-        || authorization.authority != *authority
-        || queued.iter().any(|queued| {
-            queued.authority != runtime_context.contract_subject
-                || queued.entrypoint_authorization.as_ref() != Some(authorization)
-                || queued
-                    .contract_runtime_context
-                    .as_ref()
-                    .is_none_or(|context| {
-                        context.contract_subject != runtime_context.contract_subject
-                            || context.contract_address != runtime_context.contract_address
-                            || context.contract_alias != runtime_context.contract_alias
-                            || context.entrypoint != runtime_context.entrypoint
-                    })
-        });
-    if invalid {
-        return Err(OverlayBuildError::ZkProof(
-            "Executable::IvmProved ABI V1 can preserve only exact top-level authorization for queued host writes; nested or mismatched contexts are forbidden"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-pub(crate) fn validate_ivm_proved_durable_authorizations(
-    world: &impl WorldReadOnly,
-    durable_state_overlay: &BTreeMap<StatePath, Option<Vec<u8>>>,
-    durable_state_authorizations: &BTreeMap<
-        StatePath,
-        Option<ContractEntrypointAuthorizationSnapshot>,
-    >,
-    root_authorization: &ContractEntrypointAuthorizationSnapshot,
-) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
-    if durable_state_overlay.len() != durable_state_authorizations.len()
-        || !durable_state_overlay
-            .keys()
-            .eq(durable_state_authorizations.keys())
-    {
-        return Err(ValidationFail::InternalError(
-            "Executable::IvmProved replay produced structurally inconsistent durable-state authorization metadata"
-                .to_owned(),
-        ).into());
-    }
-    for (path, authorization) in durable_state_authorizations {
-        crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(path)?;
-        let authorization = authorization.as_ref().ok_or_else(|| {
-            ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` is missing its contract authorization snapshot"
-            ))
-        })?;
-        if !authorization.descends_from(root_authorization) {
-            return Err(ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` does not retain the root invocation chain"
-            )).into());
-        }
-        if !authorization.owns_durable_state_path(path) {
-            return Err(ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` does not belong to its contract authorization snapshot"
-            )).into());
-        }
-        authorization.validate(world)?;
-    }
-    Ok(())
-}
-#[derive(Debug)]
-pub(crate) struct IvmProvedReplay {
-    pub(crate) queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
-    pub(crate) completed_axt: Vec<ivm_abi::axt::HostAxtState>,
-    pub(crate) durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
-    pub(crate) durable_state_authorizations:
-        BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
-    #[cfg(test)]
-    pub(crate) access_log: Option<ivm::host::AccessLog>,
-    pub(crate) gas_used: u64,
-}
-
-/// Sole observation of actual replay work, retained even when verification fails.
-/// Claimed overlay/proof counters never populate this record.
-#[derive(Default)]
-pub(crate) struct IvmProvedReplayWork {
-    started: bool,
-    gas_used: Option<u64>,
-}
-
-impl IvmProvedReplayWork {
-    /// Actual run gas; absent when validation refused before VM execution began.
-    pub(crate) fn gas_used(&self) -> Result<Option<u64>, &'static str> {
-        if self.started && self.gas_used.is_none() {
-            return Err("replay execution did not close its work record");
-        }
-        Ok(self.gas_used)
-    }
-}
-pub(crate) fn verify_ivm_proved_execution<R>(
-    _state_ro: &R,
-    _tx: &SignedTransaction,
-    _proved: &iroha_data_model::transaction::IvmProved,
-    _summary: &ProgramSummary,
-    _work: &mut IvmProvedReplayWork,
-) -> Result<IvmProvedReplay, OverlayBuildError>
-where
-    R: StateReadOnly + QueryStateSource,
-{
-    // TODO: Admit IvmProved only after the complete native STARK relation,
-    // State-owned finalized anchor, and local private prover are connected.
-    // The retired Halo2 and STARK binding circuits prove only public values;
-    // replay cannot turn either into an execution proof.
-    Err(OverlayBuildError::ZkProof(
+/// The fixed refusal of `Executable::IvmProved`.
+///
+/// No IVM execution relation, verifier or replay path is registered, so no profile of this
+/// release can execute the carrier: queue admission refuses it, and a block that carries one
+/// commits this refusal after the binding checks, without VM work.
+// TODO(M.2): replaced by the canonical proved-invocation instruction; no executable-level
+// verifier will be added.
+pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {
+    OverlayBuildError::ZkProof(
         "IvmProved requires the complete native STARK execution relation".to_owned(),
-    ))
-}
-
-#[cfg(test)]
-mod trace_frame_identity_tests {
-    use super::*;
-
-    #[test]
-    fn ivm_trace_frame_owner_binds_trace_hash_and_rejects_substitution() {
-        let mut trace = IvmTraceBundleV1 {
-            register_trace: vec![IvmRegisterStateV1 {
-                pc: 4,
-                gpr: vec![0, 7],
-                tags: vec![0, 0],
-            }],
-            memory_log: Vec::new(),
-            register_log: Vec::new(),
-            step_log: Vec::new(),
-        };
-        crate::private_settlement::global_state::tests::assert_private_settlement_frame_v1(
-            &trace,
-            "iroha_core::pipeline::overlay::IvmTraceBundleV1",
-        );
-        let frame = norito::encode_canonical(&trace).expect("trace frame");
-        let digest = expected_ivm_trace_hash(&trace).expect("production trace commitment");
-        assert_eq!(digest, sha256_to_hash(&frame));
-        trace.register_trace[0].gpr[1] += 1;
-        assert_ne!(
-            expected_ivm_trace_hash(&trace).expect("changed trace commitment"),
-            digest
-        );
-    }
+    )
 }
 
 #[cfg(test)]

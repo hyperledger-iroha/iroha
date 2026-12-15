@@ -36,8 +36,8 @@ use iroha_petal::stream::StreamEncoder;
 use iroha_petal::turns::read_turns;
 
 /// Lane `D` decoded, field lanes decoded, decode milliseconds, finders located, turn lanes read,
-/// kana lanes read and their payload bytes.
-type TrialResult = (bool, usize, f64, bool, usize, usize, usize);
+/// kana lanes read, their coded bytes and the actual field and ring atom bytes.
+type TrialResult = (bool, usize, f64, bool, usize, usize, usize, usize);
 
 #[derive(Clone)]
 struct Scenario {
@@ -264,6 +264,13 @@ fn main() {
                                 frame.fields.iter().filter(|f| f.is_some()).count(),
                             )
                         });
+                        let base_bytes = outcome.as_ref().map_or(0, |frame| {
+                            frame
+                                .atom_packets()
+                                .iter()
+                                .map(|p| 16 * p.atoms.len())
+                                .sum::<usize>()
+                        });
                         if verbose {
                             println!(
                                 "  trial {trial}: rot {:.0} tilt ({:.0},{:.0}) -> {:?}",
@@ -278,7 +285,7 @@ fn main() {
                         results
                             .lock()
                             .unwrap()
-                            .push((d, fields, ms, located, turns, kana, kana_bytes));
+                            .push((d, fields, ms, located, turns, kana, kana_bytes, base_bytes));
                     }
                 });
             }
@@ -294,11 +301,8 @@ fn main() {
         let turn_lanes: usize = results.iter().map(|r| r.4).sum();
         let kana_lanes: usize = results.iter().map(|r| r.5).sum();
         let kana_bytes: usize = results.iter().map(|r| r.6).sum();
-        // payload bytes per capture: 80 per field lane, 64 per turn lane, 16 for lane D on three
-        // frames in four, 112 per kana glyph lane and 16 per kana polarity lane
-        let field_bytes = count_as_f64(80 * field_lanes + 64 * turn_lanes + kana_bytes);
-        let dot_bytes = 12.0 * count_as_f64(results.iter().filter(|r| r.0).count());
-        let bytes = (field_bytes + dot_bytes) / n;
+        let base_bytes = results.iter().map(|r| r.7).sum::<usize>();
+        let bytes = count_as_f64(base_bytes + 64 * turn_lanes + kana_bytes) / n;
         println!(
             "{:<34} {:>6.0} {:>6.0} {:>6.0} {:>6.0} {:>6.0} {:>6.0} {:>6.0} {:>7.1} {:>6.1}px  loc {:>3.0}%  ({:.0}s)",
             scenario.name,

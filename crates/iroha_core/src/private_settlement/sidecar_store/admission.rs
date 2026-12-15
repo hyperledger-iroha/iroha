@@ -4,9 +4,11 @@
 //! so an upload costs local custody before any Prepare exists. This module
 //! decides, before that write, whether committed state entitles the upload to
 //! custody at all. The rule is the public part of the Prepare check: the leg
-//! must extend the current committed head of a governed pool with a fresh,
-//! non-finalized spend whose successor frontier is the one committed state
-//! derives, for a bundle with no committed receipt or abort. Every gate reads
+//! must prove membership under a retained root of a governed pool that is
+//! inside the anchor window of its committed head, with a fresh,
+//! non-finalized spend, for a bundle with no committed receipt or abort. The
+//! leg names no successor: finalization appends its outputs to the head
+//! current at its block. Every gate reads
 //! only committed state and the upload's own bytes; the store precheck follows
 //! (identity, conflict, quota and capacity, with a reservation held while the
 //! proof verifies), and the native proof verifier runs last, also for material
@@ -33,7 +35,7 @@ use crate::{
         AtomicPrivateSettlementProofErrorV1, verify_atomic_private_settlement_intent_v1,
     },
     private_settlement::{
-        global_state::PrivateSettlementPoolKeyExtV1 as _,
+        global_state::{PrivateSettlementPoolKeyExtV1 as _, PrivateSettlementRootKeyV1},
         state::{PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _},
     },
     state::{StateView, WorldView},
@@ -44,6 +46,7 @@ use iroha_data_model::{
         AtomicPrivateSettlementV1, PrivateSettlementLegPayloadV1, PrivateSettlementNullifierKeyV1,
         PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
         PrivateSettlementProofStatementV1, PrivateSettlementProvisionalLegMaterialV1,
+        private_settlement_anchor_in_window_v1,
     },
     privacy::PrivateSettlementPolicyV1,
 };
@@ -131,19 +134,19 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 /// Re-read committed state for an admitted upload right before its write.
 ///
 /// Admission reads one committed view and releases it before the durable
-/// write, and a block that commits meanwhile can finalize or abort the
-/// bundle, move the head the leg extends, or bring into force a network mask
-/// that excludes the class of the upload's audit policy. Called with a fresh
-/// view as the last step before the write, this repeats admission's network
-/// check and committed-state entitlement, so a block committed by then
-/// refuses the write and the share. It writes nothing and verifies no proof.
+/// write. A block that commits meanwhile can finalize or abort the bundle,
+/// advance the head beyond the leg's anchor window, consume a required
+/// resource, or exclude the upload's audit class through the network mask.
+/// This final check repeats admission's network and entitlement checks on
+/// a fresh view before writing or signing. It verifies no proof.
 ///
 /// A block that commits after this view and before the signature is not
 /// seen: committed state is read without being ordered against block
 /// commit. Class membership is decided at the last committed view used by
 /// the check. A terminal receipt or Abort defeats subsequent use of that
-/// bundle, and a changed head can defeat Prepare. A mask change after that
-/// view does not invalidate the signature or release retained custody.
+/// bundle. Prepare accepts a head advance while the anchor remains in
+/// the window and the spend resources remain available. A later mask
+/// change does not invalidate the signature or release retained custody.
 /// Fresh promotion still checks the current mask. Registration, Prepare and
 /// finalization retain their own height and state checks. A share signed
 /// in this window leaves its record charged to its own sponsor until a
@@ -485,8 +488,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
 /// recipient-index refusal of the committee Prepare path. Approvals and
 /// durable availability do not exist yet at upload time and are checked at
 /// Prepare. A bundle with a committed receipt or abort is refused first:
-/// global registration and finalization reject it, and an abort need not
-/// move the pool head, so the head gates alone would still admit its legs.
+/// an abort can leave the anchor and all spend resources available, even
+/// though global registration and finalization reject the bundle.
 /// The refusal covers new custody only; reads of custody already held use
 /// other paths.
 ///
@@ -546,8 +549,17 @@ fn committed_state_entitles_upload_v1(
             .is_some_and(|retirement| manifest.expiry_height >= retirement)
         || statement.route != pool_state.route()
         || statement.pool_id != pool_state.pool_id()
-        || statement.old_epoch != pool_state.epoch()
-        || statement.old_root != pool_state.root()
+        || !private_settlement_anchor_in_window_v1(pool_state.epoch(), statement.anchor_epoch)
+        || (statement.anchor_epoch == pool_state.epoch()
+            && statement.anchor_root != pool_state.root())
+        || world
+            .private_settlement_roots
+            .get(&PrivateSettlementRootKeyV1 {
+                pool: pool_key,
+                epoch: statement.anchor_epoch,
+                root: statement.anchor_root,
+            })
+            .is_none()
     {
         return false;
     }
@@ -576,14 +588,29 @@ fn committed_state_entitles_upload_v1(
     if replayed {
         return false;
     }
-    pool_state
-        .successor(&statement.output_commitments)
-        .is_ok_and(|successor| {
-            statement.new_root == successor.root
-                && statement.new_epoch == successor.epoch
-                && delta.new_root == successor.root
-                && delta.new_epoch == successor.epoch
-        })
+    if let Some(funding) = &statement.account_funding {
+        let used = world
+            .private_settlement_outputs
+            .get(&PrivateSettlementOutputKeyV1 {
+                pool: pool_key,
+                commitment: funding.commitment,
+            })
+            .is_some();
+        if crate::private_settlement::state::validate_private_settlement_funding_root_v1(
+            pool_state,
+            statement.anchor_epoch,
+            statement.anchor_root,
+            funding,
+            used,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    // The committed head can take this leg's outputs now; registration bounds
+    // the outputs of every registered leg against the tree's capacity.
+    pool_state.successor(&statement.output_commitments).is_ok()
 }
 
 #[cfg(test)]
@@ -666,18 +693,19 @@ mod tests {
     /// Same construction as the committee Prepare tests, so an aligned upload
     /// here is one the committee would accept at Prepare.
     fn aligned_upload() -> AlignedUploadV1 {
-        aligned_upload_with_successor(false)
+        aligned_upload_anchored(false)
     }
 
-    /// As [`aligned_upload`], but with `caller_selected_root` the statement
-    /// and delta name a successor root committed state does not derive. Every
-    /// digest, byte count and certificate is rebound to it, so the material
-    /// stays structurally valid and only the successor comparison refuses it.
-    fn aligned_upload_with_successor(caller_selected_root: bool) -> AlignedUploadV1 {
-        aligned_upload_from(sidecar_fixture(), caller_selected_root)
+    /// As [`aligned_upload`], but with `unretained_anchor` the statement and
+    /// delta anchor at `other_head`'s root, at the head's epoch, which
+    /// committed state does not retain. Every digest, byte count and
+    /// certificate is rebound to it, so the material stays structurally valid
+    /// and only the anchor gate refuses it.
+    fn aligned_upload_anchored(unretained_anchor: bool) -> AlignedUploadV1 {
+        aligned_upload_from(sidecar_fixture(), unretained_anchor)
     }
 
-    /// As [`aligned_upload_with_successor`], aligning `restricted` itself.
+    /// As [`aligned_upload_anchored`], aligning `restricted` itself.
     ///
     /// Use it to build another upload of the same bundle: each fixture call
     /// draws a fresh auditor encryption key (ML-KEM key generation hedges with
@@ -685,7 +713,7 @@ mod tests {
     /// differ between calls. Alignment keeps the bundle id.
     fn aligned_upload_from(
         restricted: SidecarFixtureV1,
-        caller_selected_root: bool,
+        unretained_anchor: bool,
     ) -> AlignedUploadV1 {
         let initial_commitments = restricted
             .plaintext
@@ -712,13 +740,7 @@ mod tests {
         )
         .expect("other valid pool frontier");
         assert_ne!(other_head.root(), pool.root());
-        align_restricted_to_head(
-            restricted,
-            governance,
-            pool,
-            other_head,
-            caller_selected_root,
-        )
+        align_restricted_to_head(restricted, governance, pool, other_head, unretained_anchor)
     }
 
     /// As [`aligned_upload_from`], but extending the head of `committed`'s pool instead of a
@@ -742,32 +764,25 @@ mod tests {
         )
     }
 
-    /// Rebind `restricted` to extend `pool`, naming `other_head`'s root as the successor when
-    /// `caller_selected_root`, and re-sign its availability certificate.
+    /// Rebind `restricted` to anchor at `pool`'s head, or at `other_head`'s root when
+    /// `unretained_anchor`, and re-sign its availability certificate.
     fn align_restricted_to_head(
         mut restricted: SidecarFixtureV1,
         governance: PrivateSettlementPoolGovernanceProjectionV1,
         pool: PrivateSettlementPoolStateV1,
         other_head: PrivateSettlementPoolStateV1,
-        caller_selected_root: bool,
+        unretained_anchor: bool,
     ) -> AlignedUploadV1 {
-        let successor = pool
-            .successor(&restricted.sidecar.payload.statement.output_commitments)
-            .expect("fixture successor frontier");
-        let new_root = if caller_selected_root {
+        let anchor_root = if unretained_anchor {
             other_head.root()
         } else {
-            successor.root
+            pool.root()
         };
         let payload = &mut restricted.sidecar.payload;
-        payload.statement.old_epoch = pool.epoch();
-        payload.statement.old_root = pool.root();
-        payload.statement.new_epoch = successor.epoch;
-        payload.statement.new_root = new_root;
-        payload.delta.old_epoch = pool.epoch();
-        payload.delta.old_root = pool.root();
-        payload.delta.new_epoch = successor.epoch;
-        payload.delta.new_root = new_root;
+        payload.statement.anchor_epoch = pool.epoch();
+        payload.statement.anchor_root = anchor_root;
+        payload.delta.anchor_epoch = pool.epoch();
+        payload.delta.anchor_root = anchor_root;
         payload.delta.statement_digest = payload.statement.digest().expect("statement digest");
         payload.delta.proof_digest = payload.proof_digest();
         restricted.sidecar.manifest.legs[0].delta_digest =
@@ -825,20 +840,32 @@ mod tests {
         upload: &AlignedUploadV1,
         pool: PrivateSettlementPoolStateV1,
     ) -> (World, PrivateSettlementPoolKeyV1) {
+        let retained = [(pool.epoch(), pool.root())];
+        world_with_head_and_roots(upload, pool, &retained)
+    }
+
+    /// A World holding `head` under the upload's governance and retaining exactly `retained`.
+    fn world_with_head_and_roots(
+        upload: &AlignedUploadV1,
+        pool: PrivateSettlementPoolStateV1,
+        retained: &[(u64, iroha_data_model::privacy::PrivacyRootV1)],
+    ) -> (World, PrivateSettlementPoolKeyV1) {
         let mut world = World::default();
         let key = PrivateSettlementPoolKeyV1::new(pool.route(), pool.pool_id())
             .expect("fixture pool key");
-        world.private_settlement_roots.insert(
-            PrivateSettlementRootKeyV1 {
-                pool: key,
-                epoch: pool.epoch(),
-                root: pool.root(),
-            },
-            PrivateSettlementRootProvenanceV1::Governance {
-                governance_digest: upload.governance.governance_digest,
-                admitted_at_height: upload.governance.lifecycle.activation_height,
-            },
-        );
+        for &(epoch, root) in retained {
+            world.private_settlement_roots.insert(
+                PrivateSettlementRootKeyV1 {
+                    pool: key,
+                    epoch,
+                    root,
+                },
+                PrivateSettlementRootProvenanceV1::Governance {
+                    governance_digest: upload.governance.governance_digest,
+                    admitted_at_height: upload.governance.lifecycle.activation_height,
+                },
+            );
+        }
         world
             .private_settlement_governance
             .insert(key, upload.governance.clone());
@@ -917,6 +944,125 @@ mod tests {
         );
     }
 
+    /// `upload`'s pool after one foreign three-output append, labelled `epochs`
+    /// epochs past the upload's anchor. Only the epoch distance matters to the window.
+    fn head_past_the_anchor(upload: &AlignedUploadV1, epochs: u64) -> PrivateSettlementPoolStateV1 {
+        let successor = upload
+            .pool
+            .successor(&[
+                iroha_data_model::privacy::PrivacyCommitmentV1::new([0xA1; 32]),
+                iroha_data_model::privacy::PrivacyCommitmentV1::new([0xA2; 32]),
+                iroha_data_model::privacy::PrivacyCommitmentV1::new([0xA3; 32]),
+            ])
+            .expect("foreign append");
+        PrivateSettlementPoolStateV1 {
+            epoch: upload.pool.epoch() + epochs,
+            root: successor.root,
+            tree_size: successor.tree_size,
+            leaf: successor.leaf,
+            ommers: successor.ommers,
+            ..upload.pool.clone()
+        }
+    }
+
+    #[test]
+    fn upload_anchored_behind_the_head_is_admitted_only_inside_the_window() {
+        use iroha_data_model::nexus::PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1 as W;
+
+        let upload = aligned_upload();
+        let anchor = (upload.pool.epoch(), upload.pool.root());
+        for epochs in [1, W] {
+            let head = head_past_the_anchor(&upload, epochs);
+            let retained = [anchor, (head.epoch(), head.root())];
+            let (world, _) = world_with_head_and_roots(&upload, head, &retained);
+            assert_eq!(
+                admit_counting(&world, &upload.material, Ok(()), true),
+                (Ok(()), 1, 1),
+                "an anchor {epochs} epochs behind the head is inside the window"
+            );
+        }
+        let head = head_past_the_anchor(&upload, W + 1);
+        let retained = [anchor, (head.epoch(), head.root())];
+        let (world, _) = world_with_head_and_roots(&upload, head, &retained);
+        assert_eq!(
+            admit_counting(&world, &upload.material, Ok(()), true),
+            (
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                0,
+                0
+            ),
+            "an anchor more than the window behind the head is refused"
+        );
+        let head = head_past_the_anchor(&upload, 1);
+        let retained = [(head.epoch(), head.root())];
+        let (world, _) = world_with_head_and_roots(&upload, head, &retained);
+        assert_eq!(
+            admit_counting(&world, &upload.material, Ok(()), true),
+            (
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                0,
+                0
+            ),
+            "an anchor the pool does not retain is refused inside the window"
+        );
+    }
+
+    #[test]
+    fn account_upload_authenticates_the_funding_path_even_after_an_append() {
+        use crate::private_settlement::state::settlement_namespace_v1;
+        use iroha_core_privacy::privacy_engines::proof_managed_accumulator::private_settlement_funding_path_v1;
+        use iroha_data_model::{
+            nexus::account_bridge::PrivateSettlementFundingRootV1, privacy::PrivacyCommitmentV1,
+        };
+
+        // Isolate the World gate. The restricted statement and its proof
+        // are checked separately at admission.
+        let upload = aligned_upload();
+        let pool = &upload.pool;
+        let commitment = PrivacyCommitmentV1::new([0x31; 32]);
+        let append = private_settlement_funding_path_v1(
+            settlement_namespace_v1(pool.pool_id()).unwrap(),
+            pool.tree_size,
+            pool.leaf,
+            &pool.ommers,
+            pool.root(),
+            commitment,
+        )
+        .expect("append at the original cut");
+        let mut material = upload.material.clone();
+        let funding = PrivateSettlementFundingRootV1 {
+            batch_digest: Hash::new([0x41]),
+            commitment,
+            retirement_nonce: [0x42; 32],
+            position: append.position,
+            path: append.path,
+            root: append.root,
+        };
+        material.statement.account_funding = Some(funding);
+        material.delta.account_batch_digest = Some(funding.batch_digest);
+        let head = head_past_the_anchor(&upload, 1);
+        let retained = [(pool.epoch(), pool.root()), (head.epoch(), head.root())];
+        let (mut world, key) = world_with_head_and_roots(&upload, head, &retained);
+        assert!(committed_state_entitles_upload_v1(&world.view(), &material));
+        let mut changed = material.clone();
+        changed.statement.account_funding.as_mut().unwrap().path[0][0] ^= 1;
+        assert!(!committed_state_entitles_upload_v1(&world.view(), &changed));
+        world.private_settlement_outputs.insert(
+            PrivateSettlementOutputKeyV1 {
+                pool: key,
+                commitment,
+            },
+            PrivateSettlementOutputRecordV1 {
+                reference: prior_reference(b"prior funding commitment"),
+                encrypted_output: material.delta.encrypted_outputs[0].clone(),
+            },
+        );
+        assert!(!committed_state_entitles_upload_v1(
+            &world.view(),
+            &material
+        ));
+    }
+
     #[test]
     fn stale_head_replay_and_used_recipient_are_refused_before_proof_verification() {
         let upload = aligned_upload();
@@ -928,7 +1074,7 @@ mod tests {
                 0,
                 0
             ),
-            "a leg must extend the current committed head"
+            "a leg must anchor at a retained root of its pool"
         );
 
         let (mut nullifier_world, key) = world_with_pool(&upload, upload.pool.clone());
@@ -964,24 +1110,24 @@ mod tests {
             "a used recipient identifier cannot be reused"
         );
 
-        let mut caller_selected = upload.material.clone();
-        caller_selected.statement.new_epoch = caller_selected.statement.new_epoch.wrapping_add(1);
+        let mut future_anchor = upload.material.clone();
+        future_anchor.statement.anchor_epoch = future_anchor.statement.anchor_epoch.wrapping_add(1);
         let (world, _) = world_with_pool(&upload, upload.pool.clone());
         let (result, prechecks, verifications) =
-            admit_counting(&world, &caller_selected, Ok(()), true);
-        assert!(result.is_err(), "a caller-selected successor is refused");
+            admit_counting(&world, &future_anchor, Ok(()), true);
+        assert!(result.is_err(), "an anchor past the head is refused");
         assert_eq!((prechecks, verifications), (0, 0));
 
-        // The same refusal with every digest rebound to the caller's root:
-        // shape validation passes, so only the successor comparison refuses.
-        let bound = aligned_upload_with_successor(true);
+        // The same refusal with every digest rebound to an unretained root at
+        // the head's epoch: shape validation passes, so only the anchor gate refuses.
+        let bound = aligned_upload_anchored(true);
         bound
             .material
             .validate()
-            .expect("a rebound caller-selected successor is well formed");
+            .expect("a rebound unretained anchor is well formed");
         assert_ne!(
-            bound.material.statement.new_root,
-            upload.material.statement.new_root
+            bound.material.statement.anchor_root,
+            upload.material.statement.anchor_root
         );
         let (bound_world, _) = world_with_pool(&bound, bound.pool.clone());
         assert_eq!(
@@ -991,7 +1137,7 @@ mod tests {
                 0,
                 0
             ),
-            "committed state, not the caller, chooses the successor"
+            "only a retained root of the pool anchors a spend"
         );
 
         let (mut output_world, key) = world_with_pool(&upload, upload.pool.clone());
@@ -1417,7 +1563,7 @@ mod tests {
         other.proof[0] ^= 1;
         assert!(!store.admission_verified_proof_v1(manifest, &other, genesis, 12));
         other.proof[0] ^= 1;
-        other.statement.new_epoch ^= 1;
+        other.statement.anchor_epoch ^= 1;
         assert!(!store.admission_verified_proof_v1(manifest, &other, genesis, 12));
         assert_eq!(manifest.proof_intent(), material.manifest.proof_intent());
         assert!(
@@ -1440,7 +1586,8 @@ mod tests {
         let mut other_proof = material.clone();
         other_proof.proof[0] ^= 1;
         let mut other_statement = material.clone();
-        other_statement.statement.new_epoch = other_statement.statement.new_epoch.wrapping_add(1);
+        other_statement.statement.anchor_epoch =
+            other_statement.statement.anchor_epoch.wrapping_add(1);
         let mut other_intent = material.clone();
         other_intent.manifest.bundle_id = Hash::new(b"another bundle");
         for (label, other) in [
@@ -2133,19 +2280,19 @@ mod tests {
                     &statement.route,
                     &statement.pool_id,
                     &statement.asset_binding_commitment,
-                    &statement.old_epoch,
-                    &statement.old_root,
+                    &statement.anchor_epoch,
+                    &statement.anchor_root,
                     &material.manifest.authority_context_height,
                 ),
                 (
                     &committed_statement.route,
                     &committed_statement.pool_id,
                     &committed_statement.asset_binding_commitment,
-                    &committed_statement.old_epoch,
-                    &committed_statement.old_root,
+                    &committed_statement.anchor_epoch,
+                    &committed_statement.anchor_root,
                     &committed.material.manifest.authority_context_height,
                 ),
-                "{label}: extends the committed head of the same pool"
+                "{label}: anchored at the committed head of the same pool"
             );
             assert_eq!(
                 admit_counting(&world, material, Ok(()), true),

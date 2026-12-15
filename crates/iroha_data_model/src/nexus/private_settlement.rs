@@ -63,6 +63,35 @@ pub const ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1: usize = u8::MAX as usize;
 pub const PRIVATE_SETTLEMENT_INPUT_SLOTS_V1: usize = 2;
 /// Exact number of output slots in the fixed-shape settlement proof.
 pub const PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1: usize = 3;
+/// Most epochs a leg's anchor may trail its pool's committed head.
+///
+/// Upload admission, committee Prepare and Prepare registration require
+/// `head_epoch - anchor_epoch <= PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1`.
+/// Finalization does not apply the window, so a registered bundle cannot age
+/// out while its Commit certificates form. The constant bounds the anchor's
+/// disclosure: an anchor epoch says the spent notes predate at most the newest
+/// `3 * PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1` outputs of the pool.
+pub const PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1: u64 = 1024;
+/// Most legs that may hold registered Prepare locks in one pool at once.
+///
+/// Registration refuses a bundle that would exceed it. Together with the
+/// pool's tree size it reserves note-tree capacity for every registered leg,
+/// so a registered bundle never meets a full tree at finalization.
+pub const PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1: usize = 4096;
+
+/// Whether a leg anchored at `anchor_epoch` is inside the anchor window of a
+/// pool whose committed head is at `head_epoch`.
+///
+/// The anchor must be a real epoch (`anchor_epoch >= 1`) no later than the head
+/// and at most [`PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1`] behind it. This is
+/// the epoch test only; callers also require the exact `(pool, epoch, root)`
+/// row in the pool's retained-root table.
+#[must_use]
+pub const fn private_settlement_anchor_in_window_v1(head_epoch: u64, anchor_epoch: u64) -> bool {
+    anchor_epoch != 0
+        && anchor_epoch <= head_epoch
+        && head_epoch - anchor_epoch <= PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1
+}
 /// Exact validator count in one private-settlement participant committee.
 pub const PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1: usize = 4;
 /// Minimum signatures required from a four-validator participant committee.
@@ -119,7 +148,7 @@ pub const PRIVATE_SETTLEMENT_LIFECYCLE_EXPIRED_V1: u8 = 6;
 /// they cannot be interpreted as covering only the final carrier.
 pub const PRIVATE_SETTLEMENT_SUCCESS_FEE_BEARING_CARRIERS_V1: u8 = 2;
 /// Exact audited settlement-local proof profile descriptor.
-pub const PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:native-rust:first-release:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:inputs=2-fixed:payer-authorization=purpose-separated-controller-signatures:outputs=3-fixed:roles=recipient+change+sponsor-reimbursement:activity=positive-value-membership-or-zero-virtual-domain-dummy:input-openings=air-sha256-raw256-exact-ordered-values-authorities-rhos-blindings-memos:values=u128-checked-balanced:asset=salted-hidden-binding:tree=sha256-depth32:successor=proof-statement-bound-root+epoch:successor-correctness=validator-derived-frontier:public-intent=canonical-proof-binding-excluding-post-proof-artifacts:reimbursement-success-fee-carriers=2:business-plaintext=auditor-capsule-sha256-commitment:wallet=x25519+xchacha20poly1305:proof=stark-fri-sha3-384-goldilocks";
+pub const PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:native-rust:first-release:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:inputs=2-fixed:payer-authorization=purpose-separated-controller-signatures:outputs=3-fixed:roles=recipient+change+sponsor-reimbursement:activity=positive-value-membership-or-zero-virtual-domain-dummy:input-openings=air-sha256-raw256-exact-ordered-values-authorities-rhos-blindings-memos:values=u128-checked-balanced:asset=salted-hidden-binding:tree=sha256-depth32:anchor=retained-pool-root+epoch:successor=validator-appended-at-finalization:public-intent=canonical-proof-binding-excluding-post-proof-artifacts:reimbursement-success-fee-carriers=2:business-plaintext=auditor-capsule-sha256-commitment:wallet=x25519+xchacha20poly1305:proof=stark-fri-sha3-384-goldilocks";
 
 /// Return a deterministic safe upper bound for one canonical V1 audit capsule.
 ///
@@ -526,7 +555,8 @@ pub enum PrivateSettlementProofProfileV1 {
 )]
 pub struct PrivateSettlementProofStatementV1 {
     /// Temporary funded membership root and its single appended commitment.
-    /// The canonical state transition still uses `old_root` and `new_root`.
+    /// The temporary append extends the retained anchor. Only the certified
+    /// outputs extend the canonical frontier at finalization.
     #[norito(required)]
     pub account_funding: Option<account_bridge::PrivateSettlementFundingRootV1>,
     /// Statement wire version.
@@ -549,14 +579,14 @@ pub struct PrivateSettlementProofStatementV1 {
     pub pool_id: PrivacyPoolIdV1,
     /// Salted commitment to the restricted pool-to-asset binding.
     pub asset_binding_commitment: Hash,
-    /// Current private state root.
-    pub old_root: PrivacyRootV1,
-    /// Successor root bound into the proof statement and independently derived by validators.
-    pub new_root: PrivacyRootV1,
-    /// Epoch of `old_root`.
-    pub old_epoch: u64,
-    /// Epoch of `new_root`; exactly one greater than `old_epoch`.
-    pub new_epoch: u64,
+    /// Retained pool root for input membership or the temporary funding append.
+    ///
+    /// Any root the pool has retained may anchor a spend; the note tree is
+    /// append-only. Validators append the outputs to the frontier current at
+    /// finalization, so no successor root is part of the statement.
+    pub anchor_root: PrivacyRootV1,
+    /// Epoch at which `anchor_root` became the pool's committed head.
+    pub anchor_epoch: u64,
     /// Two fixed nullifier slots, including any domain-separated dummy slot.
     pub nullifiers: Vec<PrivacyNullifierV1>,
     /// Three fixed commitment slots: recipient, change/dummy, and sponsor reimbursement.
@@ -621,14 +651,10 @@ pub struct PrivateSettlementDeltaV1 {
     pub pool_id: PrivacyPoolIdV1,
     /// Salted commitment to the restricted asset binding.
     pub asset_binding_commitment: Hash,
-    /// Current root and epoch.
-    pub old_root: PrivacyRootV1,
-    /// Successor root deterministically derived from the old frontier and fixed outputs.
-    pub new_root: PrivacyRootV1,
-    /// Epoch of `old_root`.
-    pub old_epoch: u64,
-    /// Epoch of `new_root`; exactly one greater than `old_epoch`.
-    pub new_epoch: u64,
+    /// Retained pool root the statement proves input membership under.
+    pub anchor_root: PrivacyRootV1,
+    /// Epoch at which `anchor_root` became the pool's committed head.
+    pub anchor_epoch: u64,
     /// Fixed nullifier slots.
     pub nullifiers: Vec<PrivacyNullifierV1>,
     /// Fixed output commitments.
@@ -4164,7 +4190,7 @@ pub fn private_settlement_proof_digest_v1(proof: &[u8]) -> Hash {
 /// purpose domain, the little-endian `u64` length of the canonical Norito
 /// body, and that body. The body directly names the complete route and lane
 /// incarnation, the statement, proof, capsule, delta and policy digests, the
-/// old and new roots, the committee authority digest and context height, and
+/// anchor root, the committee authority digest and context height, and
 /// the expiry height.
 #[derive(
     Clone,
@@ -4208,10 +4234,8 @@ pub struct PrivateSettlementAuditApprovalBodyV1 {
     pub capsule_digest: Hash,
     /// Fixed-shape delta digest.
     pub delta_digest: Hash,
-    /// Current private root.
-    pub old_root: PrivacyRootV1,
-    /// Successor private root.
-    pub new_root: PrivacyRootV1,
+    /// Retained pool root the approved statement proves input membership under.
+    pub anchor_root: PrivacyRootV1,
     /// Digest of the exact four-validator participant committee authority.
     pub authority_digest: Hash,
     /// Global/catalog height used to resolve the committee authority.
@@ -4445,8 +4469,7 @@ impl<'payload> PrivateSettlementApprovalLegBindingsV1<'payload> {
             || body.proof_digest != self.payload.delta.proof_digest
             || body.capsule_digest != statement.audit_capsule_digest
             || body.delta_digest != self.delta_digest
-            || body.old_root != statement.old_root
-            || body.new_root != statement.new_root
+            || body.anchor_root != statement.anchor_root
             || body.authority_digest != self.payload.audit_capsule.aad.authority_digest
             || body.authority_context_height != statement.authority_context_height
             || body.expiry_height != statement.expiry_height

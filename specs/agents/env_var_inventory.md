@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1390** · Unique variables: **393**
+Total references: **1391** · Unique variables: **393**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -211,7 +211,7 @@ Total references: **1390** · Unique variables: **393**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 605, tool: 6)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 606, tool: 6)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -475,6 +475,7 @@ Total references: **1390** · Unique variables: **393**
 - test: crates/iroha_data_model/src/soranet/vpn.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH)`
 - test: crates/iroha_data_model/src/sumeragi_finality/certified_result/tests.rs — `let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_data_model/src/sumeragi_finality/compact/inclusion/tests.rs — `let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs — `env!("CARGO_MANIFEST_DIR"),`

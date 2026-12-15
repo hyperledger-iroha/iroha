@@ -46,7 +46,8 @@ either shared statement, and the public barrier rejects any delta with `account_
 4. Each committee certifies availability of its payment and the shared evidence (§5). The
    manifest commits to the two certificates. Each auditor opens its local capsule.
 5. After checking local approvals and custody, both committees certify Prepare over the same
-   swap statement digest. Registration locks both note pools' heads and the swap pool's head.
+   swap statement digest. Registration locks the swap book head and reserves each
+   leg's nullifiers, outputs, recipients and space in the note tree.
 6. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
 
 ## 3. Pool
@@ -377,7 +378,7 @@ TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES="$PWD/target/release/iroha3d" 
 
 `BCK26_DLMM_NETWORK_V1` reports cumulative microseconds from sealing the payments.
 Funding, planning and pool creation precede the clock. At registration and the first
-Commit, all 12 peers must retain the original payment ledger, 18 replicated resource
+Commit, all 12 peers must retain the original payment ledger, 16 replicated resource
 locks and the old book head. The second Commit must retire those locks, append two
 roots, four nullifiers and six encrypted outputs, and install the proved successor.
 The clock ends after checking all peers' signed histories, the receipt, the four
@@ -398,8 +399,9 @@ binds the two APZ1 payment outputs. It does not recursively verify APZ1 proofs.
 until all 12 signed histories and the final receipts have been checked. The SDK
 submits eight independently signed transactions together per phase. Every
 transaction must be acknowledged and applied at its certified height. The first
-Commit leaves all 144 locks in place. The second advances all eight books,
-releases all locks and adds 16 roots, 32 nullifiers and 48 encrypted outputs.
+Commit leaves all 128 replicated resource locks in place. The second advances
+all eight books, releases all locks and adds 16 roots, 32 nullifiers and 48
+encrypted outputs.
 The checks cover 24 timed fees and 32 signed transactions including the eight
 book registrations from setup. Each `BCK26_DLMM_MEMBER_V1` time uses the same
 start. Orders finalized at one height share the check of that height. No
@@ -419,10 +421,11 @@ time and peak resident bytes at dispatch, Prepare and completion. Peak memory
 includes setup. Both resources exclude the validator processes.
 
 `priced::contention::priced_dlmm_shared_predecessor` instead sends two funded
-orders sharing the book and payment predecessors. In each committee three
-members receive A first and the fourth receives B first. It checks individual
-signatures, conflicting and stale Prepare refusals, Commit eligibility and
-the single winner's receipt and ledger effects. The test requires HTTP 400 and the public code
+orders sharing a book predecessor and spending the same notes at the same anchors.
+In each committee, three members receive A first and the fourth receives B
+first. The test checks individual signatures, conflicting and stale Prepare
+refusals, Commit eligibility and the single winner's receipt and ledger effects.
+The test requires HTTP 400 and the public code
 `private_settlement_phase_rejected`. This uniform refusal cannot
 identify which shared resource caused rejection. The test measures ordered
 conflict handling.
@@ -448,9 +451,14 @@ claiming operational readiness.
 - Each committee verifies its own leg and the swap proof, and derives the slot-0 pairs in the swap
   statement from the two leg statements. Both Prepare certificates bind the same swap statement.
 - Registration checks that the predecessor is the pool's current head and locks
-  `(pool_id, epoch, root)` together with the legs' note-pool heads. At most one successor per head.
-- Completion publishes both legs' deltas, the pool head `(epoch + 1, active_rank', root')` and one
-  receipt in one overlay. Abort or expiry releases exactly the registered locks.
+  `(pool_id, epoch, root)`. At most one successor per swap head. It locks no note-pool head: each
+  leg's anchor must be a retained root of its note pool inside the anchor window, and the note
+  pool must have capacity for the leg, as for an ordinary leg
+  ([anchored spends](private_settlement.md#anchored-spends-and-deferred-append)). The sixteen
+  resource rows are each leg's two nullifiers, three outputs and three recipients.
+- Completion publishes both legs' deltas, appending each leg's outputs to its note pool's current
+  head, the swap pool head `(epoch + 1, active_rank', root')` and one receipt in one overlay.
+  After expiry any account may release the exact locks of an incomplete registration (§8).
 
 ## 7. Leakage
 

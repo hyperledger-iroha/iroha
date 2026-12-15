@@ -62,10 +62,15 @@ use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementLegUploadResponseV1, PrivateSettlementLifecycleDtoV1,
     PrivateSettlementPhaseCertificateRequestV1, PrivateSettlementPhaseCertificateResponseV1,
     PrivateSettlementPhaseCertificatesResponseV1, PrivateSettlementPhaseVoteResponseV1,
-    PrivateSettlementPrepareVoteRequestV1, validate_private_settlement_audit_approval_response_v1,
+    PrivateSettlementPrepareVoteRequestV1, PrivateSettlementRetainedCapsuleRequestV1,
+    PrivateSettlementRetainedCapsuleResponseV1, PrivateSettlementRetainedProofRequestV1,
+    PrivateSettlementRetainedProofResponseV1,
+    validate_private_settlement_audit_approval_response_v1,
     validate_private_settlement_auditor_capsule_response_v1,
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
+    validate_private_settlement_retained_capsule_response_v1,
+    validate_private_settlement_retained_proof_response_v1,
 };
 use leg_fanout::{
     collect_private_settlement_leg_results_observed_v1, collect_private_settlement_leg_results_v1,
@@ -3864,6 +3869,115 @@ impl Client {
         Ok(decoded)
     }
 
+    /// Fetch, as one exact committee validator identity, the material that
+    /// `endpoint`'s availability share covers, whether or not that validator
+    /// promoted its record.
+    ///
+    /// The request names the exact final manifest and the availability
+    /// certificate it binds for the leg; the response is checked against both,
+    /// so a responder can return only the bytes the certificate covers.
+    /// Encrypted capsule bytes are never returned.
+    ///
+    /// # Errors
+    ///
+    /// Fails on identity signing/transport failure, authorization denial or
+    /// unavailability, or a malformed/substituted retained view.
+    pub fn private_settlement_retained_proof_from_v1(
+        &self,
+        endpoint: &Url,
+        payload_digest: Hash,
+        request: &PrivateSettlementRetainedProofRequestV1,
+        validator_key: &KeyPair,
+    ) -> Result<PrivateSettlementRetainedProofResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
+        let body = norito::json::to_vec(request)
+            .wrap_err("failed to encode private-settlement retained proof request")?;
+        let path = private_settlement_resource_path_v1("legs", &payload_digest, "/retained-proof");
+        let url = join_torii_url(endpoint, &path);
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request(
+                    validator_key,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
+                .header("Content-Type", APPLICATION_JSON)
+                .header("Accept", APPLICATION_JSON))
+        })?;
+        let decoded = Self::decode_private_settlement_response_v1(
+            &response,
+            "private-settlement retained proof fetch failed",
+        )?;
+        validate_private_settlement_retained_proof_response_v1(
+            &self.network_id,
+            payload_digest,
+            request,
+            &decoded,
+        )
+        .map_err(|_| eyre!("private-settlement retained view is invalid or substituted"))?;
+        Ok(decoded)
+    }
+
+    /// Fetch, as a governed auditor, the retained encrypted capsule that
+    /// `endpoint`'s availability share covers, whether or not that validator
+    /// promoted its record.
+    ///
+    /// The request names the exact final manifest, the certificate it binds for
+    /// the leg and the current governed policy authorizing the read. Proof bytes
+    /// are absent. As for [`Self::private_settlement_auditor_capsule_from_v1`],
+    /// the signer's key must be a governed auditor key not reused by the
+    /// committee.
+    ///
+    /// # Errors
+    ///
+    /// Fails on identity signing/transport failure, authorization denial or
+    /// unavailability, or a malformed/substituted retained view.
+    pub fn private_settlement_retained_capsule_from_v1<S>(
+        &self,
+        endpoint: &Url,
+        payload_digest: Hash,
+        request: &PrivateSettlementRetainedCapsuleRequestV1,
+        auditor_signer: &S,
+    ) -> Result<PrivateSettlementRetainedCapsuleResponseV1>
+    where
+        S: IdentityRequestSignerV1 + ?Sized,
+    {
+        validate_private_settlement_endpoint_v1(endpoint)?;
+        request
+            .audit_policy
+            .validate()
+            .map_err(|_| eyre!("private-settlement auditor access policy is invalid"))?;
+        let body = norito::json::to_vec(request)
+            .wrap_err("failed to encode private-settlement retained capsule request")?;
+        let path =
+            private_settlement_resource_path_v1("legs", &payload_digest, "/retained-capsule");
+        let url = join_torii_url(endpoint, &path);
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request_with_signer(
+                    auditor_signer,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
+                .header("Content-Type", APPLICATION_JSON)
+                .header("Accept", APPLICATION_JSON))
+        })?;
+        let decoded = Self::decode_private_settlement_response_v1(
+            &response,
+            "private-settlement retained capsule fetch failed",
+        )?;
+        validate_private_settlement_retained_capsule_response_v1(
+            &self.network_id,
+            payload_digest,
+            request,
+            &decoded,
+        )
+        .map_err(|_| eyre!("private-settlement retained view is invalid or substituted"))?;
+        Ok(decoded)
+    }
+
     /// Fetch one padded encrypted capsule from an exact committee endpoint.
     ///
     /// `auditor_signer` may be supplied by a deployment-owned signing service.
@@ -5840,8 +5954,7 @@ mod tests {
             proof_digest: Hash::new(b"structural audit fanout proof"),
             capsule_digest: material.statement.audit_capsule_digest,
             delta_digest: material.manifest.legs[0].delta_digest,
-            old_root: material.delta.old_root,
-            new_root: material.delta.new_root,
+            anchor_root: material.delta.anchor_root,
             authority_digest: material.availability_body.authority_digest,
             authority_context_height: material.manifest.authority_context_height,
             expiry_height: material.manifest.expiry_height,
@@ -8950,6 +9063,96 @@ mod tests {
         assert!(request.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY) && value == &expected_key
         }));
+    }
+
+    #[test]
+    fn retained_leg_fetches_post_the_exact_request_under_the_identity_key() {
+        let client = client_with_base_url(base_url());
+        let (material, _) = availability_material_fixture_v1(&client.network_id, &client.account);
+        let (authority, keys, _) = phase_fixture_v1();
+        let shares = availability_shares_v1(&authority, &keys);
+        let availability =
+            aggregate_availability_shares_v1(shares[0].body, &authority, &shares[..3])
+                .expect("canonical availability certificate");
+        let endpoint = Url::parse("http://committee-2.mock/").expect("committee endpoint");
+        let validator = checked_random_keypair();
+        let payload_digest = availability.body.payload_digest;
+        let proof_request = PrivateSettlementRetainedProofRequestV1 {
+            manifest: material.manifest.clone(),
+            availability: availability.clone(),
+        };
+        let capsule_request = PrivateSettlementRetainedCapsuleRequestV1 {
+            manifest: material.manifest.clone(),
+            availability,
+            audit_policy: material.audit_policy.clone(),
+        };
+        let unavailable = || {
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Vec::new())
+                .expect("response build")
+        };
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let _ = with_mock_http(respond_with(&snapshots, unavailable()), |mock_transport| {
+            client
+                .clone()
+                .with_test_http_transport(mock_transport.clone())
+                .private_settlement_retained_proof_from_v1(
+                    &endpoint,
+                    payload_digest,
+                    &proof_request,
+                    &validator,
+                )
+        })
+        .expect_err("an unavailable retained leg fails");
+        let auditor = checked_random_keypair();
+        let _ = with_mock_http(respond_with(&snapshots, unavailable()), |mock_transport| {
+            client
+                .clone()
+                .with_test_http_transport(mock_transport.clone())
+                .private_settlement_retained_capsule_from_v1(
+                    &endpoint,
+                    payload_digest,
+                    &capsule_request,
+                    &BorrowedKeyPairIdentityRequestSignerV1::new(&auditor),
+                )
+        })
+        .expect_err("an unavailable retained capsule fails");
+        let snapshots = snapshots.lock().expect("lock snapshots");
+        assert_eq!(snapshots.len(), 2);
+        for (request, suffix, body, key) in [
+            (
+                &snapshots[0],
+                "/retained-proof",
+                norito::json::to_vec(&proof_request).expect("proof request JSON"),
+                &validator,
+            ),
+            (
+                &snapshots[1],
+                "/retained-capsule",
+                norito::json::to_vec(&capsule_request).expect("capsule request JSON"),
+                &auditor,
+            ),
+        ] {
+            assert_eq!(request.method, HttpMethod::POST);
+            assert_eq!(request.url.host_str(), Some("committee-2.mock"));
+            assert!(request.url.path().ends_with(suffix), "{}", request.url);
+            assert_eq!(request.body, body);
+            let expected_key = key
+                .public_key()
+                .try_to_multihash_string()
+                .expect("encode identity key");
+            assert!(request.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY) && value == &expected_key
+            }));
+            assert!(
+                !request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_ACCOUNT)),
+                "identity-bound reads carry no account signature"
+            );
+        }
     }
 
     #[test]

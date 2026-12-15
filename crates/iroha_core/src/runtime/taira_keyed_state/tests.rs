@@ -10,7 +10,7 @@ use iroha_data_model::{
         keyed_state::{adoption_kernel, profile_id},
         lifecycle::{
             ChangeSetId, ChangeSetV1, RuntimeNoticeV1, RuntimeRejectionV1, SelectionTransitionV1,
-            SupportAttestationV1, committee_digest,
+            SupportAttestationV1,
         },
         taira_keyed_state::{
             TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, TAIRA_KEYED_STATE_VERSION_V1,
@@ -39,16 +39,17 @@ use crate::{
 #[path = "tests/rehearsal.rs"]
 mod rehearsal;
 
-/// Taira's selection since H12794, as read from its authenticated runtime route.
-const LIVE_TIME_IRONWOOD_SELECTION: &str =
-    "fa2c12731914ae7b6de6f7cd8440aa174db2daf8eb2bb3336af2feeffae729d3";
+/// The test chain composes the current Time and Ironwood definitions over the
+/// repair kernel. The deployed H12794 selection remains historical evidence.
+const CANDIDATE_TIME_IRONWOOD: &str =
+    "4af02819c4e2e62b759b8bc4db58eb7c0d7a1169ecbefcc70773e97268125149";
 
 fn network() -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x25; 32])))
 }
 
-/// Taira's selection and everything its chain has published.
-fn taira() -> (
+/// Synthetic selection and the definitions published on the path to it.
+fn candidate_time_ironwood() -> (
     RootSelectionV1,
     BTreeMap<DefinitionId, DefinitionDescriptorV1>,
 ) {
@@ -70,11 +71,11 @@ fn adoption_kernel_id() -> DefinitionId {
 }
 
 #[test]
-fn this_release_reconstructs_the_selection_taira_runs() {
-    let (selection, _) = taira();
+fn the_candidate_time_and_ironwood_composition_matches_its_pin() {
+    let (selection, _) = candidate_time_ironwood();
     assert_eq!(
         hex::encode(selection.id().expect("selection id").0),
-        LIVE_TIME_IRONWOOD_SELECTION,
+        CANDIDATE_TIME_IRONWOOD,
     );
     assert_eq!(
         ironwood::taira_time_ironwood_selection(network()).expect("selection"),
@@ -86,14 +87,14 @@ fn this_release_reconstructs_the_selection_taira_runs() {
 #[test]
 fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() {
     let catalog = crate::runtime::release_catalog().expect("catalog");
-    let (selection, mut published) = taira();
+    let (selection, mut published) = candidate_time_ironwood();
     assert_ne!(selection.kernel, catalog.baseline.kernel);
     assert!(
         catalog
             .keyed_storage
             .iter()
             .all(|id| selection.installed_storage.binary_search(id).is_err()),
-        "Taira installs no State-level owner yet",
+        "the candidate has not installed a State-level owner yet",
     );
 
     let (step, adoption) =
@@ -110,10 +111,10 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
         "the adoption publishes the catalog's kernel and nothing else",
     );
     assert_eq!(adoption.predecessor, selection.id().unwrap());
-    // The four-seat H16564 review fixes this successor independently of the compiled catalog.
+    // Pin the intermediate kernel adoption separately from the keyed profile cutover.
     assert_eq!(
         hex::encode(adoption.successor.0),
-        "fd536059a8f4d6c292f78ef5aed6dc82a27f92fe38f3c2c934e00299364d2463",
+        "e3e30b2133813c6245dca63fb967ca2d8958d2e9aa8973cdb5fb8245522fca4d",
     );
     let applied = adoption.apply(&selection, &published).expect("applies");
     keyed_state::validate_transition(&selection, &applied.selection).expect("supported");
@@ -129,9 +130,13 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
             .expect("profile cutover");
     assert_eq!(step, KeyedStateStep::ProfileCutover);
     assert_eq!(
+        cutover.successor.to_string(),
+        crate::runtime::catalog::tests::CANDIDATE_KEYED,
+    );
+    assert_ne!(
         cutover.successor,
         iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR,
-        "the certified cutover must join the scoped-reader release at the same selection",
+        "this candidate must not qualify for the deployed read-scope certificate",
     );
     let permission = crate::runtime::state_row_permission::descriptor()
         .id()
@@ -168,7 +173,7 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
 #[test]
 fn only_the_two_exact_selections_are_predecessors() {
     let catalog = crate::runtime::release_catalog().expect("catalog");
-    let (selection, published) = taira();
+    let (selection, published) = candidate_time_ironwood();
     let (repaired, _) = ironwood::taira_repaired_chain(network()).expect("repaired");
     let extension = catalog.ironwood.as_ref().expect("Ironwood");
     // Every other selection this release compiles, the repair kernel before the activation
@@ -344,11 +349,11 @@ fn take_step(fixture: &mut Fixture) -> TairaKeyedStateCertificateV1 {
 }
 
 #[test]
-fn the_fixture_stands_where_taira_stands() {
+fn the_certified_fixture_selects_the_candidate_composition() {
     let fixture = time_ironwood_chain();
     assert_eq!(
         selected(&fixture).id().unwrap().to_string(),
-        LIVE_TIME_IRONWOOD_SELECTION,
+        CANDIDATE_TIME_IRONWOOD,
     );
 }
 
@@ -737,7 +742,6 @@ fn forged_attestation(
         change_set: id,
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(&committee).unwrap(),
         tested_checkpoint: fixture.chain.height(),
         valid_from: change.effective_height,
         valid_until: change.effective_height + 1,
@@ -791,7 +795,7 @@ fn validators_attest_only_the_two_certified_change_sets_by_ordinary_transactions
     // An attestation of any other change set is still refused: a third one, and the cutover
     // before its own certificate is retained.
     let (cutover_id, cutover_shape) = {
-        let (taira, mut published) = taira();
+        let (taira, mut published) = candidate_time_ironwood();
         let first = keyed_state::taira_next_change_set(
             fixture.chain.network_id(),
             &taira,

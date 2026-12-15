@@ -9,8 +9,9 @@
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use iroha_data_model::{
+    Identifiable,
     account::{AccountController, AccountIdBytes},
-    asset::{AssetDefinitionId, AssetId},
+    asset::{AssetDefinition, AssetDefinitionId, AssetId},
 };
 use iroha_primitives::numeric::{Quantity, XorQuantity};
 use thiserror::Error;
@@ -63,6 +64,14 @@ pub enum XorCheckpointError {
     /// Balance conservation or an individual holding check failed.
     #[error(transparent)]
     Balance(#[from] XorBalanceError),
+    /// The imported definition carries a different supply from the certified total.
+    #[error("expected checkpoint XOR supply {expected}, imported definition stores {actual}")]
+    StoredSupply {
+        /// Certified supply, checked against all source holdings.
+        expected: XorQuantity,
+        /// Independently observed ledger supply.
+        actual: Quantity,
+    },
     /// A target controller record is absent, changed or unexpected.
     #[error("imported XOR controller records differ from the checkpoint")]
     Controllers,
@@ -211,16 +220,33 @@ impl XorCheckpoint {
     }
 
     /// Compare a fresh read-back before accepting the imported checkpoint.
-    /// Equal aggregate supply alone cannot establish who owns the balances.
+    /// Read the XOR definition, including its stored total, from the same
+    /// target State as the holdings. Recomputing it from the rows would
+    /// conceal disagreement between those two parts of the ledger.
     ///
     /// # Errors
-    /// Rejects a difference in any holding, controller or claim input.
+    /// Rejects a different XOR definition ID, stored total, holding, controller or claim input.
     pub fn reconcile(
         &self,
+        definition: &AssetDefinition,
         holdings: impl IntoIterator<Item = (AssetId, Quantity)>,
         controllers: &BTreeMap<AccountIdBytes, AccountController>,
         claims: &XorClaimInventory,
     ) -> Result<(), XorCheckpointError> {
+        if definition.id() != self.balances.definition() {
+            return Err(XorBalanceError::WrongDefinition {
+                expected: self.balances.definition().clone(),
+                found: definition.id().clone(),
+            }
+            .into());
+        }
+        let expected = self.balances.total();
+        if definition.total_quantity() != expected.as_quantity() {
+            return Err(XorCheckpointError::StoredSupply {
+                expected: expected.clone(),
+                actual: definition.total_quantity().clone(),
+            });
+        }
         self.balances.reconcile(holdings)?;
         if controllers != &self.controllers {
             return Err(XorCheckpointError::Controllers);

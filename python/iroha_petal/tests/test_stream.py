@@ -34,6 +34,7 @@ from iroha_petal.stream import (
     StreamError,
     StreamErrorKind,
     atoms_in_frame,
+    field_beacon_sector,
     first_atom_id,
     is_beacon_frame,
     lane_first_id,
@@ -66,15 +67,43 @@ class StreamTest(unittest.TestCase):
         for frame in range(71):
             self.assertEqual(first_atom_id(frame), expected, f"frame {frame}")
             expected += atoms_in_frame(frame)
-        self.assertEqual(atoms_in_frame(0), 20)
-        self.assertEqual(atoms_in_frame(1), 21)
+        self.assertEqual(atoms_in_frame(0), 19)
+        self.assertEqual(atoms_in_frame(1), 20)
         self.assertEqual(lane_first_id(Lane.F0, 4), first_atom_id(4))
         self.assertEqual(lane_first_id(Lane.F3, 5), first_atom_id(5) + 15)
-        self.assertEqual(lane_first_id(Lane.D, 5), first_atom_id(5) + 20)
+        self.assertEqual(lane_first_id(Lane.D, 5), first_atom_id(5) + 19)
         # the frame counter wraps on a beacon frame, so ids repeat cleanly
         self.assertTrue(is_beacon_frame(0) and 65_536 % BEACON_INTERVAL == 0)
         with self.assertRaises(ValueError):
             first_atom_id(65_536)
+
+    def test_rotating_beacon_binds_frame_and_lane_and_suppresses_duplicate_switches(self) -> None:
+        encoder = StreamEncoder(payload(12_182, 11), 3)
+        self.assertEqual(encoder.recommended_loop_frames(), 208)
+        assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=0))
+        old = StreamEncoder(payload(64, 8), 1)
+        feed_frame(assembler, old, 0, [Lane.D])
+        frame = encoder.lane_data(0)
+        field = frame.fields[3]
+        packet = parse_atom_lane(Lane.F3, field)
+        self.assertEqual(len(packet.atoms), 4)
+        self.assertEqual(packet.beacon.meta, encoder.meta)
+        assembler.push_d_lane(parse_d_lane(frame.d))
+        assembler.push_atoms(packet)
+        assembler.push_atoms(packet)
+        self.assertEqual(assembler.progress().meta, old.meta)
+        assembler.push_atoms(parse_atom_lane(Lane.F2, encoder.lane_data(1).fields[2]))
+        self.assertEqual(assembler.progress().meta, encoder.meta)
+        self.assertEqual(assembler.progress().rank, 4)
+        for i in (0, 1, *range(-16, 0)):
+            bad = bytearray(field)
+            bad[i] ^= 1
+            self.assertIsNone(parse_atom_lane(Lane.F3, bytes(bad)))
+        self.assertIsNone(parse_atom_lane(Lane.F3, field[:-16] + frame.d[3:]))
+        for offset in range(4):
+            self.assertEqual(
+                {field_beacon_sector(f) for f in range(offset, 16, 4)}, {0, 1, 2, 3}
+            )
 
     def test_clean_stream_completes_after_one_systematic_pass(self) -> None:
         data = payload(1_000, 21)
@@ -89,12 +118,11 @@ class StreamTest(unittest.TestCase):
         self.assertTrue(assembler.progress().complete)
         self.assertIsNone(assembler.take_completed(), "delivered exactly once")
 
-    def test_any_single_lane_is_enough_given_a_beacon(self) -> None:
+    def test_any_single_lane_acquires_its_own_beacon(self) -> None:
         data = payload(400, 22)
         encoder = StreamEncoder(data, 1)
         for lane in Lane:
             assembler = StreamAssembler()
-            feed_frame(assembler, encoder, 0, [Lane.D])
             for frame in range(400):
                 feed_frame(assembler, encoder, frame, [lane])
                 if assembler.progress().complete:
@@ -107,9 +135,10 @@ class StreamTest(unittest.TestCase):
         data = payload(300, 23)
         encoder = StreamEncoder(data, 1)
         assembler = StreamAssembler()
-        # frames 1..: no beacon among them until frame 4
+        # Hide the rotating field beacon until the ring beacon in frame 4.
         for frame in range(1, 4):
-            feed_frame(assembler, encoder, frame, ALL)
+            hidden = FIELD_LANES[field_beacon_sector(frame)]
+            feed_frame(assembler, encoder, frame, [lane for lane in ALL if lane != hidden])
         self.assertIsNone(assembler.progress().meta)
         for frame in range(4, encoder.systematic_frames() + 4):
             feed_frame(assembler, encoder, frame, ALL)
@@ -152,13 +181,37 @@ class StreamTest(unittest.TestCase):
         feed_frame(assembler, second, 8, [Lane.D])
         self.assertEqual(assembler.progress().meta, first.meta)
 
+    def test_repeated_lane_keeps_other_pending_atoms_until_the_beacon(self) -> None:
+        data = payload(160, 41)
+        encoder = StreamEncoder(data, 1)
+        assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=10))
+        feed_frame(assembler, encoder, 0, (Lane.F0, Lane.F1, Lane.F1, Lane.D))
+        self.assertEqual(assembler.progress().atoms_received, 10)
+        self.assertEqual(assembler.take_completed().payload, data)
+
+    def test_only_exact_pending_repeats_are_skipped(self) -> None:
+        encoder = StreamEncoder(payload(160, 41), 1)
+        assembler = StreamAssembler()
+        header = LaneHeader(encoder.meta.tag, 0)
+        same = AtomPacket(header, 0, (bytes(ATOM_LEN),))
+        assembler.push_atoms(AtomPacket(LaneHeader(header.tag ^ 1, 0), 0, same.atoms))
+        assembler.push_atoms(same)
+        assembler.push_atoms(same)
+        assembler.push_atoms(AtomPacket(header, 0, (bytes([1]) * ATOM_LEN,)))
+        assembler.push_atoms(AtomPacket(header, 1, same.atoms))
+        feed_frame(assembler, encoder, 0, (Lane.D,))
+        self.assertEqual(assembler.progress().atoms_received, 3)
+        assembler.push_atoms(same)
+        self.assertEqual(assembler.progress().atoms_received, 4)
+
     def test_a_zero_pending_limit_buffers_nothing(self) -> None:
         data = payload(300, 41)
         encoder = StreamEncoder(data, 1)
         assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=0))
         # atoms before any beacon are dropped, not buffered
         for frame in range(1, 4):
-            feed_frame(assembler, encoder, frame, ALL)
+            hidden = FIELD_LANES[field_beacon_sector(frame)]
+            feed_frame(assembler, encoder, frame, [lane for lane in ALL if lane != hidden])
         self.assertEqual(len(assembler._pending), 0)
         feed_frame(assembler, encoder, 4, [Lane.D])
         self.assertEqual(assembler.progress().rank, 0)
@@ -217,7 +270,7 @@ class StreamTest(unittest.TestCase):
         encoder = StreamEncoder(payload(77, 9), 3)
         d = encoder.lane_data(512).d
         self.assertEqual(d[3], FORMAT_VERSION)
-        self.assertEqual(FORMAT_VERSION, 0x50)
+        self.assertEqual(FORMAT_VERSION, 0x60)
         beacon = parse_d_lane(d)
         self.assertIsInstance(beacon, Beacon)
         self.assertEqual(beacon.meta, encoder.meta)
@@ -225,13 +278,17 @@ class StreamTest(unittest.TestCase):
         self.assertIsNone(parse_d_lane(d[:11]))
         # the retired formats 1 (katakana tiles), 2 (unturned petals) and 3 (no bands) are
         # refused
-        for version in (0x10, 0x20, 0x30, 0x51):
+        for version in (0x10, 0x20, 0x30, 0x50, 0x61):
             bad = bytearray(d)
             bad[3] = version
             self.assertIsNone(parse_d_lane(bytes(bad)), hex(version))
         zero_length = bytearray(d)
         zero_length[5:8] = b"\x00\x00\x00"
         self.assertIsNone(parse_d_lane(bytes(zero_length)))
+        for index in (0, 11, *range(12, 19)):
+            bad = bytearray(d)
+            bad[index] ^= 1
+            self.assertIsNone(parse_d_lane(bytes(bad)), f"beacon byte {index}")
         # non-beacon frames carry an atom instead
         self.assertIsInstance(parse_d_lane(encoder.lane_data(513).d), AtomPacket)
 
@@ -240,10 +297,10 @@ class StreamTest(unittest.TestCase):
         lanes = encoder.lane_data(6)
         for sector, lane in enumerate(FIELD_LANES):
             packet = parse_atom_lane(lane, lanes.lane(lane))
-            self.assertEqual(packet.first_id, first_atom_id(6) + 5 * sector)
-            self.assertEqual(len(packet.atoms), 5)
+            self.assertEqual(packet.first_id, first_atom_id(6) + 5 * sector - int(sector > 0))
+            self.assertEqual(len(packet.atoms), 4 if sector == 0 else 5)
             self.assertEqual(packet.header, LaneHeader(encoder.meta.tag, 6))
-        self.assertEqual(parse_d_lane(lanes.d).first_id, first_atom_id(6) + 20)
+        self.assertEqual(parse_d_lane(lanes.d).first_id, first_atom_id(6) + 19)
         self.assertIsNone(parse_atom_lane(Lane.D, lanes.d))
         self.assertIsNone(parse_atom_lane(Lane.F0, lanes.fields[0][:-1]))
 
@@ -253,7 +310,8 @@ class StreamTest(unittest.TestCase):
         encoder = StreamEncoder(data, 1)
         assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=10))
         for frame in (1, 2, 3, 5, 6):
-            feed_frame(assembler, encoder, frame, ALL)
+            hidden = FIELD_LANES[field_beacon_sector(frame)]
+            feed_frame(assembler, encoder, frame, [lane for lane in ALL if lane != hidden])
         self.assertEqual(len(assembler._pending), 10)
         self.assertEqual(assembler.progress().atoms_received, 0)
         feed_frame(assembler, encoder, 4, [Lane.D])
@@ -397,8 +455,7 @@ class StreamSoakTest(unittest.TestCase):
             budget = 40 + 8 * (length // 13 + 2) * 100 // (100 - loss_percent)
             while not assembler.progress().complete:
                 if rng.next_u32() % 100 >= loss_percent:
-                    # only lane D carries the beacon, so a receiver must read it at
-                    # least once; offer it on beacon frames whatever else is readable
+                    # Offer the ring beacon whenever available in this loss scenario.
                     readable = list(lanes)
                     if is_beacon_frame(frame) and Lane.D not in readable:
                         readable.append(Lane.D)

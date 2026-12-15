@@ -249,7 +249,7 @@ fn message(crypto: &SimCrypto, msg: &WireMessage) -> String {
             v.height,
             value(v.view, &v.block_hash, &v.result),
             v.signer,
-            hex(&v.sig.0[..8]),
+            hex(&v.sig.as_bytes()[..8]),
         ),
         WireMessage::Qc(q) => format!(
             "qc {} {} {}",
@@ -263,7 +263,7 @@ fn message(crypto: &SimCrypto, msg: &WireMessage) -> String {
             t.view,
             qc_value(t.high_pqc.as_ref()),
             t.signer,
-            hex(&t.sig.0[..8]),
+            hex(&t.sig.as_bytes()[..8]),
         ),
         WireMessage::Tc(t) => format!("tc {} {}", t.height, tc(Some(t))),
         WireMessage::Status(s) => format!(

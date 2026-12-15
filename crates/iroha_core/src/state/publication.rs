@@ -929,7 +929,7 @@ impl<'state> StateBlock<'state> {
         let runtime_history_boundary = if published_tip.is_some() {
             let now_ms = u64::try_from(_curr_block.creation_time().as_millis())
                 .map_err(|_| TransactionsBlockError::PublicationRecoveryRequired)?;
-            crate::runtime::checkpoint::history_boundary(&*world, now_ms)
+            learned_history_boundary(&*world, now_ms)
                 .into_iter()
                 .chain(state_ref.kura.upgrade_checkpoint().copied())
                 .filter(|boundary| boundary.height <= block_height)
@@ -1532,6 +1532,21 @@ impl StateBlock<'_> {
                     .map(|capsule| capsule.identity_for_test())
             })
     }
+}
+
+/// The boundary of committed State that Kura may learn when this block's State becomes visible
+/// (`specs/sumeragi.md` §16.5). A World-only root restarts only by replaying from signed genesis,
+/// because its root authenticates no snapshot, and a durable boundary forbids that replay. Kura
+/// therefore learns a committed boundary only from a keyed root, whose snapshot at or above the
+/// boundary its certified successor authenticates. The configured adoption checkpoint is
+/// separate and stays durable under either profile.
+fn learned_history_boundary(
+    world: &impl WorldReadOnly,
+    now_ms: u64,
+) -> Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1> {
+    crate::runtime::keyed_state::selected(world.runtime_selection())
+        .then(|| crate::runtime::checkpoint::history_boundary(world, now_ms))
+        .flatten()
 }
 
 #[cfg(test)]

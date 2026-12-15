@@ -4,7 +4,8 @@ import Iroha.Isi.Privacy.SettlementFinalize
 import Iroha.Isi.Privacy.SettlementReachable
 
 /-! Success witnesses of registering an atomic Prepare and of finalizing the bundle: two legs, in two
-data spaces, each advance their pool by three outputs and spend two nullifiers. The pools are the
+data spaces, each anchored at its pool's activation root, append three outputs to their pool and
+spend two nullifiers. The pools are the
 activated pools of `PrivacySettlement`; a roster of four validators signs with a three-member quorum, and
 every verification accepts. -/
 
@@ -32,14 +33,11 @@ def pools : World State :=
 
 def poolOf (k : PoolKey) : Pool := ((pools.fam.pools k).getD default)
 
-/-- The pool's frontier after appending the three outputs. -/
-def grown (k : PoolKey) (outs : List Nat) : Frontier :=
-  (outs.foldlM (appendLeaf crypto 5 k.id) (poolOf k).frontier).getD default
-
 def ciphertext (n : UInt8) : List UInt8 := [73, 80, 78, 69] ++ List.replicate 220 n
 
+/-- A leg anchored at its pool's activation root (epoch 1); finalization appends its outputs. -/
 def delta (k : PoolKey) (ordinal : Nat) (outs : List Nat) (recipients : List Nat) : Delta :=
-  ⟨1, 55, ordinal, k, 7, (poolOf k).root, crypto.root (grown k outs), 1, 2, [101 + ordinal, 111 + ordinal],
+  ⟨1, 55, ordinal, k, 7, (poolOf k).root, 1, [101 + ordinal, 111 + ordinal],
     outs, (outs.zip recipients).map fun (o, r) => ⟨r, r + 1000, o, ciphertext 1⟩, 3, 4, 5, 2, 1, none⟩
 
 def delta0 : Delta := delta key1 0 [201, 202, 203] [301, 302, 303]

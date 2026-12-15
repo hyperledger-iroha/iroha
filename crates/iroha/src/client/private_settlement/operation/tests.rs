@@ -89,8 +89,8 @@ fn prepared_with_expiry(
         statement.expiry_height = expiry_height;
         statement.pool_id = leg.pool_id;
         statement.asset_binding_commitment = leg.asset_binding_commitment;
-        statement.old_root = delta.old_root;
-        statement.new_root = delta.new_root;
+        statement.anchor_root = delta.anchor_root;
+        statement.anchor_epoch = delta.anchor_epoch;
         statement.nullifiers = delta.nullifiers.clone();
         statement.output_commitments = delta.output_commitments.clone();
         statement.encrypted_outputs = delta.encrypted_outputs.clone();

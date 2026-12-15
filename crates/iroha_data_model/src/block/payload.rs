@@ -396,11 +396,8 @@ impl SignedBlock {
         if self.payload.external_entrypoints != entrypoints {
             self.result = None;
         }
-        self.payload.header.merkle_root = entrypoints
-            .iter()
-            .map(TransactionEntrypoint::hash)
-            .collect::<MerkleTree<_>>()
-            .root();
+        self.payload.header.merkle_root =
+            MerkleTree::root_from_typed_leaves(entrypoints.iter().map(TransactionEntrypoint::hash));
         self.payload.external_entrypoints = entrypoints;
     }
     /// Whether the proposal contains original consensus work.
@@ -479,7 +476,12 @@ impl SignedBlock {
     pub fn network_input_merkle_commitment(
         &self,
     ) -> Option<MerkleTreeCommitment<TransactionEntrypoint>> {
-        self.network_input_merkle_tree().commitment()
+        let hashes = self.network_input_hashes();
+        let count = std::num::NonZeroU64::new(u64::try_from(hashes.len()).ok()?)?;
+        Some(MerkleTreeCommitment::new(
+            MerkleTree::root_from_typed_leaves(hashes)?,
+            count,
+        ))
     }
     /// Proof for one complete network-input position; no internal invocation has an input leaf.
     pub fn network_input_proof(&self, index: u32) -> Option<MerkleProof<TransactionEntrypoint>> {

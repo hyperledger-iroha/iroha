@@ -433,9 +433,9 @@ fn canonical_framing_restores_ambient_layout_and_clone_only_restores_the_meter()
     }
 }
 
-// Exact captured corpus sizes from the real canonical encoder and the unchanged
-// whole-entry meter (September 26). This is framing evidence, not release policy,
-// transfer validity, authorization, retained-obligation admission or host capacity.
+// AccountId commits to the controller. One key and a 16-member policy both
+// produce the same 50-byte identifier and 98-byte canonical account frame.
+// These are measured fixture sizes, independent of the policy ceilings.
 fn candidate_controller(members: usize, marker: u8) -> iroha_data_model::account::AccountId {
     use iroha_crypto::{Algorithm, PublicKey};
     use iroha_data_model::account::{
@@ -471,10 +471,9 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
     use iroha_primitives::bigint::BigInt;
     let mut maximum = [0xff; 64];
     maximum[63] = 0x7f;
-    for (members, count, account_bytes, input_bytes, statement_bytes) in [
-        (1, 16, 3_960, 670_864, 272_175),
-        (16, 1, 62_799, 159_609, 252_617),
-    ] {
+    for (members, count, account_bytes, input_bytes, statement_bytes) in
+        [(1, 16, 98, 547_248, 24_941), (16, 1, 98, 34_203, 1_796)]
+    {
         let from = candidate_controller(members, 17);
         let to = candidate_controller(members, 23);
         assert_eq!(

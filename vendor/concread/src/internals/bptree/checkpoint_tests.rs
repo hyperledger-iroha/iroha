@@ -550,7 +550,7 @@ fn untracked_checkpoint_retains_only_live_rollback_metadata() {
     );
     assert_eq!(
         size_of::<Checkpoint<'_>>(),
-        size_of::<Original>() + 2 * size_of::<usize>()
+        size_of::<Original>() + size_of::<usize>()
     );
     assert_eq!(
         size_of::<BptreeMapCheckpoint<'_, usize, usize>>(),
@@ -561,6 +561,17 @@ fn untracked_checkpoint_retains_only_live_rollback_metadata() {
         size_of::<CheckpointBuffers<usize, usize, Prepaid<ScalarPolicy>>>(),
         2 * size_of::<Option<Tracking>>()
     );
+}
+
+#[test]
+fn generation_successor_matches_checked_arithmetic_at_both_bounds() {
+    let limit = TXID_MASK >> TXID_SHF;
+    for txid in [0, 1, limit - 2, limit - 1, limit, limit + 1, u64::MAX] {
+        assert_eq!(
+            checked_next_generation(txid),
+            txid.checked_add(1).filter(|next| *next < limit)
+        );
+    }
 }
 
 #[test]

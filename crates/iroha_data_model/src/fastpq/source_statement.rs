@@ -164,7 +164,18 @@ pub fn fastpq_source_execution_entries_digest_v1(
     Hash::new_from_writer(|writer| {
         writer.write_all(b"iroha:fastpq:source-execution-entries:v1\0")?;
         writer.write_all(&count.to_le_bytes())?;
+        let mut frame = [0; FASTPQ_SOURCE_EXECUTION_ENTRY_MAX_BYTES_V1];
         for entry in entries {
+            // Use the complete frame to supply its own length. A scratch
+            // miss leaves the stream untouched and preserves the original cap.
+            if let Ok(Some(used)) =
+                norito::core::try_canonical_frame_into_scratch(entry, &mut frame)
+            {
+                let length = u32::try_from(used).map_err(|_| std::io::ErrorKind::InvalidData)?;
+                writer.write_all(&length.to_le_bytes())?;
+                writer.write_all(&frame[..used])?;
+                continue;
+            }
             let length =
                 norito::canonical_frame_len(entry).map_err(|_| std::io::ErrorKind::InvalidData)?;
             if length > FASTPQ_SOURCE_EXECUTION_ENTRY_MAX_BYTES_V1 {
@@ -378,6 +389,10 @@ pub const FASTPQ_SOURCE_STATEMENT_LEAF_MAX_BYTES_V1: usize = 2_048;
 pub fn fastpq_ordinary_source_statement_leaf_hash_v1(
     leaf: &FastpqOrdinarySourceStatementLeafV1,
 ) -> Option<HashOf<FastpqOrdinarySourceStatementLeafV1>> {
+    let mut frame = [0; FASTPQ_SOURCE_STATEMENT_LEAF_MAX_BYTES_V1];
+    if let Ok(Some(used)) = norito::core::try_canonical_frame_into_scratch(leaf, &mut frame) {
+        return Some(HashOf::from_untyped_unchecked(Hash::new(&frame[..used])));
+    }
     let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     if norito::canonical_frame_len(leaf).ok()? > FASTPQ_SOURCE_STATEMENT_LEAF_MAX_BYTES_V1 {
         return None;
@@ -1400,6 +1415,20 @@ mod tests {
             }
         }
         assert!(fastpq_source_execution_entries_digest_v1(&entries, 4).is_none());
+        // Metered callers must use the original counting and streaming
+        // passes. Both paths commit the same complete nominal frames.
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(4096), || {
+            assert_eq!(
+                fastpq_source_execution_entries_digest_v1(&entries, 5),
+                Some(expected)
+            );
+            for leaf in &leaves {
+                assert_eq!(
+                    Hash::from(fastpq_ordinary_source_statement_leaf_hash_v1(leaf).unwrap()),
+                    Hash::new(norito::encode_canonical(leaf).unwrap())
+                );
+            }
+        });
     }
 
     #[test]

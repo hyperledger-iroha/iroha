@@ -112,8 +112,8 @@ class PetalDecodedFrame internal constructor(
     /** What lane `D` carried, when it decoded. */
     fun dLane(): PetalDLane? = d?.let { PetalStream.parseDLane(it.dataView) }
 
-    /** The beacon, when lane `D` decoded on a beacon frame. */
-    fun beacon(): PetalBeacon? = dLane()?.beacon
+    /** The checked beacon from lane `D` or the rotating field lane. */
+    fun beacon(): PetalBeacon? = dLane()?.beacon ?: atomPackets().firstNotNullOfOrNull { it.beacon }
 
     /** Atom packets from every lane that decoded (the field lanes in sector order, then a non-beacon `D`). */
     fun atomPackets(): List<PetalAtomPacket> {
@@ -123,13 +123,11 @@ class PetalDecodedFrame internal constructor(
         return packets
     }
 
-    /** Offers everything this frame carries to [assembler] (lane `D` first). */
-    fun feed(assembler: PetalStreamAssembler) {
-        dLane()?.let(assembler::pushDLane)
-        for (lane in PetalLane.FIELDS) {
-            fields[lane.sector]?.let { PetalStream.parseAtomLane(lane, it.dataView) }?.let(assembler::pushAtoms)
-        }
-    }
+    /**
+     * Offers beacons before other atoms, even when buffering is disabled.
+     * Returns false when a checked beacon identifies a stream the assembler declined.
+     */
+    fun feed(assembler: PetalStreamAssembler): Boolean = assembler.pushPackets(dLane()?.beacon, atomPackets())
 }
 
 /** The outcome of [PetalDecoder.decode]: exactly one of [frame] and [error] is non-null. */
@@ -231,7 +229,7 @@ object PetalDecoder {
      * Tries the finder candidates of [PetalLocator.candidates] in order and returns the first
      * that reads. For each, the orientation hypotheses (four quarter turns, optionally mirrored)
      * are ranked by the ring gates; lane `D` is tried under the best three whose gate score is at
-     * least 0.2, then the field lanes under the best four.
+     * least 0.2, then the field lanes under all ranked orientations.
      *
      * Returns [PetalDecodeError.UNSUPPORTED_IMAGE] for unusable sizes,
      * [PetalDecodeError.NO_FINDERS] when no code is visible and
@@ -387,7 +385,7 @@ object PetalDecoder {
     /**
      * Reads one finder candidate: refines an inferred corner against the rings, ranks the
      * orientation hypotheses by gate score, tries lane `D` under the best three whose gate score is
-     * at least 0.2, then the field lanes under the best four. `null` when none reads.
+     * at least 0.2, then the field lanes under all ranked orientations. `null` when none reads.
      */
     internal fun decodeCandidate(
         image: PetalLuma,
@@ -431,7 +429,7 @@ object PetalDecoder {
         //    distortion can hide both lane D and the field from a plain pose, so the distortion
         //    is searched under the best orientation whose gates line up even when its plain
         //    pose reads nothing.
-        for (index in 0 until minOf(4, scored.size)) {
+        for (index in scored.indices) {
             val candidate = scored[index]
             val plain = workspace.fieldReads[0]
             if (!readFieldAt(image, candidate.dst, 0.0, candidate.inferred, plain, workspace)) continue

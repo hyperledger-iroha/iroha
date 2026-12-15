@@ -40,13 +40,19 @@ fn successful_claim_fee_exemption_uses_exact_account_identity() {
     let (_, mut nexus, _, payload) = multi_component_fee_quote_fixture();
     let authority = payload.authority;
     let (other_authority, _) = gen_account_in("fee_quote_other");
-    assert!(!successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(!successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     nexus
         .fees
         .successful_claim_fee_exempt_authorities
         .try_insert(authority.clone())
         .expect("fixture fee exemption");
-    assert!(successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     assert!(!successful_claim_fee_authority_allowed(
         &nexus.fees,
         &other_authority
@@ -119,7 +125,10 @@ fn original_claim_metadata_refusal_defers_fee_quote_and_retries_exact_payload() 
     // Otherwise an earlier root-scope decode refusal could mask an erased claim refusal.
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -205,7 +214,10 @@ fn original_claim_alias_refusal_after_metadata_defers_fee_quote_and_retries() {
     let metadata_prefix = minimum_prefix(false);
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, metadata_prefix, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -301,7 +313,13 @@ fn original_claim_fee_admission_latches_refusal_before_debit_and_publication() {
         assert!(!is_initial_genesis_context(&attempt));
         let error = norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-            || validate_transaction_fee_admission(&mut attempt, &transaction).unwrap_err(),
+            || {
+                validate_transaction_fee_admission(
+                    &mut attempt,
+                    &crate::executor::ExecutionFeeInput::new(&transaction),
+                )
+                .unwrap_err()
+            },
         );
         assert!(matches!(error, ValidationFail::InternalError(_)));
         assert_eq!(
@@ -332,7 +350,11 @@ fn original_claim_fee_admission_latches_refusal_before_debit_and_publication() {
     assert_eq!(transaction.encode(), original_transaction);
     let mut retry_block = state.block(header);
     let mut retry = retry_block.transaction();
-    validate_transaction_fee_admission(&mut retry, &transaction).unwrap();
+    validate_transaction_fee_admission(
+        &mut retry,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .unwrap();
     assert!(!retry.is_execution_deferred());
     assert_eq!(
         retry.world.assets().get(&payer).unwrap().as_ref(),
@@ -455,8 +477,12 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
         .expect("a policy that differs in gas is valid");
     {
         let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
-        crate::state::set_parameter_cell_for_testing(&mut parameters, Parameter::Custom(policy.clone().into_custom_parameter()), world.sccp_committee_generations.allocation_budget())
-            .expect("valid fixture parameters");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Custom(policy.clone().into_custom_parameter()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("valid fixture parameters");
         parameters.commit();
     }
     let fixture = crate::zk::test_utils::native_framing_fixture_envelope(
@@ -591,6 +617,9 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
             metered
         );
         assert_eq!(draft().metered_bytes().expect("draft subject"), metered);
+        let input = ExecutionFeeInput::new(signed);
+        assert_eq!(input.metered_bytes().unwrap(), metered);
+        assert_eq!(input.bytes.get(), None, "non-transfer source");
         let signed_bound = fee_bound_for_admission_payload(
             FeeQuoteSubject::Signed(signed),
             &crate::gas::DEFAULT_ZK_GAS,
@@ -645,4 +674,71 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
         norito::canonical_frame_len(&one).expect("one-signature envelope")
             < norito::canonical_frame_len(&both).expect("two-signature envelope")
     );
+}
+
+#[test]
+fn transfer_quote_reuses_its_own_measurement_and_keeps_bounded_charges() {
+    let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let authority = AccountId::new(signer.public_key().clone());
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("wonderland", "universal").unwrap(),
+        "rose".parse().unwrap(),
+    );
+    let transaction = TransactionBuilder::new(
+        executor_test_network_id(b"transfer-fee-basis"),
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Transfer::asset_quantity(
+        AssetId::new(definition, authority),
+        1_u32,
+        checked_account_id(),
+    )])
+    .sign(signer.private_key());
+    let input = ExecutionFeeInput::new(&transaction);
+    assert!(std::ptr::eq(input.transaction(), &transaction));
+    let quote = FeeQuoteSubject::Execution(&input);
+    assert_eq!(input.bytes.get(), None);
+    let bytes = quote.metered_bytes().unwrap();
+    let recorded = input.bytes.get().unwrap();
+    assert_eq!(recorded.1, bytes);
+    // Model a different registry binding without replacing the shared registry.
+    input.bytes.set(Some(("different-transfer-id", usize::MAX)));
+    assert_eq!(quote.metered_bytes().unwrap(), bytes);
+    assert_eq!(input.bytes.get(), Some(recorded));
+    assert!(std::ptr::eq(quote.payload(), transaction.payload()));
+    assert_eq!(
+        quote.metered_bytes().unwrap(),
+        fee_metered_bytes(&transaction).unwrap()
+    );
+    assert_eq!(
+        fee_bound_for_admission_payload(quote, &crate::gas::DEFAULT_ZK_GAS)
+            .unwrap()
+            .0,
+        bytes
+    );
+    norito::core::with_decode_limits_scope(norito::canonical_decode_limits(4096), || {
+        let bounded = ExecutionFeeInput::new(&transaction);
+        assert_eq!(bounded.metered_bytes().unwrap(), bytes);
+        assert_eq!(bounded.bytes.get(), None);
+    });
+    let limits = norito::core::EncodeWorkLimits {
+        max_frame_bytes: 4096,
+        max_byte_visits: 0,
+        max_operations: 0,
+        max_depth: 64,
+    };
+    assert!(matches!(
+        norito::core::with_bounded_encode_work(limits, || quote.metered_bytes()),
+        Err(norito::core::BoundedEncodeWorkError::Refused(_))
+    ));
+    let retry = ExecutionFeeInput::new(&transaction);
+    assert_eq!(retry.bytes.get(), None);
+    assert!(matches!(
+        norito::core::with_bounded_encode_work(limits, || retry.metered_bytes()),
+        Err(norito::core::BoundedEncodeWorkError::Refused(_))
+    ));
+    assert_eq!(retry.bytes.get(), None);
+    assert_eq!(retry.metered_bytes().unwrap(), bytes);
+    assert_eq!(retry.bytes.get(), Some(recorded));
 }

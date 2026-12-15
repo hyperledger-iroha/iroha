@@ -88,6 +88,35 @@ mod tests_queue_metadata {
         assert_eq!(envelope.code, "unsupported_transaction_admission");
         assert!(envelope.details.unwrap().retry_after_seconds.is_none());
     }
+    /// No profile of this release admits proved IVM execution: a permanent, typed refusal whose
+    /// detail names the rejection a block carrying it commits.
+    #[test]
+    fn proved_execution_unavailable_is_a_permanent_typed_refusal() {
+        let error = queue::Error::ProvedExecutionUnavailable;
+        assert_eq!(
+            Error::status_code_for_queue_error(&error),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            Error::queue_error_summary(&error).0,
+            "proved_execution_unavailable"
+        );
+        let (reject_code, detail) = queue_rejection_metadata(&error);
+        assert_eq!(reject_code, "PRTRY:PROVED_EXECUTION_UNAVAILABLE");
+        assert!(
+            detail.contains("IvmProved requires the complete native STARK execution relation"),
+            "{detail}"
+        );
+        assert!(queue_error_has_rejection_code(&error));
+        let envelope = Error::queue_error_envelope(&error, None);
+        assert_eq!(envelope.code, "proved_execution_unavailable");
+        let details = envelope.details.unwrap();
+        assert!(details.retry_after_seconds.is_none());
+        assert_eq!(
+            details.reject_code.as_deref(),
+            Some("PRTRY:PROVED_EXECUTION_UNAVAILABLE")
+        );
+    }
     /// An envelope the committed runtime selection does not admit is refused with the stable
     /// code execution would commit (`specs/live_runtime_upgrades.md` §5.2).
     #[test]

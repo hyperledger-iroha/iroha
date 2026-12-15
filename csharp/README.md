@@ -577,7 +577,7 @@ four-validator, hardware or release-qualification evidence.
 in the Sakura-storm look) that moves an opaque byte payload from a screen to a phone.
 The stream carries bytes only; this SDK has no peer-message codec. A KAGEMUSHA
 wallet V1 sender plays one `IPM1` message with its IPM1 kind as the stream `kind`
-([wallet wire §6](../specs/kagemusha_wallet_wire_v1.md)). Frames use format 5
+([wallet wire §6](../specs/kagemusha_wallet_wire_v1.md)). Frames use format 6
 ([Petal Stream spec](../specs/petal_stream.md)): each is a portrait card of
 1024 × 1668 units, a square code with a band of katakana tiles above and below it
 (`PetalLayout.CardHeight`, `SquareTop`). The square carries five independent
@@ -590,12 +590,25 @@ four more atoms from the repair range. Each band holds 306 tiles (`PetalLayout.K
 eight of them pilots with fixed symbols; the other 298 show one of sixteen katakana
 (`PetalGlyphs`) and are light or dark, which carries a polarity lane (`P0`, `P1`) and a
 glyph lane (`K0`, `K1`) per band (`PetalKana`): eight more atoms per band, bound to the
-stream tag, the frame and the lane by a CRC-32C check. Any readable lane of any frame
-adds progress. Reports name the lanes `D` and `0`–`3` (a turn lane by the digit of its
+stream tag, the frame and the lane by a CRC-32C check. A card carries up to 52 atoms (832 bytes). Reports name the lanes `D` and `0`–`3` (a turn lane by the digit of its
 field lane) and `P0`, `K0`, `P1`, `K1`. Petals inside the `天` are drawn light and the
-others pink, over a faint `天`; a light tile is filled light with its glyph in ink, a dark
-tile is black with its glyph in pink. A payload is released only after its CRC-32C
-matches the beacon.
+others pink, over a faint `天`. Each blossom has a pink core and five pink stamens.
+Light tiles have ink glyphs. Ring dots and dark-tile glyphs shift from pink to ice
+as the rings and rows move outwards (`PetalDrawList.DotColor` and `GlyphColor`).
+
+Every frame carries a beacon in the fifth slot of the field selected by
+`PetalStream.FieldBeaconSector(frame)`. The other three sectors carry five
+atoms each. The ring repeats the beacon every fourth frame. Each beacon carries
+version `0x60`, kind, length and payload CRC-32C, followed by a CRC-32C over the
+lane header, lane number (0–3 for fields, 4 for the ring) and those nine bytes,
+then three zero bytes. The length must be nonzero and the tag must match the
+low byte of the payload CRC. A failed check discards the lane.
+
+`PetalDecodedFrame.Beacon()` prefers the ring and otherwise returns the first
+checked field beacon. `PetalStreamAssembler.PushAtoms` reads a packet's beacon
+before its atoms. The receiver switches streams only after two consecutive
+beacons for a different identity on distinct frame counters. A completed
+payload must pass its own CRC-32C check.
 
 ```csharp
 // Sender: draw frames at the default 12 fps through an IPetalCanvas adapter over the
@@ -607,12 +620,24 @@ player.Draw(canvasAdapter, clock.Elapsed, side: viewWidthInPixels);
 // Receiver: feed each camera Y plane (CameraX plane 0, CVPixelBuffer luma).
 var analyzer = new PetalCameraAnalyzer();
 analyzer.PayloadCompleted += (_, done) => Handle(done.Meta.Kind, done.ToArray());
-analyzer.AnalyzeYPlane(yPlane, width, height, rowStride, pixelStride, timestampMs);
+var outcome = analyzer.AnalyzeYPlane(yPlane, width, height, rowStride, pixelStride, timestampMs);
 ```
+
+`PetalFramePlayer` advances the live counter, wrapping at 65,536. For a finite
+animation, use `PetalStreamEncoder.RecommendedLoopFrames`. This allows four
+atoms per frame from one sector plus 16 extra equations, rounded up to a
+16-frame cycle. A repeated counter provides the same atoms on each loop.
+
+When the analyzer returns an outcome, show `outcome.Progress.Rank` out of
+`outcome.Progress.SourceAtoms` with `outcome.Guidance`. The `Phase` property
+distinguishes searching, synchronizing, receiving, stalled and complete.
+A locked session stalls after 1,500 ms without a rank increase. A stream
+change restarts the timers and clears old merge evidence.
 
 `PetalDecoder.Decode` reports `UnsupportedImage`, `NoFinders` or
 `NoOrientation` through `PetalDecodeResult` and never throws on image content.
-Every petal is one bit: its level, normalised by the light and dark levels measured
+When the ring is unreadable the field reader tries all allowed rotations and
+reflections in gate-score order. Every petal is one bit: its level, normalised by the light and dark levels measured
 at the finders, is compared with a two-means threshold of its sector and colour
 class. When a plain pose leaves a field lane unread, the decoder searches the pose
 for radial lens distortion (`PetalPose.Distortion`), then reads the sectors still
@@ -670,11 +695,13 @@ round caps and joins, `KanaStrokeWidth` wide) expose the bands to senders.
 `PetalScanSession`, `PetalStreamAssembler` and `PetalRenderer`/`PetalDrawList`
 expose the lower layers, and `PetalPng` writes inspection images. Memory and
 work are bounded by `PetalDecodeOptions.MaxPixels` (12 MP) and
-`PetalAssemblerLimits` (64 KiB payloads, 512 pending atoms). Encoder output and the
+`PetalAssemblerLimits` (64 KiB payloads, 512 distinct pending atoms). Before the
+first beacon, a repeat of the same tag, atom ID and 16 bytes leaves the queue
+and its eviction order unchanged. Encoder output and the
 software renderer are bit-identical to Rust, turn and kana lanes included, and the
 decoder, the turn reader and the band reader repeat the reference's IEEE double
-operations in the same order. The shared fixtures `fixtures/petal/petal_stream_v5.json`
-and `petal_captures_v5.json` pin both. Run the Petal tests through the same built
+operations in the same order. The shared fixtures `fixtures/petal/petal_stream_v6.json`
+and `petal_captures_v6.json` pin both. Run the Petal tests through the same built
 xUnit v3 runner:
 
 ```bash

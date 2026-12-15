@@ -181,7 +181,10 @@ impl LaneManifestEffectiveAuthorityV1 {
         let value =
             Self::try_from_registry(registry).expect("materialized lane manifest authority");
         crate::state::authority_registry::policy_borrowed::assert_same_payload(
-            &BorrowedManifest(registry),
+            &BorrowedManifest {
+                registry,
+                catalog_hash: registry.bound_catalog_hash.map(Into::into),
+            },
             &value,
         );
         value
@@ -345,7 +348,26 @@ impl LaneManifestRegistry {
         if !self.is_bound_to_catalog(catalog) {
             return Err("lane manifest authority is bound to a different lane catalog".into());
         }
-        self.validate_authority_rebinding(catalog, governance)
+        let mut authority = self.validate_authority_rebinding(catalog, governance)?;
+        authority.bound_catalog_hash = self
+            .state_catalog_hash(catalog.lane_count().get(), catalog.lanes())
+            .map_err(|error| format!("lane manifest catalog projection failed: {error}"))?;
+        Ok(authority)
+    }
+
+    // Check the exact local binding and source before calling this. The State
+    // payload must bind the same lane fields as signed genesis. Kura and the
+    // frozen local registry still distinguish the complete original catalogs.
+    fn state_catalog_hash(
+        &self,
+        lane_count: u32,
+        lanes: &[iroha_data_model::nexus::LaneConfig],
+    ) -> Result<Option<[u8; 32]>, norito::Error> {
+        if cfg!(all(test, sumeragi_core_mutation = "HC837")) {
+            return Ok(self.bound_catalog_hash.map(Into::into));
+        }
+        crate::state::authority_registry::nexus_policy::lane_catalog_policy_hash(lane_count, lanes)
+            .map(Some)
     }
 
     /// Compare the complete effective and frozen-source authority for a refresh.
@@ -432,7 +454,10 @@ impl From<&GovernanceRules> for GovernanceRulesAuthorityV1 {
 /// Exact original materialized registry bytes. This is an encoder, not an
 /// authorization capability: original-cut callers must retain `StatePublication`'s
 /// validated and frozen runtime/catalog/manifest owner throughout both passes.
-pub struct BorrowedManifest<'a>(&'a LaneManifestRegistry);
+pub struct BorrowedManifest<'a> {
+    registry: &'a LaneManifestRegistry,
+    catalog_hash: Option<[u8; 32]>,
+}
 impl LaneManifestRegistry {
     /// Check the original retained source bodies and exact catalog, then borrow
     /// their complete authority payload. The publication owner separately retains
@@ -485,18 +510,21 @@ impl LaneManifestRegistry {
                 "lane manifest statuses differ from the frozen catalog",
             ));
         }
-        Ok(BorrowedManifest(self))
+        Ok(BorrowedManifest {
+            registry: self,
+            catalog_hash: self.state_catalog_hash(lane_count, lanes)?,
+        })
     }
 }
 impl norito::SerializePayload for BorrowedManifest<'_> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
         use crate::state::authority_registry::policy_borrowed::{Raw, Ref, Seq, record};
-        let registry = self.0;
+        let registry = self.registry;
         let baseline_digest = registry.baseline_consensus_policy_digest();
         record!(
             Raw(&registry.consensus_policy_digest),
             Raw(&baseline_digest),
-            registry.bound_catalog_hash.map(<[u8; 32]>::from),
+            self.catalog_hash,
             Seq(registry.manifest_source_aliases.iter().map(Ref)),
             Seq(registry.statuses.iter().map(|(id, status)| borrowed_status(
                 id.as_u32(),
@@ -701,7 +729,9 @@ mod tests {
             .unwrap();
         crate::state::authority_registry::policy_borrowed::assert_same_payload(
             &borrowed,
-            &LaneManifestEffectiveAuthorityV1::try_from_registry(&registry).unwrap(),
+            &registry
+                .materialized_authority_for_catalog(&catalog, &GovernanceCatalog::default())
+                .unwrap(),
         );
         let mut wrong = catalog.lanes().to_vec();
         wrong[0].alias = "rebound".into();
@@ -1376,6 +1406,8 @@ mod tests {
 
     #[test]
     fn materialized_state_cell_roundtrips_and_binds_current_and_baseline_sources() {
+        use crate::state::authority_registry::nexus_policy::CONFIGURED_LANE_CATALOG_DOMAIN_V1;
+
         let catalog = LaneCatalog::default();
         let governance = GovernanceCatalog::default();
         let source = materialized_source(NativeLaneManifestV1::default(), None);
@@ -1385,10 +1417,11 @@ mod tests {
             .expect("strict materialized State value");
         let decoded = norito::decode_canonical::<LaneManifestEffectiveAuthorityV1>(&bytes)
             .expect("canonical typed State value");
-        assert_eq!(
-            decoded,
-            LaneManifestEffectiveAuthorityV1::from_registry(&original)
-        );
+        let mut expected = LaneManifestEffectiveAuthorityV1::from_registry(&original);
+        let projection = norito::codec::Encode::encode(&catalog.consensus_projection());
+        expected.bound_catalog_hash =
+            Some(Hash::new_from_chunks(&[CONFIGURED_LANE_CATALOG_DOMAIN_V1, &projection]).into());
+        assert_eq!(decoded, expected);
         let _ambient = norito::core::DecodeFlagsGuard::enter(0);
         assert_eq!(
             original

@@ -1070,16 +1070,33 @@ at the out-of-domain point. The `stark/fri` backend in `iroha_core_zk` uses no
 out-of-domain point and was not assessed here. Independent review of the joint
 round-by-round and Fiat--Shamir argument remains required.
 
-### ZK-AUDIT-37. Atomic private settlement disclosed adjacent quotient blocks
+### ZK-AUDIT-37. Proof-managed note profiles disclosed adjacent quotient blocks
 
-Severity is High for witness confidentiality. The former APZ1 profile disclosed
-separate evaluations of four consecutive coefficient blocks. Trace blinding and
-a mask on the batched FRI polynomial supplied no independent randomness for
-these individual answers. The new settlement profile commits to a stride of
-18,294 and adds three independent degree-<138 quartic-field boundary masks.
-The sampled-row and DEEP recompositions cancel those masks exactly. The candidate
-single-proof bound in a classical programmable oracle, its assumptions and its
-limits are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
+**High severity for witness confidentiality.** APZ1, IPS1 and PQS1 formerly
+opened four disjoint coefficient blocks of the quotient. The AIR constrained
+their weighted sum. Trace blinding and the FRI mask supplied no independent
+randomness for the individual block answers.
+
+APZ1, IPS1, PQS1 and APX1 now use four blocks with stride 18,294.
+The honest prover samples three independent boundary polynomials over Fp4,
+each with 138 coefficients, under a domain specific to the profile.
+The masks cancel when the verifier recomposes the blocks at the sampled rows
+and the DEEP point. The shared note driver requires a mask domain, one trace
+size and a descriptor that binds the derived geometry before it proves or
+verifies. Profile preparation also checks quotient capacity. Compilation of the
+IPS1 and PQS1 profiles uses the same validator as node verification.
+The production note prover has only the masked construction. The IPS1 and PQS1
+controls authenticate the openings of an unmasked proof under the native wire
+prefix and observe rejection at quotient recomposition.
+
+For a fixed set of opening points, a Vandermonde argument shows that the
+individual answers are uniform conditional on their recomposed sums. The rank
+regression checks dimension 411 over Fp4 at 136 distinct coset points and one
+DEEP point. Fresh mask entropy is an honest-prover requirement. Independent
+cryptographic review, adaptive repeated proofs, quantum oracle access, concrete
+SHA3 hiding, witness-dependent failures and host side channels remain open.
+The [private-note proof profile](private_settlement.md#private-note-proof-profile)
+gives a candidate single-proof bound in a classical programmable oracle.
 Joint real/simulated transcript indistinguishability, including adaptive oracle
 queries, unopened Merkle frontiers and the reconstructed FRI terminal, has not
 been established. Fixed-opening agreement and verifier acceptance do not
@@ -1087,13 +1104,39 @@ establish end-to-end zero knowledge.
 The prior profile's performance and qualification evidence does not qualify the
 new profile.
 
-The High finding remains open for the IVM private-note profile IPS1 and the
-PQ-MASP profile PQS1. Their adapters select IPS1 in
-`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs` and
-PQS1 in `crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs`.
-Both use the shared driver's unmasked adjacent split in
-`crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs`
-(`composition_lanes_v1`) and expose the individual block openings.
+The execution-proof fork retains an unmasked split. Its standalone classed-race
+prover derives every base witness column from the replay and state carried in
+the public proof payload. The reconstruction test compares the decoded columns
+with the producer's columns. The execution registry does not admit that profile.
+The unfinished IVM components include private witnesses. An admitted
+confidential execution profile still needs a masked quotient and a hiding
+argument for its full transcript.
+
+IPS1 and PQS1 retain their runtime identifiers, wire magic and statement
+schemas. Their new descriptors change the parameter, verifier and manifest
+identities. Use the new identities at fresh genesis. A network that already
+selects an earlier definition requires a new governed definition and selection.
+The rotated profiles still require source-bound network qualification.
+
+### ZK-AUDIT-38. PQ-MASP spends disclose a stable authorization key
+
+**Open for transaction-graph privacy (Medium).** PQA1 has no quotient of its
+own. Its fixed header carries the ML-DSA-65 public key and signature, followed
+by the exact PQS1 bytes. The signature binds the statement, native consensus
+binding and inner proof. The facade verifies the signature and the masked
+PQS1 relation.
+
+The statement exposes the authorization key digest, and the relation requires
+that digest in each spent note. Separate spends authorized by the same key
+can therefore be linked, including spends visible to a payer who knows the
+recipient's digest. When several notes share a key, that observation alone
+does not identify which note was spent. A two-input spend requires both notes
+to use the same key. Masking the PQS1 quotient leaves this public link intact.
+
+P.19 still requires unlinkable spend authorization. Moving authorization inside
+the AIR would require a reviewed relation, corresponding changes to the
+statement, PQA1 wire and wallets, and fresh qualification. No such redesign
+is part of the quotient repair.
 
 ## Dependency Assumptions
 

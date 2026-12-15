@@ -758,6 +758,7 @@ fn real_nexus_fee_is_not_charged_for_quota_refusal_before_business_execution() {
             )],
         );
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        let record_gas = alice_controller_record_gas(&block.world);
         let fragments = block.committed_fragment_count();
         execute(&mut block, &source).unwrap();
         if quota == 0 {
@@ -793,7 +794,8 @@ fn real_nexus_fee_is_not_charged_for_quota_refusal_before_business_execution() {
                         &[write_quarantine("paid_quarantine_effect", 1)],
                         &crate::gas::DEFAULT_ZK_GAS,
                     )
-                    .expect("gas quote must complete for this fixture"),
+                    .expect("gas quote must complete for this fixture")
+                        + record_gas,
                     base_fee: Quantity::from(1_u32),
                     per_byte_fee: Quantity::zero(),
                     per_instruction_fee: Quantity::zero(),

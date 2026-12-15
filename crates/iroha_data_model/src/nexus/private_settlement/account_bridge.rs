@@ -353,8 +353,42 @@ pub struct PrivateSettlementFundingRootV1 {
     /// Public nonce selecting the principal output's unspendable authority.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub retirement_nonce: [u8; 32],
+    /// First empty position at the retained anchor, before funding.
+    pub position: u32,
+    /// Siblings at that position, from leaf to root. The same path must
+    /// authenticate the empty leaf under the anchor and the funded leaf under
+    /// the temporary root. No historical frontier needs to be stored.
+    #[norito(json = "funding_path_json")]
+    pub path: [[u8; 32]; 32],
     /// Input membership root after extending the authenticated frontier by exactly that commitment.
     pub root: crate::privacy::PrivacyRootV1,
+}
+
+mod funding_path_json {
+    use norito::json::{Error, Parser};
+
+    pub(super) use crate::json_helpers::fixed_bytes::vec::{serialize, serialize_bounded};
+
+    pub(super) fn deserialize(parser: &mut Parser<'_>) -> Result<[[u8; 32]; 32], Error> {
+        let mut path = [[0; 32]; 32];
+        if parser.preflight_array_entries()? != path.len() {
+            return Err(Error::Message("expected 32 funding path nodes".into()));
+        }
+        parser.expect(b'[')?;
+        for (i, node) in path.iter_mut().enumerate() {
+            if i != 0 {
+                parser.expect(b',')?;
+            }
+            if parser.preflight_array_entries()? != node.len() {
+                return Err(Error::Message(
+                    "expected 32 bytes per funding path node".into(),
+                ));
+            }
+            *node = crate::json_helpers::fixed_bytes::deserialize(parser)?;
+        }
+        parser.expect(b']')?;
+        Ok(path)
+    }
 }
 
 /// One normal-account balance change in a settlement batch. Account-side rows

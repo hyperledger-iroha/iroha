@@ -122,10 +122,10 @@ final class PetalCodecTests: XCTestCase {
             XCTAssertEqual(lane.parityLength, 22)
         }
         XCTAssertEqual(PetalLane.spareSectorCells, 4)
-        XCTAssertEqual(PetalLane.atomsPerFrame, 21)
+        XCTAssertEqual(PetalLane.atomsPerFrame, 20)
         XCTAssertEqual(
             PetalLane.atomsPerFrame,
-            PetalLane.d.atomCount + PetalLane.fields.reduce(0) { $0 + $1.atomCount }
+            PetalLane.d.atomCount + PetalLane.fields.reduce(0) { $0 + $1.atomCount } - 1
         )
         for lane in PetalLane.decodeOrder {
             XCTAssertEqual(lane.dataLength, PetalLane.headerLength + lane.atomCount * PetalLane.atomLength)

@@ -4,24 +4,20 @@
 """Payload streams: the sender-side :class:`StreamEncoder` and the
 receiver-side :class:`StreamAssembler`.
 
-Every frame carries a handful of fountain atoms, one lane at a time: each of
-the four field lanes five atoms, and lane ``D`` one atom, except on every
-fourth frame (``frame % 4 == 0``), when lane ``D`` carries the stream *beacon*
-instead, so a receiver can join at any frame within a fraction of a second.
-Atom ids run contiguously over the atoms actually sent (see
-:func:`first_atom_id`). Any single readable lane is useful on its own. On top of
-every field lane, the turns of its lit petals carry four more atoms from the
-repair range (see :mod:`iroha_petal.turns`), so a sharp camera reads up to 37
-atoms (592 bytes) from the square. The katakana bands above and below the square
-add eight atoms each (see :mod:`iroha_petal.kana`): up to 53 atoms (848 bytes) a
-frame.
+Every frame carries 19 field atoms and a rotating field beacon. The ring
+adds one atom except every fourth frame when it carries a second beacon.
+The turns and katakana bands each add up to 16 repair atoms. A full frame
+therefore carries up to 52 atoms (832 bytes). Field and ring atom ids are
+contiguous over the atoms actually sent (see :func:`first_atom_id`).
 
 Lane data layouts (all big-endian):
 
 * every lane but the turn and kana lanes starts with ``tag:u8, frame:u16``;
   ``tag`` is the low byte of the payload CRC-32C.
 * field lanes and non-beacon ``D``: ``atoms...`` (16 bytes each).
-* beacon ``D``: ``version:u8, kind:u8, len:u24, crc:u32``, zero padded.
+* The rotating field's fifth slot and every fourth ring slot contain a beacon
+  ``version:u8, kind:u8, len:u24, crc:u32, check:u32, zero:u24``. The check
+  covers the header, lane number and first nine beacon bytes.
 * turn lanes: ``atoms... check:u32``, where the check binds the atoms to the
   header of the field lane they ride on.
 * kana lanes: ``atoms... check:u32``, where the check binds the atoms to the
@@ -33,7 +29,7 @@ from __future__ import annotations
 import collections
 import enum
 from dataclasses import dataclass
-from typing import Deque, Optional, Tuple, Union
+from typing import Deque, Optional, Sequence, Tuple, Union
 
 from .crc import crc32c
 from .fountain import FountainDecoder, encode_atom, split_payload
@@ -57,6 +53,7 @@ __all__ = [
     "DEFAULT_MAX_PAYLOAD_LEN",
     "BEACON_INTERVAL",
     "is_beacon_frame",
+    "field_beacon_sector",
     "atoms_in_frame",
     "first_atom_id",
     "lane_first_id",
@@ -77,10 +74,8 @@ __all__ = [
     "StreamAssembler",
 ]
 
-#: Version/profile byte of the beacon: format version 5, layout profile 0. Beacons of the
-#: retired formats 3 (``0x30``, no katakana bands), 2 (``0x20``, unturned petals) and 1
-#: (``0x10``, katakana tiles only) are refused.
-FORMAT_VERSION = 0x50
+#: Format 6, layout profile 0. Other beacon versions are rejected.
+FORMAT_VERSION = 0x60
 #: Largest payload a beacon can describe (``u24``).
 MAX_PAYLOAD_LEN = (1 << 24) - 1
 #: Default receiver payload limit; override with :class:`AssemblerLimits`.
@@ -101,6 +96,12 @@ def _check_frame(frame: int) -> int:
 def is_beacon_frame(frame: int) -> bool:
     """Whether ``frame`` carries the beacon in lane ``D``."""
     return frame % BEACON_INTERVAL == 0
+
+
+def field_beacon_sector(frame: int) -> int:
+    """Sector carrying the field beacon, cycling even at four-frame strides."""
+    f = _check_frame(frame)
+    return 3 - ((f ^ (f >> 2)) & 3)
 
 
 def atoms_in_frame(frame: int) -> int:
@@ -125,8 +126,9 @@ def lane_first_id(lane: Lane, frame: int) -> int:
     first, in sector order, then lane ``D``."""
     base = first_atom_id(frame)
     if lane is Lane.D:
-        return base + SECTORS * FIELD_ATOMS
-    return base + FIELD_LANES.index(lane) * FIELD_ATOMS
+        return base + SECTORS * FIELD_ATOMS - 1
+    sector = FIELD_LANES.index(lane)
+    return base + sector * FIELD_ATOMS - int(sector > field_beacon_sector(frame))
 
 
 class StreamErrorKind(enum.Enum):
@@ -198,6 +200,8 @@ class AtomPacket:
     first_id: int
     #: The 16-byte atoms.
     atoms: Tuple[bytes, ...]
+    #: Checked beacon in the last slot of the rotating field, when present.
+    beacon: Optional[Beacon] = None
 
 
 #: What lane ``D`` carried: the stream beacon or a payload atom.
@@ -229,19 +233,47 @@ def _parse_header(data: bytes) -> LaneHeader:
     return LaneHeader(tag=data[0], frame=(data[1] << 8) | data[2])
 
 
-def _parse_atoms(lane: Lane, data: bytes, header: LaneHeader, count: int) -> AtomPacket:
+def _beacon_check(header: bytes, lane_id: int, body: bytes) -> bytes:
+    return crc32c(header + bytes((lane_id,)) + body[:_BEACON_BODY_LEN]).to_bytes(4, "big")
+
+
+def _parse_beacon(data: bytes, header: LaneHeader, lane_id: int) -> Optional[Beacon]:
+    body = data[-ATOM_LEN:]
+    if body[0] != FORMAT_VERSION or header.tag != body[8] or any(body[13:]):
+        return None
+    if body[9:13] != _beacon_check(data[:LANE_HEADER_LEN], lane_id, body):
+        return None
+    length = int.from_bytes(body[2:5], "big")
+    if length == 0:
+        return None
+    crc = int.from_bytes(body[5:9], "big")
+    return Beacon(header=header, meta=StreamMeta(kind=body[1], length=length, crc=crc))
+
+
+def _parse_atoms(
+    lane: Lane, data: bytes, header: LaneHeader, count: int, beacon: Optional[Beacon] = None
+) -> AtomPacket:
     atoms = tuple(
         bytes(data[LANE_HEADER_LEN + i * ATOM_LEN : LANE_HEADER_LEN + (i + 1) * ATOM_LEN])
         for i in range(count)
     )
-    return AtomPacket(header=header, first_id=lane_first_id(lane, header.frame), atoms=atoms)
+    return AtomPacket(
+        header=header, first_id=lane_first_id(lane, header.frame), atoms=atoms, beacon=beacon
+    )
 
 
 def parse_atom_lane(lane: Lane, data: bytes) -> Optional[AtomPacket]:
     """Parse the data bytes of a field lane."""
     if lane is Lane.D or len(data) != lane.data_len:
         return None
-    return _parse_atoms(lane, data, _parse_header(data), FIELD_ATOMS)
+    header = _parse_header(data)
+    sector = FIELD_LANES.index(lane)
+    if sector != field_beacon_sector(header.frame):
+        return _parse_atoms(lane, data, header, FIELD_ATOMS)
+    beacon = _parse_beacon(data, header, sector)
+    if beacon is None:
+        return None
+    return _parse_atoms(lane, data, header, FIELD_ATOMS - 1, beacon)
 
 
 def parse_d_lane(data: bytes) -> Optional[DLane]:
@@ -251,14 +283,7 @@ def parse_d_lane(data: bytes) -> Optional[DLane]:
     header = _parse_header(data)
     if not is_beacon_frame(header.frame):
         return _parse_atoms(Lane.D, data, header, D_ATOMS)
-    body = data[LANE_HEADER_LEN:]
-    if body[0] != FORMAT_VERSION:
-        return None
-    length = (body[2] << 16) | (body[3] << 8) | body[4]
-    if length == 0:
-        return None
-    crc = int.from_bytes(bytes(body[5:9]), "big")
-    return Beacon(header=header, meta=StreamMeta(kind=body[1], length=length, crc=crc))
+    return _parse_beacon(data, header, SECTORS)
 
 
 class StreamEncoder:
@@ -295,6 +320,14 @@ class StreamEncoder:
             frames += 1
         return frames
 
+    def recommended_loop_frames(self) -> int:
+        """Fresh frames for a finite export, rounded up to a whole beacon cycle.
+
+        Allow four atoms per frame from one sector plus 16 repair equations.
+        A live display should continue advancing its counter.
+        """
+        return ((len(self._source) + 16 + 63) // 64) * 16
+
     def _atoms(self, first_id: int, count: int) -> bytes:
         crc = self._meta.crc
         return b"".join(encode_atom(self._source, crc, (first_id + i) & _U32) for i in range(count))
@@ -307,18 +340,25 @@ class StreamEncoder:
 
         _check_frame(frame)
         header = bytes((self._meta.tag, frame >> 8, frame & 0xFF))
+        meta = self._meta
+        body = (
+            bytes((FORMAT_VERSION, meta.kind))
+            + meta.length.to_bytes(3, "big")
+            + meta.crc.to_bytes(4, "big")
+        )
+
+        def beacon(lane_id: int) -> bytes:
+            return body + _beacon_check(header, lane_id, body) + bytes(3)
+
+        carrying = field_beacon_sector(frame)
         fields = tuple(
-            header + self._atoms(lane_first_id(lane, frame), FIELD_ATOMS) for lane in FIELD_LANES
+            header
+            + self._atoms(lane_first_id(lane, frame), FIELD_ATOMS - int(sector == carrying))
+            + (beacon(sector) if sector == carrying else b"")
+            for sector, lane in enumerate(FIELD_LANES)
         )
         if is_beacon_frame(frame):
-            meta = self._meta
-            body = (
-                bytes((FORMAT_VERSION, meta.kind))
-                + meta.length.to_bytes(3, "big")
-                + meta.crc.to_bytes(4, "big")
-            )
-            body += bytes(D_DATA - LANE_HEADER_LEN - len(body))
-            d = header + body
+            d = header + beacon(SECTORS)
         else:
             d = header + self._atoms(lane_first_id(Lane.D, frame), D_ATOMS)
         lane_header = LaneHeader(self._meta.tag, frame)
@@ -362,7 +402,7 @@ class AssemblerLimits:
 
     #: Largest payload the receiver accepts.
     max_payload_len: int = DEFAULT_MAX_PAYLOAD_LEN
-    #: Atoms buffered while waiting for the first beacon (0 drops them).
+    #: Distinct atoms buffered while waiting for the first beacon (0 drops them).
     max_pending_atoms: int = 512
 
 
@@ -468,9 +508,12 @@ class StreamAssembler:
                 self._add_atom(atom_id, atom)
 
     def push_beacon(self, beacon: Beacon) -> None:
-        """Offer a beacon read from lane ``D``."""
+        """Offer a beacon read from the ring or a field."""
         meta = beacon.meta
-        if meta.length == 0 or meta.length > self._limits.max_payload_len:
+        if (
+            not 0 < meta.length <= min(MAX_PAYLOAD_LEN, self._limits.max_payload_len)
+            or beacon.header.tag != meta.tag
+        ):
             return
         active = self._active
         if active is None:
@@ -478,16 +521,35 @@ class StreamAssembler:
         elif active.meta == meta:
             self._conflicting = None
         else:
-            # A different stream: switch only after two consecutive sightings.
-            conflicting = self._conflicting
-            seen = conflicting[1] + 1 if conflicting is not None and conflicting[0] == meta else 1
-            if seen >= 2:
+            # The ring, field and repeat captures of one frame count only once.
+            candidate = self._conflicting
+            if candidate is not None and candidate[0] == meta and candidate[1] != beacon.header.frame:
                 self._start(meta)
             else:
-                self._conflicting = (meta, seen)
+                self._conflicting = (meta, beacon.header.frame)
 
     def push_atoms(self, packet: AtomPacket) -> None:
         """Offer atoms read from a lane."""
+        self._push_packets(None, (packet,))
+
+    def _push_packets(self, ring: Optional[Beacon], packets: Sequence[AtomPacket]) -> bool:
+        """Lock before any atoms, even with no pending queue. A torn capture
+        counts as one sighting, with the ring taking precedence. A rejected
+        identity also rules out using this capture for further repairs.
+        """
+        beacon = ring or next((p.beacon for p in packets if p.beacon is not None), None)
+        if beacon is not None:
+            self.push_beacon(beacon)
+            if self._active is None or self._active.meta != beacon.meta:
+                return False
+        for packet in packets:
+            if packet.beacon is None or (
+                self._active is not None and packet.beacon.meta == self._active.meta
+            ):
+                self._push_packet_atoms(packet)
+        return True
+
+    def _push_packet_atoms(self, packet: AtomPacket) -> None:
         for index, atom in enumerate(packet.atoms):
             atom_id = (packet.first_id + index) & _U32
             active = self._active
@@ -498,9 +560,13 @@ class StreamAssembler:
                 limit = self._limits.max_pending_atoms
                 if limit == 0:
                     continue
+                # A repeat capture must not evict a different atom or refresh its own age.
+                entry = (packet.header.tag, atom_id, atom)
+                if entry in self._pending:
+                    continue
                 if len(self._pending) >= limit:
                     self._pending.popleft()
-                self._pending.append((packet.header.tag, atom_id, atom))
+                self._pending.append(entry)
 
     def push_d_lane(self, lane: DLane) -> None:
         """Offer whatever lane ``D`` carried."""

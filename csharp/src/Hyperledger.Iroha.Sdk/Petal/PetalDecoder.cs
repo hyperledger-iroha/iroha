@@ -171,9 +171,9 @@ public sealed class PetalDecodedFrame
     /// <returns>The parsed lane, or <see langword="null"/>.</returns>
     public PetalDLane? DLane() => D is null ? null : PetalStream.ParseDLane(D.Data);
 
-    /// <summary>The beacon, when lane <c>D</c> decoded on a beacon frame.</summary>
+    /// <summary>The first valid beacon, preferring the ring when both are available.</summary>
     /// <returns>The beacon, or <see langword="null"/>.</returns>
-    public PetalBeacon? Beacon() => DLane()?.Beacon;
+    public PetalBeacon? Beacon() => DLane()?.Beacon ?? AtomPackets().FirstOrDefault(static p => p.Beacon.HasValue)?.Beacon;
 
     /// <summary>Atom packets from every lane that decoded (the field lanes in sector order, then <c>D</c>).</summary>
     /// <returns>The packets.</returns>
@@ -196,14 +196,10 @@ public sealed class PetalDecodedFrame
     public void Feed(PetalStreamAssembler assembler)
     {
         ArgumentNullException.ThrowIfNull(assembler);
-        if (DLane() is { } d)
-            assembler.PushDLane(d);
-        foreach (var lane in PetalLanes.Fields)
-        {
-            if (Lane(lane) is { } result && PetalStream.ParseAtomLane(lane, result.Data) is { } packet)
-                assembler.PushAtoms(packet);
-        }
+        TryFeed(assembler);
     }
+
+    internal bool TryFeed(PetalStreamAssembler assembler) => assembler.PushPackets(DLane()?.Beacon, AtomPackets());
 }
 
 /// <summary>The outcome of <see cref="PetalDecoder.Decode"/>: a frame or the reason there is none.</summary>
@@ -391,7 +387,7 @@ public static class PetalDecoder
     /// Tries the finder candidates of <see cref="PetalLocator.Candidates"/> in order and returns
     /// the first that reads. For each, the orientation hypotheses (four quarter turns,
     /// optionally mirrored) are ranked by the ring gates; lane <c>D</c> is tried under the best
-    /// three whose gate score is at least 0.2, then the field lanes under the best four.
+    /// three whose gate score is at least 0.2, then the field lanes under all orientations in score order.
     /// </remarks>
     /// <param name="image">The luma plane.</param>
     /// <param name="options">Decoder options; <see cref="PetalDecodeOptions.Default"/> when omitted.</param>
@@ -696,7 +692,7 @@ public static class PetalDecoder
     /// <summary>
     /// One finder candidate: refines an inferred corner against the rings, ranks the orientation
     /// hypotheses by gate score, tries lane <c>D</c> under the best three whose gate score is at
-    /// least 0.2 and the field lanes under the best four.
+    /// least 0.2 and the field lanes under all orientations in score order.
     /// </summary>
     private static PetalDecodedFrame? DecodeCandidate(PetalLuma image, PetalDecodeOptions options, PetalFinderSet set)
     {
@@ -736,12 +732,12 @@ public static class PetalDecoder
             }
         }
 
-        // 2. fall back to the field lanes under the most promising orientations: a wrong
+        // 2. fall back to the field lanes under all orientations in score order: a wrong
         //    orientation reads permuted petals, which no field codeword accepts. Strong lens
         //    distortion can hide both lane D and the field from a plain pose, so the distortion
         //    is searched under the best orientation whose gates line up even when its plain pose
         //    reads nothing.
-        for (var i = 0; i < Math.Min(4, scored.Count); i++)
+        for (var i = 0; i < scored.Count; i++)
         {
             var s = scored[i];
             var plain = workspace.First;

@@ -1199,6 +1199,8 @@ include!("runtime_governance_auth.rs");
 include!("zk_compute_auth.rs");
 mod block;
 mod bounded_replay_cache;
+mod endpoint_execution;
+pub use endpoint_execution::EndpointExecution;
 #[cfg(test)]
 mod build_identity_test_fixture;
 #[cfg(feature = "app_api")]
@@ -2533,6 +2535,8 @@ struct AppState {
     /// App-local authenticated history nodes, retained independently of request leases.
     sccp_history:
         std::sync::Mutex<iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache>,
+    /// Shared by all public contract workers, governance checks and stream reads.
+    endpoint_execution: EndpointExecution,
     /// Original finite allocation owner for the retained history-node backing.
     sccp_history_budget: iroha_core::state::AllocationBudget,
     /// Bounded HTTP routed-read waiters; they hold no decoded query, unread body
@@ -8402,6 +8406,7 @@ async fn handler_gov_contract_get(
     .await?;
     let owner = crate::history_producer::HistoryProducerOwner::authentication_read(&app)?;
     crate::gov::handle_gov_contract_get(
+        &app.endpoint_execution,
         app.state.clone(),
         contract_address,
         owner.allocation_context(),
@@ -9679,6 +9684,7 @@ async fn handler_contracts_rollups_swaps_fills_get(
             .await?;
     }
     routing::handle_v1_contracts_rollups_swaps_fills_get(
+        &app.endpoint_execution,
         app.state.clone(),
         visibility.dataspace_visibility(app.as_ref()),
         crate::NoritoQuery(params),
@@ -9724,6 +9730,7 @@ async fn handler_contracts_rollups_swaps_candles_get(
             .await?;
     }
     routing::handle_v1_contracts_rollups_swaps_candles_get(
+        &app.endpoint_execution,
         app.state.clone(),
         visibility.dataspace_visibility(app.as_ref()),
         crate::NoritoQuery(params),
@@ -9769,6 +9776,7 @@ async fn handler_contracts_rollups_uranai_markets_history_get(
             .await?;
     }
     routing::handle_v1_contracts_rollups_uranai_markets_history_get(
+        &app.endpoint_execution,
         app.state.clone(),
         visibility.dataspace_visibility(app.as_ref()),
         crate::NoritoQuery(params),
@@ -9859,6 +9867,7 @@ async fn handler_contracts_rollups_trader_account_get(
         .await?;
     }
     routing::handle_v1_contracts_rollups_trader_account_get(
+        &app.endpoint_execution,
         app.state.clone(),
         visibility.dataspace_visibility(app.as_ref()),
         crate::NoritoQuery(params),
@@ -13238,7 +13247,7 @@ async fn handler_livez() -> impl IntoResponse {
     (StatusCode::OK, "Alive")
 }
 async fn handler_version(State(app): State<SharedAppState>) -> impl IntoResponse {
-    routing::handle_version(app.state.clone()).await
+    routing::handle_version(&app.endpoint_execution, app.state.clone()).await
 }
 /// GET /v1/time/now — wrapper that enforces Torii access policy, then delegates.
 async fn handler_time_now(
@@ -19069,14 +19078,18 @@ async fn execute_bounded_contract_view_work(
             retry_after_secs,
         })?;
     let state = app.state.clone();
+    let endpoint_execution = app.endpoint_execution.clone();
     let task = panic_recovery::spawn_blocking_recoverable(move || {
         // Keep the permit in the physical worker so timeout or request
         // cancellation cannot admit overlapping detached VM executions.
         let _tooling_permit = tooling_permit;
         match work {
             BoundedContractViewWork::Single(request) => {
-                let (status, body) =
-                    routing::handle_post_contract_view(&state, NoritoJson(request))?;
+                let (status, body) = routing::handle_post_contract_view(
+                    &endpoint_execution,
+                    &state,
+                    NoritoJson(request),
+                )?;
                 Ok(BoundedContractViewOutput::Single {
                     status,
                     body,
@@ -19084,7 +19097,11 @@ async fn execute_bounded_contract_view_work(
                 })
             }
             BoundedContractViewWork::Batch(request) => {
-                let body = routing::handle_post_contract_view_batch(&(state), NoritoJson(request))?;
+                let body = routing::handle_post_contract_view_batch(
+                    &endpoint_execution,
+                    &(state),
+                    NoritoJson(request),
+                )?;
                 Ok(BoundedContractViewOutput::Batch { body, memory })
             }
         }
@@ -24573,7 +24590,16 @@ async fn handler_kaigi_call_signals(
     }
     let _query_permit = acquire_query_admission(app.as_ref(), true).await?;
     let call_id = parse_kaigi_call_id(&call_raw)?;
-    routing::handle_v1_kaigi_call_signals(app.state.clone(), call_id, AxQuery(params)).await
+    // Routed reads already have an admitted owner. Direct requests acquire
+    // one from this service while holding their heavy-query permit.
+    let owner = crate::history_producer::HistoryProducerOwner::authentication_read(&app)?;
+    routing::handle_v1_kaigi_call_signals(
+        app.state.clone(),
+        &owner.canonical_history_budget(),
+        call_id,
+        AxQuery(params),
+    )
+    .await
 }
 #[cfg(feature = "app_api")]
 async fn handler_kaigi_call_events_sse(
@@ -25291,7 +25317,7 @@ async fn handler_blocks_stream_ws(
             let stream = routing::block::handle_blocks_stream(
                 kura,
                 Arc::clone(&app.state),
-                app.state.ivm_execution_budget(),
+                app.endpoint_execution.budget().clone(),
                 ws,
                 app.ws_message_timeout,
                 stream_read_authorization::ToriiStreamReadAuthorization::new(visibility),
@@ -26610,6 +26636,7 @@ async fn handler_post_contract_call(
     .await?;
     let telemetry = app.telemetry.clone();
     let result = match crate::routing::prepare_contract_call_request(
+        &app.endpoint_execution,
         &(app.queue),
         &(app.state),
         request.0,
@@ -26688,7 +26715,11 @@ async fn handler_post_contract_call_batch_prepare(
         "call_batch_prepare",
     )
     .await?;
-    match crate::routing::handle_post_contract_call_batch_prepare(&(app.state), request) {
+    match crate::routing::handle_post_contract_call_batch_prepare(
+        &app.endpoint_execution,
+        &(app.state),
+        request,
+    ) {
         Ok(response) => Ok(response.into_response()),
         Err(error) => {
             app.telemetry
@@ -26728,11 +26759,12 @@ async fn handler_post_contract_call_simulate(
             retry_after_secs,
         })?;
     let state = app.state.clone();
+    let endpoint_execution = app.endpoint_execution.clone();
     let simulation_task = crate::panic_recovery::spawn_blocking_recoverable(move || {
         // Retain capacity until physical VM completion even if the awaiting
         // request future times out or is cancelled.
         let _tooling_permit = tooling_permit;
-        crate::routing::handle_post_contract_call_simulate(&(state), request)
+        crate::routing::handle_post_contract_call_simulate(&endpoint_execution, &(state), request)
     });
     match tokio::time::timeout(
         app.ivm_tooling_timeout,
@@ -26978,6 +27010,7 @@ async fn handler_post_contract_call_multisig_propose(
         )));
     }
     match crate::routing::handle_post_contract_call_multisig_propose(
+        &app.endpoint_execution,
         app.queue.clone(),
         app.state.clone(),
         app.telemetry.clone(),
@@ -34833,6 +34866,9 @@ async fn handler_ledger_headers(
         .unwrap_or(LEDGER_HEADER_PAGE_CAP)
         .min(LEDGER_HEADER_PAGE_CAP)
         .min(usize::MAX as u64) as usize;
+    let history = state_view
+        .canonical_history()
+        .with_frame_pool(app.endpoint_execution.budget());
     let mut headers: Vec<BlockHeader> = Vec::new();
     let mut height = start_height;
     while height >= 1 && headers.len() < limit {
@@ -34844,8 +34880,8 @@ async fn handler_ledger_headers(
         let Some(nz_height) = usize::try_from(height).ok().and_then(NonZeroUsize::new) else {
             break;
         };
-        let block = state_view
-            .canonical_block_by_height(nz_height)
+        let block = history
+            .block(nz_height)
             .map_err(crate::canonical_history::canonical_attempt_error)?;
         headers.push(block.header());
         if height == 1 {
@@ -36421,6 +36457,7 @@ pub struct Torii {
     query_fanout_max_retained_bytes: usize,
     query_fanout_max_working_set_bytes: usize,
     finality_max_working_set_bytes: usize,
+    endpoint_execution: EndpointExecution,
     sccp_history_cache_max_bytes: usize,
     app_api_routed_read_body_read_timeout: Duration,
     app_query_limits: routing::AppQueryLimits,
@@ -40244,6 +40281,20 @@ impl Torii {
                 .authenticated_identity_bound(app_state.clone(), 0),
         );
         builder.route(
+            &routes::RETAINED_PROOF,
+            catalog_post(private_settlement::handler_retained_proof)
+                .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
+                .layer(axum::Extension(runtime.clone()))
+                .authenticated_identity_bound(app_state.clone(), upload_limit),
+        );
+        builder.route(
+            &routes::RETAINED_CAPSULE,
+            catalog_post(private_settlement::handler_retained_capsule)
+                .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
+                .layer(axum::Extension(runtime.clone()))
+                .authenticated_identity_bound(app_state.clone(), upload_limit),
+        );
+        builder.route(
             &routes::AUDITOR_CAPSULE,
             catalog_post(private_settlement::handler_auditor_capsule)
                 .layer(axum::extract::DefaultBodyLimit::max(upload_limit))
@@ -41775,6 +41826,10 @@ ingress,
                 "finality working-set ceiling must be positive and fit the platform address space",
             )
         })?;
+        let endpoint_execution = EndpointExecution::new(
+            config.endpoint_execution_max_bytes.get(),
+            state.pipeline_snapshot().cache_size,
+        )?;
         let sccp_history_cache_max_bytes =
             usize::try_from(config.sccp_history_cache_max_bytes.get())
                 .ok()
@@ -41872,6 +41927,7 @@ ingress,
             query_fanout_max_retained_bytes,
             query_fanout_max_working_set_bytes,
             finality_max_working_set_bytes,
+            endpoint_execution,
             sccp_history_cache_max_bytes,
             app_api_routed_read_body_read_timeout: config.app_api_routed_read_body_read_timeout,
             app_query_limits,
@@ -42791,6 +42847,7 @@ ingress,
             sccp_history: std::sync::Mutex::new(
                 iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache::new(),
             ),
+            endpoint_execution: self.endpoint_execution.clone(),
             sccp_history_budget: iroha_core::state::AllocationBudget::new(
                 self.sccp_history_cache_max_bytes,
             ),

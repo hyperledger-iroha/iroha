@@ -269,8 +269,8 @@ fn execute(
         let right = &b[i].request.local.statement;
         ensure!(
             left.pool_id == right.pool_id
-                && left.old_root == right.old_root
-                && left.old_epoch == right.old_epoch
+                && left.anchor_root == right.anchor_root
+                && left.anchor_epoch == right.anchor_epoch
                 && left.nullifiers[0] == right.nullifiers[0]
                 && left.output_commitments[0] != right.output_commitments[0]
         );
@@ -456,7 +456,9 @@ fn contenders_bind_independent_orders_to_identical_funding() -> Result<()> {
             let right = seal(&b, &intents[1])?;
             ensure!(left.plaintext.inputs[0].commitment == right.plaintext.inputs[0].commitment);
             ensure!(
-                left.statement.nullifiers[0] == right.statement.nullifiers[0]
+                left.statement.anchor_root == right.statement.anchor_root
+                    && left.statement.anchor_epoch == right.statement.anchor_epoch
+                    && left.statement.nullifiers[0] == right.statement.nullifiers[0]
                     && left.statement.output_commitments[0]
                         != right.statement.output_commitments[0]
             );

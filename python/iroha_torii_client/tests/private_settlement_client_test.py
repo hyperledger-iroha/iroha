@@ -98,6 +98,12 @@ class _AcceptingNativeVerifier:
     ) -> None:
         self.capsule_calls.append(arguments)
 
+    def private_settlement_verify_retained_proof_response_v1(self, *arguments: Any) -> None:
+        self.committee_calls.append(arguments)
+
+    def private_settlement_verify_retained_capsule_response_v1(self, *arguments: Any) -> None:
+        self.capsule_calls.append(arguments)
+
     def private_settlement_verify_audit_approval_response_v1(
         self, *arguments: Any
     ) -> None:
@@ -111,6 +117,8 @@ class _RejectingNativeVerifier(_AcceptingNativeVerifier):
 
     private_settlement_verify_committee_proof_response_v1 = _reject
     private_settlement_verify_auditor_capsule_response_with_request_v1 = _reject
+    private_settlement_verify_retained_proof_response_v1 = _reject
+    private_settlement_verify_retained_capsule_response_v1 = _reject
     private_settlement_verify_audit_approval_response_v1 = _reject
 
 
@@ -164,8 +172,7 @@ def _approval_request(fixture: dict[str, Any]) -> AtomicPrivateSettlementPrepare
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
-                "old_root": "11" * 32,
-                "new_root": "22" * 32,
+                "anchor_root": "11" * 32,
                 "authority_digest": fixture["responses"]["audit_approval"][
                     "responder_attestation"
                 ]["body"]["authority_digest"],
@@ -192,7 +199,8 @@ def _capsule_request(fixture: dict[str, Any]) -> AtomicPrivateSettlementPrepared
 
 
 def test_shared_route_fixture_matches_python_operation_catalog() -> None:
-    rows = _fixture()["request_routes"]
+    fixture = _fixture()
+    rows = fixture["request_routes"] + fixture["retained_read_routes"]
     for row in rows:
         operation = AtomicPrivateSettlementOperationV1[row["operation"]]
         assert operation.path == row["path"]
@@ -356,6 +364,87 @@ def test_committee_proof_accepts_the_authoritative_dto_without_a_height() -> Non
             payload,
             validator_signing_context=_role_context(network_id),
         )
+
+
+@pytest.mark.parametrize("capsule", [False, True], ids=["committee-proof", "auditor-capsule"])
+def test_retained_reads_sign_the_exact_request_and_verify_before_return(capsule: bool) -> None:
+    vectors = _fixture()["retained_vectors"]
+    identifier = AtomicPrivateSettlementIdentifierV1(vectors["payload_hex"])
+    network = AtomicPrivateSettlementIdentifierV1(vectors["network_hex"]).json_literal
+    role = _role_context(network)
+    operations = AtomicPrivateSettlementOperationV1
+    if capsule:
+        operation = operations.RETAINED_CAPSULE
+        method = "private_settlement_retained_capsule_v1"
+        signing = {"auditor_signing_context": role}
+        kind = "capsule"
+    else:
+        operation = operations.RETAINED_PROOF
+        method = "private_settlement_retained_proof_v1"
+        signing = {"validator_signing_context": role}
+        kind = "proof"
+    view = vectors[kind + "_response"]
+    body = json.dumps(vectors[kind + "_request"], indent=2).encode("utf-8")
+    request = AtomicPrivateSettlementPreparedRequestV1.from_native_prepared_json(operation, body)
+    verifier = _AcceptingNativeVerifier()
+    response = _ExactResponse(view)
+    raw = b"  " + response.content + b"\n"
+    response._content = raw
+    session = _ExactSession(response)
+    client = ToriiClient("https://node.test", session=session, private_settlement_native_verifier=verifier)
+    received = getattr(client, method)(identifier, request, **signing)
+    assert received.bytes() == raw
+    calls = verifier.capsule_calls if capsule else verifier.committee_calls
+    assert calls == [(
+        raw, body,
+        AtomicPrivateSettlementIdentifierV1(network).bytes, identifier.bytes,
+    )]
+    assert len(session.calls) == 1
+    sent = session.calls[0]
+    assert sent["method"] == "POST"
+    assert sent["url"] == "https://node.test" + operation.path.replace(
+        "{payload_digest}", identifier.path_component
+    )
+    assert sent["data"] == body
+    assert sent["headers"]["X-Iroha-Operator-Public-Key"] == role.public_key
+    assert "X-Iroha-Operator-Signature" in sent["headers"]
+
+    denied = _restricted_client(_ExactResponse(view), verifier=_RejectingNativeVerifier())
+    with pytest.raises(AtomicPrivateSettlementToriiErrorV1, match="response is invalid"):
+        getattr(denied, method)(identifier, request, **signing)
+
+    # A wheel lacking this route's validator must fail before sending restricted data.
+    setattr(verifier, f"private_settlement_verify_{operation.name.lower()}_response_v1", None)
+    with pytest.raises(RuntimeError, match="native verifier is missing"):
+        getattr(client, method)(identifier, request, **signing)
+    assert len(session.calls) == 1
+
+
+def test_retained_proof_bytes_have_a_separate_bounded_allowance() -> None:
+    fixture = _fixture()
+    identifier = fixture["identifiers"]["payload_hex"]
+    network = fixture["responses"]["auditor_capsule"]["responder_attestation"]["body"]["network_id"]
+    role = _role_context(network)
+    request = AtomicPrivateSettlementPreparedRequestV1.from_native_prepared_json(
+        AtomicPrivateSettlementOperationV1.RETAINED_PROOF, b'{"availability":{},"manifest":{}}'
+    )
+    view = {
+        key: value for key, value in fixture["responses"]["committee_proof"].items()
+        if key not in ("audit_approvals", "lifecycle")
+    }
+    view["authoritative_height"] = 105
+    view["proof"] = [0] * 1_000_001
+    response = _ExactResponse(view)
+    received = _restricted_client(response).private_settlement_retained_proof_v1(
+        identifier, request, validator_signing_context=role,
+    )
+    assert received.bytes() == response.content
+    for bad_byte in (-1, 256, True, [], {}):
+        view["proof"] = [bad_byte]
+        with pytest.raises(AtomicPrivateSettlementToriiErrorV1, match="response is invalid"):
+            _restricted_client(_ExactResponse(view)).private_settlement_retained_proof_v1(
+                identifier, request, validator_signing_context=role,
+            )
 
 
 def test_auditor_capsule_requires_exact_nonzero_authoritative_height() -> None:
@@ -593,8 +682,7 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
                 "proof_digest": fixture["identifiers"]["payload_json"],
                 "capsule_digest": fixture["identifiers"]["payload_json"],
                 "delta_digest": fixture["identifiers"]["payload_json"],
-                "old_root": "11" * 32,
-                "new_root": "22" * 32,
+                "anchor_root": "11" * 32,
                 "authority_digest": fixture["responses"]["audit_approval"][
                     "responder_attestation"
                 ]["body"]["authority_digest"],
@@ -612,6 +700,26 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
         _restricted_client(_ExactResponse(valid)).submit_private_settlement_audit_approval_v1(
             fixture["identifiers"]["payload_hex"],
             mismatched_request,
+            auditor_signing_context=role,
+        )
+
+
+def test_approval_body_names_the_anchor_and_refuses_retired_root_fields() -> None:
+    fixture = _fixture()
+    valid = fixture["responses"]["audit_approval"]
+    role = _role_context(valid["responder_attestation"]["body"]["network_id"])
+    retired = json.loads(_approval_request(fixture).bytes())
+    body = retired["approval"]["body"]
+    body["old_root"] = body.pop("anchor_root")
+    body["new_root"] = "22" * 32
+    retired_request = AtomicPrivateSettlementPreparedRequestV1.from_native_prepared_json(
+        AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
+        json.dumps(retired, separators=(",", ":")).encode("utf-8"),
+    )
+    with pytest.raises(ValueError, match="approval body is invalid"):
+        _restricted_client(_ExactResponse(valid)).submit_private_settlement_audit_approval_v1(
+            fixture["identifiers"]["payload_hex"],
+            retired_request,
             auditor_signing_context=role,
         )
 

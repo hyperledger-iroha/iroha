@@ -127,6 +127,31 @@ const BASELINE_SERVICES: &[&str] = &[
     "recursion",
 ];
 
+/// The immutable selection and definitions for a fresh universal root using keyed State.
+/// The recipe is independent of the genesis block hash.
+#[derive(Clone, Debug)]
+pub struct KeyedGenesisFoundation {
+    /// The complete keyed State schema and the original application bindings.
+    pub selection: RootSelectionV1,
+    /// Canonical identity of the selection, computed while compiling this catalog.
+    pub selection_id: SelectionId,
+    /// Sorted identities to publish from the catalog for this selection.
+    pub definition_ids: Vec<DefinitionId>,
+}
+
+/// Borrow exactly the published part of the catalog while checking a genesis selection.
+struct GenesisDefinitionLookup<'a> {
+    catalog: &'a ReleaseCatalog,
+    ids: &'a [DefinitionId],
+}
+
+impl DefinitionLookup for GenesisDefinitionLookup<'_> {
+    fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+        self.ids.binary_search(id).ok()?;
+        self.catalog.definitions.get(id)
+    }
+}
+
 /// The definitions of this release and the baseline selection.
 #[derive(Clone, Debug)]
 pub struct ReleaseCatalog {
@@ -147,6 +172,8 @@ pub struct ReleaseCatalog {
     pub world_storage: BTreeMap<&'static str, DefinitionId>,
     /// Existing State-level authority owners available to the keyed commitment profile.
     pub(crate) keyed_storage: Vec<DefinitionId>,
+    /// Fresh keyed State recipe, prepared when its descriptors have all been published.
+    keyed_genesis: Option<KeyedGenesisFoundation>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
     /// How each cell an addition adds is installed, by storage definition.
@@ -615,6 +642,7 @@ impl ReleaseCatalog {
             lifecycle_id: SelectionId([0; 32]),
             world_storage: BTreeMap::new(),
             keyed_storage: Vec::new(),
+            keyed_genesis: None,
             additions: Vec::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
@@ -926,8 +954,9 @@ impl ReleaseCatalog {
         catalog.publish(iroha_data_model::runtime::keyed_state::adoption_kernel(
             &catalog.keyed_storage,
         ))?;
-        catalog.publish(super::keyed_state::descriptor())?;
-        catalog.publish(super::state_row_permission::descriptor())?;
+        let profile = catalog.publish(super::keyed_state::descriptor())?;
+        let permission = catalog.publish(super::state_row_permission::descriptor())?;
+        catalog.keyed_genesis = Some(catalog.compile_keyed_genesis(profile, permission)?);
         catalog.publish(super::state_scope_permission::descriptor())?;
         catalog.publish(super::content_publish_permission::descriptor())?;
         catalog.compile_deferred_consent()?;
@@ -958,6 +987,54 @@ impl ReleaseCatalog {
         catalog.compile_private_swap_foundation()?;
 
         Ok(catalog)
+    }
+
+    /// A closed, compiled recipe for a fresh keyed universal root. Selecting it at
+    /// genesis requires separately authenticated founding authority.
+    ///
+    /// # Errors
+    /// The catalog has no compiled keyed foundation.
+    pub fn keyed_genesis_foundation(&self) -> Result<&KeyedGenesisFoundation, CatalogError> {
+        self.keyed_genesis
+            .as_ref()
+            .ok_or_else(|| CatalogError::Addition {
+                module: iroha_data_model::runtime::keyed_state::PROFILE_NAME.to_owned(),
+                reason: "missing compiled keyed genesis foundation".into(),
+            })
+    }
+
+    fn compile_keyed_genesis(
+        &self,
+        profile: DefinitionId,
+        permission: DefinitionId,
+    ) -> Result<KeyedGenesisFoundation, CatalogError> {
+        let mut selection = self.baseline.clone();
+        super::keyed_state::select_genesis_owners(
+            &mut selection,
+            profile,
+            permission,
+            &self.keyed_storage,
+        );
+        let definition_ids = sorted(
+            [
+                selection.kernel,
+                selection.services_profile,
+                selection.commitment_profile,
+            ]
+            .into_iter()
+            .chain(selection.active.iter().copied())
+            .chain(selection.installed_storage.iter().copied())
+            .collect(),
+        );
+        selection.check_closure(&GenesisDefinitionLookup {
+            catalog: self,
+            ids: &definition_ids,
+        })?;
+        Ok(KeyedGenesisFoundation {
+            selection_id: selection.id()?,
+            selection,
+            definition_ids,
+        })
     }
 
     /// Publish one migration definition per migration of `migrations` and execution services
