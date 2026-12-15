@@ -10,11 +10,16 @@
 //! Seeds: `SUMERAGI_SIM_SEEDS` (count per scenario, default 3 in debug, 8 in release) from
 //! `SUMERAGI_SIM_SEED_BASE`, or `SUMERAGI_SIM_SEED` for exactly one.
 
-use iroha_sumeragi::sim::{
-    Scenario, World, run,
-    scenario::{Fault, IoKill},
-    scenarios::{self, Builder},
-    world::seeds,
+use iroha_sumeragi::{
+    pacemaker::{FRAME_OVERHEAD, minimum_transport_frame_bytes},
+    sim::{
+        Scenario, World,
+        byz::NetRule,
+        run,
+        scenario::{Fault, IoKill, Workload},
+        scenarios::{self, Builder},
+        world::seeds,
+    },
 };
 
 use super::sim_host::{PEAK_HELD, STARTS, driver_host};
@@ -78,6 +83,29 @@ fn f29_cpu_flood() {
 #[test]
 fn f32_cluster_restart_lock_or_cqc() {
     conformance("F32", scenarios::f32);
+}
+
+/// The lock-superseded release (§7.4 body durability). Exercise split-brain and hidden-QC races
+/// under all the driver oracles. A fixed vote blackout forces distinct proposals before the first
+/// lock, independently of which seeds the caller selects for the races.
+#[test]
+fn lock_race_bodies_released_through_driver() {
+    conformance("F8", scenarios::f08);
+    conformance("F33", scenarios::f33);
+    let mut sc = scenarios::smoke(0, 4);
+    sc.host = driver_host;
+    sc.net_rules = vec![NetRule::DropVotes {
+        from: 0,
+        until: 15_000,
+    }];
+    sc.heal_at = 15_000;
+    sc.duration = 40_000;
+    let world = run(sc).unwrap_or_else(|report| panic!("vote blackout: {report}"));
+    assert!(world.committed(0) > 0, "no commit after votes resumed");
+    assert!(
+        world.stats.released_bodies > 0,
+        "the first lock after the blackout released no stored body"
+    );
 }
 
 #[test]
@@ -163,6 +191,59 @@ fn long_write_failure_keeps_queues_bounded() {
         );
         eprintln!(
             "long write failure seed {seed}: victim {victim}, peak held {peak}, {lead} heights"
+        );
+    }
+}
+
+/// §7.4 body admission, the decisive liveness case. One replica's body device holds two and a
+/// half full payloads; every vote is dropped for 15 s while the leaders keep proposing full
+/// blocks at one height. Under the old rule the third body of that height does not fit, its
+/// write stays at the head of the ordered persistence queue, every later record waits behind
+/// it, and the replica never votes, times out or applies again. With admission before custody
+/// the replica refuses bodies that do not fit before its core takes them (the device never
+/// refuses a write it was asked for), follows the next `CommitQC`s through the record kept for
+/// the next applied body, applies and prunes, and stays within three heights of the others.
+#[test]
+fn body_store_full_replica_rejoins() {
+    for seed in seeds(default_seeds()) {
+        let mut sc: Scenario = scenarios::smoke(seed, 4);
+        sc.host = driver_host;
+        let max: u32 = 64 * 1024;
+        sc.params.max_block_bytes = max;
+        sc.local.sync_max_bytes = max + FRAME_OVERHEAD;
+        sc.net.frame_limit = minimum_transport_frame_bytes(max);
+        // More than a full block of transactions per block time: every block is full.
+        sc.workload = Some(Workload {
+            every_min: 30,
+            every_max: 60,
+            pad: 4_096,
+            ..Workload::default()
+        });
+        let victim = usize::try_from(seed % 4).unwrap();
+        let mut profile = sc.profile(victim);
+        profile.body_capacity = Some(5 * u64::from(max) / 2);
+        sc.set_profile(victim, profile);
+        sc.net_rules = vec![NetRule::DropVotes {
+            from: 5_000,
+            until: 20_000,
+        }];
+        sc.heal_at = 20_000;
+        sc.duration = 45_000;
+        let world = run(sc).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let lead = world.committed(usize::from(victim == 0));
+        assert!(
+            world.committed(victim) + 3 >= lead,
+            "seed {seed}: the victim rejoined ({} of {lead})",
+            world.committed(victim)
+        );
+        assert!(lead >= 10, "seed {seed}: the others committed ({lead})");
+        assert_eq!(
+            world.stats.capacity_refusals, 0,
+            "seed {seed}: the driver never asked the device for a body it could not take"
+        );
+        eprintln!(
+            "full body store seed {seed}: victim {victim}, {} of {lead} heights",
+            world.committed(victim)
         );
     }
 }

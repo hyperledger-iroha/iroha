@@ -979,8 +979,8 @@ async fn enforce_operator_access_inner(
 /// Verify a canonical signed request without applying the operator allow-list.
 ///
 /// Route handlers using this middleware must bind the authenticated header key to an
-/// authoritative identity before mutating state. The private-settlement committee-proof and
-/// auditor routes use it: their validator and auditor keys come from committed state and
+/// authoritative identity before mutating state. The private-settlement committee-proof,
+/// retained-leg and auditor routes use it: their validator and auditor keys come from committed state and
 /// cannot be copied into the static operator allow-list. Freshness, signature verification,
 /// body binding, and replay protection are still enforced here before the request reaches
 /// the handler.
@@ -2504,8 +2504,9 @@ mod tests {
         )
         .expect("sidecar record limit fits the address space")
     }
-    /// Mount the committee-proof and auditor routes as `add_private_settlement_routes`
-    /// does (0 bytes for the `GET`, one sidecar record for each `POST`), with
+    /// Mount the committee-proof, retained-leg and auditor routes as
+    /// `add_private_settlement_routes` does (0 bytes for the `GET`, one sidecar record for
+    /// each `POST`), with
     /// handlers that count the requests reaching them.
     fn private_settlement_identity_bound_router(
         app: &SharedAppState,
@@ -2522,7 +2523,9 @@ mod tests {
             app.clone(),
             RouteCatalog::new(&[
                 routes::COMMITTEE_PROOF,
+                routes::RETAINED_PROOF,
                 routes::AUDITOR_CAPSULE,
+                routes::RETAINED_CAPSULE,
                 routes::AUDITOR_APPROVAL,
             ]),
             EnabledFeatures::new(&["app_api"]),
@@ -2542,7 +2545,12 @@ mod tests {
             )
             .authenticated_identity_bound(app.clone(), 0),
         );
-        for route in [&routes::AUDITOR_CAPSULE, &routes::AUDITOR_APPROVAL] {
+        for route in [
+            &routes::RETAINED_PROOF,
+            &routes::AUDITOR_CAPSULE,
+            &routes::RETAINED_CAPSULE,
+            &routes::AUDITOR_APPROVAL,
+        ] {
             let post_reached = Arc::clone(reached);
             builder.route(
                 route,
@@ -2633,7 +2641,19 @@ mod tests {
             (crate::Method::GET, routes::COMMITTEE_PROOF.path(), 0, 1),
             (
                 crate::Method::POST,
+                routes::RETAINED_PROOF.path(),
+                upload_limit,
+                CHUNK,
+            ),
+            (
+                crate::Method::POST,
                 routes::AUDITOR_CAPSULE.path(),
+                upload_limit,
+                CHUNK,
+            ),
+            (
+                crate::Method::POST,
+                routes::RETAINED_CAPSULE.path(),
                 upload_limit,
                 CHUNK,
             ),
@@ -2726,7 +2746,9 @@ mod tests {
             "operator_signature_body_too_large"
         );
         for template in [
+            routes::RETAINED_PROOF.path(),
             routes::AUDITOR_CAPSULE.path(),
+            routes::RETAINED_CAPSULE.path(),
             routes::AUDITOR_APPROVAL.path(),
         ] {
             let path = template.replace("{payload_digest}", &digest);
@@ -2768,7 +2790,7 @@ mod tests {
                 "{template}"
             );
         }
-        assert_eq!(reached.load(Ordering::SeqCst), 3);
+        assert_eq!(reached.load(Ordering::SeqCst), 5);
     }
     #[tokio::test]
     async fn identity_bound_route_given_the_operator_wide_limit_keeps_that_limit() {

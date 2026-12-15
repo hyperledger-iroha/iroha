@@ -273,19 +273,19 @@ pub fn account_state(
     world: &impl WorldReadOnly,
     account: &AccountId,
 ) -> Result<Option<RetailFeeAccountStateV1>, FeeReadError> {
-    world
-        .smart_contract_state()
-        .get(account_lookup(account, None).as_str())
-        .map(|bytes| {
-            norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes)).map_err(
-                |error| {
-                    crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
-                        format!("invalid protected retail state: {}", error.into_error())
-                    })
-                },
-            )
-        })
-        .transpose()
+    crate::state::canonical_text_digest::lookup(world.smart_contract_state(), STATE_PREFIX, || {
+        account_lookup(account, None)
+    })
+    .map(|(_, bytes)| {
+        norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes)).map_err(
+            |error| {
+                crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+                    format!("invalid protected retail state: {}", error.into_error())
+                })
+            },
+        )
+    })
+    .transpose()
 }
 /// Write authoritative wallet state and its exact unsettled-month frontier together.
 ///
@@ -472,8 +472,8 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             .get(&ValidationFeePolicyRegistryV1::parameter_id())
             .unwrap()
             .clone();
-        // Empty registry contents remain valid, but JSON field names still
-        // consume the caller's field-length budget.
+        // A structurally decodable empty registry has no payout revision. Each
+        // reader still performs its own validation and pays for JSON fields.
         let empty = ValidationFeePolicyRegistryV1 {
             history: None,
             registered_policies: Vec::new(),
@@ -491,6 +491,12 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             ))
             .unwrap();
         assert_eq!(registry(&transaction.world).unwrap(), Some(empty.clone()));
+        let invalid = empty.validate().unwrap_err();
+        assert!(matches!(
+            crate::validation_fee::validate_persisted_policy_registry_governance_v1(&transaction.world),
+            Err(ExecutionAttemptError::Rejected(reason))
+                if reason == format!("invalid protected policy registry: {invalid}")
+        ));
         let refused_field = norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
             || registry(&transaction.world),
@@ -557,6 +563,10 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             .world
             .set_parameter_for_testing(Parameter::Custom(malformed.clone()))
             .unwrap();
+        assert!(matches!(
+            crate::validation_fee::validate_persisted_policy_registry_governance_v1(&transaction.world),
+            Err(ExecutionAttemptError::Rejected(reason)) if reason == "malformed protected policy registry"
+        ));
         let rejected = registry(&transaction.world).unwrap_err();
         assert!(
             matches!(rejected, ExecutionAttemptError::Rejected(ref diagnostic)
@@ -1959,6 +1969,31 @@ fn sccp_retail_registration_and_balance_reads_use_the_original_key_without_alloc
         .smart_contract_state
         .insert(key(&account), norito::to_bytes(&record).unwrap());
     assert_eq!(account_state(tx.world(), &account).unwrap(), Some(record));
+}
+
+#[cfg(test)]
+#[test]
+fn retail_lookup_rechecks_the_live_wallet_row_even_without_a_registry() {
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header};
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
+    tx.world
+        .smart_contract_state
+        .insert(key(&BOB_ID), vec![0xff]);
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
+    tx.world
+        .smart_contract_state
+        .insert(key(&ALICE_ID), vec![0xff]);
+    assert!(matches!(
+        account_state(&tx.world, &ALICE_ID),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+    tx.world.smart_contract_state.remove(key(&ALICE_ID));
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
 }
 
 #[cfg(test)]

@@ -1,31 +1,24 @@
-import Iroha.Isi.Witness.PrivacyBase
+import Iroha.Isi.Witness.PrivacySettlementBundle
 import Iroha.Isi.PrivateSwap.Catalog
 
 /-! Success witnesses of the five private-swap instructions on one run: an LP registers a swap pool
 between note pools in two data spaces and moves its book once; the sponsor registers a priced
-Prepare barrier of two legs with nine locks each; one Commit certificate is recorded, and the second
+Prepare barrier of two legs with eight locks each. One Commit certificate is recorded, and the second
 completes the settlement. A second branch releases the registered bundle after its expiry. Every
 verifier accepts, and the note relation advances each pool by one epoch. -/
 
 namespace Iroha.Isi.Witness.PrivateSwap
-open Iroha.Isi.Privacy Iroha.Isi.Privacy.Settlement Iroha.Isi.PrivateSwap Iroha.Isi.Witness.Privacy
-
-def crypto : Crypto :=
-  ⟨fun _ => true, true, some 5, fun _ _ v => some (v + 100), 2, fun l a b => a + b + l + 3⟩
+open Iroha.Isi.Privacy Iroha.Isi.PrivateSwap Iroha.Isi.Witness.Privacy
+open Iroha.Isi.Privacy.Settlement (Route PoolKey)
+open Iroha.Isi.Witness.PrivacySettlement
+  (crypto poolOf bridgePrepared bridgeCommit bridgeMaterial bridgePlan)
 
 def route1 : Route := ⟨1, 1, 3⟩
 def route2 : Route := ⟨2, 2, 3⟩
 def key1 : PoolKey := ⟨route1, 4⟩
 def key2 : PoolKey := ⟨route2, 4⟩
 
-def revision : Revision := ⟨2, 1, 1, 5, none, 9⟩
-
-def notes : Iroha.Isi.Privacy.Settlement.State :=
-  ⟨ctx, fun _ => none,
-    fun l => if l = 1 then some ⟨1, 3, 1, none⟩ else if l = 2 then some ⟨2, 3, 1, none⟩ else none,
-    fun k => if k = key1 ∨ k = key2 then some ⟨1, k, 7, revision, []⟩ else none,
-    fun k => if k = key1 ∨ k = key2 then some ⟨1, k, 9, 1, 50, ⟨1, some 1, []⟩⟩ else none,
-    fun _ => none, [], []⟩
+def notes := PrivacySettlement.pools.fam
 
 def rules : Rules where
   crypto := crypto
@@ -51,7 +44,6 @@ def rules : Rules where
   authority _ i := some i
   quorumEquivalent a b := a == b
   registrationValid _ := true
-  apply p _ _ _ _ _ := some {p with epoch := p.epoch + 1, root := p.root + 1}
   certShape _ := true
   commitOrdinal _ x := some x.evidence
   bodyDigest _ := some 5
@@ -99,12 +91,14 @@ theorem updatePool_succeeds : (updatePool rules gov update).succeeds registeredP
 witness "iroha.private_swap.update_pool.v1" := updatePool_succeeds
 
 def delta (r : Route) (base : Nat) : Delta :=
-  ⟨r, 4, 1, 50, [base + 1, base + 2], [base + 11, base + 12, base + 13],
-    [⟨base + 21, 0⟩, ⟨base + 22, 0⟩, ⟨base + 23, 0⟩], 0⟩
+  let outputs := [base + 11, base + 12, base + 13]
+  let ciphertext : List UInt8 := [73, 80, 78, 69] ++ List.replicate 220 1
+  ⟨1, 56, r.space - 1, ⟨r, 4⟩, 7, (poolOf ⟨r, 4⟩).root, 1, [base + 1, base + 2], outputs,
+    outputs.map fun v => ⟨v + 10, v + 20, v, ciphertext⟩, 3, 4, 5, 2, 1, none⟩
 
 def barrier : Barrier :=
-  ⟨55, 70, 1, gov, 6, 20, ⟨42, 77, booked⟩, some ⟨2, 31, 502⟩, [route1, route2],
-    [delta route1 100, delta route2 200], 0⟩
+  ⟨56, 70, 1, gov, 6, 20, ⟨42, 77, booked⟩, some ⟨2, 31, 502⟩, [route1, route2],
+    [delta route1 300, delta route2 400], 0⟩
 
 def updated : World Iroha.Isi.PrivateSwap.State :=
   next .registerPrepare 3 2 (run (updatePool rules gov update) registeredPool)
@@ -113,7 +107,7 @@ theorem registerPrepare_succeeds : (registerPrepare rules gov barrier).succeeds 
   decide +kernel
 witness "iroha.private_swap.register_priced_prepare.v1" := registerPrepare_succeeds
 
-def cert (ordinal : Nat) : Cert := ⟨55, 1, ordinal⟩
+def cert (ordinal : Nat) : Cert := ⟨56, 1, ordinal⟩
 
 def prepared : World Iroha.Isi.PrivateSwap.State := run (registerPrepare rules gov barrier) updated
 
@@ -132,8 +126,65 @@ def expired : World Iroha.Isi.PrivateSwap.State :=
   let w := next .releaseExpired 6 0 prepared
   {w with fam := {w.fam with notes := {w.fam.notes with ctx := ⟨25, 24⟩}}}
 
-theorem releaseExpired_succeeds : (releaseExpired rules gov 55 70).succeeds expired = true := by
+theorem releaseExpired_succeeds : (releaseExpired rules gov 56 70).succeeds expired = true := by
   decide +kernel
 witness "iroha.private_swap.release_expired.v1" := releaseExpired_succeeds
+
+/-- The priced carrier cannot authorize an account batch, even if every verifier accepts. -/
+theorem priced_refuses_account_plan :
+    (registerPrepare rules gov
+      {barrier with deltas := barrier.deltas.map fun d => {d with account := some 33}}).succeeds
+        updated = false := by
+  decide +kernel
+
+/-- Removing the retained roots alone prevents priced registration. -/
+theorem priced_requires_anchor :
+    (registerPrepare rules gov barrier).succeeds
+      {updated with fam := {updated.fam with notes := {notes with origins := fun _ => none}}} = false := by
+  decide +kernel
+
+/-- Read the shared note tables and the derived owner count after an ordinary instruction. -/
+def readNotes (s : Iroha.Isi.PrivateSwap.State) (a : Settlement.CarrierState) :
+    Iroha.Isi.PrivateSwap.State :=
+  {s with
+    notes := a.toState
+    staged := a.staged
+    nullifiers := a.nullifiers
+    outputs := a.outputs
+    recipients := a.recipients
+    counts := fun id => match Settlement.ownedCount a.staged id with
+      | 0 => none
+      | n => some n
+    terminals := fun id => (a.receipts id).isSome || (a.aborts id).isSome}
+
+def together : World Iroha.Isi.PrivateSwap.State :=
+  run (registerPrepare rules gov barrier)
+    ⟨bridgePrepared.ledger, govAuthz, readNotes updated.fam bridgePrepared.fam⟩
+
+/-- Two legs and two funding pins plus the ordinary barrier, then sixteen priced resource rows.
+Only the swap book has an exclusive head lock. -/
+theorem account_and_priced_register :
+    together.fam.staged.length = 35 ∧ (together.fam.headLocks 42).isSome = true := by
+  decide +kernel
+
+def redeemed : World Settlement.CarrierState :=
+  PrivacySettlement.run' (Settlement.finalize bridgeMaterial gov bridgeCommit (some bridgePlan))
+    {bridgePrepared with fam := Settlement.withLocks bridgePrepared.fam together.fam.staged}
+
+def afterAccount : World Iroha.Isi.PrivateSwap.State :=
+  ⟨redeemed.ledger, govAuthz, readNotes together.fam redeemed.fam⟩
+
+def settled : World Iroha.Isi.PrivateSwap.State :=
+  let first := run (recordCommit rules gov (cert 0)) (next .recordCommit 4 4 afterAccount)
+  run (recordCommit rules gov (cert 1)) (next .recordCommit 5 5 first)
+
+/-- The account redemption advances both heads first. The original priced certificates still
+complete, advancing both again and releasing the last locks. -/
+theorem priced_appends_after_account :
+    (redeemed.fam.pools key1).map (·.epoch) = some 2 ∧
+    (settled.fam.notes.pools key1).map (·.epoch) = some 3 ∧
+    (settled.fam.notes.pools key2).map (·.epoch) = some 3 ∧
+    settled.fam.staged.length = 0 ∧ (settled.fam.headLocks 42).isNone = true := by
+  decide +kernel
 
 end Iroha.Isi.Witness.PrivateSwap

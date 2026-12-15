@@ -472,7 +472,7 @@ bb6: return;""",
 bb0: _2 = copy Core.now; Core.t_enter = move _2; _3 = @Option::<u64>::None; Core.t_prop = move _3; _4 = @Option::<u64>::None; Core.t_body = move _4; Core.asked = const false; Core.manifest_hint = const false; _5 = copy Core.hint; Core.stage = move _5; _6 = @Option::<u64>::None; Core.t_ready = move _6; _7 = @Option::<u64>::None; Core.t_pqc = move _7; _8 = @Option::<u64>::None; Core.t_lastvote = move _8; _9 = @Option::<Retx>::None; _10 = @Option::<Retx>::None; Core.retx = [move _9, move _10]; _11 = Build::Idle; Core.build = move _11; _12 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb1;
 bb1: Core.fresh_build = move _12; Core.repropose = const false; _13 = @Option::<Hash32>::None; Core.resend_recorded = move _13; _14 = @Option::<(Hash32, ProposalAdmission)>::None; drop(Core.proposal_admission) => bb3;
 bb3: Core.proposal_admission = move _14; _15 = @Option::<ProposalRecovery>::None; Core.proposal_recovery = move _15; _16 = @Option::<u64>::None; Core.proposal_sent_at = move _16; _18 = &mut Core.repushed; _17 = BTreeSet::<u32>::clear(move _18) => bb5;
-bb5: _20 = &mut Core.request_pushed; _19 = BTreeSet::<PublicKey>::clear(move _20) => bb6;
+bb5: _20 = &mut Core.request_pushed; _19 = BTreeSet::<types::PublicKey>::clear(move _20) => bb6;
 bb6: return;""",
     'putBody': """()
 bb0: _18 = const false; _18 = const true; _5 = &Core.blocks; _6 = &_2; _4 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _5, copy _6) => bb1;
@@ -523,7 +523,7 @@ bb2: return;""",
 bb23: Core.late_entry = copy _3; _47 = @Option::<u64>::None; Core.timeout_view = move _47; _48 = @Option::<Held>::None; drop(Core.proposal) => bb24;
 bb24: Core.proposal = move _48; _49 = <Mine as Default>::default() => bb26;
 bb26: drop(Core.mine) => bb27;
-bb27: Core.mine = move _49; _51 = &mut Core.control_received; _50 = BTreeMap::<PublicKey, u64>::clear(move _51) => bb29;
+bb27: Core.mine = move _49; _51 = &mut Core.control_received; _50 = BTreeMap::<types::PublicKey, u64>::clear(move _51) => bb29;
 bb29: _53 = &mut Core.answered; _52 = BTreeSet::<(u64, u32)>::clear(move _53) => bb30;
 bb30: _56 = &HeightConfig.committee; _55 = Committee::n(move _56) => bb31;
 bb31: _54 = Pools::new(move _55) => bb32;
@@ -540,11 +540,11 @@ bb66: drop(_90) => bb73;
 bb67: _93 = discriminant(_90); switchInt(move _93) -> [0: bb69, 1: bb70, otherwise: bb68];
 bb69: _0 = propose::<impl Core>::propose(copy _1) => bb98;
 bb70: _102 = const false; _94 = move ((_90 as Some).0: safety::SafetyRecord); _0 = restart::<impl Core>::restore_round(copy _1, copy _94) => bb99;""",
-    'restore': """bb0: _131 = const false; _130 = const false; _129 = const false; _131 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
+    'restore': """bb0: _134 = const false; _133 = const false; _131 = const false; _132 = const false; _134 = const true; _4 = &(*_1); _5 = &_2; _3 = restart::<impl Core>::record_matches_tip(move _4, copy _5) => bb1;
 bb1: switchInt(move _3) -> [0: bb3, otherwise: bb2];
 bb2: _10 = &(*_1); _9 = Core::signer(move _10) => bb4;
-bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb78;
-bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb65, otherwise: bb12];
+bb3: _7 = HaltReason::SafetyRecordInconsistent; _6 = Core::halt(copy _1, move _7) => bb85;
+bb4: _11 = discriminant(_9); switchInt(move _11) -> [1: bb5, 0: bb68, otherwise: bb12];
 bb5: _8 = copy ((_9 as Some).0: machine::Me); _15 = &SafetyRecord.lock; _14 = @Option::<Qc>::iter(move _15) => bb6;
 bb6: _17 = &SafetyRecord.parent_commit_qc; _16 = @Option::<Qc>::iter(move _17) => bb7;
 bb7: _13 = <std::option::Iter<'_, Qc> as Iterator>::chain::<std::option::Iter<'_, Qc>>(move _14, move _16) => bb8;
@@ -553,10 +553,10 @@ bb9: _18 = move _12; goto -> bb10;
 bb10: _20 = &mut _18; _19 = <std::iter::Chain<std::option::Iter<'_, Qc>, std::option::Iter<'_, Qc>> as Iterator>::next(copy _20) => bb11;
 bb11: _21 = discriminant(_19); switchInt(move _21) -> [0: bb14, 1: bb13, otherwise: bb12];
 bb12: unreachable;
-bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb79;
+bb13: _22 = copy ((_19 as Some).0: &message::Qc); _23 = Core::cache_cert_qc(copy _1, copy _22) => bb86;
 bb14: _24 = &SafetyRecord.high_tc; _25 = discriminant((*_24)); switchInt(move _25) -> [1: bb15, 0: bb17, otherwise: bb12];
-bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _128 = no_retag copy Core.crypto; _133 = copy (_128.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_133); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
-bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb80;
+bb15: _26 = &(((*_24) as Some).0: message::TimeoutCert); _130 = no_retag copy Core.crypto; _136 = copy (_130.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _28 = &(*_136); _27 = TimeoutCert::digest(copy _26, copy _28) => bb16;
+bb16: _30 = &mut Core.cert_cache; _29 = CertCache::insert(move _30, copy _27) => bb87;
 bb17: _32 = &_2; _31 = SafetyRecord::resume_view(move _32) => bb18;
 bb18: _34 = &mut Core.high_pqc; _35 = &SafetyRecord.lock; _33 = <@Option<Qc> as Clone>::clone_from(move _34, copy _35) => bb19;
 bb19: _37 = &mut Core.high_tc; _38 = &SafetyRecord.high_tc; _36 = <@Option<TimeoutCert> as Clone>::clone_from(move _37, copy _38) => bb20;
@@ -564,7 +564,7 @@ bb20: _40 = &_2; _39 = SafetyRecord::timeout_view(move _40) => bb21;
 bb21: Core.timeout_view = move _39; _42 = copy Core.view; _41 = @restoreView(copy _31, move _42); switchInt(move _41) -> [0: bb26, otherwise: bb22];
 bb22: Core.view = copy _31; _44 = &Core.topo; _43 = Topology::round(move _44, copy _31) => bb23;""",
     'commit': """bb35: _73 = @Option::<Retx>::None; _74 = @Option::<Retx>::None; Core.retx = [move _73, move _74]; _75 = Build::Idle; Core.build = move _75; _76 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb36;
-bb36: Core.fresh_build = move _76; _78 = &mut Core.control_received; _77 = BTreeMap::<PublicKey, u64>::clear(move _78) => bb38;""",
+bb36: Core.fresh_build = move _76; _78 = &mut Core.control_received; _77 = BTreeMap::<types::PublicKey, u64>::clear(move _78) => bb38;""",
     'prune': """bb0: _3 = &(*_1); _2 = Core::needed_bodies(move _3, const true) => bb1;
 bb1: _5 = &mut Core.blocks; _7 = &_2; _6 = {closure prune_bodies::{closure#0}} { keep: move _7 }; _4 = BTreeMap::<Hash32, AvailableBody>::retain::<{closure prune_bodies::{closure#0}}>(move _5, move _6) => bb2;
 bb2: _9 = &(*_1); _8 = Core::needed_bodies(move _9, const false) => bb3;""",

@@ -56,6 +56,7 @@ fn assert_exact_due_parliament_effect_enacted(
 
 #[test]
 fn parliament_runtime_upgrade_schedules_at_the_exact_due_height() {
+    use crate::runtime::change_set::test_support;
     use iroha_data_model::runtime::lifecycle::{
         ChangeSetStatusV1, RuntimeNoticeV1, RuntimeUpgradeActionV1,
     };
@@ -65,7 +66,7 @@ fn parliament_runtime_upgrade_schedules_at_the_exact_due_height() {
         NonZeroU64::new(PARLIAMENT_DUE_CERTIFICATE_HEIGHT).expect("due height is nonzero"),
     );
     let mut state_block = state.block(block.as_ref().header());
-    let change_set = crate::runtime::change_set::test_support::add_instruction(
+    let change_set = test_support::add_instruction(
         *state_block.network_id(),
         PARLIAMENT_DUE_CERTIFICATE_HEIGHT + 10,
     );
@@ -75,8 +76,11 @@ fn parliament_runtime_upgrade_schedules_at_the_exact_due_height() {
         ms: 0,
         approval_cushion_ms: 0,
     };
+    let mut policy = test_support::short_policy(12);
+    policy.support_window_blocks = NonZeroU64::new(3).unwrap();
     let fixture = {
         let mut seed = state_block.transaction();
+        test_support::commit_policy(&mut seed, &policy);
         let fixture = seed_due_parliament_certificate(
             &mut seed,
             ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
@@ -105,6 +109,7 @@ fn parliament_runtime_upgrade_schedules_at_the_exact_due_height() {
     assert_eq!(record.change_set, change_set);
     assert_eq!(record.status, ChangeSetStatusV1::Scheduled);
     assert_eq!(record.approved_height, PARLIAMENT_DUE_CERTIFICATE_HEIGHT);
+    assert_eq!(record.support_window_blocks, policy.support_window_blocks);
     assert_eq!(
         record.notice, notice,
         "the notice frozen at proposal applies"

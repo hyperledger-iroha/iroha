@@ -2,7 +2,8 @@ import Iroha.Isi.Privacy.ManagedFrontier
 
 /-! Governance initializes one proof-managed namespace from ordered genesis leaves. The three
 commitment roles (config, FCMP++ tuples and notes) and two nullifier ranges retain their distinct
-keys. The config and origin frontier are persisted alongside epoch-one history and head. -/
+keys. The config and origin frontier are persisted alongside epoch-one history and head. A local
+refusal while reserving output records defers before the modeled transition completes. -/
 namespace Iroha.Isi.Privacy.Managed
 
 structure Config where
@@ -28,8 +29,6 @@ structure State extends Roots.State where
   nullifiers : RootGroup → List Nat
   keyImages : RootGroup → List Nat
   custody : Protocol × Nat → Option Pools.Custody
-  /-- Maximum output-record vector capacity the local allocator can supply at try_reserve_exact. -/
-  outputSlots : Nat
 
 def outputKeys (c : Crypto) : Payload → List Nat
   | .fcmp _ _ os => os.map c.outputId
@@ -55,7 +54,7 @@ def checks (c : Crypto) (p : Payload) (w : World State) : List (Bool × Err) :=
    (p.reserve.all (fun r => Pools.vacant s.custody (c.reserveDigest r)),.policy),
    (p.reserve.isNone || digest.getD 0 != 0,.policy), (frontier.isSome,.verification),
    (digest.getD 0 != 0,.policy), (frontier.any (fun f => f.historyRoot c != 0),.policy),
-   (s.ctx.height != 0,.policy), (decide (keys.length ≤ s.outputSlots),.arithmetic),
+   (s.ctx.height != 0,.policy),
    (keys.all (· != 0),.malformed), (s.policy.retention != 0,.policy)]
   -- All per-output lookups are absent because both ranges were required empty.
   -- Positions fit u64 by the validated 4096-element bound. A singleton history never prunes.

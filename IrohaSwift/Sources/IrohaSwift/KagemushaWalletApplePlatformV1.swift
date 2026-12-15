@@ -65,8 +65,8 @@ public enum KagemushaWalletAppleStatusV1 {
   public static let malformedKeychainResult: Int32 = 0x4B47_0005
   /// No device passcode is set; the passcode-bound custody items cannot exist.
   public static let passcodeNotSet: Int32 = 0x4B47_0006
-  /// The custody root or its canary is not the expected kind of entry, or the canary is not in
-  /// the Complete protection class.
+  /// The root or canary has the wrong entry type, backup exclusion could not be confirmed,
+  /// or the canary lacks the Complete protection class.
   public static let invalidCustodyRoot: Int32 = 0x4B47_0007
   /// An anchor value is empty or larger than the Rust bound.
   public static let invalidAnchorValue: Int32 = 0x4B47_0008

@@ -261,12 +261,23 @@ fn pin_signers(
         .map_err(|(_rows, error)| signers_admission_attempt_error(error))
 }
 
-/// Carry forward monotone signed policy and mark exact retirement before records are removed.
-pub(super) fn prepare_retirement(
+/// Apply one retirement decision to both the live record and its original
+/// custody. A registered settlement retains the incarnation past its scheduled
+/// height until the last bundle releases it in Global State.
+pub(super) fn retire(
     state: &mut SumeragiLaneState,
     world: &impl WorldReadOnly,
     height: u64,
+    held: impl FnOnce() -> std::collections::BTreeSet<iroha_crypto::Hash>,
 ) -> Result<(), Attempt<CustodyViolation>> {
+    let due =
+        |record: &SumeragiLaneRecord| record.retirement_height().is_some_and(|end| end <= height);
+    let held = state.lanes.iter().any(due).then(held).unwrap_or_default();
+    let removing = |record: &SumeragiLaneRecord| {
+        due(record)
+            && !iroha_crypto::Hash::from_marked_bytes(record.incarnation)
+                .is_some_and(|id| held.contains(&id))
+    };
     let parameters = world
         .sumeragi_npos_parameters()
         .map_err(|error| error.map_rejection(|_| CustodyViolation::MissingPolicy))?;
@@ -296,17 +307,17 @@ pub(super) fn prepare_retirement(
             // The lane step has already applied this carrier's merges. Retain its final exact
             // frontier before retirement removes the live routing record in the same step.
             obligation.merged = record.merged;
-            if record
-                .retirement_height()
-                .is_some_and(|retirement| retirement <= height)
+            if removing(record)
+                || (cfg!(all(test, sumeragi_core_mutation = "HC891")) && due(record))
             {
-                obligation.retired_at = record.retirement_height();
+                obligation.retired_at = Some(height);
             }
         }
         obligation
             .validate()
             .map_err(|_| CustodyViolation::Obligation)?;
     }
+    state.lanes.retain(|record| !removing(record));
     state.custody.retain(|obligation| {
         obligation.retains_at(height).unwrap_or(true) || has_retained_evidence(world, obligation)
     });

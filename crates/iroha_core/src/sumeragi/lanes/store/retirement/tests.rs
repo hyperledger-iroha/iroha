@@ -23,78 +23,132 @@ use iroha_data_model::{
 
 #[test]
 fn retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip() {
-    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+    let (kept_custody, kept_merge) =
+        crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+            .spawn(|| {
+                let (chain, mut record, _guard) = npos_fixed_lane_chain_at(4);
+                let state = chain.state();
+                let mut lanes = state.view().world().sumeragi_lanes().clone();
+                let mut dependencies = Dependencies {
+                    floor: 12,
+                    candidates: ChargedBuffer::new(4, &state.ivm_execution_budget()).unwrap(),
+                };
+                record.closing = Some(5);
+                assert_eq!(record.retirement_height(), Some(10));
+                lanes.lanes = vec![record.clone()];
+                for tag in [2, 3, 4] {
+                    let mut other = record.clone();
+                    other.incarnation = [tag; 32];
+                    other.lane = LaneId::new(tag.into());
+                    lanes.lanes.push(other);
+                }
+                dependencies.observe(8, &lanes, None).unwrap();
+                assert!(dependencies.candidates.as_slice().is_empty());
+                dependencies.observe(9, &lanes, None).unwrap();
+                lanes.lanes.clear();
+                lanes.custody[0].retired_at = Some(10);
+                dependencies.observe(10, &lanes, None).unwrap();
+                dependencies.observe(11, &lanes, None).unwrap();
+                lanes.custody.clear();
+                // Same numeric LaneId, different creation. It cannot retain the old incarnation.
+                let mut replacement = record.clone();
+                replacement.incarnation = [0xa5; 32];
+                replacement.lane = LaneId::new(4);
+                replacement.closing = None;
+                lanes.lanes.push(replacement);
+                dependencies.observe(12, &lanes, None).unwrap();
+                let section = SumeragiLaneMergeSection {
+                    merges: vec![SumeragiLaneMerge {
+                        lane: LaneId::new(2),
+                        incarnation: [2; 32],
+                        from: 1,
+                        to: 1,
+                        tip_hash: [7; 32],
+                        tip_result: [8; 32],
+                    }],
+                    ..Default::default()
+                };
+                dependencies.observe(13, &lanes, Some(&section)).unwrap();
+                lanes.lanes[0].incarnation = [3; 32];
+                dependencies.observe(14, &lanes, None).unwrap();
+                dependencies
+                    .observe(15, &SumeragiLaneState::default(), None)
+                    .unwrap();
+                let held = |id| {
+                    dependencies
+                        .candidates
+                        .as_slice()
+                        .iter()
+                        .find(|row| row.incarnation == id)
+                        .unwrap()
+                        .retained
+                };
+                assert!(held([3; 32]));
+                assert!(!held([4; 32]));
+                (held(record.incarnation), held([2; 32]))
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+    assert!(
+        kept_custody,
+        "the undo generation still needs original evidence ancestry"
+    );
+    assert!(
+        kept_merge,
+        "a retained interior merge still requires its exact lane frames"
+    );
+}
+
+#[test]
+fn bundle_release_at_the_undo_boundary_still_pins_the_original_incarnation() {
+    let (undo, later) = crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement-bundle")
         .spawn(|| {
             let (chain, mut record, _guard) = npos_fixed_lane_chain_at(4);
-            let state = chain.state();
-            let mut lanes = state.view().world().sumeragi_lanes().clone();
-            let mut dependencies = Dependencies {
-                floor: 12,
-                candidates: ChargedBuffer::new(4, &state.ivm_execution_budget()).unwrap(),
-            };
             record.closing = Some(5);
             assert_eq!(record.retirement_height(), Some(10));
-            lanes.lanes = vec![record.clone()];
-            for tag in [2, 3, 4] {
-                let mut other = record.clone();
-                other.incarnation = [tag; 32];
-                other.lane = LaneId::new(tag.into());
-                lanes.lanes.push(other);
-            }
-            dependencies.observe(8, &lanes, None).unwrap();
-            assert!(dependencies.candidates.as_slice().is_empty());
-            dependencies.observe(9, &lanes, None).unwrap();
-            lanes.lanes.clear();
-            lanes.custody[0].retired_at = Some(10);
-            dependencies.observe(11, &lanes, None).unwrap();
-            lanes.custody.clear();
-            // Same numeric LaneId, different creation. It cannot retain the old incarnation.
-            let mut replacement = record.clone();
-            replacement.incarnation = [0xa5; 32];
-            replacement.lane = LaneId::new(4);
-            replacement.closing = None;
-            lanes.lanes.push(replacement);
-            dependencies.observe(12, &lanes, None).unwrap();
-            let section = SumeragiLaneMergeSection {
-                merges: vec![SumeragiLaneMerge {
-                    lane: LaneId::new(2),
-                    incarnation: [2; 32],
-                    from: 1,
-                    to: 1,
-                    tip_hash: [7; 32],
-                    tip_result: [8; 32],
-                }],
+            // Model the certified post-states without a separate signer custody hold.
+            // A bundle keeps the original through 10, then releases it in block 11.
+            let held = SumeragiLaneState {
+                lanes: vec![record.clone()],
                 ..Default::default()
             };
-            dependencies.observe(13, &lanes, Some(&section)).unwrap();
-            lanes.lanes[0].incarnation = [3; 32];
-            dependencies.observe(14, &lanes, None).unwrap();
-            dependencies
-                .observe(15, &SumeragiLaneState::default(), None)
-                .unwrap();
-            let held = |id| {
-                dependencies
-                    .candidates
-                    .as_slice()
-                    .iter()
-                    .find(|row| row.incarnation == id)
-                    .unwrap()
-                    .retained
+            let mut recreated = held.clone();
+            let replacement = &mut recreated.lanes[0];
+            replacement.incarnation = [0xa5; 32];
+            replacement.closing = None;
+            replacement.created_at = 11;
+            replacement.active_from = 13;
+            replacement.merged_at = 13;
+            let retained_at = |floor| {
+                let mut dependencies = Dependencies {
+                    floor,
+                    candidates: ChargedBuffer::new(1, &chain.state().ivm_execution_budget())
+                        .unwrap(),
+                };
+                for height in 9..=14 {
+                    let lanes = if height < 11 { &held } else { &recreated };
+                    dependencies.observe(height, lanes, None).unwrap();
+                }
+                let [candidate] = dependencies.candidates.as_slice() else {
+                    panic!("expected one closing incarnation")
+                };
+                assert_eq!(candidate.incarnation, record.incarnation);
+                candidate.retained
             };
-            assert!(
-                held(record.incarnation),
-                "the undo generation still needs original evidence ancestry"
-            );
-            assert!(
-                held([2; 32]),
-                "a retained interior merge still requires its exact lane frames"
-            );
-            assert!(held([3; 32]));
-            assert!(!held([4; 32]));
+            (retained_at(12), retained_at(13))
         })
         .unwrap()
         .join()
         .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+    assert!(
+        undo,
+        "the original lane remained held until the undo generation"
+    );
+    assert!(
+        !later,
+        "only the replacement is present before the next undo generation"
+    );
 }
 
 #[test]
@@ -315,7 +369,7 @@ fn retirement_resumes_a_certified_prefix_after_releasing_the_upper_frame() {
 
 #[test]
 fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames() {
-    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+    let pinned = crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
         .spawn(|| {
             use crate::state::World;
             let config = || TestChainConfig::new(World::new(), 1_000);
@@ -360,10 +414,9 @@ fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames(
             let mut reader =
                 LaneFrameRead::open(&path, 1, crypto.clone(), budget.clone(), schedule(&source))
                     .unwrap();
-            assert!(
-                release().is_err(),
-                "an independent inspection must retain every original frame"
-            );
+            if release().is_ok() {
+                return false;
+            }
             assert_eq!(reader.poll().unwrap().1, qc);
             drop(reader);
             // An interrupted top-down sweep leaves a contiguous prefix. A hole or unknown
@@ -401,8 +454,13 @@ fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames(
             assert!(matches!(unpinned, Err(e) if e.kind() == io::ErrorKind::InvalidData));
             release().unwrap();
             assert_eq!(std::fs::read(directory.path().join(orphan)).unwrap(), bytes);
+            true
         })
         .unwrap()
         .join()
         .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+    assert!(
+        pinned,
+        "an independent inspection must retain every original frame"
+    );
 }

@@ -1509,7 +1509,7 @@ fn collect_sorted_transaction_prefix(
         return Err(Error::GasBudgetExceeded);
     }
     let mut heap = BinaryHeap::new();
-    heap.try_reserve(keep).map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(heap.try_reserve(keep))?;
     let mut matched = 0_u64;
     let processed_items = Cell::new(0_u64);
     let processed_bytes = Cell::new(0_u64);
@@ -2131,14 +2131,12 @@ where
     let first_len = available.min(fetch_size_usize);
     let mut requested_values = values.into_iter().skip(offset).take(available);
     let mut first_values = Vec::new();
-    first_values
-        .try_reserve_exact(first_len)
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(first_values.try_reserve_exact(first_len))?;
     first_values.extend(requested_values.by_ref().take(first_len));
     let mut deferred_values = Vec::new();
-    deferred_values
-        .try_reserve_exact(available.saturating_sub(first_len))
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        deferred_values.try_reserve_exact(available.saturating_sub(first_len)),
+    )?;
     deferred_values.extend(requested_values);
     let selector_for_deferred = selector.clone();
     let mut batch_iter = ErasedQueryIterator::new(first_values.into_iter(), selector, fetch_size);
@@ -2360,9 +2358,9 @@ where
         skipped = skipped.checked_add(1).ok_or(Error::GasBudgetExceeded)?;
     }
     let mut first_batch_values = Vec::new();
-    first_batch_values
-        .try_reserve_exact(first_take.min(fetch_size_usize))
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        first_batch_values.try_reserve_exact(first_take.min(fetch_size_usize)),
+    )?;
     while first_batch_values.len() < first_take {
         let Some(value) = iter.next() else {
             break;
@@ -2402,9 +2400,9 @@ where
             ordinary.max_cursor_value_bytes()
         });
     let mut deferred_values = Vec::new();
-    deferred_values
-        .try_reserve_exact(retained_item_limit)
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        deferred_values.try_reserve_exact(retained_item_limit),
+    )?;
     let mut retained_bytes = 0_u64;
     while deferred_values.len() < retained_item_limit {
         let Some(value) = iter.next() else {
@@ -3086,9 +3084,7 @@ where
                     .unwrap_or(materialized_item_limit)
                     .min(materialized_item_limit);
                 let requested = usize::try_from(requested).map_err(|_| Error::CapacityLimit)?;
-                output
-                    .try_reserve_exact(requested)
-                    .map_err(|_| Error::CapacityLimit)?;
+                crate::execution_attempt::query_reservation(output.try_reserve_exact(requested))?;
             }
             let mut iter = iter;
             while skipped < offset {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib.util
 import io
@@ -150,7 +150,6 @@ def _atomicity_evidence(peer_index: int, participants: int) -> bytes:
         "replay_markers",
         "receipts",
         "abort_markers",
-        "staged_pool_heads",
         "staged_nullifiers",
         "staged_output_commitments",
         "replicated_staged_locks",
@@ -158,14 +157,13 @@ def _atomicity_evidence(peer_index: int, participants: int) -> bytes:
     )
     baseline = {name: 0 for name in count_names}
     prepared = dict(baseline)
-    prepared["replicated_staged_locks"] = 1 + participants * 9
+    prepared["replicated_staged_locks"] = 1 + participants * 8
     if peer_index >= MODULE.GLOBAL_VALIDATORS:
         prepared.update(
             {
-                "staged_pool_heads": 1,
                 "staged_nullifiers": 2,
                 "staged_output_commitments": 3,
-                "staged_locks": 6,
+                "staged_locks": 5,
             }
         )
     final = dict(baseline)
@@ -1042,14 +1040,13 @@ def _state_counts(
             }
         )
     if replicated_staged:
-        counts["replicated_staged_locks"] = 1 + participants * 9
+        counts["replicated_staged_locks"] = 1 + participants * 8
     if local_staged:
         counts.update(
             {
-                "staged_pool_heads": 1,
                 "staged_nullifiers": 2,
                 "staged_output_commitments": 3,
-                "staged_locks": 6,
+                "staged_locks": 5,
             }
         )
     return counts
@@ -1643,8 +1640,8 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             ("peer_index", False),
             ("format_version", True),
             ("height", float(original["height"])),
-            ("staged_pool_heads", False),
-            ("replicated_staged_locks", 28.0),
+            ("staged_nullifiers", False),
+            ("replicated_staged_locks", 25.0),
         ):
             with self.subTest(field=field):
                 row = copy.deepcopy(original)
@@ -1904,6 +1901,52 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             )
             for artifact in artifacts:
                 self.assertTrue((publication / artifact["path"]).is_file())
+
+    def test_fault_polls_bound_local_reservations_before_and_after_finality(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary)
+            write_fault_evidence(evidence, fault_payload())
+            rows, _ = MODULE.read_bound_jsonl_file(
+                evidence / MODULE.FAULT_OBSERVATION_EVIDENCE_FILE, "fault observations"
+            )
+            controls, _ = MODULE.read_bound_jsonl_file(
+                evidence / MODULE.FAULT_CONTROL_EVIDENCE_FILE, "fault controls"
+            )
+        control_by_record = MODULE.validate_fault_control_records(
+            controls, participants=3, seed=7, run=2
+        )
+        peer = MODULE.GLOBAL_VALIDATORS
+        empty = rows[0]["snapshots"][0]["validators"][peer]["staged_lock_commitment"]
+        occupied = _iroha_hash_literal("7" * 64)
+        # The same local store can carry multiple legs. Repeated polls of a
+        # full store count once for capacity, including during reconciliation.
+        for kind, snapshot_index in (("baseline", 0), ("finalized", 2)):
+            for legs, commitment, error in (
+                (3, occupied, None),
+                (4, occupied, "too many staged legs"),
+                (0, occupied, "empty local"),
+                (1, empty, "empty local"),
+            ):
+                with self.subTest(kind=kind, legs=legs):
+                    row = copy.deepcopy(rows[0])
+                    poll = copy.deepcopy(row["snapshots"][snapshot_index]["validators"][peer])
+                    counts = dict(
+                        poll["counts"],
+                        staged_nullifiers=2 * legs,
+                        staged_output_commitments=3 * legs,
+                        staged_locks=5 * legs,
+                    )
+                    _rewrite_state_observation(poll, counts=counts, staged_lock_commitment=commitment)
+                    phases = row["continuous_observations"][peer]["phase_coverage"]
+                    phase = next(item for item in phases if item["phase"] == "post_recovery")
+                    phase["attempts"] = [
+                        {"class": kind, "evidence": poll["response_hex"], "repetitions": 2}
+                    ]
+                    _refresh_fault_observation_row(row)
+                    with self.assertRaisesRegex(MODULE.RunnerError, error) if error else nullcontext():
+                        MODULE.validate_fault_observation_records(
+                            [row], participants=3, seed=7, run=2, control_by_record=control_by_record
+                        )
 
     def test_fault_continuous_observer_summaries_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2264,7 +2307,6 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             )
             incomplete_counts.update(
                 {
-                    "staged_pool_heads": 0,
                     "staged_nullifiers": 0,
                     "staged_output_commitments": 0,
                     "staged_locks": 0,
@@ -2991,7 +3033,6 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             registered = missing_local["registered"]
             registered["counts"].update(
                 {
-                    "staged_pool_heads": 0,
                     "staged_nullifiers": 0,
                     "staged_output_commitments": 0,
                     "staged_locks": 0,
@@ -3048,10 +3089,9 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             final = terminal_staged["observations"][-1]
             final["counts"].update(
                 {
-                    "staged_pool_heads": 1,
                     "staged_nullifiers": 2,
                     "staged_output_commitments": 3,
-                    "staged_locks": 6,
+                    "staged_locks": 5,
                 }
             )
             final["staged_lock_commitment"] = _iroha_hash_literal("4" * 64)
@@ -3069,7 +3109,7 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
 
             terminal_replicated = json.loads(valid_source)
             final = terminal_replicated["observations"][-1]
-            final["counts"]["replicated_staged_locks"] = 1 + 3 * 9
+            final["counts"]["replicated_staged_locks"] = 1 + 3 * 8
             final["replicated_staged_lock_commitment"] = _iroha_hash_literal(
                 "6" * 64
             )

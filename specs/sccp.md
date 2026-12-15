@@ -157,7 +157,11 @@ a control leaf of the enacting block's commitment tree, and any `CommitQC`
 covering that block proves it (§4.14.6).
 
 Safety of Taira→external rests on Taira consensus plus historical-key
-accountability (§9.1). Safety of external→Taira equals each source chain's own
+accountability (§9.1). Destinations verify the BLS12-381 half of `CommitQC(h)`
+only, so they stay classical even if Taira adopts hybrid post-quantum
+certificates, and a party able to forge BLS12-381 could forge certificates a
+destination accepts ([`sumeragi_pq_finality.md`](sumeragi_pq_finality.md),
+proposal D4). Safety of external→Taira equals each source chain's own
 finality assumption plus Taira consensus. Both trust the Parliament for what it
 enacts, and the fast pause panel for pauses only.
 
@@ -526,11 +530,13 @@ R      = SHA-256(RESULT_TAG ‖ X ‖ D_body)                          // 277-by
 - `R` is not an `H_iroha` value: code MUST NOT pass it through
   `Hash::prehashed`, `HashOf` or any type that checks or sets the marker bit.
 - The stored result preimage (`CommitCertificate.result_preimage`) is
-  `X ‖ body`, at most `MAX_RESULT_PREIMAGE_BYTES = 65 536` bytes in total
-  (`specs/sumeragi.md` §3.6, §4.1.1). It is local publication and certified-read
-  evidence, never a vote or QC sidecar.
-- `result_of_preimage(p)` is the only `R` function, for voters and readers
-  alike. It returns nothing if `len(p) < 222`, if `len(p) > 65 536`, or if
+  `X ‖ body`. SCCP V1 admits at most `MAX_RESULT_PREIMAGE_BYTES = 65 536`
+  bytes in total. A larger native epoch-transition allowance does not raise
+  this limit. Core checks it before reserving SCCP projection scratch.
+  The preimage is local publication and certified-read evidence, never a vote
+  or QC sidecar (`specs/sumeragi.md` §3.6, §4.1.1).
+- The SCCP V1 reader `result_of_preimage(p)` uses the native result function
+  within that bound. It returns nothing if `len(p) < 222`, if `len(p) > 65 536`, or if
   `SccpFinalityHeaderV1::parse(p[0..221])` fails; otherwise it returns
   `SHA-256(RESULT_TAG ‖ p[0..221] ‖ H_iroha(RESULT_BODY_TAG ‖ p[221..]))`.
   Callers MUST treat nothing as a mismatch, never as a local fault.
@@ -7127,8 +7133,8 @@ because only `iroha_crypto` produces that transcript.
 - **Signed-only outbound record (§4.4):** both IVM hosts (`CoreHost` and the
   mock `WsvHost`) reject an encoded `RecordSccpMessage` under tags 0, 1, 2 and
   others with an empty queue; `CREATE_TRIGGER` in a generic and a contract
-  frame, a signed user trigger registration, a raw IVM program, a supplied
-  `IvmProved` replay and a trigger's instruction group cannot derive it; a
+  frame, a signed user trigger registration, a raw IVM program and a trigger's
+  instruction group cannot derive it; a
   top-level signed record succeeds as an `Instructions` executable and as a
   `Batch` item; a multisig proposal records from the multisig account once
   signed approval transactions reach quorum (also through the complete

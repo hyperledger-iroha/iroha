@@ -3,8 +3,9 @@
 Pure parts only, on synthetic inputs: exact decimal handling and option validation, the
 ten-run evidence ledger, trace measurement (throughput in the measurement window, offer to
 Applied latency, nearest-rank p95), capture reductions, lane usage, the lane policy and the
-verdict arithmetic against the F13 thresholds (3/2 throughput, 5/4 p95 latency), and the
-``--analyze`` path over a synthetic finished run directory. No network is started.
+verdict arithmetic against the F13 lane-sweep thresholds (each variant within 1/10 of the
+global ceiling, 9/10 throughput, 5/4 p95 latency), and the ``--analyze`` path over a synthetic
+finished run directory. No network is started.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ def options(**changes):
     values = dict(
         pairs=1,
         accounts=8,
+        load_profile="fixed",
         offered_load_tps="20",
         warmup_s="8",
         measurement_s="40",
@@ -142,12 +144,14 @@ def test_pair_seeds_are_shared_by_the_two_variants_and_order_alternates():
 # ---------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("args", [[], ["--accounts", "16", "--offered-load-tps", "200"]])
-def test_cli_defaults_and_documented_workload_fit_the_original_ten_run_limit(args):
+@pytest.mark.parametrize("args", [
+    [], ["--offered-load-tps", "15", "--warmup", "8"], ["--accounts", "16", "--offered-load-tps", "200"],
+])
+def test_cli_schedules_fit_the_full_evidence_ledger(args):
     plan = gate.resolve_options(gate.build_parser().parse_args(args))
     ledger = gate.evidence_budget(plan, gate.worker_static_files())
-    assert ledger.total_bytes <= gate.budget.MAX_TOTAL_BYTES
     assert len(ledger.runs) == 10
+    assert 0 < ledger.total_bytes <= gate.budget.MAX_TOTAL_BYTES
     assert plan.geometry.sample_count == 41
 
 
@@ -306,6 +310,8 @@ def test_trace_measurement_p95_uses_every_measurement_request_and_no_warmup():
         (lambda t: t["transactions"][3]["applied"].update(offset_ns=t["transactions"][3]["offer_offset_ns"]), "before"),
         (lambda t: t["transactions"][3]["applied"].update(block_height=0), "block_height"),
         (lambda t: t["transactions"][3].update(offer_offset_ns=True), "offer_offset_ns"),
+        (lambda t: t["transactions"][3].update(scheduled_offset_ns=1), "scheduled offset"),
+        (lambda t: t["transactions"][0].update(scheduled_offset_ns=-11 * NS), "scheduled offset"),
     ],
 )
 def test_malformed_or_foreign_traces_are_not_measurements(mutation, message):
@@ -802,7 +808,12 @@ def test_generated_accounts_inherit_the_localnet_account_network_context():
 # ---------------------------------------------------------------------------------------------
 
 
-def run_record(pair, variant, *, status="complete", complete=True, used=True, maxima=None):
+# Ten input slots per 1 s block: a global ceiling of 10 tx/s, below the offered 20 tx/s.
+CEILING = (10, 1000)
+OFFERED = Fraction(20)
+
+
+def run_record(pair, variant, *, status="complete", complete=True, used=True, maxima=None, ceiling=CEILING):
     return {
         "pair_index": pair,
         "variant": variant,
@@ -811,6 +822,7 @@ def run_record(pair, variant, *, status="complete", complete=True, used=True, ma
         "resources": {"complete": complete, "maxima": maxima or {"rss_bytes_sum": 1000 * pair}},
         "lanes": {"used": used, "problems": [] if used else ["lane 2 merged no new block"]},
         "node_counters": None,
+        "global_ceiling": {"input_slots": ceiling[0], "block_cadence_ms": ceiling[1]},
     }
 
 
@@ -840,94 +852,152 @@ def experiment(one_tps, four_tps, one_latency, four_latency, pairs=5):
     return runs, measured
 
 
-def test_passing_experiment_meets_both_thresholds_and_qualifies():
-    runs, measured = experiment([10, 11, 12, 9, 10], [16, 18, 17, 15, 19], NS, NS)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+def test_passing_experiment_meets_every_threshold_and_qualifies():
+    runs, measured = experiment([10, 11, 10, 9, 10], [9, Fraction(19, 2), 10, 11, 10], NS, NS)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is True and verdict["release_qualifying"] is True
     assert verdict["failures"] == []
     assert verdict["one_lane"]["median_throughput_tps"]["exact"] == "10/1"
-    assert verdict["four_lane"]["median_throughput_tps"]["exact"] == "17/1"
-    assert verdict["throughput_ratio"]["exact"] == "17/10"
+    assert verdict["four_lane"]["median_throughput_tps"]["exact"] == "10/1"
+    assert verdict["global_ceiling_tps"]["exact"] == "10/1"
+    assert verdict["offered_load_tps"]["exact"] == "20/1"
+    assert verdict["throughput_ratio"]["exact"] == "1/1"
     assert verdict["p95_latency_ratio"]["exact"] == "1/1"
-    assert verdict["criteria"] == {"runs_complete": True, "throughput": True, "latency": True}
+    assert verdict["criteria"] == {"runs_complete": True, "throughput": True, "latency": True, "ceiling": True}
     assert verdict["one_lane"]["resource_maxima"] == {"rss_bytes_sum": 5000}
     assert [run["pair_index"] for run in verdict["runs"]] == [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
     json.dumps(verdict)
 
 
 def test_exact_threshold_boundaries_pass_and_just_below_fails():
-    runs, measured = experiment([10] * 5, [15] * 5, 4 * NS, 5 * NS)
-    verdict = gate.evaluate(runs, measured, 5, 100)
-    assert verdict["throughput_ratio"]["exact"] == "3/2" and verdict["p95_latency_ratio"]["exact"] == "5/4"
+    runs, measured = experiment([10] * 5, [9] * 5, 4 * NS, 5 * NS)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
+    assert verdict["throughput_ratio"]["exact"] == "9/10" and verdict["p95_latency_ratio"]["exact"] == "5/4"
     assert verdict["ok"] is True
-    runs, measured = experiment([10] * 5, [15] * 4 + [Fraction(1499, 100)], 4 * NS, 5 * NS)
+    runs, measured = experiment([10] * 5, [9] * 4 + [Fraction(899, 100)], 4 * NS, 5 * NS)
     # The median ignores one slow four-lane run.
-    assert gate.evaluate(runs, measured, 5, 100)["ok"] is True
-    runs, measured = experiment([10] * 5, [Fraction(1499, 100)] * 5, 4 * NS, 5 * NS)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    assert gate.evaluate(runs, measured, 5, 100, OFFERED)["ok"] is True
+    runs, measured = experiment([10] * 5, [Fraction(899, 100)] * 5, 4 * NS, 5 * NS)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is False and verdict["criteria"]["throughput"] is False
     assert any("throughput ratio" in item for item in verdict["failures"])
-    runs, measured = experiment([10] * 5, [15] * 5, 4 * NS, 5 * NS + 1)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    runs, measured = experiment([10] * 5, [9] * 5, 4 * NS, 5 * NS + 1)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is False and verdict["criteria"]["latency"] is False
     assert any("p95 latency ratio" in item for item in verdict["failures"])
 
 
 def test_pooled_p95_spans_every_run_of_a_variant():
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
     # One four-lane run with a slow tail moves the pooled p95 of 500 samples: 25 slow samples
     # sit exactly at rank 476 and above, so the 475th value (p95) stays fast.
-    measured[(3, "four_lane")] = measurement(3, "four_lane", 20, [NS] * 75 + [9 * NS] * 25)
-    assert gate.evaluate(runs, measured, 5, 100)["four_lane"]["pooled_p95_latency_ms"] == 1000.0
-    measured[(3, "four_lane")] = measurement(3, "four_lane", 20, [NS] * 74 + [9 * NS] * 26)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    measured[(3, "four_lane")] = measurement(3, "four_lane", 10, [NS] * 75 + [9 * NS] * 25)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
+    assert verdict["four_lane"]["pooled_p95_latency_ms"] == 1000.0 and verdict["ok"] is True
+    measured[(3, "four_lane")] = measurement(3, "four_lane", 10, [NS] * 74 + [9 * NS] * 26)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["four_lane"]["pooled_p95_latency_ms"] == 9000.0
     assert verdict["ok"] is False
 
 
 def test_incomplete_or_partial_experiments_do_not_pass():
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
     runs[3] = run_record(2, "four_lane", status="failed")
     del measured[(2, "four_lane")]
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is False and verdict["throughput_ratio"] is None
     assert verdict["criteria"]["runs_complete"] is False
     assert any("pair 2 four_lane" in item for item in verdict["failures"])
 
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
     runs[1] = run_record(1, "four_lane", used=False)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is False and any("lane 2" in item for item in verdict["failures"])
 
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
     runs[0] = run_record(1, "one_lane", complete=False)
-    assert gate.evaluate(runs, measured, 5, 100)["ok"] is False
+    assert gate.evaluate(runs, measured, 5, 100, OFFERED)["ok"] is False
 
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
     measured[(4, "one_lane")] = measurement(4, "one_lane", 10, [NS] * 99)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["ok"] is False and any("99 latency samples" in item for item in verdict["failures"])
 
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
-    verdict = gate.evaluate(runs[:-2], {k: v for k, v in measured.items() if k[0] < 5}, 5, 100)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
+    verdict = gate.evaluate(runs[:-2], {k: v for k, v in measured.items() if k[0] < 5}, 5, 100, OFFERED)
     assert verdict["ok"] is False and "pair 5 four_lane: not run" in verdict["failures"]
 
 
 def test_one_pair_verdict_is_partial_and_never_release_qualifying():
-    runs, measured = experiment([10], [20], NS, NS, pairs=1)
-    verdict = gate.evaluate(runs, measured, 1, 100)
+    runs, measured = experiment([10], [10], NS, NS, pairs=1)
+    verdict = gate.evaluate(runs, measured, 1, 100, OFFERED)
     assert verdict["ok"] is True and verdict["release_qualifying"] is False
 
 
 def test_a_lowered_latency_sample_minimum_never_qualifies():
-    runs, measured = experiment([10] * 5, [20] * 5, NS, NS)
-    verdict = gate.evaluate(runs, measured, 5, 50)
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
+    verdict = gate.evaluate(runs, measured, 5, 50, OFFERED)
     assert verdict["ok"] is True and verdict["release_qualifying"] is False
+
+
+def test_each_variant_must_reach_the_global_ceiling():
+    runs, measured = experiment([Fraction(89, 10)] * 5, [Fraction(89, 10)] * 5, NS, NS)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
+    assert verdict["throughput_ratio"]["exact"] == "1/1" and verdict["criteria"]["throughput"] is True
+    assert verdict["ok"] is False and verdict["criteria"]["ceiling"] is False
+    assert any("one_lane median throughput 8.900" in item for item in verdict["failures"])
+    assert any("four_lane median throughput 8.900" in item for item in verdict["failures"])
+    # Exactly a tenth above or below the ceiling still passes; more than that fails.
+    for tps, ok in ((9, True), (11, True), (Fraction(111, 10), False)):
+        runs, measured = experiment([tps] * 5, [tps] * 5, NS, NS)
+        assert gate.evaluate(runs, measured, 5, 100, OFFERED)["ok"] is ok, tps
+
+
+def test_the_offered_load_must_reach_one_observed_global_ceiling():
+    runs, measured = experiment([10] * 5, [10] * 5, NS, NS)
+    assert gate.evaluate(runs, measured, 5, 100, Fraction(10))["ok"] is True
+    for offered in (Fraction(999, 100), None):
+        verdict = gate.evaluate(runs, measured, 5, 100, offered)
+        assert verdict["ok"] is False and verdict["criteria"]["ceiling"] is False
+        assert any("does not reach the global ceiling" in item for item in verdict["failures"])
+    runs[3] = run_record(2, "four_lane", ceiling=(11, 1000))
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
+    assert verdict["ok"] is False and verdict["global_ceiling_tps"] is None
+    assert "runs report different global ceilings" in verdict["failures"]
+    runs[3] = run_record(2, "four_lane", ceiling=(None, 1000))
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
+    assert verdict["ok"] is False and "global ceiling not observed in every run" in verdict["failures"]
+
+
+def test_global_ceiling_is_input_slots_per_block_cadence():
+    assert gate.global_ceiling(11, 1000) == 11
+    assert gate.global_ceiling(11, 2000) == Fraction(11, 2)
+    for slots, cadence in ((0, 1000), (11, 0), (None, 1000), (11, "1000"), (True, 1000)):
+        assert gate.global_ceiling(slots, cadence) is None
+
+
+def test_input_slots_come_from_every_validator_preflight_metrics(tmp_path):
+    def capture(bodies):
+        peers = []
+        for index, body in enumerate(bodies):
+            name = f"preflight-0000000000-peer-{index:04}-metrics.body"
+            (tmp_path / name).write_text(body)
+            peers.append({"peer_id": f"peer{index}", "metrics": {"body": {"name": name}}})
+        return [{"kind": "preflight", "sequence": 0, "peers": peers}, {"kind": "sample", "sequence": 1, "peers": []}]
+
+    body = "# TYPE sumeragi_global_work_input_slots gauge\nsumeragi_global_work_input_slots 11\nother 3\n"
+    assert gate.preflight_input_slots(tmp_path, capture([body] * 4)) == 11
+    assert gate.metric_value("sumeragi_global_work_input_slots_x 4\n", gate.INPUT_SLOTS_METRIC) is None
+    assert gate.metric_value("sumeragi_global_work_input_slots 2.5\n", gate.INPUT_SLOTS_METRIC) is None
+    disagreeing = [body] * 3 + [body.replace(" 11", " 12")]
+    assert gate.preflight_input_slots(tmp_path, capture(disagreeing)) is None
+    assert gate.preflight_input_slots(tmp_path, capture([body] * 3 + ["other 3\n"])) is None
+    assert gate.preflight_input_slots(tmp_path, capture([body])[1:]) is None
 
 
 def test_zero_one_lane_throughput_has_no_ratio():
     runs, measured = experiment([0] * 5, [20] * 5, NS, NS)
-    verdict = gate.evaluate(runs, measured, 5, 100)
+    verdict = gate.evaluate(runs, measured, 5, 100, OFFERED)
     assert verdict["throughput_ratio"] is None and verdict["ok"] is False
 
 
@@ -937,10 +1007,6 @@ def test_zero_one_lane_throughput_has_no_ratio():
 
 
 def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_tail=0):
-    rate = plan_options.rate
-    warmup = gate.cohort_count(plan_options.warmup_ns, rate)
-    requests = gate.cohort_count(plan_options.measurement_ns, rate)
-    period = NS * rate.denominator // rate.numerator
     (out).mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(b"fixture iroha3d").hexdigest()
     (out / "plan.json").write_text(json.dumps({
@@ -956,6 +1022,10 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
         "sample_count": geometry.sample_count,
     }
     for pair, variant in gate.run_order(plan_options.pairs):
+        rate = plan_options.rate * (gate.LANES[variant] if plan_options.load_profile == "proportional" else 1)
+        warmup = gate.cohort_count(plan_options.warmup_ns, rate)
+        requests = gate.cohort_count(plan_options.measurement_ns, rate)
+        period = NS * rate.denominator // rate.numerator
         directory = gate.run_directory(out, pair, variant)
         directory.mkdir(parents=True)
         latency = one_latency if variant == "one_lane" else four_latency
@@ -963,6 +1033,9 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
         if variant == "four_lane" and four_tail:
             latencies[-four_tail:] = [plan_options.drain_ns] * four_tail
         trace = synthetic_trace(pair, variant, gate.pair_seed(plan_options.seed_namespace, pair), warmup, latencies, period)
+        for index in range(warmup):
+            start = -plan_options.warmup_ns - plan_options.drain_ns
+            trace["transactions"][index] = trace_row(trace["seed"], "warmup", index + 1, start + index * period, NS)
         (directory / "trace.json").write_text(json.dumps(trace))
         record = run_record(pair, variant)
         record.update(schema=gate.RUN_SCHEMA, seed=trace["seed"])
@@ -1024,6 +1097,8 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             receipt[f"{prefix}_bytes"] = len(raw)
             receipt[f"{prefix}_sha256"] = hashlib.sha256(raw).hexdigest()
         record["load"] = {"invocation_id": invocation, "receipt": receipt, "exit_code": 0}
+        record["load_profile"] = plan_options.load_profile
+        record["offered_load_tps"] = gate.decimal_text(rate)
         (directory / "run.json").write_text(json.dumps(record))
 
 
@@ -1032,9 +1107,11 @@ def test_analyze_recomputes_the_verdict_from_files(tmp_path, capsys):
     write_finished_run(tmp_path, plan_options, NS // 2, NS // 2)
     assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
     verdict = json.loads((tmp_path / "verdict.json").read_text())
-    # Same latency and throughput in both variants: the throughput criterion fails.
+    # Both variants commit the whole offered 20 tx/s against a 10 tx/s ceiling: the recorded
+    # ceiling is wrong, so the ceiling criterion fails while the pair criteria hold.
     assert verdict["throughput_ratio"]["exact"] == "1/1"
-    assert verdict["criteria"] == {"runs_complete": True, "throughput": False, "latency": True}
+    assert verdict["global_ceiling_tps"]["exact"] == "10/1"
+    assert verdict["criteria"] == {"runs_complete": True, "throughput": True, "latency": True, "ceiling": False}
     assert verdict["plan"]["offered_load_tps"] == "20"
     summary = json.loads(capsys.readouterr().out)
     assert summary["ok"] is False and summary["release_qualifying"] is False
@@ -1045,7 +1122,7 @@ def test_analyze_recomputes_the_verdict_from_files(tmp_path, capsys):
     "captures/preflight-0000000000-peer-0000-status.body", "captures/sample-0000000041-peer-0003-metrics.body",
 ])
 def test_analyze_rechecks_captures_and_output_identity_instead_of_trusting_run_status(tmp_path, file):
-    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
     assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_OK
     path = gate.run_directory(tmp_path, 1, "four_lane") / file
     if file.endswith("status.body"):
@@ -1068,7 +1145,7 @@ def rewrite_journal_receipt(directory, events):
 
 @pytest.mark.parametrize("change", ["account_order", "early_finish", "missing_sample", "failed"])
 def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path, change):
-    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
     directory = gate.run_directory(tmp_path, 1, "four_lane")
     journal = directory / "journal.jsonl"
     events = [json.loads(line) for line in journal.read_bytes().splitlines()]
@@ -1092,7 +1169,7 @@ def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path,
     "sample_deadline", "endpoint_deadline", "finish_deadline", "overlapping_finish",
 ])
 def test_analysis_replays_the_collectors_resource_clock(tmp_path, change):
-    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
     directory = gate.run_directory(tmp_path, 1, "four_lane")
     events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
     request, sample = events[4:6]
@@ -1137,7 +1214,7 @@ def test_analysis_replays_the_collectors_resource_clock(tmp_path, change):
     "duplicate_pid", "invalid_start", "missing_uid", "wrong_image", "within_sample", "reused_pid", "swapped_peers",
 ])
 def test_analysis_binds_each_probe_to_the_preflight_process_and_pinned_image(tmp_path, change):
-    write_finished_run(tmp_path, options(), 18 * NS, NS // 2)
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
     directory = gate.run_directory(tmp_path, 1, "four_lane")
     events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
     for event in events:
@@ -1187,8 +1264,9 @@ def test_analyze_of_a_missing_plan_is_a_harness_error(tmp_path):
     assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_HARNESS
 
 
-def test_load_command_carries_the_exact_schedule_and_probe_inputs(tmp_path):
-    plan_options = options()
+@pytest.mark.parametrize("profile,expected", [("fixed", "20"), ("proportional", "80")])
+def test_load_command_carries_the_exact_schedule_and_probe_inputs(tmp_path, profile, expected):
+    plan_options = options(load_profile=profile, max_submission_lag_ms="3")
     command = gate.load_command(
         Path("/bin/iroha"),
         tmp_path / "client0.toml",
@@ -1212,7 +1290,7 @@ def test_load_command_carries_the_exact_schedule_and_probe_inputs(tmp_path):
         return command[command.index(flag) + 1]
 
     assert value("--pair-index") == "2" and value("--variant") == "four_lane"
-    assert value("--offered-load-tps") == "20" and value("--max-submission-lag-ms") == "12.5"
+    assert value("--offered-load-tps") == expected and value("--max-submission-lag-ms") == "3"
     assert value("--measurement-seconds") == "40" and value("--drain-seconds") == "40"
     assert value("--resource-worker") == str(gate.NEXUS_DIR / "resource_probe_worker.py")
     assert value("--resource-interval-ms") == "2000" and value("--poll-interval-ms") == "100"
@@ -1226,3 +1304,67 @@ def test_parse_load_receipt_requires_the_terminal_receipt():
         gate.parse_load_receipt("")
     with pytest.raises(gate.GateError):
         gate.parse_load_receipt(json.dumps({"version": 2, "operation": "transaction_load"}))
+
+
+def test_proportional_plan_has_a_separate_ten_run_ledger():
+    plan = gate.resolve_options(gate.build_parser().parse_args(["--load-profile", "proportional"]))
+    assert plan.rate == 4
+    assert plan.rate_for("four_lane") == 16
+    assert plan.max_submission_lag_ms == "15.625"
+    ledger = gate.evidence_budget(plan, gate.worker_static_files())
+    assert len(ledger.runs) == 10
+    record = gate.plan_record(plan, {}, {}, ledger)
+    rates = record["schedule"]["variants"]
+    assert rates["one_lane"] == {"offered_load_tps": "4", "warmup_requests": 40, "measurement_requests": 160}
+    assert rates["four_lane"] == {"offered_load_tps": "16", "warmup_requests": 160, "measurement_requests": 640}
+    assert "min_throughput_ratio" not in record["thresholds"]
+    assert gate.options_from_plan(record) == plan
+
+
+def test_proportional_preflight_checks_the_fastest_rate_and_largest_cohort():
+    with pytest.raises(ValueError, match="arrival period"):
+        gate.validate_options(options(load_profile="proportional"))
+    with pytest.raises(ValueError, match="effects per account"):
+        gate.validate_options(options(load_profile="proportional", offered_load_tps="100", max_submission_lag_ms="0.5"))
+    with pytest.raises(ValueError, match="load-profile"):
+        gate.validate_options(options(load_profile="other"))
+
+
+def test_proportional_replay_never_qualifies_or_accepts_fixed_load_evidence(tmp_path):
+    plan = options(load_profile="proportional", offered_load_tps="4", pairs=5)
+    write_finished_run(tmp_path, plan, NS // 4, NS, four_tail=230)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_OK
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert verdict["ok"] and not verdict["release_qualifying"]
+    assert verdict["load_profile"] == "proportional"
+    assert verdict["one_lane"]["offered_load_tps"]["exact"] == "4/1"
+    assert verdict["four_lane"]["offered_load_tps"]["exact"] == "16/1"
+    assert verdict["p95_latency_ratio"]["decimal"] > 1.25
+    assert "max_p95_latency_ratio" not in verdict["thresholds"]
+    path = gate.run_directory(tmp_path, 2, "four_lane") / "trace.json"
+    original = json.loads(path.read_text())
+    wrong_rate = synthetic_trace(2, "four_lane", gate.pair_seed(plan.seed_namespace, 2), 32, [NS] * 160, NS // 4)
+    path.write_text(json.dumps(wrong_rate))
+    # Bind the wrong schedule to a valid receipt so replay must check the four-lane rate.
+    run_path = path.with_name("run.json")
+    run = json.loads(run_path.read_text())
+    changed = json.loads(run_path.read_text())
+    changed["load"]["receipt"].update(trace_bytes=path.stat().st_size, trace_sha256=gate.sha256_file(path))
+    run_path.write_text(json.dumps(changed))
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert "the schedule has 768" in (tmp_path / "verdict.json").read_text()
+    path.write_text(json.dumps(original))
+    run["load_profile"] = "fixed"
+    run_path.write_text(json.dumps(run))
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert "load profile" in (tmp_path / "verdict.json").read_text()
+
+
+def test_trace_uses_absolute_offsets_for_fractional_arrival_periods():
+    trace = synthetic_trace(warmup=0, latencies=[NS] * 4, period_ns=NS // 3)
+    trace["transactions"][-1] = trace_row(trace["seed"], "measurement", 4, NS, NS)
+    result = gate.measure_trace(
+        trace, pair_index=1, variant="one_lane", seed=trace["seed"],
+        schedule=options(offered_load_tps="3", warmup_s="0", measurement_s="1.25"),
+    )
+    assert result.measurement_requests == 4

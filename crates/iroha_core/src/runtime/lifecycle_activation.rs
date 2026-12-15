@@ -121,6 +121,32 @@ struct FoundedLineage {
     lifecycle_enabled: bool,
 }
 
+/// Distinguish original publication from a later governed activation, independently of the
+/// contents of any custom parameter. An executor on a baseline root can own an ordinary value
+/// with the same name. Even an exact copy cannot turn a live upgrade into a founding selection.
+pub(crate) fn private_swap_founded(world: &impl WorldReadOnly) -> bool {
+    let Ok(catalog) = release_catalog() else {
+        return false;
+    };
+    let Ok(found) = catalog.private_swap_foundation() else {
+        return false;
+    };
+    if world.runtime_child_admin_state().is_some() {
+        return false;
+    }
+    let Some(definition) = world.runtime_definitions().get(&found.implementation) else {
+        return false;
+    };
+    // Every live publication is retained in its activated change set. In particular, an
+    // activated baseline -> identical selection edge must still be checked by committed_policy.
+    !world.runtime_change_sets().iter().any(|(_, record)| {
+        matches!(record.status, ChangeSetStatusV1::Activated(_))
+            && (record.change_set.predecessor == catalog.baseline_id
+                || record.change_set.successor == found.identity
+                || record.change_set.publish.contains(definition))
+    })
+}
+
 /// Validate the retained foundation of an already authenticated World. This does not turn an
 /// ordinary parameter into genesis authority; startup and execution own that authentication.
 /// World exposes no chain label, so its native instance remains bound by those original owners.
@@ -160,6 +186,27 @@ fn founded_lineage(
         .custom()
         .get(ChildRuntimeFoundationV1::parameter_id());
     let authority = world.runtime_child_admin_state().as_ref();
+    if let Ok(found) = catalog.private_swap_foundation()
+        && let Some(signed) = world.parameters().custom().get(found.parameter.id())
+        && private_swap_founded(world)
+    {
+        if signed != &found.parameter
+            || scope != Some(SumeragiRootScope::Global)
+            || authority.is_some()
+            || found
+                .definitions
+                .iter()
+                .any(|(id, expected)| world.runtime_definitions().get(id) != Some(expected))
+        {
+            return Err(invalid("inconsistent global private swap foundation"));
+        }
+        return Ok(FoundedLineage {
+            selection: found.identity,
+            root: RootScopeV1::Universal,
+            lifecycle_enabled: trigger_lifecycle_enabled(&found.selection)
+                .map_err(|error| invalid(&error.to_string()))?,
+        });
+    }
     let Some(SumeragiRootScope::Dataspace {
         parent_network_id,
         dataspace_id,
@@ -300,7 +347,7 @@ pub fn committed_policy(
         if record.change_set.network != network
             || record.change_set.root != foundation.root
             || record.change_set.id().map_err(|error| error.to_string())? != *id
-            || activated_height != record.change_set.effective_height
+            || !record.in_support_window(activated_height)
             || activated_height < 2
             || activated_height > height
         {
@@ -313,7 +360,9 @@ pub fn committed_policy(
     let mut activation = None;
     let mut previous_order = None;
     for (id, activated_height, change) in lineage.into_iter().rev() {
-        let order = (activated_height, id);
+        // One block may drain several scheduled heights. Their original order
+        // precedes identity even though they share an actual activation height.
+        let order = (activated_height, change.effective_height, id);
         if previous_order.is_some_and(|previous| previous >= order) {
             return Err("unordered committed runtime activation lineage".into());
         }

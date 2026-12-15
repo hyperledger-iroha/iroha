@@ -62,10 +62,14 @@ fn run_historical_reward_lifecycle() {
     const NOW: u64 = 1_735_650_000_000;
     const XOR: u128 = 1_000_000_000;
     let lane = LaneId::new(13);
-    let validator = account(2);
+    // Keep the same genesis identities and retain the public keys needed by
+    // the staking fixture to register both peers and check replacement consent.
+    let validator_key = KeyPair::try_from_seed(vec![2; 32], Algorithm::Ed25519).unwrap();
+    let replacement_key = KeyPair::try_from_seed(vec![5; 32], Algorithm::Ed25519).unwrap();
+    let validator = iroha_test_samples::sample_account_of(validator_key.public_key());
     let nominator = account(3);
     let late_nominator = account(4);
-    let replacement = account(5);
+    let replacement = iroha_test_samples::sample_account_of(replacement_key.public_key());
     let escrow = account(7);
     // Account 8 is the funded reward pool in the signed payout fixture.
     let slash_sink = account(9);

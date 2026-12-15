@@ -31,7 +31,7 @@ fn native() -> NativeEvidence {
         signer: 2,
         sig: Signature([5; SIGNATURE_LEN]),
     };
-    let mut second = first;
+    let mut second = first.clone();
     second.block_hash = Hash32([6; 32]);
     NativeEvidence::VoteEquivocation(first, second)
 }

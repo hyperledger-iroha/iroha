@@ -7,13 +7,13 @@
 //! producer cannot authorize State publication.
 
 use super::{
-    ExecutionOutputAttemptError, ExecutionOutputPlanState, OwnedExecutionSource,
-    OwnedExecutionSources, StateBlock, StateTransaction, checked_proposal_input_root,
+    ExecutionOutputAttemptError, ExecutionOutputPlanState, ExecutionSource, OwnedExecutionSource,
+    OwnedExecutionSources, StateBlock, StateTransaction,
 };
 use crate::execution_attempt::ExecutionAttemptError;
 use crate::state::StateReadOnly;
 use crate::state::callback_journal::DrainedCallbacks;
-use iroha_crypto::{Hash, HashOf, MerkleTree};
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::{
         SignedBlock,
@@ -214,12 +214,7 @@ impl StateBlock<'_> {
             &mut ExecutionOutputProducer<'_, '_, '_>,
         ) -> Result<(), ExecutionOutputAttemptError>,
     ) -> Result<(), ExecutionOutputAttemptError> {
-        let mut producer = match amx_legs {
-            Some(bank) => {
-                ExecutionOutputProducer::new_with_amx(self, ExecutionSource(source), Some(bank))?
-            }
-            None => ExecutionOutputProducer::new(self, ExecutionSource(source))?,
-        };
+        let mut producer = ExecutionOutputProducer::new(self, source, amx_legs)?;
         execute(&mut producer)?;
         producer
             .finish()
@@ -227,31 +222,20 @@ impl StateBlock<'_> {
     }
 }
 
-#[path = "output_source.rs"]
-mod source;
-use source::ExecutionSource;
-
 impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
     fn new(
         state: &'owner mut StateBlock<'state>,
-        source: ExecutionSource<'source>,
-    ) -> Result<Self, ExecutionAttemptError<String>> {
-        Self::new_with_amx(state, source, None)
-    }
-
-    fn new_with_amx(
-        state: &'owner mut StateBlock<'state>,
-        source: ExecutionSource<'source>,
+        source: &'source SignedBlock,
         amx_legs: Option<&'owner mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Self, ExecutionAttemptError<String>> {
         let Some(ExecutionOutputPlanState::Reserved(plan)) = state.execution_output_plan.as_ref()
         else {
             return Err("execution output plan is not available for its producer".into());
         };
-        let checked_root = checked_proposal_input_root(source.0)?;
+        let source = ExecutionSource::checked(source)?;
         if source.header() != state._curr_block
             || plan.proposal != source.hash()
-            || plan.input_root != checked_root()
+            || plan.input_root != source.input_root()
             || usize::try_from(plan.network_inputs).ok() != Some(source.network_entrypoint_count())
         {
             return Err("output producer does not own this input projection".into());
@@ -789,12 +773,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 lifecycle_custody: self.lifecycle_custody.take(),
                 row_bytes,
                 proposal,
-                input_root: MerkleTree::root_from_typed_leaves(
-                    self.source
-                        .network_entrypoints()
-                        .map(TransactionEntrypoint::hash),
-                )
-                .map(Hash::from),
+                input_root: self.source.input_root(),
                 sources,
             },
         ));

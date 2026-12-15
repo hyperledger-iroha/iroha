@@ -22,7 +22,7 @@ Features:
 - Collection queries for every Torii collection: typed filter builder with canonical text and JSON forms, cursor pages and on-demand iteration, typed `{code, message, details}` errors
 - Torii HTTP client (balances, transactions, explorer instructions/transactions/RWAs, subscriptions, VPN quote/session/receipt flows, pipeline recovery, time service, ZK attachments, contracts)
 - KAGEMUSHA wallet V1 wire helpers (`KagemushaWalletWireV1`) and the iPhone platform adapter of the Rust wallet Advance provider (`KagemushaWalletApplePlatformV1`)
-- Petal Stream animated optical transport (format 5): stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
+- Petal Stream animated optical transport (format 6): stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
 - Health & metrics helpers (fetch `/v1/health` text probe and `/v1/metrics` Prometheus/JSON payloads)
 - Norito envelope encoder (header + CRC64-XZ) for the current layouts and the dense layout (`NoritoWireLayout`)
 - Required Native NoritoBridge integration (`dist/NoritoBridge.xcframework`) powering transfer/mint/burn builders and JSON inspection helpers
@@ -976,23 +976,41 @@ decoding and signature verification.
 ### Petal Stream optical transport
 
 Petal Stream is the animated "streaming QR" in the Sakura-storm look (format
-5). A frame is a portrait card: a square of four sakura-blossom finders, a
+6). A frame is a portrait card: a square of four sakura-blossom finders, a
 storm of 3,376 petals on 34 concentric bands (light inside a faint `天`, pink
 outside) and three dotted rings, with a band of 306 katakana tiles above and
-below it. The square carries five independent lanes (ring dots `D` and the
+below it. Pink centres and five pink stamens mark each blossom. The ring dots
+and glyphs on dark tiles fade from pink to ice blue towards the edges of the
+card. The square carries five independent lanes (ring dots `D` and the
 four quarter-turn sectors `0`–`3` of the petal field), each one whitened
 Reed–Solomon codeword of fountain-coded 16-byte atoms, and a turn lane on top
 of every field lane: once a field lane is read, the first 360 of its lit petals
 each show two more bits by being turned 0°, 45°, 90° or 135° about their
 centres. Each band carries two kana lanes: its 298 data tiles show one bit in
-their polarity (a light tile with its katakana in ink, or a dark one with it in
-pink: lanes `P0`, `P1`) and four in their katakana (one of イロハニヘトワカレムノケアヒスン:
-lanes `K0`, `K1`). Every fourth frame repeats the stream beacon in lane `D`, so
-a receiver can join at any frame and any single readable lane is useful.
+their polarity (light or dark tiles, lanes `P0`, `P1`) and four in their
+katakana (one of イロハニヘトワカレムノケアヒスン:
+lanes `K0`, `K1`).
+
+Every frame carries a checked stream beacon (`0x60`) in the final slot of
+one rotating field sector. The four sectors carry 19 atoms in total. Lane
+`D` repeats the beacon every fourth frame and adds one atom otherwise. With
+turns and both katakana bands, a frame carries up to 52 atoms (832 bytes).
+A receiver can join through any one field sector, even in a mirrored capture
+with the rings obscured.
+
+Before the first beacon the assembler stores one copy of each distinct
+combination of tag, atom ID and bytes. Beacons bind the lane header, lane
+number and metadata with CRC-32C. The tag must match the low payload CRC
+byte and all three reserved bytes must be zero. The assembler consumes a
+field beacon before its atoms, including after a merge. A stream change
+requires consecutive sightings of the new identity on two distinct frames.
+The scanner skips repair lanes when it rejects a checked identity, even
+if the short stream tags match.
+
 `Sources/IrohaSwift/Petal/` is a function-by-function port of the normative
 Rust crate `crates/iroha_petal` (decoder, turn and band readers included) and
-passes the shared fixtures `fixtures/petal/petal_stream_v5.json` and
-`fixtures/petal/petal_captures_v5.json`.
+passes the shared fixtures `fixtures/petal/petal_stream_v6.json` and
+`fixtures/petal/petal_captures_v6.json`.
 
 ```swift
 // Sender: play an IPM1 message at the default 12 fps. Payloads may be up to
@@ -1006,6 +1024,13 @@ let analyzer = PetalCameraAnalyzer { outcome in       // IrohaSwiftMobileTranspo
 }
 analyzer.attach(to: videoDataOutput)
 ```
+
+Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
+out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
+the card, synchronizes on a checked beacon and receives independent atoms.
+After 1.5 seconds without rank growth it suggests reframing. Completion
+requires a verified payload CRC. A new stream restarts the idle and
+absolute timeouts.
 
 - `PetalStreamEncoder` / `PetalStreamAssembler` are the sender and receiver
   stream codecs; `PetalDecoder.decode(_:)` reads one `PetalLuma` frame (any
@@ -1030,10 +1055,7 @@ analyzer.attach(to: videoDataOutput)
   `PetalTurns.readTurns(_:frame:skip:)` samples every carrier petal of a
   decoded capture in its own frame along a smooth correction of the pose, fits
   the camera's blur, and gives each carrier the turn whose template matches
-  best once its lit neighbours are subtracted; a sharp 720p camera reads the
-  turn lanes (in the reference simulator a 12 KB Payment arrives in 1.65 s at
-  12 fps, against 2.98 s with format 2), a blurrier one the rest of the
-  frame. `PetalScanSession` tries each turn lane once per shown frame, backs
+  best once its lit neighbours are subtracted. `PetalScanSession` tries each turn lane once per shown frame, backs
   off after tries that read nothing (a camera too soft or too shaky for the
   turns), and reports what it read in `PetalScanOutcome.turned` and
   `PetalScanStats.turnTries`/`turnLanes`;
@@ -1059,10 +1081,7 @@ analyzer.attach(to: videoDataOutput)
   `PetalScanStats.spareTurns` counts the captures that had the time.
   `PetalScanOutcome.kana` and
   `PetalScanStats.kanaTries`/`kanaLanes` report the reads, and
-  `PetalKana.observeBand(_:frame:band:)` exposes every tile's decision. In the
-  reference simulator a 12 KB Payment shown upright at 12 fps arrives in about
-  1.2 s with a sharp 720p camera (1.65 s with format 3) and 1.75 s with a soft
-  one (2.98 s).
+  `PetalKana.observeBand(_:frame:band:)` exposes every tile's decision.
 - When a thumb, a glare or the edge of the frame hides one corner blossom,
   three blossoms that form a corner still locate the code: the fourth corner is
   inferred, refined against the dotted rings and reported as
@@ -1675,6 +1694,33 @@ rendering and the Norito form (the `Vec<u8>` of the 50 bytes,
 `noritoAccountIdPayload(layout:)`) are pure Swift. Account addresses are domainless and accept
 no domain label or selector; alias labels and routing context are managed separately.
 
+### Payment requests in numeric QR codes
+
+Use a plain I105 QR for sharing an address. For a payment request, give the
+renderer the exact ASCII digits returned by `PaymentQRV1` and select numeric
+mode at level M, starting at version 10 with a four-module quiet zone.
+Preserve all zeroes when scanning. Supply both network values from the
+wallet's trusted configuration. See the [payment QR format](../specs/payment_qr.md).
+
+```swift
+let digits = try PaymentQRV1.encode(
+    networkId: networkId, chainDiscriminant: chainDiscriminant,
+    accountId: recipientI105, amount: "12.5",
+    assetDefinitionId: assetDefinitionId, description: "Coffee"
+)
+let request = try PaymentQRV1.decode(
+    scannedDigits, expectedNetworkId: networkId, chainDiscriminant: chainDiscriminant
+)
+```
+
+Supply at least one of the three payment fields. An amount requires a canonical
+Base58 asset definition ID and exact positive Quantity text (`"12.5"` is valid,
+`"12.50"` is refused). The description takes 1–128 UTF-8 bytes. The decoder
+checks the genesis hash and renders the 50-byte recipient with the configured
+I105 sentinel. A checksum detects accidental damage. Treat all scanned fields as
+untrusted and confirm the recipient, asset and amount before signing separately.
+Decoding never signs or submits a transaction.
+
 ### Pipeline submission defaults
 
 `IrohaSDK` posts signed payloads to `/v1/pipeline/transactions` and polls
@@ -2266,18 +2312,19 @@ Swift concurrency is not an option.
 
 The runtime changes only through governed change sets (`ChangeSetV1`): SORA Parliament
 schedules a change set that moves the committed selection from its predecessor to its
-successor at an effective height. `listRuntimeUpgrades()` returns the committed selection and
-its identity, the attesting committee and digest, and every recorded change set with its
-status (`scheduled`, `activated`, `lapsed` or `cancelled`) and frozen notice; each record also
-keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
+successor. `listRuntimeUpgrades()` returns the committed selection and its identity, the
+next block's committee and every recorded change set with its status (`scheduled`,
+`activated`, `lapsed` or `cancelled`), frozen notice and `supportWindowBlocks`. Each record
+also keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
 `cancelRuntimeUpgrade(idHex:)` draft the Parliament proposal for local signing. While the
 universal root commits a `runtime_provenance_policy_v1`, a proposal that schedules a change set
 needs `ToriiRuntimeChangeSetEndorsement`s from its threshold of distinct trusted release
 signers (`iroha runtime upgrade endorse` prints one); a root without that policy takes none. All three are operator routes and require the
 client's `ToriiOperatorSigningContext` (see the operator context below); without it they fail
-before any request is sent. Nothing activates a change set by request: at the start of its
-effective height it activates when every committee member attested it, its notice elapsed and
-it still applies to the committed selection, and lapses otherwise.
+before any request is sent. The support window starts at `effectiveHeight` and lasts
+`supportWindowBlocks` blocks. Activation at block start requires elapsed notice, support
+from every member of that height’s committee and a change that still applies to the
+committed selection. A change still waiting at the end of its window lapses.
 
 ```swift
 if #available(iOS 15, macOS 12, *) {

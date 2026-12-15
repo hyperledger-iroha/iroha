@@ -29,9 +29,10 @@ mapping. The separately selected C10 profile has its own schedule, described in
   proved IVM, deployed contract calls, and mixed batches) its complete
   signature-bound gas limit. Missing bounds fail queue admission instead of
   becoming zero-cost work. Native-only executables retain deterministic ISI
-  metering. Lane selection applies these costs to the on-chain
-  `ivm_gas_limit_per_block` budget; no environment-derived gas fallback
-  exists.
+  metering. Execution charges these costs against the on-chain
+  `ivm_gas_limit_per_block` budget and rejects a transaction that exceeds the
+  block's remaining gas. Proposal assembly and lane selection do not yet
+  reserve gas (roadmap N0); no environment-derived gas fallback exists.
 - A trigger batch likewise uses one shared deterministic budget: the remaining
   block budget when it is configured, or the existing default trigger cap when
   block gas is unlimited. The cap applies to the batch as a whole, not once per

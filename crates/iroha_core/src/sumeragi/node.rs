@@ -462,7 +462,7 @@ pub enum ReplayError {
     /// The serialized original execution or completion acknowledgement did not finish.
     #[error(transparent)]
     Execution(super::driver::traits::PublicationError),
-    /// The final cold World-root check could not acquire its original storage or rejected content.
+    /// The final cold State check rejected content or met a local refusal other than capacity.
     #[error(transparent)]
     StateRoot(crate::state::WorldStateVerificationError),
 }
@@ -519,6 +519,33 @@ pub enum NodeError {
     IngressThread(#[source] std::io::Error),
 }
 
+/// Check only the active signing key before any installation or one-shot assertion.
+/// Preserve a typed invalid-init refusal through the daemon's startup error chain.
+#[expect(
+    clippy::result_large_err,
+    reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+)]
+pub(in crate::sumeragi) fn guard_signing_key(
+    gate: &super::driver::NodeGate,
+    records: &Arc<FileRecordStore>,
+    key: &PublicKey,
+    driver: &DriverConfig,
+) -> Result<(), NodeError> {
+    gate.bind_signing_key(records, key, driver.backoff)
+        .map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::records::ContradictedKey>())
+            {
+                NodeError::Driver(super::driver::DriverError::Config(
+                    iroha_sumeragi::api::ConfigError::InvalidInit(super::records::CONTRADICTED_KEY),
+                ))
+            } else {
+                NodeError::Input(error.to_string())
+            }
+        })
+}
+
 fn node_policy_error(error: crate::execution_attempt::ExecutionAttemptError<String>) -> NodeError {
     match error {
         crate::execution_attempt::ExecutionAttemptError::Rejected(message) => {
@@ -527,6 +554,20 @@ fn node_policy_error(error: crate::execution_attempt::ExecutionAttemptError<Stri
         crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
             NodeError::Deferred(reason)
         }
+    }
+}
+
+/// A failed restart State check at `height` (§16.5 P5, P6). A typed deferral, or a refusal of
+/// the node's pool or allocator to hold the cold image, says nothing about the State: the node
+/// defers. Any other failure, including a State that disagrees with its certified root, fails
+/// replay.
+fn state_root_error(height: u64, reason: crate::state::WorldStateVerificationError) -> NodeError {
+    match reason.into_local_deferral() {
+        Ok(deferred) => NodeError::Deferred(deferred),
+        Err(reason) => NodeError::Replay {
+            height,
+            reason: ReplayError::StateRoot(reason),
+        },
     }
 }
 
@@ -766,10 +807,7 @@ fn prepare_with_checkpoint_writer_inner(
     let phase_started = std::time::Instant::now();
     state
         .verify_replayed_state_commitment()
-        .map_err(|reason| NodeError::Replay {
-            height: stored.max(GENESIS_HEIGHT),
-            reason: ReplayError::StateRoot(reason),
-        })?;
+        .map_err(|reason| state_root_error(stored.max(GENESIS_HEIGHT), reason))?;
     let state_root_elapsed = phase_started.elapsed();
     let phase_started = std::time::Instant::now();
     admit_window(state, crypto, stored.max(GENESIS_HEIGHT)).map_err(NodeError::Input)?;
@@ -957,10 +995,17 @@ fn prepare_restored(
     let authenticated = inputs
         .state
         .authenticate_restored_keyed_state()
-        .map_err(|reason| NodeError::Replay {
-            height,
-            reason: ReplayError::StateRoot(reason),
-        })?;
+        .map_err(|reason| state_root_error(height, reason))?;
+    // An earlier replay can leave a valid published prefix on this temporary
+    // State. It cannot supply evidence of a snapshot start on a later check.
+    if isolated_source.is_some()
+        && !authenticated
+        && !cfg!(all(test, sumeragi_core_mutation = "HC899"))
+    {
+        return Err(NodeError::Input(
+            "isolated replay requires a fresh authenticated snapshot claim".into(),
+        ));
+    }
     // A local snapshot signature authenticates bytes, not consensus State. Only
     // the verified complete claim may advance the durable history boundary.
     // This also applies to a copied-store replay without adoption configuration.
@@ -971,7 +1016,9 @@ fn prepare_restored(
             .latest_block_creation_time_ms_fast()
             .unwrap_or(0),
     );
-    if let Some(boundary) = restored_boundary {
+    if (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC898")))
+        && let Some(boundary) = restored_boundary
+    {
         inputs
             .state
             .kura()
@@ -1284,7 +1331,7 @@ impl Prepared {
         let key =
             core_key(key_pair.public_key()).map_err(|error| NodeError::Key(error.to_string()))?;
         let budget = state.ivm_execution_budget();
-        let mut keys: Vec<(PublicKey, bool)> = vec![(key, false)];
+        let mut keys: Vec<(PublicKey, bool)> = vec![(key.clone(), false)];
         for retired in &config.retired_keys {
             keys.push((
                 core_key(retired).map_err(|error| NodeError::Key(error.to_string()))?,
@@ -1295,6 +1342,7 @@ impl Prepared {
             FileRecordStore::open(&config.records_dir, &config.installation_log)
                 .map_err(|error| NodeError::Input(error.to_string()))?,
         );
+        guard_signing_key(&node_gate, &records, &key, &driver)?;
         let assertion = FreshKeyAssertion::from_operator_flag(config.assert_fresh_key);
         let found = install(
             &*records,
@@ -1373,13 +1421,8 @@ impl Prepared {
         );
         let signer =
             KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
-        let (_, beacon_key) = key_pair
-            .public_key()
-            .try_to_bytes()
+        let beacon_key = super::crypto::core_key(key_pair.public_key())
             .map_err(|error| NodeError::Key(error.to_string()))?;
-        let beacon_key: [u8; 48] = beacon_key.try_into().map_err(|_| {
-            NodeError::Key("native beacon identity must be the actual BLS key".into())
-        })?;
         let beacon_readiness = executor
             .attach_beacon(instance, Some(beacon_key), beacon_signer)
             .map_err(NodeError::from)?;
@@ -2002,6 +2045,15 @@ mod tests {
         payload_retry_interval_ms: u64,
         extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
     ) -> NodeTestChain {
+        chain_with_world(validators, payload_retry_interval_ms, extra, initial_world)
+    }
+
+    fn chain_with_world(
+        validators: u8,
+        payload_retry_interval_ms: u64,
+        extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
+        world: impl FnOnce() -> World,
+    ) -> NodeTestChain {
         // The global logger's actor must outlive each synchronous node fixture.
         // Keep its actual reactor alive even when this is the first selected test.
         static LOGGER_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
@@ -2103,7 +2155,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (genesis, _, _, _) = super::super::test_chain::prepare_configured_genesis(
-            initial_world(),
+            world(),
             &chain_id,
             &SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
             &custody,
@@ -2141,8 +2193,17 @@ mod tests {
     }
 
     fn empty_state(chain_id: &ChainId, genesis: &SignedBlock, kura: &Arc<Kura>) -> Arc<State> {
+        empty_state_with_world(initial_world(), chain_id, genesis, kura)
+    }
+
+    fn empty_state_with_world(
+        world: World,
+        chain_id: &ChainId,
+        genesis: &SignedBlock,
+        kura: &Arc<Kura>,
+    ) -> Arc<State> {
         let state = Arc::new(State::new_with_chain_and_network_id_for_testing(
-            initial_world(),
+            world,
             Arc::clone(kura),
             LiveQueryStore::start_test(),
             chain_id.clone(),
@@ -2218,39 +2279,7 @@ mod tests {
             .zip(states)
             .enumerate()
             .map(|(index, (disk, state))| {
-                let key_pair = chain.keys[index].clone();
-                let (_, time_source) = TimeSource::new_mock(Duration::ZERO);
-                let queue = Arc::new(Queue::test(
-                    iroha_config::parameters::actual::Queue::default(),
-                    &time_source,
-                ));
-                let node = start(NodeInputs {
-                    state: Arc::clone(&state),
-                    queue: Arc::clone(&queue),
-                    events: tokio::sync::broadcast::channel(1024).0,
-                    net: Arc::new(MemNet {
-                        from: core_key(key_pair.public_key()).expect("BLS key"),
-                        registry: Arc::clone(&registry),
-                    }),
-                    key_pair,
-                    beacon_signer: None,
-                    genesis: Some(chain.genesis.clone()),
-                    genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-                    consensus_mode: ConsensusMode::Permissioned,
-                    config: NodeConfig {
-                        records_dir: disk.dir.path().join("records"),
-                        installation_log: disk.dir.path().join("keys").join("installation.log"),
-                        bodies_dir: disk.dir.path().join("bodies"),
-                        local: SumeragiLocalOverrides::default(),
-                        assert_fresh_key: fresh,
-                        retired_keys: Vec::new(),
-                    },
-                    observer: Arc::new(PrintObserver(index)),
-                    driver: DriverConfig::default(),
-                })
-                .expect("start");
-                assert!(node.handle().startup_recovery().is_ready());
-                Validator { node, state, queue }
+                start_validator(chain, index, disk, fresh, state, &registry)
             })
             .collect::<Vec<_>>();
         let mut peers = registry.0.lock();
@@ -2262,6 +2291,49 @@ mod tests {
         }
         drop(peers);
         validators
+    }
+
+    fn start_validator(
+        chain: &NodeTestChain,
+        index: usize,
+        disk: &Disk,
+        fresh: bool,
+        state: Arc<State>,
+        registry: &Arc<Registry>,
+    ) -> Validator {
+        let key_pair = chain.keys[index].clone();
+        let (_, time_source) = TimeSource::new_mock(Duration::ZERO);
+        let queue = Arc::new(Queue::test(
+            iroha_config::parameters::actual::Queue::default(),
+            &time_source,
+        ));
+        let node = start(NodeInputs {
+            state: Arc::clone(&state),
+            queue: Arc::clone(&queue),
+            events: tokio::sync::broadcast::channel(1024).0,
+            net: Arc::new(MemNet {
+                from: core_key(key_pair.public_key()).expect("BLS key"),
+                registry: Arc::clone(registry),
+            }),
+            key_pair,
+            beacon_signer: None,
+            genesis: Some(chain.genesis.clone()),
+            genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            consensus_mode: ConsensusMode::Permissioned,
+            config: NodeConfig {
+                records_dir: disk.dir.path().join("records"),
+                installation_log: disk.dir.path().join("keys").join("installation.log"),
+                bodies_dir: disk.dir.path().join("bodies"),
+                local: SumeragiLocalOverrides::default(),
+                assert_fresh_key: fresh,
+                retired_keys: Vec::new(),
+            },
+            observer: Arc::new(PrintObserver(index)),
+            driver: DriverConfig::default(),
+        })
+        .expect("start");
+        assert!(node.handle().startup_recovery().is_ready());
+        Validator { node, state, queue }
     }
 
     fn shutdown(validators: Vec<Validator>) {
@@ -2492,13 +2564,27 @@ mod tests {
         key: &KeyPair,
         message: &str,
     ) -> AcceptedTransaction<'static> {
+        accepted_instruction(
+            chain,
+            state,
+            key,
+            Log::new(Level::INFO, message.to_owned()).into(),
+        )
+    }
+
+    fn accepted_instruction(
+        chain: &NodeTestChain,
+        state: &State,
+        key: &KeyPair,
+        instruction: InstructionBox,
+    ) -> AcceptedTransaction<'static> {
         let network_id = NetworkId::from_genesis_hash(chain.genesis.hash());
         let builder = TransactionBuilder::new(
             network_id,
             AccountId::new(key.public_key().clone()),
             FeePaymentIntent::authority(Vec::new(), None),
         )
-        .with_instructions([Log::new(Level::INFO, message.to_owned())]);
+        .with_instructions([instruction]);
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());
@@ -2556,8 +2642,22 @@ mod tests {
         key: &KeyPair,
         message: &str,
     ) -> HashOf<TransactionEntrypoint> {
+        submit_instruction(
+            chain,
+            validators,
+            key,
+            Log::new(Level::INFO, message.to_owned()).into(),
+        )
+    }
+
+    fn submit_instruction(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        instruction: InstructionBox,
+    ) -> HashOf<TransactionEntrypoint> {
         let state = &validators.first().expect("a running validator").state;
-        let accepted = accepted_log_as(chain, state, key, message);
+        let accepted = accepted_instruction(chain, state, key, instruction);
         let hash = accepted.hash_as_entrypoint();
         for validator in validators {
             validator

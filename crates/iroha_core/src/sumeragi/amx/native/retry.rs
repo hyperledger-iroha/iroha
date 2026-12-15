@@ -94,6 +94,12 @@ impl NativeAmxLegPreparations {
         }
     }
 
+    /// Lend the original paid wire for a fresh byte comparison during output sealing.
+    /// This supplies no evidence about any later graph or its execution authority.
+    pub(crate) fn proposal_wire(&self) -> Option<&[u8]> {
+        Some(self.payload.charged_source(&self.pool)?.as_slice())
+    }
+
     /// A same-content substituted source or foreign pool is never reusable.
     /// State authority is reacquired by the native validator on every execution attempt.
     pub(crate) fn matches_original(
@@ -453,6 +459,18 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
                 None => self.bank.pending = None,
             }
             self.bank.staged = Some(CompletedOccurrence { leg, occurrence });
+            // The account IDs are inline. Observe their addresses only after the
+            // move into the original retry slot, before the first execution borrow.
+            #[cfg(test)]
+            {
+                let owner = &self.bank.staged.as_ref().expect("just staged").leg;
+                super::retry_probe::decoded(
+                    &original.payload,
+                    owner.canonical(),
+                    owner.allocation_bytes().unwrap(),
+                    budget,
+                );
+            }
         }
         let slot = self
             .bank

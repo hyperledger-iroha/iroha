@@ -467,6 +467,7 @@ impl FileLaneBlockStore {
                     return Ok(Some(CommittedLaneBlock {
                         block_hash: pending.read.qc.block_hash,
                         result: pending.read.qc.result,
+                        payload_len: pending.read.body.header().payload_len,
                         batch,
                     }));
                 }

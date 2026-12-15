@@ -107,6 +107,35 @@ fn byte_element_values(body: &[u8], flags: u8) -> impl Iterator<Item = u8> + '_ 
         .map(move |element| element[stride - 1])
 }
 
+/// Inspect an exact body of individually framed bytes after the caller admitted its count.
+///
+/// This coalesces only the stateless per-field check of repeated `inspect_len_from_slice`.
+/// The caller owns the original sequence charge, destination and any depth checks.
+/// Dense layouts, insufficient field ceilings and malformed bodies return `None` without
+/// recording access. The caller must then perform its ordinary ordered walk, which
+/// determines the first rejection and preserves any already written prefix.
+#[doc(hidden)]
+pub fn inspect_framed_byte_elements(
+    body: &[u8],
+    count: usize,
+) -> Option<impl Iterator<Item = u8> + '_> {
+    let flags = effective_layout_flags();
+    let stride = byte_element_stride(flags);
+    if is_dense_layout_code(flags)
+        || count.checked_mul(stride)? != body.len()
+        || budget_scope::tightest_limits().field_bytes < 1
+        || !canonical_byte_element_body(body, flags)
+    {
+        return None;
+    }
+    if count != 0 {
+        // The last prefix reaches furthest. Inspecting the prefixes alone leaves the
+        // final byte for the enclosing decoder's own payload consumption policy.
+        record_slice_access(&body[body.len() - stride..], stride - 1);
+    }
+    Some(byte_element_values(body, flags))
+}
+
 /// Decode an element-framed `[u8; N]` value whose framing is canonical.
 ///
 /// Returns `Ok(None)` without side effects for any other input; the per-element decoder then
@@ -251,15 +280,23 @@ pub fn visit_binary_sequence_with_count(
     bytes: &[u8],
     flags: u8,
     count: usize,
-    mut visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
+    visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
 ) -> Result<usize, Error> {
     validate_layout_code(flags)?;
     require_context_layout(flags)?;
-    let (declared_count, mut offset) = inspect_seq_len_slice_with_flags(bytes, flags)?;
-    if declared_count != count {
-        return Err(Error::LengthMismatch);
-    }
-    validate_binary_sequence_reservation(bytes, flags, count)?;
+    let offset = validate_binary_sequence_reservation(bytes, flags, count)?;
+    visit_reserved_sequence(bytes, flags, count, offset, visit)
+}
+
+/// Walk the original slice after layout, count and minimum extent checks.
+/// Each length still incurs its own field and allocation checks in input order.
+pub(super) fn visit_reserved_sequence(
+    bytes: &[u8],
+    flags: u8,
+    count: usize,
+    mut offset: usize,
+    mut visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
+) -> Result<usize, Error> {
     for _ in 0..count {
         let tail = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
         let (elem_len, header_len) = read_len_from_slice_with_flags(tail, flags)?;
@@ -290,6 +327,36 @@ mod tests {
     }
 
     #[test]
+    fn framed_byte_inspection_tracks_only_prefixes_and_leaves_rejections_to_the_caller() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let bytes = encode(&[0x11, 0x22, 0x33]);
+            let body = &bytes[8..];
+            let _payload = PayloadCtxGuard::enter(&bytes);
+            let limits = DecodeLimits::new(3, 0, 3, 3, 0);
+            with_decode_limits_scope(limits, || {
+                assert!(inspect_framed_byte_elements(body, 3).is_none());
+            });
+            assert!(inspect_framed_byte_elements(body, usize::MAX).is_none());
+            assert!(inspect_framed_byte_elements(body, 2).is_none());
+            assert!(inspect_framed_byte_elements(&body[1..], 3).is_none());
+            assert_eq!(payload_ctx_max_access(), Some(0));
+            assert_eq!(
+                inspect_framed_byte_elements(body, 3)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                [0x11, 0x22, 0x33],
+            );
+            assert_eq!(payload_ctx_max_access(), Some(bytes.len() - 1));
+            let mut bad = body.to_vec();
+            bad[body.len() - 2] = 0x80;
+            assert!(inspect_framed_byte_elements(&bad, 3).is_none());
+        }
+        let _flags = DecodeFlagsGuard::enter(DENSE_LAYOUT_CODE);
+        assert!(inspect_framed_byte_elements(&[1, 3], 1).is_none());
+    }
+
+    #[test]
     fn caller_storage_matches_generic_sequence_under_every_advertised_layout() {
         for flags in [0, header_flags::COMPACT_LEN] {
             let _flags = DecodeFlagsGuard::enter(flags);
@@ -317,6 +384,83 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn planned_count_width_and_cumulative_charges_match_the_checked_visitor() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            for count in [0_usize, 1, 127, 128] {
+                let mut bytes = Vec::new();
+                write_seq_len(&mut bytes, count as u64).unwrap();
+                for i in 0..count {
+                    write_len_to_vec_with_flags(&mut bytes, 2, flags);
+                    bytes.extend_from_slice(&(i as u16).to_le_bytes());
+                }
+                let used = bytes.len();
+                bytes.push(0xff);
+                let cost = count * (1 + core::mem::size_of::<SequenceSpan>() + 2);
+                let limits = DecodeLimits::new(count, 2, count, cost, 8);
+                let (plan, usage) =
+                    with_decode_limits_measured(limits, || plan_binary_sequence(&bytes, flags));
+                let plan = plan.unwrap();
+                assert_eq!(plan.used, used);
+                assert_eq!(usage.total_elements(), count);
+                assert_eq!(usage.total_allocated_bytes(), cost);
+
+                let mut visited = Vec::new();
+                let consumed = visit_binary_sequence_with_count(&bytes, flags, count, |span| {
+                    visited.push(span);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(visited, plan.spans);
+                let (values, consumed) =
+                    decode_element_sequence_from_slice_serial::<u16>(&bytes).unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(values, (0..count as u16).collect::<Vec<_>>());
+                let mut seen = 0_u16;
+                let consumed = decode_sequence_elements::<u16, _>(&bytes, |value| {
+                    assert_eq!(value, seen);
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(usize::from(seen), count);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_charges_span_storage_before_reading_an_incomplete_element() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 1).unwrap();
+            write_len_to_vec_with_flags(&mut bytes, 2, flags);
+            bytes.push(0x11);
+            let span = 1 + core::mem::size_of::<SequenceSpan>();
+            let plan = |budget| {
+                with_decode_limits_measured(DecodeLimits::new(1, 2, 1, budget, 8), || {
+                    plan_binary_sequence(&bytes, flags)
+                })
+            };
+            let (result, usage) = plan(span - 1);
+            assert!(
+                matches!(result, Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == span as u64)
+            );
+            assert_eq!(usage.total_allocated_bytes(), 1);
+            let (result, usage) = plan(span);
+            assert!(
+                matches!(result, Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == (span + 2) as u64)
+            );
+            assert_eq!(usage.total_allocated_bytes(), span);
+            let (result, usage) = plan(span + 2);
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+            assert_eq!(usage.total_allocated_bytes(), span + 2);
         }
     }
 

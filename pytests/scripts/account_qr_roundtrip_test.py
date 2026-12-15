@@ -166,6 +166,7 @@ def test_malformed_svg_documents_are_refused():
         "no square view box": svg.replace(
             f'viewBox="0 0 {total} {total}"', f'viewBox="0 0 {total} 9"'
         ),
+        "view box leaves": svg.replace(f"0 0 {total} {total}", "0 0 189 189"),
         "no module path": svg.replace("<path d=", "<path data="),
         "other than unit module squares": svg.replace("h1v1h-1z", "h2v1h-2z", 1),
         "lies in the quiet zone": svg.replace('<path d="', '<path d="M0,0h1v1h-1z'),
@@ -196,10 +197,29 @@ def test_format_and_version_words_match_the_standard():
     assert [qr.raw_codeword_count(version) for version in (1, 7, 40)] == [26, 196, 3706]
 
 
+@pytest.mark.parametrize("version,count", [(9, b"\x03"), (10, b"\x00\x03")])
+def test_utf8_eci_and_byte_segment_are_the_entire_payload(version, count):
+    body = "ア".encode("utf-8")
+    segment = b"\x71\xa4" + count + body
+    assert qr._account_segment(segment, version) == body
+    assert qr._account_segment(segment + bytes.fromhex("00ec11ec"), version) == body
+    for malformed in (
+        b"\x40" + count + body,  # missing ECI
+        b"\x71\x94" + count + body,  # another character set
+        segment[:-1],
+        segment[:-1] + b"\xff",
+        segment + b"\x40",
+        segment + b"\x00\x11",
+    ):
+        with pytest.raises(qr.QrReadError):
+            qr._account_segment(malformed, version)
+
+
 def test_block_tables_fill_every_version_exactly():
     # Level M data capacity in bytes for byte mode, versions 1 to 10 (ISO/IEC 18004 table 7).
     expected = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213]
     capacities = []
+    text_capacities = []
     for version in range(1, 41):
         for level in "LMQH":
             blocks = qr.ERROR_CORRECTION_BLOCKS[level][version]
@@ -209,7 +229,9 @@ def test_block_tables_fill_every_version_exactly():
             if level == "M" and version <= 10:
                 count_bits = 8 if version <= 9 else 16
                 capacities.append((data * 8 - 4 - count_bits) // 8)
+                text_capacities.append((data * 8 - 16 - count_bits) // 8)
     assert capacities == expected
+    assert text_capacities == [value - 1 for value in expected]
 
 
 def test_endpoint_response_is_checked_against_its_own_fields():
@@ -224,8 +246,23 @@ def test_endpoint_response_is_checked_against_its_own_fields():
         "qr_version": symbol["version"],
         "svg": sample["svg"],
     }
+    for key, invalid in (("literal", None), ("network_prefix", True), ("network_prefix", 65536),
+                         ("modules", "192"), ("svg", []), ("qr_version", 7.0)):
+        with pytest.raises(qr.QrReadError, match=key):
+            qr.check_response({**body, key: invalid})
+    for changes in (
+        {"network_prefix": 369},
+        {"modules": 193},
+        {"svg": body["svg"].replace('width="192"', 'width="193"')},
+        {"svg": body["svg"].replace("</svg>", '<rect width="192" height="192"/></svg>')},
+    ):
+        assert qr.check_response({**body, **changes})[1]
     read, problems = qr.check_response(body)
     assert problems == [] and read.version == symbol["version"]
+    with pytest.raises(qr.QrReadError, match="unexpected"):
+        qr.check_response({**body, "address_format": "i105"})
+    with pytest.raises(qr.QrReadError, match="duplicate"):
+        qr.parse_response(b'{"modules":192,"modules":192}')
     _, problems = qr.check_response({**body, "qr_version": symbol["version"] + 1})
     assert any("the response says" in problem for problem in problems)
     _, problems = qr.check_response({**body, "error_correction": "H"})
@@ -261,6 +298,8 @@ def test_command_line_reports_success_and_failure(tmp_path, capsys):
                 "canonical_id": symbol["literal"],
                 "literal": symbol["literal"],
                 "error_correction": "M",
+                "modules": 192,
+                "network_prefix": 753,
                 "qr_version": symbol["version"],
                 "svg": sample["svg"],
             }

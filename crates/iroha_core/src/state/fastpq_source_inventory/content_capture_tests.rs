@@ -678,6 +678,123 @@ fn foreign_output_binding_cannot_replace_the_original_completed_capture() {
 }
 
 #[test]
+fn immutable_transcripts_share_only_the_original_unmetered_verification() {
+    use super::public_seal::BUNDLE_SEAL_PASSES as passes;
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    with_native_capture_source(
+        true,
+        |_state, mut block, _recording, mut native_source, _source| {
+            finalized_source(&mut block, &mut native_source);
+            let inventory = block
+                .verified_fastpq_source_inventory_for_capture()
+                .unwrap();
+            passes.set(0);
+            block.capture_exec_witness().unwrap();
+            let mut captured = block.take_exec_witness().unwrap();
+            captured.verify_source_binding().unwrap();
+            assert_eq!(passes.get(), 1, "one full pass on the assembled bundles");
+
+            // An equal allocation has no right to reuse the original check.
+            let mut other = (*inventory).clone();
+            captured.verify_transcripts_for(&other).unwrap();
+            assert_eq!(passes.get(), 2);
+            other.transcript_seal.digest = Hash::new(b"substituted inventory");
+            assert!(captured.verify_transcripts_for(&other).is_err());
+            assert_eq!(passes.get(), 3);
+
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+                captured.verify_source_binding().unwrap();
+            });
+            assert_eq!(passes.get(), 4);
+            // Bounded encoding refuses the generic canonical frame writer
+            // used by the public seal. Both the raw and retained paths must
+            // preserve that sticky source refusal, even with ample work left.
+            for original in [false, true] {
+                let result = with_bounded_encode_work(
+                    EncodeWorkLimits {
+                        max_frame_bytes: 1 << 20,
+                        max_byte_visits: usize::MAX,
+                        max_operations: usize::MAX,
+                        max_depth: 128,
+                    },
+                    || {
+                        let check = if original {
+                            captured.verify_source_binding()
+                        } else {
+                            inventory.verify_ordinary_witness_bundles(&captured.fastpq_transcripts)
+                        };
+                        assert!(check.is_err());
+                        Ok(())
+                    },
+                );
+                assert!(matches!(
+                    result,
+                    Err(norito::core::BoundedEncodeWorkError::Refused(
+                        norito::core::EncodeWorkRefusal::Source
+                    ))
+                ));
+            }
+            assert_eq!(passes.get(), 6);
+            {
+                let mut depth: Vec<_> = (0..norito::core::MAX_VALUE_NESTING_DEPTH)
+                    .map(|_| norito::core::EncodeValueDepthGuard::enter().unwrap())
+                    .collect();
+                depth.reverse(); // Release nested guards from the innermost scope out.
+
+                assert!(captured.verify_source_binding().is_err());
+            }
+            assert_eq!(passes.get(), 7);
+            captured.offer_reconstructed_tamper_for_test(|wire| {
+                change_public_content(&mut wire.fastpq_transcripts[0].transcripts[0], true);
+            });
+            assert!(
+                captured
+                    .verify_source_binding()
+                    .unwrap_err()
+                    .contains("public content differs")
+            );
+            assert_eq!(passes.get(), 8);
+        },
+    );
+}
+
+#[test]
+fn captured_witness_binding_rechecks_metered_and_reconstructed_wires() {
+    with_native_capture_source(
+        true,
+        |_state, mut block, _recording, mut native_source, _source| {
+            stage_marker_and_membership(&mut block);
+            seal_native_source(&mut block, &mut native_source).unwrap();
+            block.capture_exec_witness().unwrap();
+            let mut captured = block.take_exec_witness().unwrap();
+            let bind = |block: &mut crate::state::StateBlock<'_>,
+                        captured: &crate::state::CapturedExecWitness| {
+                let direct = block.bind_captured_execution_output_witness(captured);
+                let metered = norito::with_decode_limits_scope(
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+                    || block.bind_captured_execution_output_witness(captured),
+                );
+                assert_eq!(direct, metered);
+                direct
+            };
+            bind(&mut block, &captured).unwrap();
+            captured.offer_reconstructed_tamper_for_test(|wire| {
+                wire.writes
+                    .push(iroha_data_model::block::consensus::ExecKv {
+                        key: b"altered-binding".to_vec(),
+                        value: vec![1],
+                    });
+            });
+            assert_eq!(
+                bind(&mut block, &captured).unwrap_err(),
+                "captured execution witness changed after sealing"
+            );
+        },
+    );
+}
+
+#[test]
 fn interrupted_capture_restores_prior_lane_seal_and_latches_publication_failure() {
     use crate::state::{
         exec_witness_capture::WitnessCaptureGuard, output_capacity::ExecutionOutputPlanState,

@@ -416,6 +416,7 @@ impl NativeProvider {
                     .unwrap(),
                 predecessor: None,
             },
+            council_history: Vec::new(),
             provider: ProviderAdmissionHeadProofV1 {
                 head: encode_history_value(&head(
                     norito::encode_canonical(&envelope).unwrap(),
@@ -858,6 +859,39 @@ async fn generated_tls_server_shutdown_is_bounded_without_consuming_responses() 
         BTreeMap::from([("/never-requested".into(), vec![1])]),
     );
     assert_eq!(server.finish().await, (0, 1));
+}
+
+#[test]
+fn generated_transport_keeps_the_admitted_provider_during_a_council_pause() {
+    let identity = Identity::new(&host());
+    let now = now_ms();
+    let mut native = NativeProvider::new(&material(&identity, 443, now), now);
+    let proof = &mut native.proof;
+    let previous = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
+    let previous_policy: ProviderAdmissionCouncilPolicyV1 =
+        norito::decode_canonical(&previous.material).unwrap();
+    let paused = ProviderAdmissionCouncilPolicyV1 {
+        revision: 2,
+        predecessor_policy_digest: Some(previous_policy.canonical_digest().unwrap()),
+        paused: true,
+        ..previous_policy
+    };
+    let record = AdmissionHistoryRecordV1 {
+        revision: 2,
+        predecessor: Some(previous.canonical_digest().unwrap()),
+        material: norito::encode_canonical(&paused).unwrap(),
+        height: native.native.next_header().height().get(),
+        recorded_at_unix_ms: now,
+        genesis_origin: None,
+        ..previous
+    };
+    proof.council.predecessor = Some(std::mem::replace(
+        &mut proof.council.head,
+        encode_history_value(&record).unwrap(),
+    ));
+    rebuild(proof, provider());
+    native.block = certify(&mut native.native, proof, now);
+    native.authenticate();
 }
 
 #[test]

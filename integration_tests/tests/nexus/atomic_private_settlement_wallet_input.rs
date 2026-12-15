@@ -1,7 +1,8 @@
 //! Construct authorized inputs for the genuine note funded by the network fixture.
 use super::*;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
-    AtomicPrivateSettlementAuthorizedWalletLegV1, plan_atomic_private_settlement_initial_inputs_v1,
+    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementInputSecretV1,
+    plan_atomic_private_settlement_initial_inputs_v1,
     prepare_atomic_private_settlement_authorization_inputs_v1,
 };
 use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
@@ -36,61 +37,18 @@ pub(super) fn authorize_with_account_leg(
     )>,
     addresses: Option<&[NoteAddress; 3]>,
 ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
-    let material = |index, purpose: &[u8]| {
-        note_material(
-            intent,
-            ordinal,
-            governance,
-            account.map(|(leg, _)| leg),
-            addresses,
-            index,
-            purpose,
-        )
-    };
-    let spending_secrets = [
-        funding.spending_secret,
-        account
-            .and_then(|(leg, _)| leg.fee.as_ref().map(|fee| fee.1))
-            .unwrap_or_else(|| material(1, b"input-spending-secret")),
-    ];
-    let mut input_openings = vec![
-        funding.opening,
-        note(
-            &material,
-            b"input-note",
-            1,
-            false,
-            0,
-            derive_note_authority_v1(&spending_secrets[1])?,
-        ),
-    ];
-    if let Some((leg, _)) = account
-        && let Some((opening, _)) = &leg.fee
-    {
-        input_openings[1] = opening.clone();
-    }
-    let nullifiers = prepare_atomic_private_settlement_authorization_inputs_v1(
-        intent,
-        ordinal as u8,
-        &mut input_openings,
-        &spending_secrets,
-    )?;
-    ensure!(
-        account.map_or(
-            input_openings[0].commitment == funding.input_commitments[0],
-            |(leg, _)| input_openings[0].commitment == leg.principal.commitment
-        ),
-        "cold wallet replaced the already funded positive note"
-    );
-    let plaintext = sign_wallet_leg(
+    let expected = account.map_or(funding.input_commitments[0], |(leg, _)| {
+        leg.principal.commitment
+    });
+    let (plaintext, spending_secrets) = authorize_openings(
         intent,
         ordinal,
         governance,
         data,
+        (funding.opening, funding.spending_secret),
+        expected,
         account,
         addresses,
-        input_openings,
-        nullifiers,
     )?;
     let mut inputs = plan_atomic_private_settlement_initial_inputs_v1(
         governance.body.pool_id,
@@ -99,9 +57,7 @@ pub(super) fn authorize_with_account_leg(
     )?;
     if account.is_some() {
         use iroha_core_privacy::privacy_engines::{
-            atomic_private_settlement::{
-                AtomicPrivateSettlementInputSecretV1, atomic_private_settlement_program_id_v1,
-            },
+            atomic_private_settlement::atomic_private_settlement_program_id_v1,
             proof_managed_accumulator::{
                 build_proof_managed_frontier_v1, private_settlement_funding_path_v1,
             },
@@ -136,6 +92,104 @@ pub(super) fn authorize_with_account_leg(
     Ok(AtomicPrivateSettlementAuthorizedWalletLegV1::new(
         plaintext, inputs,
     ))
+}
+
+/// Authorize a note from a larger activation tree using its verified inclusion path.
+pub(super) fn authorize_funded_leg(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: usize,
+    governance: &PrivateSettlementPoolGovernanceV1,
+    data: &PrivateSettlementLegPrivateData,
+    opening: PrivateSettlementAuditNoteOpeningV1,
+    spending_secret: [u8; 32],
+    plan_inputs: impl FnOnce([[u8; 32]; 2]) -> Result<[AtomicPrivateSettlementInputSecretV1; 2]>,
+) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
+    let expected = opening.commitment;
+    let (plaintext, spending_secrets) = authorize_openings(
+        intent,
+        ordinal,
+        governance,
+        data,
+        (opening, spending_secret),
+        expected,
+        None,
+        None,
+    )?;
+    Ok(AtomicPrivateSettlementAuthorizedWalletLegV1::new(
+        plaintext,
+        plan_inputs(spending_secrets)?,
+    ))
+}
+
+/// Bind the payer and view keys to the funded note before attaching membership paths.
+#[allow(clippy::too_many_arguments)]
+fn authorize_openings(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: usize,
+    governance: &PrivateSettlementPoolGovernanceV1,
+    data: &PrivateSettlementLegPrivateData,
+    (opening, spending_secret): (PrivateSettlementAuditNoteOpeningV1, [u8; 32]),
+    expected_commitment: PrivacyCommitmentV1,
+    account: Option<(
+        &account_payment::Leg,
+        &iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+    )>,
+    addresses: Option<&[NoteAddress; 3]>,
+) -> Result<(PrivateSettlementAuditPlaintextV1, [[u8; 32]; 2])> {
+    let material = |index, purpose: &[u8]| {
+        note_material(
+            intent,
+            ordinal,
+            governance,
+            account.map(|(leg, _)| leg),
+            addresses,
+            index,
+            purpose,
+        )
+    };
+    let spending_secrets = [
+        spending_secret,
+        account
+            .and_then(|(leg, _)| leg.fee.as_ref().map(|fee| fee.1))
+            .unwrap_or_else(|| material(1, b"input-spending-secret")),
+    ];
+    let mut input_openings = vec![
+        opening,
+        note(
+            &material,
+            b"input-note",
+            1,
+            false,
+            0,
+            derive_note_authority_v1(&spending_secrets[1])?,
+        ),
+    ];
+    if let Some((leg, _)) = account
+        && let Some((opening, _)) = &leg.fee
+    {
+        input_openings[1] = opening.clone();
+    }
+    let nullifiers = prepare_atomic_private_settlement_authorization_inputs_v1(
+        intent,
+        ordinal as u8,
+        &mut input_openings,
+        &spending_secrets,
+    )?;
+    ensure!(
+        input_openings[0].commitment == expected_commitment,
+        "cold wallet replaced the already funded positive note"
+    );
+    let plaintext = sign_wallet_leg(
+        intent,
+        ordinal,
+        governance,
+        data,
+        account,
+        addresses,
+        input_openings,
+        nullifiers,
+    )?;
+    Ok((plaintext, spending_secrets))
 }
 
 fn note_material(

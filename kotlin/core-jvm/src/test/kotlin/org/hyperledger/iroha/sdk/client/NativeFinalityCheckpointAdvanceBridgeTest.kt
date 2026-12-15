@@ -78,16 +78,16 @@ class NativeFinalityCheckpointAdvanceBridgeTest {
             return bytes
         }
         val original = load("height-2-checkpoint.nrt",
-            "78b57a507345678836d943b1252f3f8078c32f55657ab6078b7e4347aabb6a6e")
+            "77c8bfa2db99641d22fbb3ffcb0d4753addbd96f51c62257e1f1a42da0594983")
         val promoted = load("advance/height-4-checkpoint.nrt",
-            "23e681cb4bbe4071447549e9777a3c14e887ff60971298859ea515b87989f291")
+            "b9731c766fbdd4324e5ba09d492d14ed2a03713703ca287406d8437bdd6016bd")
         val proofs = listOf(
             load("advance/proof-2.nrt",
-                "9fafe0cb209c18c102eccf4f8b2c3b0ee42d798cc036aea16450c6f66b13f19b"),
+                "b5b18d624c91b247028f3bf4b72af5abe6e923ffd925ffe502bfe6028b349b99"),
             load("advance/proof-3.nrt",
-                "9df3b69a7859b73505c01960a16ca03272b64801efc72eb27b430ad20317ae12"),
+                "0efd736c03ac067fb4f49045e6b9b633bdd010df2922f4d9a62a40ee034fe6ad"),
             load("advance/proof-4.nrt",
-                "3e15b9b30a88dcf0ba16ecb5db431d58040b38baa1196d4fe3e74fe4b1dda1f3"),
+                "1c32dab430d64f922f5bf78903cb653202188d4ab74b5736b3bd0c88579a9d01"),
         )
         val trustedNetwork = NetworkId.parse("hash:B8133AA4563578943322CA6D368C5D8E088A9957DBE02FDEC5187E04983915F1#115A")
         val trustedChain = "portable-native-fixture"

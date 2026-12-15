@@ -40,6 +40,14 @@ fn recipe() -> ChildRuntimeFoundationV1 {
 }
 
 fn source(scope: SumeragiRootScope, recipes: &[ChildRuntimeFoundationV1]) -> SignedBlock {
+    let parameters = recipes
+        .iter()
+        .map(|recipe| recipe.to_custom_parameter().unwrap())
+        .collect::<Vec<_>>();
+    signed_source(scope, &parameters)
+}
+
+fn signed_source(scope: SumeragiRootScope, parameters: &[CustomParameter]) -> SignedBlock {
     // Real signed registrations supply the same four-validator authority required by the
     // original-genesis route. Structural metadata alone cannot grant execution scope.
     let registrations = crate::sumeragi::test_chain::fixture_validators()
@@ -52,9 +60,11 @@ fn source(scope: SumeragiRootScope, recipes: &[ChildRuntimeFoundationV1]) -> Sig
             ))
             .into(),
         ))
-        .chain(recipes.iter().map(|recipe| {
-            SetParameter::new(Parameter::Custom(recipe.to_custom_parameter().unwrap())).into()
-        }))
+        .chain(
+            parameters
+                .iter()
+                .map(|parameter| SetParameter::new(Parameter::Custom(parameter.clone())).into()),
+        )
         .map(|instruction| {
             TransactionBuilder::new_genesis(
                 SAMPLE_GENESIS_ACCOUNT_ID.clone(),
@@ -92,12 +102,15 @@ fn only_the_unique_original_signed_child_recipe_selects_foundation() {
     let value = recipe();
     let block = source(scope(), std::slice::from_ref(&value));
     let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let selected = original.initial_child_runtime(&block).unwrap().unwrap();
-    assert_eq!(selected.recipe, value);
+    let selected = original
+        .initial_runtime_foundation(&block)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.recipe, Recipe::Child(value.clone()));
     assert_eq!(selected.scope, scope());
     assert!(
         original
-            .initial_child_runtime(&source(scope(), &[]))
+            .initial_runtime_foundation(&source(scope(), &[]))
             .is_err()
     );
     assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
@@ -109,7 +122,10 @@ fn only_the_unique_original_signed_child_recipe_selects_foundation() {
         let block = source(scope, &recipes);
         let original =
             authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-        assert_eq!(original.initial_child_runtime(&block).is_ok(), accepted);
+        assert_eq!(
+            original.initial_runtime_foundation(&block).is_ok(),
+            accepted
+        );
     }
 }
 
@@ -124,7 +140,10 @@ fn installation_binds_full_child_identity_and_rolls_back_with_failed_genesis() {
         NetworkId::from_genesis_hash(block.hash())
     );
     let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let selected = original.initial_child_runtime(&block).unwrap().unwrap();
+    let selected = original
+        .initial_runtime_foundation(&block)
+        .unwrap()
+        .unwrap();
     let state = state(&block);
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
@@ -132,12 +151,12 @@ fn installation_binds_full_child_identity_and_rolls_back_with_failed_genesis() {
         &block,
         |overlay| {
             let prepared = selected.prepare_installation(&block, overlay, &state, generation)?;
-            assert_eq!(prepared.authority.root.scope(), scope());
+            assert_eq!(prepared.authority.as_ref().unwrap().root.scope(), scope());
             assert_eq!(
-                prepared.authority.root.network,
+                prepared.authority.as_ref().unwrap().root.network,
                 NetworkId::from_genesis_hash(block.hash())
             );
-            assert_eq!(prepared.authority.next_nonce, 0);
+            assert_eq!(prepared.authority.as_ref().unwrap().next_nonce, 0);
             prepared.install(overlay);
             overlay
                 .world
@@ -264,7 +283,10 @@ fn a_signed_unknown_foundation_is_rejected_before_any_overlay_write() {
     value.selection.0[0] ^= 1;
     let block = source(scope(), &[value]);
     let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let selected = original.initial_child_runtime(&block).unwrap().unwrap();
+    let selected = original
+        .initial_runtime_foundation(&block)
+        .unwrap()
+        .unwrap();
     let state = state(&block);
     let generation = state.state_view_generation();
     let result = state.block_with_recorded_pristine_carrier_stage(
@@ -299,13 +321,18 @@ fn recipe_decoder_refusal_retains_the_original_source_for_retry() {
         usize::MAX,
     ));
     let error = zero
-        .with(|| original.initial_child_runtime(&block))
+        .with(|| original.initial_runtime_foundation(&block))
         .unwrap_err();
     let BlockValidationError::ExecutionDeferred(refusal) = error else {
         panic!("decoder capacity refusal must remain local");
     };
     assert!(refusal.decode_refusal().is_some());
-    assert!(original.initial_child_runtime(&block).unwrap().is_some());
+    assert!(
+        original
+            .initial_runtime_foundation(&block)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -467,4 +494,142 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
         BlockValidationError::ExecutionDeferred(_)
     ));
     ChildRuntimeFoundationV1::from_custom_parameter(&parameter).unwrap();
+}
+
+#[test]
+fn private_swap_requires_one_exact_signed_global_selection() {
+    let marker = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
+    assert!(!crate::state::is_consensus_owned_custom_parameter(
+        marker.id()
+    ));
+    let wrong = CustomParameter::new(
+        marker.id().clone(),
+        iroha_primitives::json::Json::new("other selection"),
+    );
+    let global = SumeragiRootScope::Global;
+    for (root, parameters) in [
+        (scope(), vec![marker.clone()]),
+        (global, vec![marker.clone(), marker.clone()]),
+        (global, vec![wrong]),
+        (
+            global,
+            vec![recipe().to_custom_parameter().unwrap(), marker.clone()],
+        ),
+    ] {
+        let block = signed_source(root, &parameters);
+        let source =
+            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+        assert!(source.initial_runtime_foundation(&block).is_err());
+    }
+    let ordinary = signed_source(global, &[]);
+    let source = authenticate_genesis_block_intents(&ordinary, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    assert!(
+        source
+            .initial_runtime_foundation(&ordinary)
+            .unwrap()
+            .is_none()
+    );
+    let block = signed_source(global, &[marker]);
+    assert!(source.initial_runtime_foundation(&block).is_err());
+    assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
+}
+
+#[test]
+fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
+    let parameter = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
+    let block = signed_source(SumeragiRootScope::Global, std::slice::from_ref(&parameter));
+    let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    let selected = source.initial_runtime_foundation(&block).unwrap().unwrap();
+    let state = state(&block);
+    let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
+    let generation = state.state_view_generation();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.private_swap_foundation().unwrap();
+    assert_ne!(found.identity, catalog.baseline_id);
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 5
+    );
+    assert_eq!(
+        found.selection.services_profile,
+        catalog.baseline.services_profile
+    );
+    found.selection.check_closure(&found.definitions).unwrap();
+    let mut exercised = false;
+    let result = state.block_with_recorded_pristine_carrier_stage(
+        &block,
+        |overlay| {
+            let prepared = selected.prepare_installation(&block, overlay, &state, generation)?;
+            assert!(prepared.authority.is_none());
+            prepared.install(overlay);
+            assert!(crate::runtime::lifecycle_activation::private_swap_founded(
+                &overlay.world
+            ));
+            assert!(selected.require_unchanged(overlay).is_err());
+            overlay
+                .world
+                .set_parameter_for_testing(Parameter::Custom(parameter.clone()))
+                .unwrap();
+            selected.require_unchanged(overlay)?;
+            assert!(
+                selected
+                    .prepare_installation(&block, overlay, &state, generation)
+                    .is_err()
+            );
+            {
+                let tx = block
+                    .external_transactions()
+                    .nth(selected.coordinate.0)
+                    .unwrap();
+                let Executable::Instructions(instructions) = tx.instructions() else {
+                    panic!("missing original instruction")
+                };
+                let mut transaction = overlay
+                    .transaction_for_original_genesis_testing(
+                        &block,
+                        selected.coordinate.0,
+                        &SAMPLE_GENESIS_ACCOUNT_ID,
+                        &instructions[selected.coordinate.1],
+                    )
+                    .unwrap();
+                selected
+                    .require_parameter(&transaction, &parameter)
+                    .unwrap();
+                let mut model = iroha_data_model::executor::ExecutorDataModel::default();
+                model.parameters.insert(CustomParameter::new(
+                    parameter.id().clone(),
+                    iroha_primitives::json::Json::new("replacement"),
+                ));
+                transaction.world.apply_executor_data_model(model).unwrap();
+                assert_eq!(
+                    transaction
+                        .world
+                        .parameters
+                        .get()
+                        .custom()
+                        .get(parameter.id()),
+                    Some(&parameter)
+                );
+                transaction.genesis_execution_scope = None;
+                assert!(
+                    selected
+                        .require_parameter(&transaction, &parameter)
+                        .is_err()
+                );
+            }
+            *overlay.world.runtime_selection.get_mut() = catalog.baseline.clone();
+            assert!(selected.require_unchanged(overlay).is_err());
+            exercised = true;
+            Err::<(), BlockValidationError>(invalid(
+                "intentional rollback after private swap installation",
+            ))
+        },
+        invalid,
+    );
+    assert!(exercised && result.is_err());
+    assert_eq!(
+        crate::snapshot::canonical_state_snapshot_bytes(&state),
+        before
+    );
+    assert_eq!(state.state_view_generation(), generation);
 }

@@ -332,6 +332,7 @@ theorem uaid_claim_counterexample {charge who i} {w v : World State}
 isi "iroha.register" / "Account" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn precheck_register_account(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn precheck_account_bindings(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn register_account(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_registration_controller(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_revealed_controller_admitted(",

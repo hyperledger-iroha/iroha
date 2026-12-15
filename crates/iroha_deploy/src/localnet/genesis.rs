@@ -166,13 +166,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
     if inputs.authorities.is_some() {
         genesis = publication_client::append_namespace(genesis, &genesis_account, inputs.client)?;
     }
-    ensure!(
-        genesis
-            .crypto_admission_policy()
-            .allows(iroha_crypto::Algorithm::BlsNormal),
-        "localnet genesis validator account controllers require explicitly allowing bls_normal"
-    );
-    Ok(genesis)
+    crate::sora_network::validate_localnet_crypto_policy(genesis, request.validator_algorithm)
 }
 
 fn sign_and_publish(
@@ -203,6 +197,7 @@ fn sign_and_publish(
     // even where custom JSON payloads change key order across a JSON round trip.
     let persisted = RawGenesisTransaction::from_path(&json_path)
         .wrap_err("failed to reload persisted genesis.json before signing")?;
+    crate::sora_network::ensure_generated_key_policy(&persisted, &config.sumeragi)?;
     let key_pair = KeyPair::new(genesis_public_key.clone(), genesis_private_key.0.clone())
         .wrap_err("make genesis key pair")?;
     let (bound, block, nexus_context) =

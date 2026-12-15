@@ -370,11 +370,11 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
             exec_retry_delay(attempt, a)
         )
         .unwrap();
-        let k = rng.word32();
+        let retry = rng.word32();
         writeln!(
             out,
-            "retransmit_spacing {k} {a} {b} = {}",
-            retransmit_spacing(k, a, b)
+            "retransmit_spacing {retry} {a} {b} = {}",
+            retransmit_spacing(retry, a, b)
         )
         .unwrap();
         let bytes = rng.word32();

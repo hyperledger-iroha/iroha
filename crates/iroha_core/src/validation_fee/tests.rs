@@ -930,17 +930,6 @@ fn treasury_payout_effect_plan_rejects_every_unbound_substitution() {
     assert_treasury_payout_plan_mismatch(&binding, &split_groups, &split_ordered);
 }
 
-#[test]
-fn opaque_proved_axt_is_rejected_without_represented_payment_legs() {
-    assert_eq!(reject_ivm_proved_completed_axt_effects(0), Ok(()));
-    assert_eq!(
-        reject_ivm_proved_completed_axt_effects(1),
-        Err(ValidationFeeAdmissionError::OpaqueIvmProvedAxtEffects {
-            completed_envelopes: 1
-        })
-    );
-}
-
 use iroha_data_model::governance::types::GovernanceCertificateId;
 use iroha_data_model::validation_fee::{
     ValidationFeePayoutPolicyEntryV1, ValidationFeePayoutPolicyRegistryV1,

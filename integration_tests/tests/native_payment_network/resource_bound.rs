@@ -19,8 +19,6 @@ use iroha_data_model::{
 use iroha_primitives::json::Json;
 use std::{collections::BTreeMap, time::Instant};
 
-#[path = "../support/retained_state.rs"]
-mod retained_state;
 #[path = "resource_bound_transport.rs"]
 mod transport;
 

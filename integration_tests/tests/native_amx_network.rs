@@ -58,13 +58,64 @@ fn autonomous_final_silent_bank_aborts_after_relay_restart_and_releases_original
     run_silent_bank_lifecycle(&exchange)
 }
 
+// Both proofs concern the same signed deadline but read independent roots.
+// Keep the Global verifier on this thread and join the single bank reader on
+// every outcome, including a refusal by either root.
+fn read_escrow_and_yes<T>(
+    escrow: impl FnOnce() -> Result<()> + Send,
+    yes: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, escrow)?;
+        let result = yes();
+        worker
+            .join()
+            .map_err(|_| eyre!("bank escrow reader panicked"))??;
+        result
+    })
+}
+
+#[test]
+fn independent_escrow_and_yes_reads_overlap_and_require_both_proofs() {
+    let timeout = std::time::Duration::from_secs(5);
+    let (started, bank) = std::sync::mpsc::sync_channel(1);
+    let (release, global) = std::sync::mpsc::sync_channel(1);
+    let height = read_escrow_and_yes(
+        move || {
+            started.send(())?;
+            global.recv_timeout(timeout)?;
+            Ok(())
+        },
+        || {
+            bank.recv_timeout(timeout)?;
+            release.send(())?;
+            Ok(4)
+        },
+    )
+    .unwrap();
+    assert_eq!(height, 4);
+    assert!(read_escrow_and_yes(|| Err(eyre!("no escrow")), || Ok(4)).is_err());
+    let mut joined = false;
+    let result = read_escrow_and_yes(
+        || {
+            joined = true;
+            Ok(())
+        },
+        || Err::<u64, _>(eyre!("no Yes")),
+    );
+    assert!(result.is_err());
+    assert!(joined);
+}
+
 // Genesis validation runs on this test's default stack. Keep post-start proof and
 // future temporaries out of its call stack while constructing the three roots.
 #[inline(never)]
 fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     let (transaction, approvals) = exchange.begin(120, 0xA2, true)?;
-    exchange.wait_for_first_escrow(&transaction, &approvals[0])?;
-    let yes = exchange.global_progress(&transaction, GlobalProgress::FirstYes)?;
+    let yes = read_escrow_and_yes(
+        || exchange.wait_for_first_escrow(&transaction, &approvals[0]),
+        || exchange.global_progress(&transaction, GlobalProgress::FirstYes),
+    )?;
     ensure!(
         now_ms()? < transaction.expires_at_ms,
         "setup exhausted signed expiry before restart"

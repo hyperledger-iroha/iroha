@@ -392,7 +392,23 @@ tc_inline!(0, Hash32, instance);
 tc_inline!(1, EpochId, epoch);
 tc_inline!(2, u64, height);
 tc_inline!(3, u64, view);
-tc_inline!(5, AggregateSignature, agg_sig);
+impl DecodeField<5, AggregateSignature> for TcReplayProbe {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        value: CanonicalField<'_, AggregateSignature>,
+    ) -> Result<(), DecodeIntoError<QcFieldError>> {
+        self.payload.agg_sig = value.with_payload(|bytes| {
+            let (raw, used) = AggregateSignature::read_wire(bytes)?;
+            if used != bytes.len() {
+                return Err(norito::Error::LengthMismatch.into());
+            }
+            AggregateSignature::funded(raw, &self.pool)
+                .map_err(|error| DecodeIntoError::Destination(QcFieldError::Signature(error)))
+        })?;
+        Ok(())
+    }
+}
 impl DecodeField<4, Vec<crate::message::TcEntry>> for TcReplayProbe {
     type Value = ();
     fn decode_field(
@@ -970,4 +986,36 @@ fn shared_qc_requires_leaf_and_control_to_share_the_exact_original_pool() {
     drop(shared);
     assert_eq!(pool.reserved_bytes(), 0);
     assert_eq!(other.reserved_bytes(), 0);
+}
+
+#[test]
+fn detached_quorum_backing_follows_original_pool_and_survives_retry() {
+    let mut value = fixture(VoteKind::Commit, 1);
+    let length = 3 * crate::types::ML_DSA_SIGNATURE_LEN;
+    value.agg_sig = AggregateSignature::from_mldsa(&vec![0x5a; length]).unwrap();
+    let frame = norito::encode_canonical(&value).unwrap();
+    let pool = AllocationBudget::new(1 << 20);
+    let (input, range) = source(&frame, &pool, 0);
+    let mut decoder = PreparedQc::new(&input, range, &pool).unwrap();
+    let controls = pool.reserved_bytes();
+    pool.set_limit_bytes(controls + 1 + length - 1);
+    let refusal = decoder.prepare(&input, range, generous()).unwrap_err();
+    assert!(matches!(
+        refusal,
+        QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Signature(
+            crate::message::ByteAdmissionError::Buffer(ChargedBufferError::Admission(_))
+        )))
+    ));
+    assert_eq!(pool.reserved_bytes(), controls + 1);
+    pool.set_limit_bytes(1 << 20);
+    decoder.prepare(&input, range, generous()).unwrap();
+    let proof = decoder.finish().unwrap();
+    assert_eq!(proof.get(), &value);
+    assert!(pool.reserved_bytes() >= controls + 1 + length);
+    let bundle = proof.get().agg_sig.clone();
+    drop(proof);
+    drop(input);
+    assert!(pool.reserved_bytes() >= length);
+    drop(bundle);
+    assert_eq!(pool.reserved_bytes(), 0);
 }

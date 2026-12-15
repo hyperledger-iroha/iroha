@@ -432,6 +432,7 @@ fn cold_origin_joins_genuine_native_account_proof_before_any_provider_data_reque
             norito::encode_canonical(&ProviderDiscoveryProofRefV1::new(
                 originals.world,
                 (originals.council_head, originals.council_predecessor),
+                originals.council_history,
                 (originals.provider_head, originals.provider_predecessor),
                 originals.owner,
                 &advert,

@@ -135,12 +135,12 @@ fn intake_rule3_status_reply_to_members_behind() {
         &h.bh(&old),
         &result_of(&old),
     );
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out), vec![vec![h.key_at(behind)]]);
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert!(status_to(&out).is_empty(), "rate-limited per peer");
     h.now += h.local.rebroadcast_interval;
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out).len(), 1);
     // Not from a non-member.
     let stranger = PublicKey::new(vec![0x77; 32]).unwrap();
@@ -247,7 +247,10 @@ fn status_certificates_and_rate_limit() {
 
 #[test]
 fn status_from_a_member_behind_is_answered_and_sources_wants() {
-    let mut h = H::new(4, pick::set_a(0));
+    // A set-A member of `(2, 0)` that does not lead it: the proposal below is signed by that
+    // round's leader, and one signed with this node's key that it never made would be an
+    // uncovered own signature (SR46, §12.5).
+    let mut h = H::new(4, pick::at(2, 0, 1));
     h.auto_fetch = false;
     h.commit_heights(1);
     let peer = h.others(1, &[])[0];
@@ -287,7 +290,7 @@ fn votes_window_equivocation_and_formation_broadcast() {
     let v1 = h.vote(VoteKind::Prepare, o[1], 0, &b);
     let v2 = h.vote(VoteKind::Prepare, o[1], 0, &h.block(0, b"B2"));
     h.deliver(o[1], WireMessage::Vote(v1));
-    let out = h.deliver(o[1], WireMessage::Vote(v2));
+    let out = h.deliver(o[1], WireMessage::Vote(v2.clone()));
     assert!(matches!(
         evidence(&out)[..],
         [Evidence::VoteEquivocation(..)]
@@ -613,7 +616,7 @@ fn oversized_payload_waits_for_bounded_rebuild() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));
@@ -634,7 +637,7 @@ fn payload_at_the_committed_limit_is_proposed_and_one_byte_over_is_not() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));

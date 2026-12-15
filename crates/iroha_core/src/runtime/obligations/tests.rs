@@ -1132,3 +1132,215 @@ fn captured_game_work_blocks_executor_replacement_and_stranding_until_completion
         None
     );
 }
+
+mod atomic_settlement {
+    //! Registered atomic private settlement bundles: Finalize and Abort complete them, so they
+    //! run under closed admission and completion-only, and a successor keeps both executable.
+    use super::*;
+    use crate::privacy_engines::atomic_private_settlement::test_fixtures::aps_sidecar_material_fixture_v1;
+    use iroha_data_model::nexus::{
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
+        PrivateSettlementAbortReasonV1, PrivateSettlementAuthorityCatalogV1,
+        PrivateSettlementCommitBundleV1,
+    };
+
+    fn carriers(manifest: &AtomicPrivateSettlementV1) -> [InstructionBox; 2] {
+        [
+            FinalizeAtomicPrivateSettlementV1::new(PrivateSettlementCommitBundleV1 {
+                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                manifest: manifest.clone(),
+                authority_catalog: PrivateSettlementAuthorityCatalogV1 {
+                    rosters: Vec::new(),
+                    leg_roster_indices: Vec::new(),
+                },
+                legs: Vec::new(),
+            })
+            .into(),
+            AbortAtomicPrivateSettlementV1::new(
+                manifest.clone(),
+                PrivateSettlementAbortReasonV1::ParticipantRejected,
+            )
+            .into(),
+        ]
+    }
+
+    #[test]
+    fn finalize_and_abort_complete_only_a_registered_bundle() {
+        let manifest = aps_sidecar_material_fixture_v1().sidecar.manifest;
+        for carrier in carriers(&manifest) {
+            assert_eq!(
+                atomic_settlement_step(&carrier),
+                Some((manifest.bundle_id, Step::Complete))
+            );
+        }
+        let state = blank_state();
+        {
+            let mut block = state.block(first_header());
+            let stx = block.transaction();
+            for carrier in carriers(&manifest) {
+                assert_eq!(step(&carrier, &stx.world), None, "no registered bundle");
+            }
+            assert!(LiveObligations::of(&stx.world).is_empty());
+        }
+        {
+            let mut counts = state.world.private_settlement_lock_counts.block();
+            counts.insert(manifest.bundle_id, 1);
+            counts.commit();
+        }
+        let mut block = state.block(first_header());
+        let stx = block.transaction();
+        for carrier in carriers(&manifest) {
+            let acted = step(&carrier, &stx.world).expect("a registered bundle is live");
+            assert_eq!(acted, Step::Complete);
+            assert!(acted.runs_under(RestrictionV1::AdmissionClosed(1)));
+            assert!(acted.runs_under(RestrictionV1::CompletionOnly(1)));
+        }
+        assert_eq!(
+            LiveObligations::of(&stx.world),
+            LiveObligations::with_atomic_bundles(1)
+        );
+    }
+
+    #[test]
+    fn a_successor_keeps_registered_atomic_bundles_completable() {
+        let catalog = release_catalog().expect("catalog");
+        let baseline = catalog.baseline.clone();
+        let live = LiveObligations::with_atomic_bundles(2);
+        assert!(!live.is_empty());
+        let check = |successor: &RootSelectionV1, live: &LiveObligations| {
+            stranded(&baseline, successor, &catalog.definitions, live)
+        };
+        assert_eq!(check(&baseline, &live), None);
+        for wire_id in ATOMIC_SETTLEMENT_COMPLETIONS {
+            let bound = binding(&baseline, wire_id)
+                .expect("the baseline binds every atomic completion")
+                .clone();
+            let mut unbound = baseline.clone();
+            unbound
+                .bindings
+                .retain(|binding| binding.wire_id != wire_id);
+            let reason = check(&unbound, &live).expect("an unbound completion strands bundles");
+            assert!(
+                reason.contains("2 live Escrow obligations held by atomic private settlement"),
+                "{reason}"
+            );
+            assert!(reason.contains("is unbound"), "{reason}");
+            assert_eq!(
+                check(&unbound, &LiveObligations::default()),
+                None,
+                "nothing is stranded once every bundle is released"
+            );
+            let mut completion_only = baseline.clone();
+            completion_only.restrictions = vec![RestrictionEntryV1 {
+                definition: bound.interface,
+                restriction: RestrictionV1::CompletionOnly(9),
+            }];
+            assert_eq!(
+                check(&completion_only, &live),
+                None,
+                "completion-only still completes"
+            );
+            let mut disabled = completion_only;
+            disabled.restrictions[0].restriction = RestrictionV1::Disabled(9);
+            assert!(check(&disabled, &live).is_some(), "{wire_id}");
+        }
+    }
+}
+
+mod kagemusha_ledger {
+    //! Completion-only blocks new KAGEMUSHA Loads and permits redemption.
+    use super::*;
+    use iroha_data_model::{
+        account::AccountId,
+        isi::kagemusha_wallet::{KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1},
+    };
+
+    fn ledger(action: Action) -> InstructionBox {
+        KagemushaWalletLedgerV1::new([7; 32], action).into()
+    }
+
+    #[test]
+    fn issuance_is_new_work_and_redemption_completes_under_completion_only() {
+        let account = AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![9; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let new_work = [
+            Action::Register {
+                scheme: Vec::new(),
+                asset: Vec::new(),
+                reserve: account.clone(),
+                balance_scope: AssetBalanceScope::Global,
+            },
+            Action::InstallVerifierPack {
+                asset: [1; 32],
+                manifest_digest: [2; 32],
+                pack: Vec::new(),
+            },
+            Action::Activate(Vec::new()),
+            Action::IssueLoad {
+                wallet: [3; 32],
+                asset: [1; 32],
+                ordinal: 0,
+                request_id: [4; 32],
+                amount: 5,
+                charge: None,
+            },
+        ];
+        for action in new_work {
+            assert_eq!(kagemusha_ledger_step(&ledger(action)), None);
+        }
+        let completions = [
+            Action::Abandon(Vec::new()),
+            Action::CloseLoads(Vec::new()),
+            Action::Unload(Vec::new()),
+            Action::ClaimFee(Vec::new()),
+            Action::RetainCertificate {
+                asset: [1; 32],
+                certificate: Vec::new(),
+            },
+            Action::RetainCredential {
+                credential: Vec::new(),
+                certificates: Vec::new(),
+            },
+            Action::RetainRequest(Vec::new()),
+            Action::SuffixUnloadBegin {
+                wallet: [3; 32],
+                authority: [6; 32],
+                account: account.clone(),
+                ordinal: 0,
+                header: Vec::new(),
+                anchor: Vec::new(),
+            },
+            Action::SuffixUnloadAppend {
+                wallet: [3; 32],
+                authority: [6; 32],
+                account: account.clone(),
+                ordinal: 1,
+                chunk: Vec::new(),
+            },
+            Action::SuffixUnloadFinalize {
+                wallet: [3; 32],
+                authority: [6; 32],
+                account: account.clone(),
+                ordinal: 2,
+                unload: Vec::new(),
+            },
+        ];
+        let state = blank_state();
+        let mut block = state.block(first_header());
+        let stx = block.transaction();
+        for action in completions {
+            let instruction = ledger(action);
+            assert_eq!(kagemusha_ledger_step(&instruction), Some(Step::Complete));
+            let acted = step(&instruction, &stx.world).expect("redemption completes");
+            assert!(acted.runs_under(RestrictionV1::CompletionOnly(1)));
+            assert!(!acted.runs_under(RestrictionV1::Disabled(1)));
+        }
+        assert_eq!(
+            kagemusha_ledger_step(&Log::new(Level::INFO, "x".into()).into()),
+            None
+        );
+    }
+}

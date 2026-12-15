@@ -1,13 +1,12 @@
 # PricedSettlementV1 model
 
-TLC 2.19 checked the model on 9 and 12 December 2026 with TLA+ tools
-1.7.4 (SHA-256 `936a2620...050e88`), OpenJDK 21, module SHA-256
-`26c4a2d2...0900ab6` and the runner's options (`-workers 1 -fp 0 -seed
-20260829`). SANY accepted the module. Both runs reproduced all eleven
-expected outcomes and the four complete graph sizes. The table records
-the first run. TLC detected the two liveness violations after exploring
-3,778 and 4,604 distinct states on the second run. Counts at early
-termination can vary.
+SANY accepted the anchored-spend model on 15 December 2026. TLC 2.19
+completed all four positive configurations and detected all seven expected
+violations. The run used TLA+ tools 1.7.4 (SHA-256 `936a2620...050e88`),
+OpenJDK 21, module SHA-256
+`a2fc9d7c99b7e979686404acf6e1c9d42625571027cd4553cac20b7b0a64d21e`
+and `-workers 1 -fp 0 -seed 20260829`. State counts at early termination
+can vary.
 
 The priced model runs separately from the release matrix in
 `scripts/formal/run_atomic_private_settlement_tlc.sh`. Its results fall
@@ -18,15 +17,17 @@ outside the scope of `MODEL_CHECK_EVIDENCE.md`.
 The priced settlement of `specs/private_swap.md` (sections 3, 6 and 8):
 
 - two legs, the paying leg `A` and the delivering leg `B`, each spending from
-  its own note pool, whose head is a counter of applied deltas;
+  its own note pool, whose head is a counter of applied deltas; a leg anchors
+  its spends at a retained note root and names no successor, so completion
+  appends to the note head current then;
 - one swap pool with head `<<epoch, state>>`, and two competing bundles that
   both name the initial head `<<0, "S0">>` as predecessor;
 - Prepare: each leg's committee certifies its leg and a swap statement digest,
   `"Stmt"` (the manifest's) or `"Other"` (an adversary showed it another
   statement);
 - registration by the sponsor: both Prepare certificates over `"Stmt"`, the
-  predecessor equal to the current head, and free locks; it locks both
-  note-pool heads and the swap pool head;
+  predecessor equal to the current head, and a free swap pool lock; it locks
+  the swap pool head and no note pool;
 - an LP pool update (`epoch + 1`) allowed only while the head is unlocked
   (`MaxLpUpdates`);
 - the section 8 completion rule: committees certify Commit only for the
@@ -41,14 +42,17 @@ The priced settlement of `specs/private_swap.md` (sections 3, 6 and 8):
   up to `MaxCommitteeOutages` committees become permanently unresponsive;
   `RelayerPresent = FALSE` removes the relayer.
 
-Abstracted away: the swap relation and leg proofs (a certificate is a tag),
-amounts, prices and reserves, the `LadderV1` arithmetic, note contents,
+The model assumes valid, retained note anchors, disjoint note resources and
+sufficient append capacity. It omits note reservation rows, the swap relation
+and leg proofs (a certificate is a tag), amounts, prices and reserves,
+the `LadderV1` arithmetic, note contents,
 fees, committee quorums and validator faults (modelled in
 `AtomicPrivateSettlementV1CommitteeFaults.tla`), crashes and local staged
 reservations, auditing, the market rate (any state after registration is one
 in which the rate may have moved), and the order of transactions within a
-height. The completion step relies on the registration lock and does not
-re-check the pool head.
+height. Completion relies on the swap lock in this model. The Rust
+planner also rechecks the swap predecessor and the absence of a recorded
+transition before applying the final certificate.
 
 ## Properties
 
@@ -59,7 +63,7 @@ re-check the pool head.
 | `SingleSuccessor` | invariant | a pool head never has two different successors; an applied bundle's predecessor was the head at registration and at application |
 | `OneRegistrationPerHead` | invariant | at most one registered bundle per pool head |
 | `SameSwapStatement` | invariant | a registered or completed bundle has both Prepare certificates over its manifest's swap statement |
-| `LocksExact` | invariant | a bundle holds exactly its two note-pool locks and the pool lock while registered, and none otherwise |
+| `LocksExact` | invariant | a bundle holds exactly the swap pool lock while registered, and none otherwise |
 | `LocksReleasedExactly` | action property | ending a registration frees all its locks and no other bundle's lock |
 | `NoPreExpiryAbort` | action property | a registered bundle leaves `Registered` other than by completion only after expiry |
 | `NoValueOnCommitAlone` | invariant | only completed bundles have applied anything; note heads and the pool epoch count exactly the applications and LP updates |
@@ -83,7 +87,7 @@ without any height step.
 ## Configurations and expected results
 
 All configurations use `InitialHeight = 0`, `ExpiryHeight = 2`,
-`MaxLpUpdates = 1`. Outcomes and state counts are TLC's (2026-12-09).
+`MaxLpUpdates = 1`. Outcomes and state counts are TLC's (2026-12-15).
 
 | Config | Spec | Variation | TLC outcome | Exit | Distinct states |
 | --- | --- | --- | --- | ---: | ---: |
@@ -92,9 +96,9 @@ All configurations use `InitialHeight = 0`, `ExpiryHeight = 2`,
 | `PricedSettlementV1_no_relayer.cfg` | `FairSpec` | `RelayerPresent = FALSE` | no error (safety and action properties only) | 0 | 4,608 |
 | `PricedSettlementV1_expiry.cfg` | `FairSpec` | `MaxCommitteeOutages = 1` | no error | 0 | 13,824 |
 | `PricedSettlementV1_sponsor_only_completion_bug.cfg` | `Spec` | (a) `SponsorOnlyCompletion` | `Invariant NoSponsorVetoState is violated`, 5 steps | 12 | stopped at 828 |
-| `PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg` | `FairSpec` | (a) `SponsorOnlyCompletion` | `Temporal properties were violated`, ends stuttering while registered | 13 | 4,608 |
+| `PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg` | `FairSpec` | (a) `SponsorOnlyCompletion` | `Temporal properties were violated`, ends stuttering while registered | 13 | stopped at 1,662 |
 | `PricedSettlementV1_pre_expiry_abort_bug.cfg` | `Spec` | (b) `AllowPreExpiryAbort` | `Action property NoPreExpiryAbort is violated`, 4 steps | 13 | stopped at 379 |
-| `PricedSettlementV1_pre_expiry_abort_liveness_bug.cfg` | `FairSpec` | (b) `AllowPreExpiryAbort` | `Temporal properties were violated`, ends stuttering after `SponsorAbort` | 13 | stopped at 4,595 |
+| `PricedSettlementV1_pre_expiry_abort_liveness_bug.cfg` | `FairSpec` | (b) `AllowPreExpiryAbort` | `Temporal properties were violated`, ends stuttering after `SponsorAbort` | 13 | stopped at 1,267 |
 | `PricedSettlementV1_skip_pool_lock_bug.cfg` | `Spec` | (c) `SkipPoolLock` | `Invariant SingleSuccessor is violated`, 8 steps | 12 | stopped at 3,144 |
 | `PricedSettlementV1_partial_apply_bug.cfg` | `Spec` | (d) `PartialApply` | `Invariant AtomicApplication is violated`, 7 steps | 12 | stopped at 2,162 |
 | `PricedSettlementV1_mismatched_swap_statement_bug.cfg` | `Spec` | (e) `AllowMismatchedSwapStatement` | `Invariant SameSwapStatement is violated`, 3 steps | 12 | stopped at 145 |

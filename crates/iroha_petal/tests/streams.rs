@@ -4,7 +4,7 @@
 use iroha_petal::lanes::{Lane, decode_lane};
 use iroha_petal::prng::Xorshift32;
 use iroha_petal::stream::{
-    AssemblerLimits, StreamAssembler, StreamEncoder, is_beacon_frame, parse_atom_lane, parse_d_lane,
+    AssemblerLimits, StreamAssembler, StreamEncoder, parse_atom_lane, parse_d_lane,
 };
 
 fn feed(assembler: &mut StreamAssembler, encoder: &StreamEncoder, frame: u16, lanes: &[Lane]) {
@@ -43,13 +43,7 @@ fn random_streams_always_complete_and_never_deliver_wrong_data() {
         let mut shown = 0u32;
         while !assembler.progress().complete {
             if rng.next_u32() % 100 >= loss_percent {
-                // only lane D carries the beacon, so a receiver must read it at least
-                // once; offer it on beacon frames whatever else is readable
-                let mut readable = lanes.to_vec();
-                if is_beacon_frame(frame) && !readable.contains(&Lane::D) {
-                    readable.push(Lane::D);
-                }
-                feed(&mut assembler, &encoder, frame, &readable);
+                feed(&mut assembler, &encoder, frame, lanes);
             }
             frame = frame.wrapping_add(1);
             shown += 1;
@@ -83,4 +77,56 @@ fn counter_wraparound_keeps_atom_ids_consistent() {
         assembler.take_completed().expect("complete").payload,
         payload
     );
+}
+
+/// Replay a finite export with no ring, turn or kana reads. The same counters
+/// must also suffice after losing three complete sectors or half the frames.
+#[test]
+fn default_loop_recovers_from_persistent_occlusion_and_periodic_sampling() {
+    let mut rng = Xorshift32::new(0x1234_5678);
+    let payload: Vec<u8> = (0..12_182).map(|_| rng.next_byte()).collect();
+    let encoder = StreamEncoder::new(&payload, 2).unwrap();
+    let frames = encoder.recommended_loop_frames();
+    assert_eq!(frames, 208);
+    let mut single = Lane::FIELDS.map(|_| StreamAssembler::new(AssemblerLimits::default()));
+    let mut odd = StreamAssembler::new(AssemblerLimits::default());
+    let mut obscured = StreamAssembler::new(AssemblerLimits::default());
+    let mut first_completion = None;
+    for frame in 0..frames as u16 {
+        // Feed real RS codewords. Duplicate every capture and drop a burst
+        // of 16 frames on each of the four one-sector paths.
+        let words = encoder.words(frame);
+        for (sector, lane) in Lane::FIELDS.into_iter().enumerate() {
+            let data = decode_lane(lane, words.lane(lane), &[]).unwrap();
+            let packet = parse_atom_lane(lane, &data).unwrap();
+            if !(40..56).contains(&frame) {
+                single[sector].push_atoms(&packet);
+                single[sector].push_atoms(&packet);
+            }
+            if frame % 2 == 1 {
+                odd.push_atoms(&packet);
+            }
+            if sector != 3 {
+                obscured.push_atoms(&packet);
+            }
+        }
+        let dots = decode_lane(Lane::D, &words.d, &[]).unwrap();
+        obscured.push_d_lane(&parse_d_lane(&dots).unwrap());
+        if obscured.progress().complete {
+            first_completion.get_or_insert(frame + 1);
+        }
+    }
+    assert!(
+        matches!(first_completion, Some(47..=56)),
+        "{first_completion:?}"
+    );
+    for mut receiver in single.into_iter().chain([odd, obscured]) {
+        assert_eq!(receiver.progress().rank, 762);
+        assert_eq!(receiver.progress().integrity_failures, 0);
+        assert_eq!(
+            receiver.take_completed().expect("one pass").payload,
+            payload
+        );
+        assert_eq!(receiver.take_completed(), None);
+    }
 }

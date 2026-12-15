@@ -33,6 +33,37 @@ fn poll(
 }
 
 #[test]
+fn empty_binding_root_still_advances_and_rechecks_the_original_read_ordinal() {
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let value = value(1);
+    let path = binding_key(&value.asset_definition_id, &value.account_id);
+    let pool = block
+        .world
+        .sccp_committee_generations
+        .allocation_budget()
+        .clone();
+    let original = BindingPreparations::try_new(&pool).unwrap();
+    block.world.uid_binding_run = Some(original.run(&pool).unwrap());
+    let mut tx = block.transaction();
+    assert_eq!(read(&tx, &value).unwrap(), None);
+    tx.world
+        .smart_contract_state
+        .insert(path, encode(&value).unwrap());
+    assert_eq!(read(&tx, &value).unwrap(), Some(value.uid));
+    assert_eq!(original.0.lock().unwrap().last_read, Some((0, 1)));
+    drop(tx);
+
+    // The retry now sees the original empty overlay at both ordinals.
+    // Its second read must report the lost positive binding.
+    block.world.uid_binding_run = Some(original.run(&pool).unwrap());
+    let tx = block.transaction();
+    assert_eq!(read(&tx, &value).unwrap(), None);
+    assert!(read(&tx, &value).is_err());
+    assert!(tx.is_execution_deferred());
+}
+
+#[test]
 fn native_binding_transaction_retains_source_and_refusal_until_external_release() {
     let _retirement = crossbeam_epoch::pin();
     let mut state = blank_state();
@@ -299,8 +330,7 @@ fn native_binding_raw_capture_allocator_refusal_preserves_original_cause_and_pre
         let (result, refused) =
             crate::test_allocations::refuse_layout_occurrence_during(layout, 0, || {
                 invocation.read(
-                    &path,
-                    Some(&bytes),
+                    Some((path.as_ref(), &bytes)),
                     &value.asset_definition_id,
                     &value.account_id,
                     &pool,
@@ -367,8 +397,7 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
         .unwrap();
     let first = original.run(&pool).unwrap().transaction();
     let refused = first.read(
-        &path,
-        Some(&bytes),
+        Some((path.as_ref(), &bytes)),
         &value.asset_definition_id,
         &value.account_id,
         &pool,
@@ -415,8 +444,7 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
     assert_eq!(
         retry
             .read(
-                &path,
-                Some(&bytes),
+                Some((path.as_ref(), &bytes)),
                 &value.asset_definition_id,
                 &value.account_id,
                 &pool,
@@ -481,8 +509,7 @@ fn captured_binding_preparation_completes_after_release_and_requires_the_actual_
         .unwrap();
     let first = original.run(&pool).unwrap().transaction();
     let Err(ExecutionAttemptError::Deferred(_)) = first.read(
-        &path,
-        Some(&bytes),
+        Some((path.as_ref(), &bytes)),
         &value.asset_definition_id,
         &value.account_id,
         &pool,
@@ -533,13 +560,7 @@ fn captured_binding_preparation_completes_after_release_and_requires_the_actual_
     );
     let absent = original.run(&pool).unwrap().transaction();
     assert!(matches!(
-        absent.read(
-            &path,
-            None,
-            &value.asset_definition_id,
-            &value.account_id,
-            &pool
-        ),
+        absent.read(None, &value.asset_definition_id, &value.account_id, &pool),
         Err(ExecutionAttemptError::Deferred(_))
     ));
     drop(absent);
@@ -547,8 +568,7 @@ fn captured_binding_preparation_completes_after_release_and_requires_the_actual_
     assert_eq!(
         fresh
             .read(
-                &path,
-                Some(&bytes),
+                Some((path.as_ref(), &bytes)),
                 &value.asset_definition_id,
                 &value.account_id,
                 &pool
@@ -572,8 +592,7 @@ fn captured_binding_rejection_waits_for_the_matching_authoritative_row() {
     let first = original.run(&pool).unwrap().transaction();
     assert!(matches!(
         first.read(
-            &path,
-            Some(&bytes),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool
@@ -595,13 +614,7 @@ fn captured_binding_rejection_waits_for_the_matching_authoritative_row() {
     );
     let absent = original.run(&pool).unwrap().transaction();
     assert!(matches!(
-        absent.read(
-            &path,
-            None,
-            &value.asset_definition_id,
-            &value.account_id,
-            &pool
-        ),
+        absent.read(None, &value.asset_definition_id, &value.account_id, &pool),
         Err(ExecutionAttemptError::Deferred(_))
     ));
     drop(absent);
@@ -619,8 +632,7 @@ fn captured_binding_rejection_waits_for_the_matching_authoritative_row() {
     let fresh = original.run(&pool).unwrap().transaction();
     assert!(matches!(
         fresh.read(
-            &path,
-            Some(&bytes),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool
@@ -668,8 +680,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
         if stage == 2 {
             invocation
                 .read(
-                    &path,
-                    Some(&bytes),
+                    Some((path.as_ref(), &bytes)),
                     &value.asset_definition_id,
                     &value.account_id,
                     &pool,
@@ -681,8 +692,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
             .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - available)
             .unwrap();
         let Err(ExecutionAttemptError::Deferred(_)) = invocation.read(
-            &path,
-            Some(&bytes),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool,
@@ -722,8 +732,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
             assert_eq!(
                 invocation
                     .read(
-                        &path,
-                        Some(&bytes),
+                        Some((path.as_ref(), &bytes)),
                         &value.asset_definition_id,
                         &value.account_id,
                         &pool

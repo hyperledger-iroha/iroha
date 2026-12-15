@@ -245,8 +245,8 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
         },
         types::{
             AggregateSignature, Bitmap, ControlWitness, EpochId, MAX_COMMITTEE_SIZE,
-            MAX_CONTROL_WITNESS_BYTES, MAX_PUBLIC_KEY_LEN, SIGNATURE_LEN, Signature,
-            ValidatorIndex,
+            MAX_CONTROL_WITNESS_BYTES, MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_BUNDLE_BYTES,
+            ML_DSA_SIGNATURE_LEN, Signature, ValidatorIndex,
         },
     };
 
@@ -260,6 +260,8 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let signers = Bitmap::from_indices(MAX_COMMITTEE_SIZE, members.iter().copied())?;
+    let aggregate = AggregateSignature::from_mldsa(&vec![9; MAX_SIGNATURE_BUNDLE_BYTES])?;
+    let signature = Signature::from_mldsa(&vec![11; ML_DSA_SIGNATURE_LEN])?;
     let qc = |kind, view| Qc {
         kind,
         instance: h(1),
@@ -269,7 +271,7 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
         block_hash: h(7),
         result: h(8),
         signers: signers.clone(),
-        agg_sig: AggregateSignature([9; SIGNATURE_LEN]),
+        agg_sig: aggregate.clone(),
     };
     let tc = TimeoutCert {
         instance: h(1),
@@ -283,14 +285,14 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
                 hq: Some(u64::MAX - 2),
             })
             .collect(),
-        agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
+        agg_sig: aggregate.clone(),
         high_pqc: Some(qc(VoteKind::Prepare, u64::MAX - 2)),
     };
     let echo = Echo {
         epoch,
         nonce: u64::MAX,
         key: PublicKey::new(vec![7; MAX_PUBLIC_KEY_LEN]).ok()?,
-        sig: Signature([15; SIGNATURE_LEN]),
+        sig: signature.clone(),
     };
     let witness = ControlWitness::try_from_slice(&[3; MAX_CONTROL_WITNESS_BYTES]).ok()?;
     // On the heap: eight maximal messages exceed a reasonable stack array.
@@ -304,7 +306,7 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
             block_hash: h(7),
             result: h(8),
             signer: ValidatorIndex::MAX,
-            sig: Signature([11; SIGNATURE_LEN]),
+            sig: signature.clone(),
         }),
         WireMessage::Qc(qc(VoteKind::Commit, u64::MAX)),
         WireMessage::Timeout(Box::new(TimeoutVote {
@@ -314,7 +316,7 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
             view: u64::MAX,
             high_pqc: Some(qc(VoteKind::Prepare, u64::MAX - 2)),
             signer: ValidatorIndex::MAX,
-            sig: Signature([12; SIGNATURE_LEN]),
+            sig: signature.clone(),
         })),
         WireMessage::Tc(Box::new(tc.clone())),
         WireMessage::Status(Box::new(Status {
@@ -959,7 +961,7 @@ pub fn spawn_ingress(
                 let mut turn = 0;
                 loop {
                     turn = (turn + 1) % period;
-                    if cfg!(all(test, sumeragi_core_mutation = "HC840")) {
+                    if cfg!(all(test, sumeragi_core_mutation = "HC890")) {
                         turn = 1;
                     }
                     let [first, second, third] = if turn == 0 {

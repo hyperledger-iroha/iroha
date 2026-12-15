@@ -1,5 +1,6 @@
 //! Encrypted pending-preparation custody on the existing private filesystem owner.
-//! This codec cannot contain a wallet witness, note opening, membership path or spending key.
+//! The restricted funding statement can carry an append path for an empty leaf.
+//! Wallet witnesses for spent notes, note openings and spending keys stay outside this codec.
 use super::*;
 use iroha_crypto::encryption::{ChaCha20Poly1305, SymmetricEncryptor};
 use iroha_data_model::nexus::{

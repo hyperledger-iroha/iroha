@@ -189,6 +189,7 @@ def test_current_submission_contract_is_exported(name: str) -> None:
         (406, False),
         (413, False),
         (415, False),
+        (422, True),  # Only the Nexus fee rejection header disambiguates a 422.
         (200, True),
         (401, True),
         (409, True),
@@ -433,12 +434,18 @@ def test_explicit_auth_and_session_defaults_are_preserved_with_tuple_timeout() -
     "status_code, reject_code",
     [
         (400, "transaction_rejected"),
+        (400, "PRTRY:SCCP_EVIDENCE_REJECTED"),
+        (400, "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"),
+        (400, "PRTRY:PROVED_EXECUTION_UNAVAILABLE"),
+        (400, "PRTRY:RUNTIME_REJECTED"),
         (400, None),
+        (403, "PRTRY:UNREGISTERED_AUTHORITY"),
         (403, "PRTRY:QUEUE_GOVERNANCE_REJECTED"),
         (403, None),
         (406, None),
         (413, None),
         (415, None),
+        (422, "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"),
     ],
 )
 def test_exact_documented_rejections_fail_once(
@@ -518,6 +525,10 @@ def test_unknown_outcome_statuses_are_ambiguous_and_never_redispatched(
     [
         (400, "PRTRY:QUEUE_FULL"),
         (403, "PRTRY:TX_SIGNATURE_INVALID"),
+        (403, "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"),
+        (403, "PRTRY:CONFIDENTIAL_POLICY_REJECTED"),
+        (422, "PRTRY:UNREGISTERED_AUTHORITY"),
+        (422, None),
         (406, "transaction_rejected"),
         (413, "invalid_transaction_payload"),
         (415, "PRTRY:QUEUE_GOVERNANCE_REJECTED"),
@@ -526,12 +537,12 @@ def test_unknown_outcome_statuses_are_ambiguous_and_never_redispatched(
 )
 def test_contradictory_or_noncanonical_rejection_evidence_is_ambiguous(
     status_code: int,
-    reject_code: str,
+    reject_code: str | None,
 ) -> None:
     response = Response(
         status_code,
         body=b"contradictory rejection",
-        headers={"x-iroha-reject-code": reject_code},
+        headers={} if reject_code is None else {"x-iroha-reject-code": reject_code},
     )
     session, transport = stock_submission(response)
 

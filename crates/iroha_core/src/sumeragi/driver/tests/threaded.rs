@@ -1170,3 +1170,63 @@ mod transactions;
 
 #[path = "threaded_retirement.rs"]
 mod retirement_tests;
+
+/// The real loop must commit before making the halt observable, even with no peer progress.
+#[test]
+fn contradiction_loop_closes_all_native_instances_before_reporting_halt() {
+    use crate::sumeragi::{node::guard_signing_key, records::FileRecordStore};
+    use iroha_sumeragi::{
+        message::Vote,
+        preimage::vote_preimage,
+        testing::{TEST_EPOCH, fake_sig},
+    };
+
+    let PreparedInstance {
+        driver,
+        start,
+        key,
+        instance,
+        ..
+    } = prepare_instance(47, Arc::new(FakeClock::default()), |_| {});
+    let config = DriverConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let records = Arc::new(
+        FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap(),
+    );
+    let gate = Arc::clone(&start.node_gate);
+    guard_signing_key(&gate, &records, &key, &config).unwrap();
+    let node = driver.spawn(config, start).unwrap();
+    let handle = node.handle();
+    let block_hash = Hash32([3; 32]);
+    let result = Hash32([4; 32]);
+    let kind = VoteKind::Prepare;
+    let epoch = TEST_EPOCH.id;
+    let sig = fake_sig(
+        &key,
+        &vote_preimage(kind, &instance, &epoch, 1, 2, &block_hash, &result),
+    );
+    let message = WireMessage::Vote(Vote {
+        kind,
+        instance,
+        epoch,
+        height: 1,
+        view: 2,
+        block_hash,
+        result,
+        signer: 0,
+        sig,
+    });
+    let peer = FakeSigner::from_seed(&[48], None);
+    assert!(handle.deliver_message(peer.public_key().clone(), message));
+    wait_until("SR46 halt", Duration::from_secs(10), || {
+        handle.halted().is_some()
+    });
+    assert!(
+        records.check_signing_key(&key).is_err(),
+        "the mark must precede the public halt"
+    );
+    assert_eq!(handle.halted(), Some(HaltReason::SafetyRecordInconsistent));
+    assert!(gate.enter().is_none());
+    assert!(!handle.ready());
+    node.shutdown();
+}

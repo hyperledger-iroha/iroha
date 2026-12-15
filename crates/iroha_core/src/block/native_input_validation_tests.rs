@@ -261,8 +261,9 @@ fn with_changed_payload(
 #[allow(clippy::too_many_lines)]
 fn native_validation_gates_every_input_before_hashing_it() {
     use crate::tx::admission_work::Watch;
-    // Above an ML-DSA witness and signature, below the padded envelope.
-    const MAX_TX_BYTES: u32 = 32 * 1024;
+    // Use the smallest admissible cap and pad the signed envelope one byte past it.
+    let max_tx_bytes =
+        u32::try_from(iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1).unwrap();
     let oversized_keys = KeyPair::random_with_algorithm(Algorithm::Ed25519);
     let denied_keys = KeyPair::random_with_algorithm(Algorithm::MlDsa);
     let oversized_authority = AccountId::new(oversized_keys.public_key().clone());
@@ -273,10 +274,9 @@ fn native_validation_gates_every_input_before_hashing_it() {
         config
             .genesis_instructions
             .push(Register::account(Account::new(oversized_authority.clone())).into());
-        // A coherent governed L below the default privacy caps, as
-        // `sumeragi::payload::resource_contract_tests` installs it: one signer, a block that
-        // holds several over-L inputs so the block cap never refuses first, and privacy caps
-        // tightened at height two to fit the transaction cap.
+        // Match the governed limits in `sumeragi::payload::resource_contract_tests`.
+        // Keep enough block space for several oversized inputs so the transaction
+        // limit is the first refusal. Never raise the statement cap above policy.
         use iroha_data_model::parameter::{
             Parameter,
             system::{
@@ -286,17 +286,17 @@ fn native_validation_gates_every_input_before_hashing_it() {
         };
         let signatures = core::num::NonZeroU64::MIN;
         let action = u32::try_from(
-            u64::from(MAX_TX_BYTES) - maximal_action_transaction_bytes(0, signatures).unwrap(),
+            u64::from(max_tx_bytes) - maximal_action_transaction_bytes(0, signatures).unwrap(),
         )
         .unwrap();
         config.genesis_parameters.extend([
             Parameter::Transaction(TransactionParameter::MaxTxBytes(
-                core::num::NonZeroU64::new(u64::from(MAX_TX_BYTES)).unwrap(),
+                core::num::NonZeroU64::new(u64::from(max_tx_bytes)).unwrap(),
             )),
             Parameter::Transaction(TransactionParameter::MaxSignatures(signatures)),
             Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(
                 core::num::NonZeroU32::new(
-                    BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + 4 * MAX_TX_BYTES,
+                    BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + 4 * max_tx_bytes,
                 )
                 .unwrap(),
             )),
@@ -307,9 +307,11 @@ fn native_validation_gates_every_input_before_hashing_it() {
                 iroha_data_model::privacy::PrivacyConsensusLimitsV1 {
                     max_proof_bytes_per_action: action,
                     max_action_bytes: action,
-                    max_privacy_bytes_per_transaction: MAX_TX_BYTES,
-                    max_privacy_bytes_per_block: MAX_TX_BYTES,
-                    max_statement_and_encrypted_output_bytes_per_transaction: action,
+                    max_privacy_bytes_per_transaction: max_tx_bytes,
+                    max_privacy_bytes_per_block: max_tx_bytes,
+                    max_statement_and_encrypted_output_bytes_per_transaction: action.min(
+                        iroha_data_model::privacy::TAIRA_PRIVACY_MAX_STATEMENT_AND_ENCRYPTED_OUTPUT_BYTES_PER_TRANSACTION_V1,
+                    ),
                     ..iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default()
                 },
             )
@@ -331,13 +333,16 @@ fn native_validation_gates_every_input_before_hashing_it() {
     // Measure this actual signed frame. At this padding size the Norito length prefixes
     // have the same width before and after trimming the excess.
     let one_over = |created_ms| {
-        let target = usize::try_from(MAX_TX_BYTES).unwrap() + 1;
-        let padded = |bytes| {
+        let target = usize::try_from(max_tx_bytes).unwrap() + 1;
+        let padded = |bytes: usize| {
             let mut metadata = Metadata::default();
-            metadata.insert(
-                "padding".parse().unwrap(),
-                iroha_primitives::json::Json::new("x".repeat(bytes)),
-            );
+            // Even the sizing probe must fit each JSON value's independent limit.
+            for (name, len) in [("left", bytes / 2), ("right", bytes - bytes / 2)] {
+                metadata.insert(
+                    name.parse().unwrap(),
+                    iroha_primitives::json::Json::new("x".repeat(len)),
+                );
+            }
             signed_by(&oversized_keys, created_ms, metadata)
         };
         let measured = padded(target).canonical_frame_len().unwrap();
@@ -354,7 +359,7 @@ fn native_validation_gates_every_input_before_hashing_it() {
         matches!(
             error,
             BlockValidationError::TransactionAccept(AcceptTransactionFail::TransactionLimit(limit))
-                if limit.reason == format!("Transaction size {} bytes exceeds limit {MAX_TX_BYTES} bytes", MAX_TX_BYTES + 1)
+                if limit.reason == format!("Transaction size {} bytes exceeds limit {max_tx_bytes} bytes", max_tx_bytes + 1)
         )
     };
     let is_denied = |error: &BlockValidationError| {

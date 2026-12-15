@@ -5,6 +5,17 @@ use iroha_allocation::AllocationBudget;
 use ivm::execution_memory::{ExecutionBuffer, ExecutionMemoryLease, ExecutionMemoryPlan};
 use ivm_abi::error::VmDeferral;
 
+// This crate sees the concrete row and joins configuration with IVM.
+// Layout or default drift must fail the node build before it can start.
+const _: () = {
+    use iroha_config::parameters::defaults::pipeline;
+    use ivm::execution_memory::{RUNTIME_OWNER_BYTES, worst_case_transaction_bytes};
+
+    assert!(size_of::<PooledRuntime>() <= RUNTIME_OWNER_BYTES);
+    assert!(pipeline::IVM_EXECUTION_MIN_BYTES == worst_case_transaction_bytes());
+    assert!(pipeline::IVM_EXECUTION_MAX_BYTES >= pipeline::IVM_EXECUTION_MIN_BYTES);
+};
+
 // Storage drops before its pool identity; ExecutionBuffer deallocates before refunding credit.
 pub(super) struct IdleRuntimeBacking {
     storage: ExecutionBuffer<PooledRuntime>,

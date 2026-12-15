@@ -300,7 +300,7 @@ pub(super) fn committed_at(read: &VerifiedStockReadV1<'_>, position: u32) -> Com
 
 #[test]
 fn stock_requires_authenticated_world_exact_witnesses_and_successful_transaction() {
-    let mut chain = NativeFinalityFixture::start("stock-finality");
+    let mut chain = NativeFinalityFixture::start_pq("stock-finality");
     let source = forced_source(chain.network_id(), &[1]);
     let world = snapshot(&source);
     let block = chain.block_with_submitted_work(chain.next_header());
@@ -320,6 +320,15 @@ fn stock_requires_authenticated_world_exact_witnesses_and_successful_transaction
             keys,
         )
     };
+    let mut classical = validators.clone();
+    classical[0].0 = KeyPair::try_from_seed(vec![7; 32], Algorithm::BlsNormal)
+        .unwrap()
+        .public_key()
+        .clone();
+    assert!(pins(classical).is_err());
+    let mut reused = validators.clone();
+    reused[1].1 = reused[2].0.clone();
+    assert!(pins(reused).is_err());
     let mut repeated = validators.clone();
     repeated[1].1 = repeated[0].1.clone();
     assert!(pins(repeated).is_err());
@@ -470,7 +479,7 @@ fn payment(row: &GameSessionRecordV1, slot: u8, amount: u32) -> ClaimGamePayoutV
 fn stock_claim_requires_an_authenticated_successful_owner_payment() {
     use iroha_data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
 
-    let mut chain = NativeFinalityFixture::start("stock-claim");
+    let mut chain = NativeFinalityFixture::start_pq("stock-claim");
     let prior = synthetic_award(chain.network_id());
     let source = baseline(&prior);
     let block = chain.block_with_submitted_work(chain.next_header());
@@ -584,7 +593,7 @@ fn stock_claim_requires_an_authenticated_successful_owner_payment() {
 
 #[test]
 fn stock_payout_checks_original_receipt_full_balance_and_all_rows() {
-    let chain = NativeFinalityFixture::start("stock-payout");
+    let chain = NativeFinalityFixture::start_pq("stock-payout");
     let old = synthetic_award(chain.network_id());
     let claim = payment(&old, 0, 2);
     let mut paid = old.clone();
@@ -645,4 +654,39 @@ fn stock_payout_checks_original_receipt_full_balance_and_all_rows() {
     concurrent.liability = Quantity::zero();
     concurrent.payout_claims[1].remaining = Quantity::zero();
     verify_claim_transition(&old, &concurrent, &claim).unwrap();
+}
+
+#[test]
+fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
+    let chain = NativeFinalityFixture::start_pq("stock-entry");
+    let mut row = forced_source(chain.network_id(), &[1]);
+    row.phase = GamePhaseV1::Playing;
+    row.next_tick = 0;
+    row.epoch = 0;
+    row.revision = 4;
+    row.forced_batches.clear();
+    row.transcript_anchors.clear();
+    row.participants[1].dnf_at_tick = None;
+    row.dispute_root = game_dispute_root_v1(&row);
+    validate_stock_lobby_v1(&row).unwrap();
+    assert!(stock_checkpoint_result_v1(&row, row.checkpoint.as_ref().unwrap()).is_err());
+    row.phase = GamePhaseV1::Lobby;
+    row.revision = 3;
+    row.roster_hash = Hash::new([]);
+    row.checkpoint = None;
+    row.input_commitments.clear();
+    row.input_reveals.clear();
+    row.dispute_root = game_dispute_root_v1(&row);
+    validate_stock_lobby_v1(&row).unwrap();
+    let mut bad = row.clone();
+    bad.participants[0].input_key = key(33).public_key().clone();
+    bad.dispute_root = game_dispute_root_v1(&bad);
+    assert!(validate_stock_lobby_v1(&bad).is_err());
+    let mut bad = row.clone();
+    bad.participants[0].application_data = vec![6];
+    bad.dispute_root = game_dispute_root_v1(&bad);
+    assert!(validate_stock_lobby_v1(&bad).is_err());
+    row.liability = Quantity::zero();
+    row.dispute_root = game_dispute_root_v1(&row);
+    assert!(validate_stock_lobby_v1(&row).is_err());
 }

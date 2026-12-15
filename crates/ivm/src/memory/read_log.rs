@@ -21,7 +21,7 @@ use crate::{
 ///
 /// It holds no Memory lock. Later loads and clears cannot change the snapshot;
 /// independent cloning is fallible and retains the original admission pool.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReadLogSnapshot {
     log: ReadLog,
 }

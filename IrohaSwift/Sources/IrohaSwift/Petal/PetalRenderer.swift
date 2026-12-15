@@ -22,31 +22,71 @@ public struct PetalPalette: Equatable, Sendable {
     public var background: PetalColor
     /// Finders, the petals inside the `天` and the light katakana tiles.
     public var light: PetalColor
-    /// Sakura pink of the ring dots, of the petals outside the `天` and of the
-    /// glyphs on dark katakana tiles.
+    /// Outer field petals, blossom accents and the start of the ring and glyph gradients.
     public var pink: PetalColor
-    /// The faint `天` drawn under the petals (a tenth of the light colour).
+    /// Outer ring and the farthest rows of dark katakana tiles.
+    public var ice: PetalColor
+    /// The faint `天` drawn under the petals.
     public var backdrop: PetalColor
     /// Glyphs on light katakana tiles.
     public var ink: PetalColor
 
-    public init(background: PetalColor, light: PetalColor, pink: PetalColor, backdrop: PetalColor, ink: PetalColor) {
+    public init(
+        background: PetalColor, light: PetalColor, pink: PetalColor, backdrop: PetalColor,
+        ink: PetalColor, ice: PetalColor = PetalColor(red: 136, green: 222, blue: 255)
+    ) {
         self.background = background
         self.light = light
         self.pink = pink
+        self.ice = ice
         self.backdrop = backdrop
         self.ink = ink
     }
 
-    /// The reference palette: black, pale sakura, sakura pink, a faint `天`
-    /// and a deep plum ink.
+    /// The reference palette with sakura-to-ice rings and katakana bands.
     public static let standard = PetalPalette(
         background: PetalColor(red: 0, green: 0, blue: 0),
-        light: PetalColor(red: 250, green: 235, blue: 244),
-        pink: PetalColor(red: 245, green: 175, blue: 208),
-        backdrop: PetalColor(red: 25, green: 24, blue: 24),
-        ink: PetalColor(red: 20, green: 4, blue: 14)
+        light: PetalColor(red: 255, green: 238, blue: 255),
+        pink: PetalColor(red: 255, green: 168, blue: 216),
+        backdrop: PetalColor(red: 38, green: 10, blue: 78),
+        ink: PetalColor(red: 17, green: 3, blue: 32)
     )
+
+    /// Integer interpolation shared by the software and vector renderers.
+    fileprivate func gradient(_ step: Int, of steps: Int) -> PetalColor {
+        func channel(_ from: UInt8, _ to: UInt8) -> UInt8 {
+            UInt8((Int(from) * (steps - step) + Int(to) * step + steps / 2) / steps)
+        }
+        return PetalColor(
+            red: channel(pink.red, ice.red),
+            green: channel(pink.green, ice.green),
+            blue: channel(pink.blue, ice.blue)
+        )
+    }
+
+    fileprivate func darkGlyph(_ tile: PetalKanaTile) -> PetalColor {
+        let last = PetalLayout.kanaRows - 1
+        return gradient(tile.band == 0 ? last - tile.row : tile.row, of: last)
+    }
+}
+
+/// Pink details entirely inside the solid silhouette of each finder.
+private enum FinderAccent {
+    static let radius = 6.0
+    static let offsets = (0..<PetalLayout.finderPetals).map { petal in
+        let (s, c) = PetalNumeric.sinCos(PetalLayout.finderPetalAngle(petal))
+        return PetalPoint(x: 26 * c, y: 26 * s)
+    }
+
+    static func contains(_ dx: Double, _ dy: Double) -> Bool {
+        if dx * dx + dy * dy <= PetalLayout.finderCore * PetalLayout.finderCore { return true }
+        for offset in offsets {
+            let x = dx - offset.x
+            let y = dy - offset.y
+            if x * x + y * y <= radius * radius { return true }
+        }
+        return false
+    }
 }
 
 /// Software rendering options.
@@ -76,7 +116,7 @@ public struct PetalRenderOptions: Equatable, Sendable {
 /// character shows through the storm of petals. Above and below that square,
 /// the card's two bands show rows of katakana tiles (see ``PetalKana``): a
 /// light tile filled light with its glyph in ink, a dark tile black with its
-/// glyph in pink. The output is pixel-identical to the Rust reference.
+/// glyph shaded from pink to ice. The output matches the Rust reference.
 /// Platform code may instead draw a ``PetalDrawList`` with its own 2D API:
 /// geometry, turns, glyphs and polarity are the same.
 public enum PetalRenderer {
@@ -163,6 +203,8 @@ public enum PetalRenderer {
         let kanaGlyphs: [UInt8]
         let kanaLight: [Bool]
         let palette: PetalPalette
+        let darkGlyphs: [PetalColor]
+        let ringColors: [PetalColor]
         let finderCenters = PetalLayout.finderCenters
         let ringRadii = PetalLayout.ringRadii
         let ringSlots = PetalLayout.ringSlots
@@ -182,6 +224,8 @@ public enum PetalRenderer {
             kanaGlyphs = cells.kanaGlyphs
             kanaLight = cells.kanaLight
             self.palette = palette
+            darkGlyphs = PetalLayout.kanaTiles.map(palette.darkGlyph)
+            ringColors = (0..<PetalLayout.ringCount).map { palette.gradient($0, of: PetalLayout.ringCount - 1) }
         }
 
         /// The colour of a katakana tile at the square-coordinate point
@@ -192,7 +236,7 @@ public enum PetalRenderer {
             }
             let inked = PetalLayout.inked(Int(kanaGlyphs[tile]), u, v)
             if kanaLight[tile] { return inked ? palette.ink : palette.light }
-            return inked ? palette.pink : palette.background
+            return inked ? darkGlyphs[tile] : palette.background
         }
 
         /// The colour of the lit petal at `(x, y)`, if any: the cells of the
@@ -229,6 +273,7 @@ public enum PetalRenderer {
                 let dx = x - center.x
                 let dy = y - center.y
                 if (dx * dx + dy * dy).squareRoot() <= PetalLayout.finderOuter {
+                    if FinderAccent.contains(dx, dy) { return palette.pink }
                     return PetalLayout.finderLit(dx: dx, dy: dy) ? palette.light : palette.background
                 }
             }
@@ -249,7 +294,7 @@ public enum PetalRenderer {
                 let px = ringRadius * c
                 let py = ringRadius * s
                 if ((dx - px) * (dx - px) + (dy - py) * (dy - py)).squareRoot() <= PetalLayout.dotRadius {
-                    return palette.pink
+                    return ringColors[ring]
                 }
             }
             // petals, then the faint 天 under them
@@ -292,7 +337,8 @@ public struct PetalRect: Equatable, Sendable {
 ///
 /// 1. fill the card with ``PetalPalette/background``;
 /// 2. for each finder fill the ``Finder/core`` and every petal circle with
-///    ``PetalPalette/light``, then fill every notch circle with the background;
+///    ``PetalPalette/light``, cut out the notches with the background, then
+///    overlay the core and ``Finder/stamens`` in ``PetalPalette/pink``;
 /// 3. fill the ``backdrop`` cells with ``PetalPalette/backdrop``, clipped to
 ///    the disc ``backdropClip``;
 /// 4. fill every lit ``petals`` entry in its ``Petal/color``, antialiased: an
@@ -302,14 +348,13 @@ public struct PetalRect: Equatable, Sendable {
 ///    ``petalNotchDistance`` along ``Petal/angle``). The notch must be drawn:
 ///    it tells a petal from one turned by half a turn, and the turn reader's
 ///    templates include it;
-/// 5. fill every lit ``dots`` circle with ``PetalPalette/pink``;
+/// 5. fill every lit ``dots`` circle with its ``Dot/color``;
 /// 6. for every one of ``kanaTiles``: a light tile is a square of side
 ///    ``kanaTileSize`` with corners rounded to radius ``kanaCorner``, filled
 ///    with ``PetalPalette/light`` (a dark tile is not filled); then the tile's
 ///    glyph is stroked along ``kanaGlyphStrokes(_:)`` (polylines in tile-local
 ///    units from the tile's top-left corner, round caps and joins, width
-///    ``kanaStrokeWidth``) in ``PetalPalette/ink`` on a light tile and
-///    ``PetalPalette/pink`` on a dark one. Every stroke lies inside its
+///    ``kanaStrokeWidth``) in ``Tile/glyphColor``. Every stroke lies inside its
 ///    rounded tile, so no clip is needed.
 public struct PetalDrawList: Equatable, Sendable {
     /// A circle.
@@ -329,6 +374,18 @@ public struct PetalDrawList: Equatable, Sendable {
         /// The five notches cut into the petal tips (painted with the
         /// background colour).
         public let notches: [Circle]
+        /// Five pink discs along the petal axes.
+        public let stamens: [Circle]
+    }
+
+    /// A lit ring dot.
+    public struct Dot: Equatable, Sendable {
+        /// Centre in canvas units.
+        public let center: PetalPoint
+        /// Radius in canvas units.
+        public let radius: Double
+        /// Fill colour for this ring.
+        public let color: PetalColor
     }
 
     /// A lit petal of the field.
@@ -357,11 +414,9 @@ public struct PetalDrawList: Equatable, Sendable {
         public let origin: PetalPoint
         /// The glyph it shows (`0..<16`, see ``PetalGlyphs``).
         public let glyph: Int
-        /// Whether the tile is light (filled, glyph in ink) rather than dark
-        /// (glyph in pink).
+        /// Whether the tile is light (filled, glyph in ink).
         public let light: Bool
-        /// Colour of the glyph: ``PetalPalette/ink`` on a light tile,
-        /// ``PetalPalette/pink`` on a dark one.
+        /// Ink on a light tile, the row's gradient colour on a dark one.
         public let glyphColor: PetalColor
     }
 
@@ -434,7 +489,7 @@ public struct PetalDrawList: Equatable, Sendable {
     /// The lit petals in cell order.
     public let petals: [Petal]
     /// The lit ring dots (gates and data dots).
-    public let dots: [Circle]
+    public let dots: [Dot]
     /// Every katakana tile of both bands, in tile order.
     public let kanaTiles: [Tile]
 
@@ -464,7 +519,13 @@ public struct PetalDrawList: Equatable, Sendable {
             return Finder(
                 core: Circle(center: center, radius: PetalLayout.finderCore),
                 petals: petals,
-                notches: notches
+                notches: notches,
+                stamens: FinderAccent.offsets.map { offset in
+                    Circle(
+                        center: PetalPoint(x: center.x + offset.x, y: center.y + offset.y),
+                        radius: FinderAccent.radius
+                    )
+                }
             )
         }
         backdrop = Self.backdropCells
@@ -481,18 +542,20 @@ public struct PetalDrawList: Equatable, Sendable {
             ))
         }
         self.petals = petals
-        var dots: [Circle] = []
+        var dots: [Dot] = []
         let tau = 2 * Double.pi
         for ring in 0..<PetalLayout.ringCount {
             let slots = PetalLayout.ringSlots[ring]
+            let color = palette.gradient(ring, of: PetalLayout.ringCount - 1)
             for slot in 0..<slots where cells.dots[PetalLayout.ringOffset(ring) + slot] {
                 let (s, c) = PetalNumeric.sinCos(tau * Double(slot) / Double(slots))
-                dots.append(Circle(
+                dots.append(Dot(
                     center: PetalPoint(
                         x: PetalLayout.center + PetalLayout.ringRadii[ring] * c,
                         y: PetalLayout.center + PetalLayout.ringRadii[ring] * s
                     ),
-                    radius: PetalLayout.dotRadius
+                    radius: PetalLayout.dotRadius,
+                    color: color
                 ))
             }
         }
@@ -504,7 +567,7 @@ public struct PetalDrawList: Equatable, Sendable {
                 origin: PetalPoint(x: PetalLayout.kanaTileX[tile], y: PetalLayout.kanaTileY[tile]),
                 glyph: Int(cells.kanaGlyphs[tile]),
                 light: light,
-                glyphColor: light ? palette.ink : palette.pink
+                glyphColor: light ? palette.ink : palette.darkGlyph(PetalLayout.kanaTiles[tile])
             )
         }
     }

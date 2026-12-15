@@ -657,7 +657,7 @@ mod tests {
                 recipient.secret(),
             )
             .expect("governed auditor opens capsule");
-            assert_eq!(opened.as_slice(), fixture.plaintext.as_slice());
+            assert!(opened.as_slice() == fixture.plaintext.as_slice());
         }
     }
 
@@ -978,12 +978,12 @@ mod tests {
         }
     }
 
-    /// Single-key ML-DSA-65 accounts contribute four signer keys and signatures.
-    /// The seven account identifiers are fixed-width commitments. The minimum
-    /// class for this fixture is 64 KiB. Its selected 256 KiB policy still
-    /// fixes the sealed length and every governed auditor opens the same bytes.
+    /// Committed account identifiers have a fixed width. The four authorizations
+    /// still carry their signing keys and signatures. An all-ML-DSA-65 leg fits
+    /// the 64 and 256 KiB classes, and every governed auditor opens the same
+    /// bytes. Smaller classes must refuse it with the typed size error.
     #[test]
-    fn ml_dsa_accounts_fit_64_kib_and_preserve_the_selected_256_kib_class() {
+    fn ml_dsa_accounts_require_at_least_the_64_kib_capsule_class() {
         use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
         let classes = [KiB4, KiB16, KiB64, KiB256];
         let smallest_class = smallest_capsule_padding_v1;
@@ -1084,6 +1084,7 @@ mod tests {
 
         let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
         for padding in [KiB4, KiB16] {
+            // A policy revision fixing a class below 64 KiB; the AAD names that revision.
             let smaller = fixture_with_padding(padding);
             assert_eq!(smaller.policy.body.capsule_padding, padding);
             let error = seal_private_settlement_audit_capsule_v1_with_rng(
@@ -1095,7 +1096,7 @@ mod tests {
                 &smaller.policy,
                 &mut rng,
             )
-            .expect_err("a class below 64 KiB must refuse this ML-DSA leg");
+            .expect_err("a class below 64 KiB must refuse the ML-DSA leg");
             assert_eq!(
                 error,
                 PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize
@@ -1106,27 +1107,33 @@ mod tests {
             );
         }
 
-        let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
-            &canonical,
-            aad,
-            &base.policy,
-            &mut rng,
-        )
-        .expect("the 256 KiB class seals the ML-DSA leg");
-        assert_eq!(capsule.padding, KiB256);
-        assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
-        capsule
-            .validate_against(&base.policy)
-            .expect("wire remains valid");
-        for (auditor_id, recipient_key) in &base.recipients {
-            let opened = open_private_settlement_audit_capsule_v1(
-                &capsule,
-                &base.policy,
-                auditor_id,
-                recipient_key.secret(),
+        for padding in [KiB64, KiB256] {
+            let accepted = fixture_with_padding(padding);
+            let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
+                &canonical,
+                PrivateSettlementAuditAadV1 {
+                    audit_policy_digest: accepted.policy.policy_digest,
+                    ..aad
+                },
+                &accepted.policy,
+                &mut rng,
             )
-            .expect("governed auditor opens the 256 KiB capsule");
-            assert!(opened.as_slice() == canonical.as_slice());
+            .expect("a fitting class seals the ML-DSA leg");
+            assert_eq!(capsule.padding, padding);
+            assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+            capsule
+                .validate_against(&accepted.policy)
+                .expect("wire remains valid");
+            for (auditor_id, recipient_key) in &accepted.recipients {
+                let opened = open_private_settlement_audit_capsule_v1(
+                    &capsule,
+                    &accepted.policy,
+                    auditor_id,
+                    recipient_key.secret(),
+                )
+                .expect("governed auditor opens a fitting capsule");
+                assert!(opened.as_slice() == canonical.as_slice());
+            }
         }
     }
 
@@ -1142,8 +1149,8 @@ mod tests {
     /// that fits, sealing refuses the leg with the typed size error; under one fixing that class
     /// or a larger one, the leg is a complete valid fixture leg of its bundle, its capsule is
     /// valid against the policy, and the governed auditor opens the same bytes. The capsule
-    /// of the canonical Ed25519 leg under one Ed25519 auditor has the same
-    /// `KiB16` length pinned by the real-process harness.
+    /// of the canonical Ed25519 leg under one Ed25519 auditor occupies 18,004 bytes in `KiB16`.
+    /// Also pin the largest class even when no single-key roster needs it.
     #[test]
     fn capsule_class_of_a_leg_is_pinned_by_payer_recipient_and_sponsor_algorithms() {
         use super::super::test_fixtures::{
@@ -1298,15 +1305,13 @@ mod tests {
                 )
                 .expect("the governed auditor opens the capsule");
                 assert!(opened.as_slice() == leg_plaintext.as_slice());
+                let capsule_bytes = norito::encode_canonical(capsule)
+                    .expect("capsule encodes")
+                    .len();
                 if padding == KiB256 {
-                    assert_eq!(norito::encode_canonical(capsule).unwrap().len(), 263_764);
+                    assert_eq!(capsule_bytes, 263_764);
                 }
-                if smallest.is_none() {
-                    let capsule_bytes = norito::encode_canonical(capsule)
-                        .expect("capsule encodes")
-                        .len();
-                    smallest = Some((padding, capsule_bytes));
-                }
+                smallest.get_or_insert((padding, capsule_bytes));
             }
             let (class, capsule_bytes) = smallest.expect("the 256 KiB class seals every roster");
             rows.push((roster, canonical.len(), class, capsule_bytes));
@@ -1432,7 +1437,7 @@ mod tests {
             recipient.secret(),
         )
         .expect("canonical frame opens");
-        assert_eq!(opened.as_slice(), fixture.plaintext.as_slice());
+        assert!(opened.as_slice() == fixture.plaintext.as_slice());
 
         for position in [active_end, active_end + 1_000, canonical.len() - 1] {
             let mut covert = canonical.clone();

@@ -1,14 +1,25 @@
 //! Stock release gate using the native four-validator harness in `core_api`.
 //!
-//! Two drivers sign a complete checkpoint. A third account reads it back after
+//! Two drivers deposit XOR and sign a complete checkpoint. A third account reads it back after
 //! validator restart and pays the normal fee to settle without any driver key.
 //! Each local validator runs the supervised ML-DSA-65 publisher alongside
-//! native BLS finality. Each daemon keeps both secret keys private and publishes
+//! native ML-DSA-65 finality. Each daemon keeps both secret keys private and publishes
 //! its finality and Stock witness public keys before the first successor.
-//! This network has no production custody or funding.
+//! Before and after settlement, authenticate the exact test XOR balances and
+//! custody against the same PQ-certified state roots as the wallet.
 
+#[path = "stock/approval.rs"]
+mod approval;
+#[path = "stock/claim.rs"]
+mod claim;
+#[path = "stock/custody.rs"]
+mod custody;
+#[path = "stock/entry.rs"]
+mod entry;
 #[path = "stock/quote.rs"]
 mod quote;
+#[path = "../../examples/stock_pq_validator/genesis.rs"]
+mod stock_genesis;
 
 use super::*;
 use iroha::client::{
@@ -58,6 +69,7 @@ fn stock_gate_future_is_send() -> Result<()> {
     // Check the entire read and restart path without polling the network future.
     assert_send(run(
         RelayWallet::Native(test_key(83)?),
+        None,
         stringify!(stock_gate_future_is_send),
     ));
     Ok(())
@@ -69,7 +81,21 @@ fn ml_dsa_stock_relayer_settles_after_restart_four_validators() -> Result<()> {
     run_game_gate(|| async {
         run(
             RelayWallet::Native(test_key(83)?),
+            None,
             stringify!(ml_dsa_stock_relayer_settles_after_restart_four_validators),
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "explicit Stock deferred-claim gate: requires the stock_pq_validator example"]
+fn ml_dsa_stock_relayer_claims_deferred_award_four_validators() -> Result<()> {
+    run_game_gate(|| async {
+        run(
+            RelayWallet::Native(test_key(83)?),
+            Some(test_key(85)?),
+            stringify!(ml_dsa_stock_relayer_claims_deferred_award_four_validators),
         )
         .await
     })
@@ -79,22 +105,52 @@ fn ml_dsa_stock_relayer_settles_after_restart_four_validators() -> Result<()> {
 #[ignore = "requires the desktop wallet's private test exchange and stock_pq_validator"]
 fn desktop_wallet_settles_after_restart_four_validators() -> Result<()> {
     run_game_gate(|| async {
-        let path = std::env::var_os("STOCK_TEST_EXCHANGE")
-            .ok_or_else(|| eyre!("Start this gate from the desktop wallet native reader test"))?;
-        let exchange = PrivateDirectory::open(path)?;
-        let public = exchange.read("public.bin", 1952)?;
-        ensure!(public.len() == 1952, "expected an ML-DSA-65 public key");
-        let key = PublicKey::from_bytes(Algorithm::MlDsa, &public)?;
         run(
-            RelayWallet::Desktop { key, exchange },
+            desktop_wallet()?,
+            None,
             stringify!(desktop_wallet_settles_after_restart_four_validators),
         )
         .await
     })
 }
 
-/// The desktop owns a fresh signing key. This process can only request
-/// a fee quote and one reviewed settlement over the private test exchange.
+#[test]
+#[ignore = "requires the desktop wallet's private test exchange and stock_pq_validator"]
+fn desktop_wallet_claims_deferred_award_four_validators() -> Result<()> {
+    run_game_gate(|| async {
+        run(
+            desktop_wallet()?,
+            Some(test_key(85)?),
+            stringify!(desktop_wallet_claims_deferred_award_four_validators),
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires the paid entry desktop wallet exchange and stock_pq_validator"]
+fn desktop_wallet_enters_four_validators() -> Result<()> {
+    run_game_gate(|| async {
+        entry::run(
+            desktop_wallet()?,
+            stringify!(desktop_wallet_enters_four_validators),
+        )
+        .await
+    })
+}
+
+fn desktop_wallet() -> Result<RelayWallet> {
+    let path = std::env::var_os("STOCK_TEST_EXCHANGE")
+        .ok_or_else(|| eyre!("Start this gate from the desktop wallet native reader test"))?;
+    let exchange = PrivateDirectory::open(path)?;
+    let public = exchange.read("public.bin", 1952)?;
+    ensure!(public.len() == 1952, "expected an ML-DSA-65 public key");
+    let key = PublicKey::from_bytes(Algorithm::MlDsa, &public)?;
+    Ok(RelayWallet::Desktop { key, exchange })
+}
+
+/// The desktop owns its fresh signing key. Each operation has a distinct
+/// exchange directory for one quote, one approval and one execution receipt.
 enum RelayWallet {
     Native(KeyPair),
     Desktop {
@@ -109,6 +165,38 @@ impl RelayWallet {
             Self::Native(key) => account(key),
             Self::Desktop { key, .. } => AccountId::new(key.clone()),
         }
+    }
+
+    fn publish_receipt(
+        &self,
+        tip: StockPositionV1,
+        approved: &SignedTransaction,
+        before: &GameSessionRecordV1,
+        after: &GameSessionRecordV1,
+        execution_frame: &[u8],
+    ) -> Result<()> {
+        let Self::Desktop { exchange, .. } = self else {
+            return Ok(());
+        };
+        // This fixture always has exactly one winning slot. Report the actual
+        // change in outstanding debt, including zero on a deferred settlement.
+        let transferred = before.liability.checked_sub(&after.liability)?;
+        let result = norito::json!({
+            "height": (tip.height.to_string()),
+            "digest_hex": (hex::encode(tip.digest)),
+            "hash_hex": (hex::encode(approved.hash_as_entrypoint().as_ref())),
+            "paid_slot": (after.payout_claims[0].slot),
+            "paid_owner": (after.participants[0].account.to_string()),
+            "paid_amount": (transferred.to_string()),
+            "liability": (after.liability.to_string())
+        });
+        exchange.write_atomic("execution.norito", execution_frame, PublishMode::CreateNew)?;
+        exchange.write_atomic(
+            "receipt.json",
+            &norito::json::to_vec(&result)?,
+            PublishMode::CreateNew,
+        )?;
+        Ok(())
     }
 }
 
@@ -261,6 +349,7 @@ async fn world_cut(network: &Network, peer: &NetworkPeer) -> Result<NativeResour
 /// durable execution and publishes a checked quorum in a separate archive.
 struct TestFinality {
     verifier: SumeragiPqVerifierV1,
+    balances: custody::Balances,
     policy: StockFinalityPolicyV1,
     voters: Vec<usize>,
     exchange: PrivateDirectory,
@@ -277,7 +366,11 @@ struct WitnessedCut<'a> {
 }
 
 impl TestFinality {
-    async fn new(network: &Network) -> Result<Self> {
+    async fn new(
+        network: &Network,
+        accounts: [AccountId; 3],
+        operator: Option<AccountId>,
+    ) -> Result<Self> {
         let genesis = network.genesis().0;
         let (epoch, _) = authenticated_genesis(&genesis)?.into_parts();
         ensure!(epoch.committee.len() == 4, "expected four Global voters");
@@ -307,7 +400,12 @@ impl TestFinality {
             // Disposable enrollment only. Trust the local launcher for the
             // native identities and these public pins, never the proof mirror.
             let native = member.validator.public_key();
-            let name = format!("keys-{}.norito", hex::encode(native.to_bytes().1));
+            ensure!(
+                native.try_algorithm().ok() == Some(Algorithm::MlDsa),
+                "expected native ML-DSA consensus"
+            );
+            let digest = Hash::new(native.to_bytes().1);
+            let name = format!("keys-{}.norito", hex::encode(digest.as_ref()));
             let (finality, witness): (PublicKey, PublicKey) = loop {
                 if let Some(bytes) = exchange.read_optional(&name, 8192)? {
                     break norito::decode_canonical_with_limits(
@@ -352,6 +450,7 @@ impl TestFinality {
         };
         Ok(Self {
             verifier,
+            balances: custody::Balances::new(accounts, operator),
             policy,
             voters,
             exchange,
@@ -412,65 +511,80 @@ impl TestFinality {
     ) -> Result<WitnessedCut<'a>> {
         // Each witness must see its own peer's challenged native cut. Omit
         // peer zero so that the restarted validator also supplies a witness.
-        let mut selected = None;
-        let mut responses = Vec::new();
         let read = self.next_read;
-        ensure!(read < 8, "exhausted disposable Stock read budget");
+        ensure!(read < 16, "exhausted disposable Stock read budget");
         self.next_read = read + 1;
         let height = self
             .verifier
             .authenticated_height()
             .ok_or_else(|| eyre!("missing PQ tip"))?;
-        for (slot, &index) in self.voters.iter().enumerate() {
-            if index == 0 {
-                continue;
-            }
-            let cut = Box::pin(world_cut(network, &network.peers()[index])).await?;
-            let membership =
-                StockMembershipV1::World(norito::encode_canonical(&cut.world_snapshot)?);
-            let pending = trust.prepare(
-                &self.verifier,
-                &cut.attestation.body.finality_proof,
-                &membership,
-                session.session_id,
-                session,
-            )?;
-            // Each daemon selects its own archived tip, checks membership
-            // and repeats the replay. No signing preimage crosses this boundary.
-            let directory = self.exchange.open_child(format!("witness-{slot}"))?;
-            let request = (height, session.clone(), membership.clone());
-            ensure!(
-                norito::canonical_frame_len(&request)? <= StockFinalityPolicyV1::MAX_EVIDENCE_BYTES,
-                "oversized Stock witness request"
-            );
-            let name = format!("request-{read}.norito");
-            directory.write_atomic(
-                &name,
-                &norito::encode_canonical(&request)?,
-                PublishMode::CreateNew,
-            )?;
-            let reply = format!("response-{read}.norito");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            loop {
-                if let Some(bytes) = directory.read_optional(
-                    &reply,
-                    iroha_wallet::stock::StockWitnessCollectorV1::MAX_RESPONSE_BYTES,
-                )? {
-                    responses.push(bytes.to_vec());
-                    ensure!(
-                        directory.remove_private(&name)?,
-                        "missing private Stock request"
-                    );
-                    break;
-                }
+        // Start all three independent challenges together. A slow peer must
+        // not delay issuing another peer's challenge. Collect in slot order
+        // and require all responses, including the restarted peer's own cut.
+        let voters = self
+            .voters
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, index)| index != 0);
+        let verifier = &self.verifier;
+        let exchange = &self.exchange;
+        let replies = futures_util::future::try_join_all(voters.map(|(slot, index)| {
+            Box::pin(async move {
+                let cut = Box::pin(world_cut(network, &network.peers()[index])).await?;
+                let membership =
+                    StockMembershipV1::World(norito::encode_canonical(&cut.world_snapshot)?);
+                let pending = trust.prepare(
+                    verifier,
+                    &cut.attestation.body.finality_proof,
+                    &membership,
+                    session.session_id,
+                    session,
+                )?;
+                // Each daemon selects its own archived tip, checks membership
+                // and repeats the replay. No signing preimage crosses this boundary.
+                let directory = exchange.open_child(format!("witness-{slot}"))?;
+                let request = (height, session.clone(), membership.clone());
                 ensure!(
-                    tokio::time::Instant::now() < deadline,
-                    "no Stock witness from validator slot {slot} at height {height}"
+                    norito::canonical_frame_len(&request)?
+                        <= StockFinalityPolicyV1::MAX_EVIDENCE_BYTES,
+                    "oversized Stock witness request"
                 );
-                sleep(Duration::from_millis(100)).await;
-            }
-            if index == 3 {
-                selected = Some((pending, membership));
+                let name = format!("request-{read}.norito");
+                directory.write_atomic(
+                    &name,
+                    &norito::encode_canonical(&request)?,
+                    PublishMode::CreateNew,
+                )?;
+                let reply = format!("response-{read}.norito");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                let response = loop {
+                    if let Some(bytes) = directory.read_optional(
+                        &reply,
+                        iroha_wallet::stock::StockWitnessCollectorV1::MAX_RESPONSE_BYTES,
+                    )? {
+                        ensure!(
+                            directory.remove_private(&name)?,
+                            "missing private Stock request"
+                        );
+                        break bytes.to_vec();
+                    }
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "no Stock witness from validator slot {slot} at height {height}"
+                    );
+                    sleep(Duration::from_millis(100)).await;
+                };
+                Ok::<_, eyre::Report>((response, (index == 3).then_some((pending, membership))))
+            })
+        }))
+        .await?;
+        let mut responses = Vec::with_capacity(replies.len());
+        let mut selected = None;
+        for (response, cut) in replies {
+            responses.push(response);
+            if cut.is_some() {
+                selected = cut;
             }
         }
         let (pending, membership) =
@@ -500,6 +614,12 @@ impl TestFinality {
             membership,
             responses,
         } = Box::pin(self.witnessed_cut(network, trust, session)).await?;
+        let tip = self
+            .successors
+            .last()
+            .ok_or_else(|| eyre!("missing terminal execution"))?;
+        self.balances
+            .verify(&self.verifier, &tip.proof, &membership, session)?;
         let evidence = StockEvidenceV1 {
             genesis: self
                 .genesis
@@ -629,6 +749,7 @@ impl TestFinality {
                 votes,
             });
             let block = receipt.block();
+            self.balances.charge(block)?;
             if let Some(index) = block.network_entrypoints().position(|entry| {
                 matches!(entry, TransactionEntrypoint::External(tx) if tx.hash() == approved.hash())
             }) {
@@ -662,19 +783,22 @@ impl TestFinality {
     }
 }
 
-async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
+async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str) -> Result<()> {
     init_instruction_registry();
     let profile = compiled_execution_profile_v1(&stock_replay_profile_id_v1())
         .ok_or_else(|| eyre!("Stock replay profile is missing from this build"))?;
     ensure!(
-        !profile.qualified,
-        "expected the unqualified zero-stake Stock profile"
+        profile.profile_id == stock_replay_profile_id_v1() && profile.target_soundness_bits == 0,
+        "expected the native Stock replay profile without succinct proof claims"
     );
 
     let drivers = [test_key(81)?, test_key(82)?];
     let accounts = [account(&drivers[0]), account(&drivers[1]), wallet.account()];
     let observer = account(&test_key(84)?);
-    let builder = game_network_builder(&accounts)?
+    let control = operator.as_ref().map(account);
+    let builder = custody::builder(&accounts, control.as_ref())?
+        .with_ml_dsa_validators()
+        .with_genesis_keypair(stock_genesis::authority())
         .with_genesis_instruction(Register::account(Account::new(observer.clone())))
         .with_genesis_instruction(Grant::account_permission(
             CanReadCertifiedOriginals,
@@ -688,7 +812,7 @@ async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
             network.peers().len() == 4,
             "expected exactly four validators"
         );
-        let mut finality = Box::pin(TestFinality::new(&network)).await?;
+        let mut finality = Box::pin(TestFinality::new(&network, accounts, control)).await?;
         let trust = StockTrustV1::from_pinned_roster(
             finality.policy.network,
             finality.policy.chain.clone(),
@@ -697,9 +821,14 @@ async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
             finality.policy.witnesses.clone(),
         )?;
         let (source, checkpoint) = Box::pin(publish_terminal(&network, drivers)).await?;
-        Box::pin(assert_replicas(&network, &source, 4)).await?;
+        // Both checks authenticate the published checkpoint independently.
+        // Finish them before restart without serializing the two block reads.
         let through = height(&network.peers()[0].client()).await?;
-        Box::pin(finality.prove_through(&network, through, &checkpoint)).await?;
+        futures_util::future::try_join(
+            Box::pin(assert_replicas(&network, &source, 4)),
+            Box::pin(finality.prove_through(&network, through, &checkpoint)),
+        )
+        .await?;
 
         // Recover the actual signed prefix from the same store. No second
         // genesis or fixture record is supplied to the restarted process.
@@ -718,15 +847,44 @@ async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
             RelayWallet::Native(key) => client(peer, key)?,
             RelayWallet::Desktop { .. } => peer.client(),
         };
-        Box::pin(settle(
+        let (settled, position) = Box::pin(settle(
             &network,
             &relay_client,
             &wallet,
             &source,
             &mut finality,
             &trust,
+            operator.is_some(),
         ))
-        .await
+        .await?;
+        if let Some(operator) = operator {
+            let control_client = client(peer, &operator)?;
+            Box::pin(claim::enable_receiving(
+                &network,
+                &control_client,
+                &settled,
+                &mut finality,
+            ))
+            .await?;
+            let claim_wallet = match &wallet {
+                RelayWallet::Desktop { key, exchange } => RelayWallet::Desktop {
+                    key: key.clone(),
+                    exchange: exchange.create_child("claim")?,
+                },
+                RelayWallet::Native(_) => wallet,
+            };
+            Box::pin(claim::redeem(
+                &network,
+                &relay_client,
+                &claim_wallet,
+                &settled,
+                &mut finality,
+                &trust,
+                position,
+            ))
+            .await?;
+        }
+        Ok(())
     }))
     .await;
     network.shutdown().await;
@@ -744,8 +902,9 @@ async fn publish_terminal(
     ];
     let host = &clients[0];
     let session_id = Hash::new(b"stock-retained-checkpoint-four-validator-gate-v1");
-    let rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
-    // Match the dedicated wallet's pool and Nexus fee asset even at zero stake.
+    let mut rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
+    rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
+    // Stake and Nexus charges use the test network's actual global XOR asset.
     let asset_definition: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
     submit_instruction(
@@ -754,7 +913,7 @@ async fn publish_terminal(
             session_id,
             manifest: rules.clone(),
             asset_definition: asset_definition.clone(),
-            stake: Quantity::zero(),
+            stake: Quantity::from(custody::STAKE),
             join_deadline_height: height(host).await? + 100,
         },
         fees(),
@@ -768,7 +927,9 @@ async fn publish_terminal(
             && opened.manifest_hash
                 == game_message_hash_v1(&opened.network_id, "session-manifest", &rules)
             && opened.asset_definition == asset_definition
-            && opened.stake.is_zero(),
+            && opened.stake == Quantity::from(custody::STAKE)
+            && opened.liability.is_zero()
+            && opened.payout_claims.is_empty(),
         "Stock entry terms changed"
     );
     let gameplay = [test_key(91)?, test_key(92)?];
@@ -783,7 +944,7 @@ async fn publish_terminal(
                 invitation: None,
                 expected_manifest_hash: opened.manifest_hash,
                 expected_asset_definition: asset_definition.clone(),
-                expected_stake: Quantity::zero(),
+                expected_stake: Quantity::from(custody::STAKE),
             },
             fees(),
         )
@@ -794,7 +955,7 @@ async fn publish_terminal(
     ensure!(
         started.phase == GamePhaseV1::Playing
             && started.participants.len() == 2
-            && started.liability.is_zero()
+            && started.liability == Quantity::from(custody::PRIZE)
             && started.payout_claims.is_empty(),
         "unexpected Stock admission state"
     );
@@ -851,7 +1012,7 @@ async fn publish_terminal(
             && source.participants == started.participants
             && source.verification_id.is_none()
             && source.result.is_none()
-            && source.liability.is_zero()
+            && source.liability == Quantity::from(custody::PRIZE)
             && source.payout_claims.is_empty(),
         "consensus did not retain the signed terminal Stock checkpoint"
     );
@@ -865,7 +1026,8 @@ async fn settle(
     expected: &GameSessionRecordV1,
     finality: &mut TestFinality,
     trust: &StockTrustV1,
-) -> Result<()> {
+    defer: bool,
+) -> Result<(GameSessionRecordV1, StockPositionV1)> {
     let relayer = &wallet.account();
     let session_id = expected.session_id;
     let source = record(relay, session_id).await?;
@@ -902,149 +1064,23 @@ async fn settle(
         &(proof.profile_id, statement_hash),
     );
     let proof_hash = Hash::new(proof.encode());
-    let before = height(relay).await?;
-    ensure!(
-        before == position.height,
-        "Stock source advanced before the fee quote"
-    );
-    let creation_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let ttl = Duration::from_secs(120);
-    let mut builder = TransactionBuilder::new(source.network_id, relayer.clone(), fees())
-        .with_instructions([SettleGameSessionV1::new(session_id, proof, outcome.clone())]);
-    builder.set_creation_time(creation_time).set_ttl(ttl);
-    let mut payload = builder.into_payload()?;
-    let intent = match wallet {
-        RelayWallet::Native(_) => {
-            relay
-                .account_client()
-                .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
-                .await?
-                .intent
-        }
-        RelayWallet::Desktop { key, exchange } => {
-            quote::quote(relay, &payload, key, exchange).await?
-        }
-    };
-    let [charge] = intent.charge_limits() else {
-        return Err(eyre!("expected exactly one Stock fee limit"));
-    };
-    ensure!(
-        payload.fee_payment.has_same_payer_and_gas_bound(&intent)
-            && charge.kind == FeeChargeKind::Nexus
-            && charge.asset_definition_id == source.asset_definition
-            && !charge.max_amount.is_zero()
-            && charge.max_amount <= Quantity::from(1_000_000_u32),
-        "unexpected Stock fee payer, asset or limit"
-    );
-    let max_fee = charge.max_amount.clone();
-    payload.fee_payment = intent;
-    let requested = TransactionBuilder::from_payload(payload)?;
-    let approved = match wallet {
-        RelayWallet::Native(_) => {
-            // The wallet owns the approval and signature. Its test-only confirmation
-            // checks the exact reviewed digest and outcome, with no ambient signing API.
-            let temp = tempfile::tempdir()?;
-            let store = WalletStore::open(&temp.path().join("wallets"), None)?;
-            let context = WalletNetwork::new(
-                network.network_id(),
-                network.chain_id(),
-                relay.client().endpoint().clone(),
-                relay.client().account_chain_discriminant(),
-            )?;
-            let wallet =
-                store.import_key_pair("stock-relayer", &context, relay.client().key_pair())?;
-            let order = StockOrderV1 {
-                wallet,
-                session_id,
-                revision: source.revision,
-                xor_asset: source.asset_definition.clone(),
-                max_fee,
-                creation_time_ms: u64::try_from(creation_time.as_millis())?,
-                ttl_ms: u64::try_from(ttl.as_millis())?,
-                action: StockActionV1::Settle,
-            };
-            tokio::task::block_in_place(|| {
-                store.approve_stock(
-                    &order,
-                    &requested.encode_payload(),
-                    || {
-                        // Refresh under a new signed challenge on all three wallet reads.
-                        let cut = tokio::runtime::Handle::current()
-                            .block_on(Box::pin(finality.witnessed_cut(network, trust, &source)))?;
-                        Ok(cut.checked)
-                    },
-                    |review| {
-                        ensure!(
-                            // The review borrows the wallet's exact selection.
-                            std::ptr::eq(review.order, &order)
-                                && review.height == position.height
-                                && review.session == &source
-                                && review.outcome == &outcome
-                                && review.awards == [Quantity::zero(), Quantity::zero()]
-                                && review.payload_hash == requested.payload_hash(),
-                            "Stock wallet review differs from the requested zero-stake action"
-                        );
-                        Ok(Some(review.payload_hash))
-                    },
-                )
-            })?
-        }
-        RelayWallet::Desktop { key, exchange } => {
-            // One-time private files. Publish metadata last so the desktop
-            // never observes a partial request or a mixed evidence snapshot.
-            let endpoint = relay.client().endpoint();
-            ensure!(
-                endpoint.scheme() == "http" && endpoint.host_str() == Some("127.0.0.1"),
-                "account inspection requires the test network on IPv4 loopback"
-            );
-            let port = endpoint
-                .port()
-                .ok_or_else(|| eyre!("expected local Torii port"))?;
-            let request = norito::json!({
-                "torii_port": (port),
-                "network_hex": (hex::encode(source.network_id.encode())),
-                "session_id": (session_id),
-                "asset_definition": (source.asset_definition.to_string()),
-                "max_fee": (max_fee.to_string()),
-                "height": (position.height.to_string()),
-                "digest_hex": (hex::encode(position.digest))
-            });
-            exchange.write_atomic(
-                "policy.norito",
-                &norito::encode_canonical(&finality.policy)?,
-                PublishMode::CreateNew,
-            )?;
-            exchange.write_atomic("approval.norito", &approval_frame, PublishMode::CreateNew)?;
-            exchange.write_atomic(
-                "payload.bin",
-                &requested.encode_payload(),
-                PublishMode::CreateNew,
-            )?;
-            exchange.write_atomic(
-                "request.json",
-                &norito::json::to_vec(&request)?,
-                PublishMode::CreateNew,
-            )?;
-            let signed = signature(exchange, "signature.bin").await?;
-            let transaction = requested.try_build_with_signature(signed, key)?;
-            // The app and Rust independently build the versioned signed
-            // envelope. An intent hash alone would not compare the signature
-            // or the authority witness actually supplied to the ledger.
-            let envelope = transaction.encode_versioned();
-            ensure!(
-                exchange.read("signed.bin", envelope.len())?.as_slice() == envelope.as_slice(),
-                "browser and Rust assembled different signed transactions"
-            );
-            transaction
-        }
-    };
-    ensure!(
-        approved.network_id() == Some(&source.network_id)
-            && approved.authority() == relayer
-            && relayer.single_key_algorithm() == Ok(Algorithm::MlDsa),
-        "settlement requires the independent ML-DSA-65 relayer on the original network"
-    );
-    approved.verify_signature()?;
+    let before = position.height;
+    let approved = Box::pin(approval::sign(
+        network,
+        relay,
+        wallet,
+        finality,
+        trust,
+        approval::Request {
+            source: &source,
+            outcome: &outcome,
+            position,
+            approval_frame: &approval_frame,
+            instruction: SettleGameSessionV1::new(session_id, proof, outcome.clone()).into(),
+            action: StockActionV1::Settle,
+        },
+    ))
+    .await?;
     let tx_hash = relay
         .account_client()
         .submit_transaction_and_wait(&approved)
@@ -1064,9 +1100,17 @@ async fn settle(
     expected.result = Some(outcome);
     expected.verification_id = Some(verification_id);
     expected.terminal_at_height = Some(at);
+    if !defer {
+        expected.liability = Quantity::zero();
+    }
+    expected.payout_claims = vec![GamePayoutClaimV1 {
+        slot: 0,
+        amount: Quantity::from(custody::PRIZE),
+        remaining: expected.liability.clone(),
+    }];
     ensure!(
         settled == expected,
-        "Stock settlement rewrote history or created a liability"
+        "Stock settlement changed history or the expected payment and reserve"
     );
     validate_retained_stock_history_v1(&settled)?;
     Box::pin(assert_replicas(network, &settled, 4)).await?;
@@ -1113,23 +1157,21 @@ async fn settle(
             "Stock receipt differs from the exact finalized envelope"
         );
     }
-    if let RelayWallet::Desktop { exchange, .. } = wallet {
-        let result = norito::json!({
-            "height": (confirmed.tip.height.to_string()),
-            "digest_hex": (hex::encode(confirmed.tip.digest)),
-            "hash_hex": (hex::encode(approved.hash_as_entrypoint().as_ref()))
-        });
-        exchange.write_atomic("execution.norito", &execution_frame, PublishMode::CreateNew)?;
-        exchange.write_atomic(
-            "receipt.json",
-            &norito::json::to_vec(&result)?,
-            PublishMode::CreateNew,
-        )?;
-    }
+    wallet.publish_receipt(
+        executed_position,
+        &approved,
+        &source,
+        &settled,
+        &execution_frame,
+    )?;
+    let award = &settled.payout_claims[0];
     eprintln!(
-        "Stock settlement with four local ML-DSA-65 publishers: height={at} transaction={tx_hash} receipt={verification_id}"
+        "Stock settlement with four local ML-DSA-65 publishers: height={at} transaction={tx_hash} receipt={verification_id} stake={} winner=0 paid={} liability={}",
+        source.stake,
+        award.amount.checked_sub(&award.remaining)?,
+        settled.liability
     );
-    Ok(())
+    Ok((settled, executed_position))
 }
 
 /// Check the authorization bytes separately from the unsigned intent hash,

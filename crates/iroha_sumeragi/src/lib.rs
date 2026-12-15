@@ -55,6 +55,9 @@
 //! - [`message`]: blocks, votes, certificates, service messages, evidence (Norito encodings),
 //!   the wire version and the traffic classes of encoded and decoded frames (§3.5).
 //! - [`crypto`]: the `Signer`/`Crypto` traits and pure certificate verification and formation.
+//! - [`pq`]: the ML-DSA half of the hybrid signature suite (`specs/sumeragi_pq_finality.md`):
+//!   seat-aligned ML-DSA rosters, position-bound certificate lists and their digest framing. No
+//!   `Core` path selects it yet.
 //! - [`topology`]: permutation, demotion set, round order and roles, stage hint (§2).
 //! - [`safety`]: the persisted safety record and the restart classification R1–R6 (§7.4).
 //! - [`pacemaker`]: view timeouts, levels, timer formulas and config validation (§9).
@@ -65,7 +68,8 @@
 //! ## Mutation testing (§13.4)
 //!
 //! Every mutation of §13.4 (the `MS*`, `ML*` and `MA*` rows, plus `ME*` for the as-built rules
-//! of Appendix E and `MR-*` for the revision-4 rules with `det_r4_*` tests) is a tiny alternative at
+//! of Appendix E, `MR-*` for the revision-4 rules with `det_r4_*` tests and `MQ*` for the ML-DSA
+//! half of the hybrid suite in [`pq`]) is a tiny alternative at
 //! its code site, compiled only under `cfg(sumeragi_mutation = "<ID>")`: a
 //! `#[cfg(sumeragi_mutation = "<ID>")]` attribute on a statement or match arm, or
 //! `cfg!(sumeragi_mutation = "<ID>")` where the change sits inside an expression. Without that
@@ -98,6 +102,7 @@ pub mod evidence;
 mod machine;
 pub mod message;
 pub mod pacemaker;
+pub mod pq;
 pub mod preimage;
 pub mod prepare_admission;
 pub mod proposal_admission;

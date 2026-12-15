@@ -8,18 +8,19 @@ Prepare certificates, the committed admission window, the swap pool's configurat
 statement digest, both routes and committees, and then either recognizes a fully reverified retry
 of the live registration (which writes nothing but the consumed carrier) or, for a new bundle,
 checks identifier separation from the ordinary family, the swap pool's exact predecessor and free
-successor slot, a dry run of both note legs, and the eighteen vacant resource rows. A new
+successor slot, a dry run of both note legs, and the window, capacity and sixteen vacant resource rows. A new
 registration writes only locks and the registration: no note, root, nullifier or pool head moves.
 -/
 
 namespace Iroha.Isi.PrivateSwap
 
 open Iroha.Isi.Privacy (putRow)
-open Iroha.Isi.Privacy.Settlement (routeActive admittedNow)
+open Iroha.Isi.Privacy.Settlement (routeActive admittedNow admitsAnchor)
 
 /-- `check_priced_manifest_gates_v1` with the registration's own admission and policy reads. -/
 def manifestGates (r : Rules) (s : State) (a : AccountId) (b : Barrier) (pool : PoolRecord) : Bool :=
-  admittedNow r.crypto s.notes && r.barrierVerified b && b.network == s.network && b.sponsor == a &&
+  admittedNow r.crypto s.notes && r.barrierVerified b && b.deltas.all (·.account.isNone) &&
+  b.network == s.network && b.sponsor == a &&
   r.sponsorValid a && r.admits s.notes b && pool.configDigest == b.swap.configDigest &&
   r.manifestAgrees b pool.config && r.statementOk b pool.config
 
@@ -29,6 +30,11 @@ def legsAuthorized (r : Rules) (s : State) (b : Barrier) : Bool :=
   b.legs.zipIdx.all fun (route, i) =>
     (r.authority b i).any fun authority => routeActive s.notes route && s.committees authority b.context
 
+/-- `check_priced_note_registration_v1` runs only for a fresh registration. Completion uses
+`planLegs` against the then-current frontier without repeating the window or capacity gate. -/
+def noteRegistration (s : State) (b : Barrier) : Bool :=
+  b.deltas.all fun d => (s.notes.pools d.key).any fun p => admitsAnchor s.staged p d.anchorEpoch
+
 /-- The gates of a new bundle: no ordinary receipt, abort, count or barrier row under its
 identifier; the head gates of `check_priced_head_gates_v1`; vacant resource rows; a valid shape. -/
 def freshGates (r : Rules) (s : State) (b : Barrier) (pool : PoolRecord) (successor : Head)
@@ -36,7 +42,7 @@ def freshGates (r : Rules) (s : State) (b : Barrier) (pool : PoolRecord) (succes
   !s.terminals b.bundle && (s.counts b.bundle).isNone && (lookup s.staged (.bundle b.bundle)).isNone &&
   (s.headLocks b.swap.pool).isNone && pool.head == b.swap.predecessor &&
   (s.transitions (b.swap.pool, b.swap.predecessor.epoch)).isNone && r.successorValid pool.config successor &&
-  rows.all (fun row => (lookup s.staged row.1).isNone) && r.registrationValid registration
+  noteRegistration s b && rows.all (fun row => (lookup s.staged row.1).isNone) && r.registrationValid registration
 
 inductive PreparePlan where
   /-- `Ok(None)`: a fully reverified retry of the live registration. -/

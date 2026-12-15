@@ -34,6 +34,7 @@ fn setup(tx: &mut StateTransaction<'_, '_>, epoch_length: u64) {
     tx.world
         .set_parameter_for_testing(Parameter::Custom(
             RuntimeUpgradePolicyV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 activation: RuntimeNoticeV1 {
                     blocks: 2,
                     ms: 30_000,

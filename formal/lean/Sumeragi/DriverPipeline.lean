@@ -55,18 +55,31 @@ def completeErr (s : State) (seq : Nat) (write : DriverPersistence.Write) (now :
   let (q, pair) := DriverPersistence.failed s.writes seq write now
   {s with writes := q, barrier := redirect s.barrier pair}
 
+/-- The body ledger (`custody`) only reads the record and counts: it moves no write and no
+barrier entry. The `HC826` line exists only in that mutation build. -/
 def routeRecordRust := "Action::PersistSafety(record) => {
+  let safety = record.as_ref();
+  let lock = custody::RecordLock::of(safety);
+  let signed = custody::SignedViews::of(safety);
   let (seq, superseded) = self.persist.push_record(record);
   if let Some(old) = superseded { self.barrier.superseded(old, seq); }
-  self.barrier.persisting(seq); }"
+  self.barrier.persisting(seq);
+  self.custody.record_routed(seq, superseded, lock, signed);
+  #[cfg(all(test, sumeragi_core_mutation = \"HC826\"))]
+  self.release_bodies(seq); }"
 
 def routeHeldRust := "gated => { if let Some(effect) = self.barrier.admit(gated) { self.effect(effect); } }"
 
+/-- `release_bodies` pushes the lock-superseded releases (§7.4 body durability) after the barrier
+release: `completeOk` followed by `Reached.release` steps. -/
 def completeOkRust := "Ok(()) => { let durable = self.persist.done(seq);
-  for effect in self.barrier.release(" ++ releaseThrough.rust ++ ") { self.effect(effect); } }"
+  for effect in self.barrier.release(" ++ releaseThrough.rust ++ ") { self.effect(effect); }
+  #[cfg(not(all(test, sumeragi_core_mutation = \"HC826\")))]
+  self.release_bodies(durable); }"
 
 def completeErrRust := "Err(write) => {
-  if let Some((old, newer)) = self.persist.failed(seq, write, now) { self.barrier.superseded(old, newer); } }"
+  if let Some((old, newer)) = self.persist.failed(seq, write, now) { self.barrier.superseded(old, newer);
+    self.custody.superseded(old); } }"
 
 /-- Stages after opening the staging file and splitting the exact record bytes. -/
 inductive Stage where | head | tail | syncFile | rename | syncDir
@@ -133,6 +146,9 @@ inductive Reached (stored : DriverPersistence.Entry → Prop) : State → Prop w
       Reached stored {s with writes := DriverPersistence.push s.writes (.body h bytes)}
   | prune {s} (path : Reached stored s) (h : Nat) (room : s.writes.last+1 < 2^64) :
       Reached stored {s with writes := DriverPersistence.push s.writes (.prune h)}
+  /-- `Kernel::release_bodies`: the lock-superseded release (§7.4 body durability). -/
+  | release {s} (path : Reached stored s) (h contents : Nat) (room : s.writes.last+1 < 2^64) :
+      Reached stored {s with writes := DriverPersistence.push s.writes (.release h contents)}
   | offer {s} (path : Reached stored s) (a : DriverBarrier.Action) : Reached stored (routeHeld s a).1
   | poll {s} (path : Reached stored s) (now) : Reached stored (DriverPipeline.poll s now).1
   | ok {s} (path : Reached stored s) (seq)
@@ -146,6 +162,7 @@ theorem writesTrace {stored s} (path : Reached stored s) : DriverPersistence.Tra
   | record _ k v room ih => exact .record ih k v room
   | body _ h bytes room ih => exact .push ih (.body h bytes) room
   | prune _ h room ih => exact .push ih (.prune h) room
+  | release _ h c room ih => exact .push ih (.release h c) room
   | offer _ _ ih => exact ih
   | poll _ now ih => exact .poll ih now
   | ok _ seq auth ih => exact .acknowledged ih seq auth

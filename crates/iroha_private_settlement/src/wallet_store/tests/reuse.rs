@@ -393,7 +393,7 @@ pub(super) fn reopen_and_spend() {
 }
 
 #[test]
-fn reconciliation_publishes_change_and_consumption_together() {
+fn verified_consumption_preserves_change_keys_until_certified_replay() {
     let root = tempfile::tempdir().unwrap();
     let wallet = open_wallet(&root);
     let mut first = test_fixture::complete_at_three(LABEL);
@@ -495,10 +495,25 @@ fn reconciliation_publishes_change_and_consumption_together() {
         .reconcile_verified([83; 32], &first.prepared, &first.receipt)
         .unwrap();
     assert!(index(&wallet) == after);
+    assert_eq!(
+        wallet.pool_cursor(cut.network(), cut.key()).unwrap(),
+        Some(start)
+    );
+    assert_eq!(wallet.load().unwrap().0.watches.len(), 1);
+    let receipt = first.receipt.receipt();
+    let mut leaves = funding.to_vec();
+    leaves.extend_from_slice(&receipt.legs[1].delta.output_commitments);
+    let updates = std::slice::from_ref(receipt);
+    let head = cut::certify(
+        &mut chain,
+        &branch_opening.governance,
+        cut::pool(&branch_opening.governance, &leaves, 2),
+        updates,
+    );
     let cursor = wallet
-        .pool_cursor(cut.network(), cut.key())
-        .unwrap()
+        .scan_pool(&head.verified(), &head.block, &[], updates, &[])
         .unwrap();
+    assert!(wallet.load().unwrap().0.watches.is_empty());
     assert_eq!(
         (
             cursor.height,

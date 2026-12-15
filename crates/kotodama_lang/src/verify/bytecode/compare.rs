@@ -10,6 +10,9 @@
 //! nominal error. Each bytecode path is compared with the source under the decisions of that path,
 //! which the path implies.
 
+mod clauses;
+mod stream;
+
 use super::{
     super::{
         VerificationOptions,
@@ -59,12 +62,16 @@ fn tightest(limits: Limits) -> Limits {
 
 /// One implication.
 struct Goal {
+    /// A short candidate can only prove a stronger implication. Recover
+    /// all of the actual assumptions before considering a counterexample.
+    full: Option<clauses::Full>,
     assumptions: Vec<FormulaId>,
     goal: FormulaId,
     note: String,
 }
 
 /// Implications that establish one aspect of the correspondence.
+#[derive(Default)]
 pub(super) struct Aspect {
     title: String,
     goals: Vec<Goal>,
@@ -80,15 +87,57 @@ impl Aspect {
 
     fn push(&mut self, assumptions: Vec<FormulaId>, goal: FormulaId, note: impl Into<String>) {
         self.goals.push(Goal {
+            full: None,
             assumptions,
             goal,
             note: note.into(),
         });
     }
+    fn failure(
+        &mut self,
+        machine: &mut Machine<'_>,
+        path: &[FormulaId],
+        indexed: Option<&clauses::Failures<'_>>,
+        i: usize,
+        check: &Check,
+        goal: FormulaId,
+        note: String,
+    ) {
+        let failed = machine.arena.not(check.condition);
+        if let Some(index) = indexed {
+            if goal == machine.arena.truth() {
+                self.push(Vec::new(), goal, note);
+                return;
+            }
+            if let Some((assumptions, full)) =
+                index.candidate(&mut machine.arena, i, failed).or_else(|| {
+                    if machine.track_rows {
+                        index.dispatch(&mut machine.arena, i, failed)
+                    } else {
+                        None
+                    }
+                })
+            {
+                self.goals.push(Goal {
+                    assumptions,
+                    full: Some(full),
+                    goal,
+                    note,
+                });
+                return;
+            }
+        }
+        let mut facts = both(path, &check.prefix);
+        facts.push(failed);
+        self.push(facts, goal, note);
+    }
 }
 
 /// What the source does under the decisions of one bytecode path.
 struct Source {
+    index: Option<clauses::Index>,
+    /// Index of source successes in large repeated-dispatch comparisons.
+    ends: Option<clauses::Index>,
     outcomes: Vec<(State, Value)>,
     checks: Vec<Check>,
 }
@@ -98,7 +147,9 @@ pub(super) struct Sides<'p, 'a> {
     pub(super) function: &'p TypedFunction,
     pub(super) entry: &'a State,
     pub(super) run: &'a Run,
+    depth: usize,
     source: BTreeMap<Vec<FormulaId>, Rc<Source>>,
+    postings: clauses::Postings,
 }
 
 fn both(a: &[FormulaId], b: &[FormulaId]) -> Vec<FormulaId> {
@@ -113,7 +164,10 @@ fn both(a: &[FormulaId], b: &[FormulaId]) -> Vec<FormulaId> {
 fn describe(check: &Check) -> String {
     let what = match &check.failure {
         Failure::Fault(title) => title.clone(),
-        Failure::NestedCall { .. } => "failure of an imported call".to_owned(),
+        Failure::NestedCall { binding: None, .. } => "failure of a private call".to_owned(),
+        Failure::NestedCall {
+            binding: Some(_), ..
+        } => "failure of an imported call".to_owned(),
         Failure::Reject { identity, .. } => format!(
             "rejection with `{}`",
             identity.as_deref().unwrap_or("an unnamed error")
@@ -127,6 +181,8 @@ fn describe(check: &Check) -> String {
 
 /// Aspects in the order they are reported.
 struct Aspects {
+    reductions: Option<Aspect>,
+    has_unreachable: bool,
     /// Paths the bytecode was split into that no input reaches.
     unreachable: Aspect,
     covers_source: Aspect,
@@ -137,13 +193,92 @@ struct Aspects {
     effects: Aspect,
 }
 
+impl Aspects {
+    fn new(entry: &State, run: &Run) -> Self {
+        let names = entry
+            .durable
+            .scalars
+            .keys()
+            .chain(entry.durable.maps.keys());
+        Self {
+            reductions: (!run.reductions.is_empty())
+                .then(|| Aspect::new("each arithmetic branch decision follows from its premise")),
+            has_unreachable: run
+                .ends
+                .iter()
+                .any(|e| matches!(e.what, End::Unreachable { .. })),
+            unreachable: Aspect::new(
+                "every number the bytecode uses as a machine word is enumerated",
+            ),
+            covers_source: Aspect::new("the bytecode returns wherever the source returns"),
+            covers_bytecode: Aspect::new("the bytecode returns only where the source returns"),
+            rejections: Aspect::new("the bytecode rejects with the error of the source"),
+            result: Aspect::new("the result is the source result"),
+            durable: names
+                .map(|name| {
+                    let title = format!("`{name}` is left as the source leaves it");
+                    (name.clone(), Aspect::new(title))
+                })
+                .collect(),
+            effects: Aspect::new("the queued ledger effects are those of the source"),
+        }
+    }
+
+    // The layout is fixed by the whole run. In particular, an unreachable
+    // path in the last batch must have its own slot from the beginning.
+    fn ordered(&mut self) -> impl Iterator<Item = &mut Aspect> {
+        self.reductions
+            .iter_mut()
+            .chain(self.has_unreachable.then_some(&mut self.unreachable))
+            .chain([
+                &mut self.covers_source,
+                &mut self.covers_bytecode,
+                &mut self.rejections,
+                &mut self.result,
+            ])
+            .chain(self.durable.values_mut())
+            .chain(std::iter::once(&mut self.effects))
+    }
+}
+
+pub(super) fn segmented(machine: &Machine<'_>) -> bool {
+    machine.join_breaks || machine.join_deletes || (machine.source_retry && machine.guarded_returns)
+}
+
+/// One original path, in the same order for eager and streamed comparisons.
+#[derive(Clone, Copy)]
+enum PathItem<'a> {
+    Check(&'a Check),
+    End(&'a End),
+}
+
+fn paths(run: &Run) -> impl Iterator<Item = (&[FormulaId], PathItem<'_>)> {
+    run.checks
+        .iter()
+        .map(|c| (c.forks.as_slice(), PathItem::Check(&c.what)))
+        .chain(
+            run.ends
+                .iter()
+                .map(|e| (e.forks.as_slice(), PathItem::End(&e.what))),
+        )
+}
+
 impl<'p, 'a> Sides<'p, 'a> {
     pub(super) fn new(function: &'p TypedFunction, entry: &'a State, run: &'a Run) -> Self {
         Self {
             function,
             entry,
             run,
+            // Cap every source replay using all returns, including later batches.
+            depth: run
+                .ends
+                .iter()
+                .filter(|e| matches!(e.what, End::Return { .. }))
+                .map(|e| e.forks.len())
+                .max()
+                .unwrap_or(0),
             source: BTreeMap::new(),
+            postings: clauses::Postings::default(),
         }
     }
 
@@ -151,6 +286,10 @@ impl<'p, 'a> Sides<'p, 'a> {
     /// that satisfy them is covered, and where they decide its branches it follows one branch, so
     /// both sides compute with the same terms.
     fn source(&mut self, machine: &mut Machine<'p>, forks: &[FormulaId]) -> Modelled<Rc<Source>> {
+        let segmented = segmented(machine);
+        // Compare against every source outcome under the weaker prefix.
+        // The complete bytecode path stays on the other side.
+        let forks = if segmented { self.prefix(forks) } else { forks };
         if let Some(known) = self.source.get(forks) {
             return Ok(Rc::clone(known));
         }
@@ -161,6 +300,18 @@ impl<'p, 'a> Sides<'p, 'a> {
             .run_exactly(self.function, entry)
             .map_err(|Unsupported(reason)| Unsupported::new(format!("source: {reason}")))?;
         let source = Rc::new(Source {
+            ends: ((machine.repeated_calls || machine.private_lists) && machine.join_effects).then(
+                || {
+                    clauses::Index::from_paths(
+                        &machine.arena,
+                        outcomes
+                            .iter()
+                            .map(|(state, _)| state.path.as_slice())
+                            .collect(),
+                    )
+                },
+            ),
+            index: segmented.then(|| clauses::Index::new(&machine.arena, &machine.checks)),
             outcomes,
             checks: core::mem::take(&mut machine.checks),
         });
@@ -196,56 +347,61 @@ impl<'p, 'a> Sides<'p, 'a> {
 
     /// Everything that has to be proved.
     pub(super) fn aspects(&mut self, machine: &mut Machine<'p>) -> Modelled<Vec<Aspect>> {
-        let names = self
-            .entry
-            .durable
-            .scalars
-            .keys()
-            .chain(self.entry.durable.maps.keys());
-        let mut aspects = Aspects {
-            unreachable: Aspect::new(
-                "every number the bytecode uses as a machine word is enumerated",
-            ),
-            covers_source: Aspect::new("the bytecode returns wherever the source returns"),
-            covers_bytecode: Aspect::new("the bytecode returns only where the source returns"),
-            rejections: Aspect::new("the bytecode rejects with the error of the source"),
-            result: Aspect::new("the result is the source result"),
-            durable: names
-                .map(|name| {
-                    let title = format!("`{name}` is left as the source leaves it");
-                    (name.clone(), Aspect::new(title))
-                })
-                .collect(),
-            effects: Aspect::new("the queued ledger effects are those of the source"),
-        };
+        let mut aspects = Aspects::new(self.entry, self.run);
         let keys = skolem_keys(machine, self.entry)?;
-        let run = self.run;
-        for check in &run.checks {
-            let source = self.source(machine, &check.forks)?;
-            conditional_fault(machine, &mut aspects, &source, &check.what);
+        if let Some(reductions) = &mut aspects.reductions {
+            for (&(fact, decision), &at) in &self.run.reductions {
+                reductions.push(vec![fact], decision, format!("branch at instruction {at}"));
+            }
         }
-        for end in &run.ends {
-            let source = self.source(machine, &end.forks)?;
-            match &end.what {
+        for item in paths(self.run) {
+            self.collect(machine, &mut aspects, &keys, item)?;
+        }
+        Ok(aspects.ordered().map(std::mem::take).collect())
+    }
+
+    fn prefix<'b>(&self, forks: &'b [FormulaId]) -> &'b [FormulaId] {
+        &forks[..forks.len().min(self.depth)]
+    }
+
+    fn collect(
+        &mut self,
+        machine: &mut Machine<'p>,
+        aspects: &mut Aspects,
+        keys: &BTreeMap<String, Vec<Poly>>,
+        (forks, item): (&[FormulaId], PathItem<'_>),
+    ) -> Modelled<()> {
+        let source = self.source(machine, forks)?;
+        match item {
+            PathItem::Check(check) => {
+                conditional_fault(machine, aspects, &source, check, &mut self.postings)
+            }
+            PathItem::End(end) => match end {
                 End::Return {
                     state,
                     present,
                     value,
-                } => self.returned(
-                    machine,
-                    &mut aspects,
-                    &source,
-                    (state, present, value),
-                    &keys,
-                )?,
+                } => self.returned(machine, aspects, &source, (state, present, value), keys)?,
                 End::Reject {
                     path,
                     identity,
                     code,
                     at,
-                } => rejected(machine, &mut aspects, &source, (path, identity, code, *at)),
+                } => rejected(
+                    machine,
+                    aspects,
+                    &source,
+                    (path, identity, code, *at),
+                    &mut self.postings,
+                ),
                 End::Trap { path, reason, at } => {
-                    trapped(machine, &mut aspects, &source, (path, reason, *at));
+                    trapped(
+                        machine,
+                        aspects,
+                        &source,
+                        (path, reason, *at),
+                        &mut self.postings,
+                    );
                 }
                 End::Unreachable { path, reason, at } => {
                     let falsity = machine.arena.falsity();
@@ -255,57 +411,65 @@ impl<'p, 'a> Sides<'p, 'a> {
                         format!("instruction {at}: {reason}"),
                     );
                 }
-            }
+            },
         }
-        let mut out = Vec::new();
-        if !run.reductions.is_empty() {
-            let mut reductions =
-                Aspect::new("each arithmetic branch decision follows from its premise");
-            for (&(fact, decision), &at) in &run.reductions {
-                reductions.push(vec![fact], decision, format!("branch at instruction {at}"));
-            }
-            out.push(reductions);
-        }
-        // Reported only when the bytecode was split on a number.
-        if !aspects.unreachable.goals.is_empty() {
-            out.push(aspects.unreachable);
-        }
-        out.extend([
-            aspects.covers_source,
-            aspects.covers_bytecode,
-            aspects.rejections,
-            aspects.result,
-        ]);
-        out.extend(aspects.durable.into_values());
-        out.push(aspects.effects);
-        // Nothing to prove is proved by the trivial goal, so every aspect has a certificate.
-        let truth = machine.arena.truth();
-        for aspect in &mut out {
-            if aspect.goals.is_empty() {
-                aspect.push(Vec::new(), truth, "");
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// A path on which the bytecode returns.
     fn returned(
-        &self,
+        &mut self,
         machine: &mut Machine<'_>,
         aspects: &mut Aspects,
         source: &Source,
         (state, present, value): (&State, &BTreeMap<String, bool>, &Value),
         keys: &BTreeMap<String, Vec<Poly>>,
     ) -> Modelled<()> {
-        for check in &source.checks {
+        let indexed = source
+            .index
+            .as_ref()
+            .filter(|_| source.ends.is_some())
+            .map(|x| x.against(&machine.arena, &state.path, &mut self.postings));
+        for (i, check) in source.checks.iter().enumerate() {
+            if let Some((assumptions, full)) = indexed
+                .as_ref()
+                .and_then(|ix| ix.cover(&mut machine.arena, i, check.condition, machine.track_rows))
+            {
+                aspects.covers_bytecode.goals.push(Goal {
+                    assumptions,
+                    goal: check.condition,
+                    full: Some(full),
+                    note: describe(check),
+                });
+                continue;
+            }
             aspects.covers_bytecode.push(
                 both(&state.path, &check.prefix),
                 check.condition,
                 format!("source: {}", describe(check)),
             );
         }
-        for (expected, result) in &source.outcomes {
+        let ix = source
+            .ends
+            .as_ref()
+            .map(|q| q.against(&machine.arena, &state.path, &mut self.postings));
+        for (j, (expected, result)) in source.outcomes.iter().enumerate() {
+            // A kernel-proved contradiction rules out this pair for
+            // every return component. Place that stronger implication
+            // in the result obligations for ordinary proof and replay.
+            if let Some(assumptions) = ix.as_ref().and_then(|v| v.conflict(&mut machine.arena, j))
+                && incompatible(machine, &mut aspects.result, assumptions)
+            {
+                continue;
+            }
             let facts = both(&expected.path, &state.path);
+            let bad = machine.arena.falsity();
+            if source.ends.is_some()
+                && let Some(assumptions) = decisive(machine, &facts, bad)
+                && incompatible(machine, &mut aspects.result, assumptions)
+            {
+                continue;
+            }
             // The bytecode returns the contents of its lists, as the host encodes them.
             let result = Machine::contents(expected, result)?;
             let same = Value::equal(&mut machine.arena, &result, value)?;
@@ -373,14 +537,50 @@ impl<'p, 'a> Sides<'p, 'a> {
     }
 }
 
+/// Only a positive kernel result can replace the individual component
+/// checks. Re-discharge and export this contradiction through the same
+/// pipeline as any other goal. A failed hint falls back to comparison.
+fn incompatible(
+    machine: &mut Machine<'_>,
+    result: &mut Aspect,
+    assumptions: Vec<FormulaId>,
+) -> bool {
+    let query = Obligation {
+        assumptions,
+        goal: machine.arena.falsity(),
+    };
+    if let Verdict::Proved(_) = prove(&mut machine.arena, &query, LIMITS) {
+        result.push(query.assumptions, query.goal, "incompatible return");
+        return true;
+    }
+    false
+}
+
 /// A condition without which the bytecode faults.
 fn conditional_fault(
     machine: &mut Machine<'_>,
     aspects: &mut Aspects,
     source: &Source,
     check: &Check,
+    postings: &mut clauses::Postings,
 ) {
-    for (state, _) in &source.outcomes {
+    let idx = source
+        .ends
+        .as_ref()
+        .map(|q| q.against(&machine.arena, &check.prefix, postings));
+    for (i, (state, _)) in source.outcomes.iter().enumerate() {
+        if let Some((assumptions, full)) = idx
+            .as_ref()
+            .and_then(|ix| ix.cover(&mut machine.arena, i, check.condition, machine.track_rows))
+        {
+            aspects.covers_source.goals.push(Goal {
+                assumptions,
+                goal: check.condition,
+                full: Some(full),
+                note: describe(check),
+            });
+            continue;
+        }
         aspects.covers_source.push(
             both(&state.path, &check.prefix),
             check.condition,
@@ -392,7 +592,12 @@ fn conditional_fault(
     if let Failure::NestedCall { binding, inputs } = &check.failure {
         // An opaque refusal can be a child contract's nominal rejection.
         // A generic trap or an unrelated nested call cannot stand in for it.
-        for expected in &source.checks {
+        let index = source
+            .index
+            .as_ref()
+            .filter(|_| source.ends.is_some())
+            .map(|x| x.against(&machine.arena, &faulted, postings));
+        for (i, expected) in source.checks.iter().enumerate() {
             let goal = match &expected.failure {
                 Failure::NestedCall {
                     binding: other,
@@ -407,16 +612,25 @@ fn conditional_fault(
                 }
                 _ => machine.arena.falsity(),
             };
-            let mut facts = both(&faulted, &expected.prefix);
-            facts.push(machine.arena.not(expected.condition));
-            aspects.rejections.push(
-                facts,
+            aspects.rejections.failure(
+                machine,
+                &faulted,
+                index.as_ref(),
+                i,
+                expected,
                 goal,
                 format!("{}, source: {}", describe(check), describe(expected)),
             );
         }
     } else {
-        faults_are_faults(machine, aspects, source, &faulted, &describe(check));
+        faults_are_faults(
+            machine,
+            aspects,
+            source,
+            &faulted,
+            &describe(check),
+            postings,
+        );
     }
 }
 
@@ -426,6 +640,7 @@ fn trapped(
     aspects: &mut Aspects,
     source: &Source,
     (path, reason, at): (&[FormulaId], &str, usize),
+    postings: &mut clauses::Postings,
 ) {
     let note = format!("instruction {at}: {reason}");
     let falsity = machine.arena.falsity();
@@ -434,7 +649,7 @@ fn trapped(
             .covers_source
             .push(both(&state.path, path), falsity, note.clone());
     }
-    faults_are_faults(machine, aspects, source, path, &note);
+    faults_are_faults(machine, aspects, source, path, &note, postings);
 }
 
 /// Where the bytecode faults the source does not reject with a nominal error.
@@ -444,17 +659,24 @@ fn faults_are_faults(
     source: &Source,
     path: &[FormulaId],
     note: &str,
+    postings: &mut clauses::Postings,
 ) {
     let falsity = machine.arena.falsity();
-    for check in &source.checks {
+    let indexed = source
+        .index
+        .as_ref()
+        .map(|x| x.against(&machine.arena, path, postings));
+    for (i, check) in source.checks.iter().enumerate() {
         if matches!(
             check.failure,
             Failure::Reject { .. } | Failure::NestedCall { .. }
         ) {
-            let mut facts = both(path, &check.prefix);
-            facts.push(machine.arena.not(check.condition));
-            aspects.rejections.push(
-                facts,
+            aspects.rejections.failure(
+                machine,
+                path,
+                indexed.as_ref(),
+                i,
+                check,
                 falsity,
                 format!("{note}, source: {}", describe(check)),
             );
@@ -468,6 +690,7 @@ fn rejected(
     aspects: &mut Aspects,
     source: &Source,
     (path, identity, code, at): (&[FormulaId], &str, &Poly, usize),
+    postings: &mut clauses::Postings,
 ) {
     let falsity = machine.arena.falsity();
     for (state, _) in &source.outcomes {
@@ -477,7 +700,11 @@ fn rejected(
             format!("instruction {at}: rejection with `{identity}`"),
         );
     }
-    for check in &source.checks {
+    let indexed = source
+        .index
+        .as_ref()
+        .map(|x| x.against(&machine.arena, path, postings));
+    for (i, check) in source.checks.iter().enumerate() {
         let goal = match &check.failure {
             Failure::Reject {
                 identity: Some(name),
@@ -485,10 +712,12 @@ fn rejected(
             } if name == identity => machine.arena.eq(code, expected),
             _ => falsity,
         };
-        let mut facts = both(path, &check.prefix);
-        facts.push(machine.arena.not(check.condition));
-        aspects.rejections.push(
-            facts,
+        aspects.rejections.failure(
+            machine,
+            path,
+            indexed.as_ref(),
+            i,
+            check,
             goal,
             format!("instruction {at}, source: {}", describe(check)),
         );
@@ -533,6 +762,16 @@ fn decisive(
     if goal == machine.arena.truth() {
         return Some(Vec::new());
     }
+    if machine.repeated_calls || machine.private_lists {
+        if assumptions.contains(&goal) {
+            return Some(vec![goal]);
+        }
+        if let FormulaNode::And(parts) = machine.arena.formula(goal)
+            && parts.iter().all(|p| assumptions.contains(p))
+        {
+            return Some(parts.to_vec());
+        }
+    }
     let mut facts = BTreeSet::new();
     let mut pending = assumptions.to_vec();
     while let Some(fact) = pending.pop() {
@@ -560,7 +799,11 @@ fn decisive(
             _ => false,
         });
     let Some(contradiction) = contradiction else {
-        return guarded_premises(machine, assumptions, &facts, goal);
+        let prior = guarded_premises(machine, assumptions, &facts, goal);
+        if !(machine.repeated_calls || machine.private_lists) || prior.is_some() {
+            return prior;
+        }
+        return unit_premises(&mut machine.arena, assumptions, goal);
     };
     let positive = match machine.arena.formula(contradiction) {
         FormulaNode::Not(inner) => *inner,
@@ -577,6 +820,91 @@ fn decisive(
             })
             .collect(),
     )
+}
+
+/// Track original premises through a bounded number of unit propagation
+/// rounds. A derived fact never becomes an assumption in the certificate.
+fn unit_premises(
+    arena: &mut kotodama_verify::term::Arena,
+    assumptions: &[FormulaId],
+    goal: FormulaId,
+) -> Option<Vec<FormulaId>> {
+    let mut support = BTreeMap::new();
+    for &f in assumptions {
+        support.insert(f, vec![f]);
+    }
+    for _ in 0..8 {
+        let before = support.len();
+        // A derived conjunction may itself contain the required guard.
+        // Carry only the original clauses into the kernel, including for
+        // the dual case of a negated disjunction.
+        let mut expanded = Vec::new();
+        for (&fact, sources) in &support {
+            match arena.formula(fact) {
+                FormulaNode::And(parts) => {
+                    for &x in parts {
+                        expanded.push((x, sources.clone()));
+                    }
+                }
+                FormulaNode::Not(inner) => {
+                    if let FormulaNode::Or(parts) = arena.formula(*inner) {
+                        for x in parts.clone() {
+                            expanded.push((arena.not(x), sources.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (x, sources) in expanded {
+            if x == goal {
+                return Some(sources);
+            }
+            if let Some(denial) = support.get(&arena.not(x)) {
+                return Some(sources.into_iter().chain(denial.iter().copied()).collect());
+            }
+            support.entry(x).or_insert(sources);
+        }
+        for &f in assumptions {
+            let FormulaNode::Or(parts) = arena.formula(f) else {
+                continue;
+            };
+            if parts.len() > 8 {
+                continue;
+            }
+            let mut found = None;
+            let mut base = vec![f];
+            for p in parts.clone() {
+                let no = arena.not(p);
+                if let Some(used) = support.get(&no) {
+                    base.extend_from_slice(used);
+                } else if found.is_none() {
+                    found = Some(p);
+                } else {
+                    base.clear();
+                    break;
+                }
+            }
+            if base.is_empty() {
+                continue;
+            }
+            base.sort_unstable();
+            base.dedup();
+            if base.len() > 14 {
+                continue;
+            }
+            match found {
+                Some(p) if p != goal => {
+                    support.entry(p).or_insert(base);
+                }
+                _ => return Some(base),
+            }
+        }
+        if before == support.len() {
+            break;
+        }
+    }
+    None
 }
 
 /// A path merged under a guard g contains implications such as ¬g ∨ p.
@@ -606,6 +934,27 @@ fn guarded_premises(
         return Some(select(machine, &[*part]));
     }
     let mut required = Vec::new();
+    // A single failed disjunction can exclude several alternatives.
+    // Pick the original fact for each, so replay checks the entire
+    // premise even when it came from a conjunction.
+    let mut negated = BTreeMap::new();
+    let mut paired = BTreeMap::new();
+    for &fact in facts {
+        if machine.join_effects {
+            clauses::exclusions(&machine.arena, fact, |part, other| {
+                if facts.contains(&other) {
+                    paired.insert(part, [fact, other]);
+                }
+            });
+        }
+        if let FormulaNode::Not(inner) = machine.arena.formula(fact)
+            && let FormulaNode::Or(parts) = machine.arena.formula(*inner)
+        {
+            for &part in parts {
+                negated.insert(part, fact);
+            }
+        }
+    }
     // A return join may wrap the same check in two clauses with
     // complementary guards. Collect the original premises for both.
     // The kernel must still prove the goal from these premises alone.
@@ -624,6 +973,14 @@ fn guarded_premises(
             }
             let opposite = machine.arena.not(part);
             if !facts.contains(&opposite) {
+                if let Some(&premise) = negated.get(&part) {
+                    required.push(premise);
+                    continue;
+                }
+                if let Some(pair) = paired.get(&part) {
+                    required.extend_from_slice(pair);
+                    continue;
+                }
                 if guarded && missing.is_none() {
                     missing = Some(part);
                     continue;
@@ -688,6 +1045,62 @@ struct Proofs {
     open: usize,
 }
 
+/// Keep one proof transcript and search history for each report position.
+/// The cache keys are precisely the kernel-checked implications.
+struct Discharge {
+    out: ObligationReport,
+    proofs: Proofs,
+    name: String,
+    limits: Limits,
+    seen: BTreeSet<(Vec<FormulaId>, FormulaId)>,
+    schemas: BTreeMap<String, String>,
+}
+
+impl Discharge {
+    fn new(
+        machine: &Machine<'_>,
+        function: &TypedFunction,
+        title: String,
+        name: String,
+        options: &VerificationOptions,
+    ) -> Self {
+        let mut out = report::bytecode(machine.program, function, title);
+        out.status = ObligationStatus::Proved;
+        Self {
+            out,
+            proofs: Proofs {
+                nodes: 0,
+                rendered: String::new(),
+                lean: options.emit_lean.then(String::new),
+                open: 0,
+            },
+            name,
+            limits: tightest(options.limits),
+            seen: BTreeSet::new(),
+            schemas: BTreeMap::new(),
+        }
+    }
+
+    fn finish(mut self, machine: &mut Machine<'_>) -> ObligationReport {
+        // Only a globally empty aspect receives a trivial certificate.
+        if self.seen.is_empty() && self.out.status == ObligationStatus::Proved {
+            let mut empty = Aspect::default();
+            empty.push(Vec::new(), machine.arena.truth(), "");
+            contribute(machine, &mut self, empty.goals);
+        }
+        if self.out.status == ObligationStatus::Proved {
+            self.out.certificate = Some(CertificateSummary {
+                nodes: self.proofs.nodes,
+                digest: hex::encode(
+                    iroha_crypto::Hash::new(self.proofs.rendered.as_bytes()).as_ref(),
+                ),
+            });
+            self.out.lean = self.proofs.lean;
+        }
+        self.out
+    }
+}
+
 /// Prove every implication of one aspect. `name` identifies its exported theorems.
 pub(super) fn discharge(
     machine: &mut Machine<'_>,
@@ -696,25 +1109,37 @@ pub(super) fn discharge(
     name: &str,
     options: &VerificationOptions,
 ) -> ObligationReport {
-    let limits = tightest(options.limits);
-    let mut out = report::bytecode(machine.program, function, aspect.title);
-    out.status = ObligationStatus::Proved;
-    let mut proofs = Proofs {
-        nodes: 0,
-        rendered: String::new(),
-        lean: options.emit_lean.then(String::new),
-        open: 0,
-    };
-    let mut seen = BTreeSet::new();
-    for goal in aspect.goals {
+    let mut proof = Discharge::new(machine, function, aspect.title, name.to_owned(), options);
+    contribute(machine, &mut proof, aspect.goals);
+    proof.finish(machine)
+}
+
+fn contribute(machine: &mut Machine<'_>, proof: &mut Discharge, goals: Vec<Goal>) {
+    let limits = proof.limits;
+    let Discharge {
+        out,
+        proofs,
+        name,
+        seen,
+        schemas,
+        ..
+    } = proof;
+    for goal in goals {
+        if out.status == ObligationStatus::Refuted || proofs.open == MAX_OPEN {
+            break;
+        }
+        if seen.contains(&(goal.assumptions.clone(), goal.goal)) {
+            continue;
+        }
         // The fewest assumptions first; a counterexample needs all of them.
         let mut attempts = Vec::new();
         if let Some(assumptions) = decisive(machine, &goal.assumptions, goal.goal) {
             attempts.push(assumptions);
         }
         attempts.push(goal.assumptions);
-        let last = attempts.len() - 1;
-        for (attempt, assumptions) in attempts.into_iter().enumerate() {
+        let last = attempts.len() - 1 + usize::from(goal.full.is_some());
+        let fallback = goal.full.into_iter().map(clauses::Full::expand);
+        for (attempt, assumptions) in attempts.into_iter().chain(fallback).enumerate() {
             // A proof from a fallback's full path must not be reused as a
             // proof from a smaller set of assumptions on another path.
             let key = (assumptions, goal.goal);
@@ -735,34 +1160,45 @@ pub(super) fn discharge(
                 proofs.rendered.push_str(&format!("{certificate:?}\n"));
                 if let Some(lean) = &mut proofs.lean {
                     let theorem = format!("{name}_{}", seen.len() + 1);
-                    let text = kotodama_verify::lean::export(
-                        &machine.arena,
-                        &theorem,
-                        &obligation,
-                        certificate,
-                    );
-                    lean.push_str(&text);
-                    lean.push('\n');
+                    let generalized = if segmented(machine) {
+                        super::boolean::generalize(&mut machine.arena, &obligation, certificate)
+                    } else {
+                        None
+                    };
+                    if let Some((arena, claim, proof, atoms)) = generalized {
+                        // The native kernel checked the exact certificate.
+                        // Lean proves its stronger universal form for every
+                        // assignment of the original closed atoms. Reuse
+                        // only byte-identical propositions AND certificates.
+                        let key =
+                            kotodama_verify::lean::export(&arena, "Comparison0", &claim, &proof);
+                        let schema = schemas.entry(key).or_insert_with(|| {
+                            lean.push_str(&kotodama_verify::lean::export(
+                                &arena, &theorem, &claim, &proof,
+                            ));
+                            theorem.clone()
+                        });
+                        lean.push_str(&format!(
+                            "\n-- {theorem} uses {schema} with p1 onwards = {atoms:?}\n"
+                        ));
+                    } else {
+                        lean.push_str(&kotodama_verify::lean::export(
+                            &machine.arena,
+                            &theorem,
+                            &obligation,
+                            certificate,
+                        ));
+                        lean.push('\n');
+                    }
                 }
                 seen.insert((obligation.assumptions, obligation.goal));
                 break;
             }
             if attempt == last {
-                open(machine, &mut out, &mut proofs, verdict, &goal.note);
+                open(machine, out, proofs, verdict, &goal.note);
             }
         }
-        if out.status == ObligationStatus::Refuted || proofs.open == MAX_OPEN {
-            break;
-        }
     }
-    if out.status == ObligationStatus::Proved {
-        out.certificate = Some(CertificateSummary {
-            nodes: proofs.nodes,
-            digest: hex::encode(iroha_crypto::Hash::new(proofs.rendered.as_bytes()).as_ref()),
-        });
-        out.lean = proofs.lean;
-    }
-    out
 }
 
 /// Record an implication that is not proved.

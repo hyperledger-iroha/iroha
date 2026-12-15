@@ -351,7 +351,8 @@ impl FilePrivateSettlementWallet {
     /// binds the native authorization's private plaintext/input commitments; its exact deltas
     /// must match the receipt, including the original nullifiers and output commitments. A
     /// public receipt DTO cannot call this API. Repeating the exact completed round is harmless.
-    /// Minimal consumed input identities remain durable; no spent input becomes available again.
+    /// Minimal consumed input identities remain durable. Watched output keys remain encrypted
+    /// until [`Self::scan_pool`] verifies the append order against a certified pool cut.
     /// # Errors
     /// Missing/substituted original, wrong round, mismatched receipt/artifacts, busy custody or
     /// original publication failure. Before publication the original pending record survives.
@@ -411,16 +412,28 @@ impl FilePrivateSettlementWallet {
             }
             // Drop re-opened native plaintext before changing only its encrypted live record.
             drop(authorized);
-            completed.push((position, completion, &executed.delta));
+            completed.push((position, completion));
         }
         if completed.is_empty() {
             return Ok(());
         }
         // All legs passed before any original ciphertext is removed. One atomic publication
         // turns the entire payment into consumed markers, and an uncertain ack is retryable.
-        for (position, completion, delta) in completed {
-            self.reconcile_pool(&mut state, position, receipt, delta)?;
+        // A signed delta authenticates its inputs and outputs. Preserve the
+        // exact receipt binding until a scan can place the watched outputs.
+        let mut receipt_hash = None;
+        for (position, completion) in completed {
             let reservation = &mut state.inputs.reservations[position];
+            if let Some(watch) = state
+                .watches
+                .iter_mut()
+                .find(|w| w.reservation == reservation.id)
+            {
+                if receipt_hash.is_none() {
+                    receipt_hash = Some(Hash::new(norito::encode_canonical(actual)?));
+                }
+                watch.receipt = receipt_hash;
+            }
             reservation.pending = None;
             reservation.completion = Some(Completion::Consumed(completion));
         }

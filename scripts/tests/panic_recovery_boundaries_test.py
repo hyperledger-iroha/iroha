@@ -1928,6 +1928,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
 @pytest.mark.parametrize("relative", [
     "crates/iroha_core/src/executor_tests.rs",
     "crates/iroha_core/src/executor_privacy_occurrence_tests.rs",
+    "crates/iroha_core/src/executor_proved_refusal_tests.rs",
     "crates/iroha_core/src/executor/attachment_custody.rs",
     "crates/iroha_core/src/executor/attachment_custody/tests.rs",
     "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",

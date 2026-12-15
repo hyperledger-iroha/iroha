@@ -1337,6 +1337,34 @@ fn pin_expiry_uses_consensus_time_and_releases_live_content_atomically() {
         0,
     );
     let mut block = state.block(header);
+    let refusal = crate::execution_attempt::with_refused_execution_reservations(|| {
+        expire_pin_manifests_at_consensus_time(&mut block)
+    })
+    .expect_err("the node cannot complete this expiry pass yet");
+    assert!(matches!(
+        refusal,
+        PinExpiryMaintenanceError::Deferred(original)
+            if original.reason() == ::ivm::error::ExecutionDeferral::AllocationUnavailable
+    ));
+    assert!(matches!(
+        block
+            .world
+            .pin_manifests
+            .get(&default_digest())
+            .expect("live pin")
+            .status,
+        PinStatus::Approved(5)
+    ));
+    assert!(
+        block
+            .world
+            .smart_contract_state
+            .get(&pin_expiry_key(
+                default_policy().retention_epoch,
+                &default_digest(),
+            ))
+            .is_some()
+    );
     assert_eq!(
         expire_pin_manifests_at_consensus_time(&mut block)
             .expect("due expiry maintenance succeeds"),

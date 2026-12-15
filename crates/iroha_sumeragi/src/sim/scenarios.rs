@@ -149,7 +149,15 @@ fn f01_demoted_slot(seed: u64) -> Scenario {
     let crashed = machine_of[usize::try_from(perm[slot]).unwrap_or(0)];
     let next = machine_of[usize::try_from(perm[(slot + 1) % n]).unwrap_or(0)];
     sc.script.push((0, Fault::Crash(crashed)));
-    sc.byz = vec![(next, vec![Strategy::SilentLeader])];
+    // ML18 pairs F1 with F6 on the same successor. Keep the silent-only
+    // control and rotate through both vote filters without adding a third fault.
+    let mut strategies = vec![Strategy::SilentLeader];
+    match seed % 32 {
+        11 => strategies.push(Strategy::WithholdVotes),
+        27 => strategies.push(Strategy::WithholdCommits),
+        _ => {}
+    }
+    sc.byz = vec![(next, strategies)];
     // Crashed at 0, its first leader turn is within n heights; demoted two heights later.
     sc.silent_leader_from = 25_000;
     sc.heal_at = 25_000;
@@ -926,27 +934,116 @@ pub fn f23(seed: u64) -> Scenario {
 /// from a backup older than a dataspace instance (with that instance's record deleted, or onto a
 /// new, empty record store), and probe echoes forged, replayed and relayed by a Byzantine
 /// member. A deleted record counts as one of the `f` faults until it anchors: no script pairs it
-/// with `f` other members that ignore probes (the Byzantine members here answer them).
+/// with `f` other members that ignore probes (the Byzantine members here answer them). Last, a
+/// whole-image rollback of one node (SR46), which counts as one of the `f` faults.
 pub fn f24(seed: u64) -> Scenario {
-    match seed % 7 {
+    match seed % 8 {
         2 => f24_forged_parent(seed),
         3 => f24_record_and_kura_lost(seed),
         4 => f24_reinstall(seed),
         5 => f24_keystore_rollback(seed),
         6 => f24_echo_adversary(seed),
+        7 => f24_image_rollback(seed),
         _ => f24_corrupt_or_delete(seed),
     }
 }
 
+/// One machine's durable image: its key store with the installation log, its store id and,
+/// per instance, its records, bodies and block store, as one volume snapshot captures them.
+#[derive(Clone)]
+struct Image {
+    keystore: super::records::KeyStore,
+    store_id: Option<super::records::StoreId>,
+    replicas: Vec<ReplicaImage>,
+}
+
+#[derive(Clone)]
+struct ReplicaImage {
+    replica: usize,
+    records: std::collections::BTreeMap<crate::types::PublicKey, super::world::Durable>,
+    bodies: std::collections::BTreeMap<crate::types::Hash32, crate::availability::AvailableBody>,
+    store: Vec<(crate::availability::AvailableBody, crate::message::Qc)>,
+}
+
+fn take_image(world: &super::world::World, m: usize) -> Image {
+    let machine = &world.machines[m];
+    Image {
+        keystore: machine.keystore.clone(),
+        store_id: machine.store_id,
+        replicas: (machine.replicas.iter().flatten())
+            .map(|r| ReplicaImage {
+                replica: *r,
+                records: world.replicas[*r].records.clone(),
+                bodies: world.replicas[*r].bodies.clone(),
+                store: world.replicas[*r].store.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Restore a crashed machine's image. From now on the machine is one of the `f` faults: its
+/// records no longer cover its own signatures (§1 item 3), so it leaves the honest set.
+fn restore_image(world: &mut super::world::World, m: usize, image: Image) {
+    world.machines[m].byz = true;
+    world.machines[m].keystore = image.keystore;
+    world.machines[m].store_id = image.store_id;
+    for replica in image.replicas {
+        let target = &mut world.replicas[replica.replica];
+        target.records = replica.records;
+        target.bodies = replica.bodies;
+        target.store = replica.store;
+    }
+}
+
+/// Whole-image rollback (SR46): one node's records, installation log and block store are
+/// restored together from a snapshot taken some heights earlier while the others continue.
+/// The node cannot see the rollback at startup (§7.4 rule 1); SR46 halts it when it verifies
+/// one of its own signatures that its record does not cover, which it may or may not receive
+/// (detection is opportunistic). It counts as one of the `f` faults; O-AGR and O-LIVE hold for
+/// the rest.
+fn f24_image_rollback(seed: u64) -> Scenario {
+    let n = pick(seed, &[4, 7, 5]);
+    let mut sc = sized("F24", seed, n);
+    let mut rng = side("F24", seed);
+    let victim = rng.index(n);
+    let t0 = rng.range(6_000, 12_000);
+    let t1 = t0 + rng.range(2_000, 8_000);
+    let image = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let taken = std::rc::Rc::clone(&image);
+    sc.script.push((
+        t0,
+        Fault::Custom(Box::new(move |world| {
+            *taken.borrow_mut() = Some(take_image(world, victim));
+        })),
+    ));
+    sc.script.push((t1, Fault::Crash(victim)));
+    sc.script.push((
+        t1 + 400,
+        Fault::Custom(Box::new(move |world| {
+            if let Some(image) = image.borrow().clone() {
+                restore_image(world, victim, image);
+            }
+        })),
+    ));
+    sc.script.push((t1 + 800, Fault::Restart(victim)));
+    sc.checks.may_halt = vec![victim];
+    sc.heal_at = t1 + 800;
+    sc.duration = t1 + 45_000;
+    sc.checks.progress = 5;
+    sc
+}
+
 fn f24_corrupt_or_delete(seed: u64) -> Scenario {
-    let n = pick(seed, &[4, 7, 5, 22]);
+    // Eight variants share the same low bits as the four committee sizes.
+    // Advance each slot independently and keep seed 1 on the seven-seat case.
+    let n = pick(seed / 8 + seed % 8, &[4, 7, 5, 22]);
     let mut sc = sized("F24", seed, n);
     let mut rng = side("F24", seed);
     let both = f_of(n) >= 2;
     let victims = distinct(&mut rng, n, 2);
     let (a, b) = (victims[0], victims[1]);
     let t1 = rng.range(6_000, 15_000);
-    if n == 7 && seed % 7 == 1 {
+    if n == 7 && seed % 8 == 1 {
         // MS31c/d: both records disappear before either key can probe.
         // Keep the other n - f members online throughout the F10 delay spike.
         for victim in victims {
@@ -991,7 +1088,7 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
 /// A consistent but wrong record: the block store lost its last block and the record's parent
 /// `CommitQC` is forged (valid checksum). R5 must refuse it (halt).
 fn f24_forged_parent(seed: u64) -> Scenario {
-    let n = pick(seed, &[4, 7, 5, 22]);
+    let n = pick(seed / 8 + seed % 8, &[4, 7, 5, 22]);
     let mut sc = sized("F24", seed, n);
     let mut rng = side("F24", seed);
     let a = rng.index(n);
@@ -1063,7 +1160,7 @@ fn f24_keystore_rollback(seed: u64) -> Scenario {
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 200, Fault::RestoreKeyStore(victim)));
-    if (seed / 7).is_multiple_of(2) {
+    if (seed / 8).is_multiple_of(2) {
         sc.script.push((t1 + 300, Fault::DeleteRecord(victim, 1)));
     } else {
         sc.script
@@ -1733,4 +1830,40 @@ pub fn exact_quorum_adversary(seed: u64) -> Scenario {
     sc.workload = Some(Workload::default());
     sc.checks.progress = 10;
     sc
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{Fault, f24};
+
+    #[test]
+    fn f24_rotates_record_faults_independently_of_committee_size() {
+        // Four full rotations of all eight faults. Each record-fault slot must
+        // exercise every size, even when the number of slots is a multiple of four.
+        for slot in 0..=2 {
+            let mut sizes = BTreeSet::new();
+            for seed in (slot..32).step_by(8) {
+                let scenario = f24(seed);
+                assert!(scenario.script.iter().any(|(_, fault)| matches!(
+                    (slot, fault),
+                    (0, Fault::CorruptRecord(_, 0))
+                        | (1, Fault::DeleteRecord(_, 0))
+                        | (2, Fault::ForgeRecordParent(_, 0))
+                )));
+                sizes.insert(scenario.n);
+            }
+            assert_eq!(sizes, BTreeSet::from([4, 5, 7, 22]), "F24 slot {slot}");
+        }
+        for (index, seed) in (5..64).step_by(8).enumerate() {
+            let scenario = f24(seed);
+            assert!(scenario.keystore_snapshot);
+            assert!(scenario.script.iter().any(|(_, fault)| match fault {
+                Fault::DeleteRecord(_, 1) => index.is_multiple_of(2),
+                Fault::ReplaceRecordStore(_) => !index.is_multiple_of(2),
+                _ => false,
+            }));
+        }
+    }
 }

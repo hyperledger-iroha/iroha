@@ -58,6 +58,9 @@ pub(super) enum Word {
     Bool(FormulaId),
     /// An unsigned number below `2^63`.
     Number(Poly),
+    /// Temporary address of a sealed list's next row plus a byte offset.
+    /// Only an in-bounds displacement or a checked field store may use it.
+    Slot(usize, Poly, i64),
     /// An unsigned number below `2^64` that the host supplied.
     Unsigned(Poly),
     /// An address; never zero.
@@ -76,8 +79,14 @@ pub(super) enum Word {
     },
     /// The address after a call instruction, or the end of the root invocation.
     Return(Option<usize>),
+    /// A private entry's arbitrary register, or discarded scratch after a
+    /// summarized call. May only be copied to and from local spill slots.
+    OpaqueRegister(usize),
     /// A value the model does not know, such as a register nobody has written.
     Unspecified,
+    /// A scratch slot initialized on only some incoming paths. Until it
+    /// is overwritten, any read is unsupported, even a copy to a table.
+    MaybeUnset,
 }
 
 impl Word {
@@ -127,6 +136,7 @@ pub(super) enum Access {
 /// One allocation.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Region {
+    pub(super) list: Option<PrivateList>,
     pub(super) access: Access,
     pub(super) bytes: i64,
     pub(super) words: BTreeMap<i64, Word>,
@@ -165,7 +175,7 @@ pub(super) struct Frame {
     pub(super) top: i64,
     /// Lowest stack offset the activation owns.
     pub(super) base: i64,
-    /// Initialized stack words.
+    /// Initialized words and markers for partially initialized slots.
     pub(super) words: BTreeMap<i64, Word>,
     pub(super) arguments: Option<Table>,
     pub(super) results: Table,
@@ -225,4 +235,15 @@ mod tests {
         assert_eq!(word.resolve(&[yes]), Ok(&pointer));
         assert_eq!(word.resolve(&[no]), Ok(&absent));
     }
+}
+
+/// All live rows have these envelope kinds. Only a complete new row
+/// at the current length may be published. A missing payload permanently
+/// seals the region, including through aliases.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PrivateList {
+    pub(super) fields: Vec<PointerType>,
+    pub(super) written: usize,
+    /// Row-major numeric fields, including arbitrary inactive values.
+    pub(super) payload: Option<Rc<Vec<Poly>>>,
 }

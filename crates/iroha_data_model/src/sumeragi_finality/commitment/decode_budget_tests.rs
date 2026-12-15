@@ -89,7 +89,7 @@ fn ten_seat_boundary() -> ExecutionResultCommitment {
 
 fn protocol_limits(allocation: usize) -> norito::DecodeLimits {
     norito::DecodeLimits::new(
-        96,
+        iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
         MAX_RESULT_PREIMAGE_BYTES,
         norito::canonical_decode_limits(MAX_RESULT_PREIMAGE_BYTES).max_total_elements(),
         allocation,
@@ -226,7 +226,7 @@ fn strict_outer_element_limit_refuses_without_replacing_original_counter() {
     let bytes = value.preimage().unwrap();
     let canonical = norito::canonical_decode_limits(bytes.len());
     let outer = norito::DecodeLimits::new(
-        96,
+        iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
         MAX_RESULT_PREIMAGE_BYTES,
         0,
         canonical.max_total_allocated_bytes(),
@@ -439,7 +439,7 @@ fn maximal_31_seat_boundary_with_frozen_preparation_fits_the_result_body_bound()
         assert_eq!(committee.len(), MAX_VALIDATORS);
     }
     assert!(validate_committee(&roster(1, MAX_VALIDATORS + 3)).is_err());
-    // Credentials: a member is one 48-byte key and one 96-byte proof, never more.
+    // This BLS fixture must contain exact 48-byte keys and 96-byte proofs.
     let mut longer = value.clone();
     longer.schedule.current.committee[0]
         .proof_of_possession
@@ -582,10 +582,10 @@ fn intrinsic_result_sequence_ceiling_stays_invalid_under_equal_or_wider_caller_l
     // sequence cap must reject it before credential crypto, irrespective of outer limits.
     value.schedule.current.committee[0]
         .proof_of_possession
-        .resize(97, 0);
+        .resize(iroha_crypto::ML_DSA_65_SIGNATURE_BYTES + 1, 0);
     let bytes = norito::encode_canonical(&value).unwrap();
     let canonical = norito::canonical_decode_limits(bytes.len());
-    for sequence_limit in [96, 1024] {
+    for sequence_limit in [iroha_crypto::ML_DSA_65_SIGNATURE_BYTES, 4096] {
         let outer = norito::DecodeLimits::new(
             sequence_limit,
             MAX_RESULT_PREIMAGE_BYTES,

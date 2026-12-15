@@ -6,11 +6,6 @@
 //! Mode separation (permissioned vs `NPoS`) is runtime-selectable via config/WSV.
 //! Build artifacts no longer hard‑code consensus mode; peers validate mode
 //! at handshake time using a mode tag provided by the running node.
-// BLS signatures are mandatory; consensus code must not be built without the `bls` feature.
-#[cfg(not(feature = "bls"))]
-compile_error!(
-    "The `bls` feature is mandatory for iroha_core consensus; rebuild with `--features bls`"
-);
 #[cfg(test)]
 use iroha_crypto::HashOf;
 use iroha_data_model::block::consensus::{

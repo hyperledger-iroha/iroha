@@ -90,24 +90,24 @@ fn receive_round(
     let first = signed_vote(peer_a, peer_a, 1);
     let conflict = signed_vote(peer_a, peer_a, 2);
     let inputs = [
-        first,
-        first,
-        signed_vote(peer_b, peer_a, 1),
-        signed_vote(peer_f, peer_f, 2),
-        conflict,
-        signed_vote(peer_b, peer_b, 1),
-        signed_vote(peer_c, peer_c, 1),
-        signed_vote(peer_d, peer_d, 1),
-        signed_vote(peer_e, peer_e, 1),
+        &first,
+        &first,
+        &signed_vote(peer_b, peer_a, 1),
+        &signed_vote(peer_f, peer_f, 2),
+        &conflict,
+        &signed_vote(peer_b, peer_b, 1),
+        &signed_vote(peer_c, peer_c, 1),
+        &signed_vote(peer_d, peer_d, 1),
+        &signed_vote(peer_e, peer_e, 1),
     ];
     let mut first_packet = None;
     for (step, input) in inputs.into_iter().enumerate() {
-        let frame = serve::frame(&WireMessage::Vote(input)).expect("encoded vote");
+        let frame = serve::frame(&WireMessage::Vote(input.clone())).expect("encoded vote");
         let msg = WireMessage::decode(&frame.bytes, frame.bytes.len()).unwrap();
         let WireMessage::Vote(vote) = &msg else {
             panic!("expected share frame")
         };
-        assert_eq!(vote, &input);
+        assert_eq!(vote, input);
         let valid = verifier.verify_vote(vote).is_ok();
         assert_eq!(valid, step != 2);
         let result = vote.result.0[0];
@@ -137,7 +137,10 @@ fn receive_round(
         for action in actions {
             match action {
                 Action::ReportEvidence(report) => {
-                    assert_eq!(*report, Evidence::VoteEquivocation(first, conflict));
+                    assert_eq!(
+                        *report,
+                        Evidence::VoteEquivocation(first.clone(), conflict.clone())
+                    );
                     verifier.verify_vote(&first).unwrap();
                     verifier.verify_vote(&conflict).unwrap();
                     evidence += 1;

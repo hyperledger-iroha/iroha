@@ -955,7 +955,7 @@ Acceptance: Default syscall exclusions are empty. Include typed values, initiali
 
 Deliverable: Prove complete invocation semantics from signed intent, active code/manifest/entrypoint, initialized arguments, finalized context, all read dependencies and exact returns/effects/events/gas; replace the separate IvmProved executable with one canonical native ISI.
 
-Acceptance: Recheck reads against current State before effects. VRF_EPOCH_SEED proves authenticated point/range/absence reads, fallback and conflicts. Cover terminal/faulting outcomes, remove SM feature/local-config semantic switches, and require fresh actual-invocation proofs for later triggers. No re-execution, attestation, different zkVM or stored old-anchor proof substitutes.
+Acceptance: Recheck reads against current State before effects. VRF_EPOCH_SEED proves authenticated point/range/absence reads, fallback and conflicts. Cover terminal/faulting outcomes, remove SM feature/local-config semantic switches, and require fresh actual-invocation proofs for later triggers. No re-execution, attestation, different zkVM or stored old-anchor proof substitutes. Test each execution and authorization requirement on the canonical instruction. Record metered work even on refusal and enforce the signed gas limit. Preserve exact top-level authorization for queued effects. Require per-path authorization from descendants of the root invocation for durable writes. Reject writes to activation receipts or native reserve State and check live permissions and bindings before the first effect. Enforce effect-group limits before effects and retain the work already metered. Persist the envelope of an AXT-only result and charge validation fees for completed AXT effects when applicable. Require a signed monetary plan for staking. Refuse SCCP outbound records and X.509-attached effects.
 
 ### M.3 Full IVM differential and real-proof corpus
 
@@ -1135,12 +1135,9 @@ queries, unopened Merkle frontiers and the reconstructed FRI terminal, has not
 been established. Fixed-opening agreement and verifier acceptance do not
 establish end-to-end zero knowledge.
 
-Open work for the other two note profiles is to rotate IPS1 and PQS1 to a
-masked decomposition and verify their quotient openings. Their adapters in
-`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs` and
-`crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs` still select
-the unmasked adjacent split in `privacy_engines/proof_managed_note_stark.rs`.
-The quotient-opening confidentiality finding remains open for both.
+IPS1 and PQS1 use the same quotient geometry under their own mask domains.
+Their proof framing is unchanged. The shared driver refuses unmasked note profiles. Independent review and network
+qualification of the rotated profiles remain open.
 
 ### F.5 Canonical crypto primitives and dependency replacement
 

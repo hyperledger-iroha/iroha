@@ -1138,9 +1138,9 @@ fn network_defaults_apply_transaction_gossip_target_caps() {
 fn execution_proof_transport_overlay_preserves_ordinary_defaults() {
     let default = load_root(base_table());
     assert_eq!(default.network.max_frame_bytes_health, 32_768);
-    assert_eq!(default.network.max_frame_bytes_connect, 131_072);
+    assert_eq!(default.network.max_frame_bytes_connect, 262_144);
     assert_eq!(default.network.max_frame_bytes_tx_gossip, 17 * 1024 * 1024);
-    assert_eq!(default.torii.connect.frame_max_bytes, 96_000);
+    assert_eq!(default.torii.connect.frame_max_bytes, 192 * 1024);
     let overlay: Table = toml::from_str(include_str!(
         "../../../../configs/soranexus/execution-proof-transport.toml"
     ))

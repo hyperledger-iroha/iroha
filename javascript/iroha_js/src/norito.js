@@ -3374,6 +3374,28 @@ const gamePrimitivesV1 = {
 const instructionGameCodecsV1 = /* @__PURE__ */ createNoritoGameInstructionCodecs(gamePrimitivesV1);
 const gameCodecsV1 = /* @__PURE__ */ createNoritoGameCodecs(gamePrimitivesV1);
 
+/** @internal Encode the two closed Stock admission values with inspected binary IDs. */
+export function encodeInspectedStockAdmissionV1(sessionId, participants, byLiteral, byCanonical) {
+  const codec = createNoritoGameCodecs({
+    ...gamePrimitivesV1,
+    encodeAccountIdValue(value) {
+      return encodeByteVecValue(accountIdBytes(byLiteral.get(value)));
+    },
+    decodeAccountIdValue(payload, context) {
+      const key = Buffer.from(accountIdBytes(decodeByteVecValue(payload, context))).toString("hex");
+      const literal = byCanonical.get(key);
+      if (!literal) throw new TypeError("Stock account differs from inspection");
+      return literal;
+    },
+  });
+  const admission = { version: 1, participants, wagers: [], resources: [] };
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => ({
+    admissionBytes: codec.encode("GameAdmissionBodyV1", admission),
+    commitment: codec.encode("GameAdmissionCommitmentV1", { session_id: sessionId, admission }),
+  }));
+}
+
+
 // A signer checks the independently inspected destination literal and bytes.
 // Hashing a previously signed transaction checks only the canonical binary ID,
 // without rendering a new I105 literal or creating a signing capability.

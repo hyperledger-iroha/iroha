@@ -244,6 +244,27 @@ impl SymMap {
     }
 }
 
+/// A conservative summary of every possible prior effect trace.
+/// Empty has no effects. Only permits calls to one symbolic address and
+/// one authenticated artifact. Any direct queue operation closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Receiver {
+    Empty,
+    Only(iroha_crypto::Hash, Poly),
+    Closed,
+}
+
+impl Receiver {
+    pub(super) fn meet(&self, other: &Self) -> Self {
+        if self == other || matches!(other, Self::Empty) {
+            return self.clone();
+        }
+        if matches!(self, Self::Empty) {
+            return other.clone();
+        }
+        Self::Closed
+    }
+}
 /// The ledger as this invocation's queued effects leave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ledger {
@@ -256,8 +277,10 @@ pub(super) struct Ledger {
     /// The instructions queued so far, as a term that determines the whole sequence. Balances say
     /// what a sequence does together; this says what it consists of.
     pub(super) queued: Poly,
-    /// Only ordinary asset transfers and rolled-back views may precede a child.
+    /// True while the trace contains only ordinary transfers and views.
+    /// The receiver summary tracks the separate repeated-call case.
     pub(super) dispatchable: bool,
+    pub(super) receiver: Receiver,
 }
 
 impl Ledger {
@@ -269,8 +292,8 @@ impl Ledger {
         self.queued = arena.app(symbol, all);
     }
 
-    /// A view does not commit a new child state. A mutating child ends
-    /// the supported dispatch prefix regardless of its return value.
+    /// A view does not commit a new child state. A mutating child
+    /// requires the receiver check for every subsequent call.
     pub(super) fn record_child(
         &mut self,
         arena: &mut Arena,
@@ -285,6 +308,7 @@ impl Ledger {
     /// Record one queued instruction.
     pub(super) fn queue(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
         self.append(arena, label, args);
+        self.receiver = Receiver::Closed;
         self.dispatchable &= label
             == kotodama_surface::builtins::Builtin::TransferAsset.source_name()
             && args.len() == 4;
@@ -308,6 +332,7 @@ impl Ledger {
             supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
             dispatchable: true,
+            receiver: Receiver::Empty,
             queued: Poly::term(arena.var(&fresh.name("ledger.queued"), SCALAR_SORT)),
         }
     }
@@ -318,6 +343,7 @@ impl Ledger {
             supply: arena.map_ite(cond, then.supply, els.supply),
             nft_owner: arena.map_ite(cond, then.nft_owner, els.nft_owner),
             dispatchable: then.dispatchable && els.dispatchable,
+            receiver: then.receiver.meet(&els.receiver),
             queued: arena.ite(cond, then.queued.clone(), els.queued.clone()),
         }
     }
@@ -362,12 +388,14 @@ pub(super) fn declared_state(
 }
 
 impl Durable {
-    /// Arbitrary typed durable state; `facts` receives what every admitted state satisfies.
+    /// Arbitrary typed storage with either an invocation ledger or a pending effect projection.
+    /// Choose the ledger at allocation so both cases consume the same fresh names.
     pub(super) fn arbitrary(
         arena: &mut Arena,
         fresh: &mut Fresh,
         program: &TypedProgram,
         facts: &mut Vec<FormulaId>,
+        ledger: fn(&mut Arena, &mut Fresh) -> Ledger,
     ) -> Modelled<Self> {
         let mut scalars = BTreeMap::new();
         let mut maps = BTreeMap::new();
@@ -383,7 +411,7 @@ impl Durable {
             }
             Ok(())
         })?;
-        let ledger = Ledger::arbitrary(arena, fresh);
+        let ledger = ledger(arena, fresh);
         Ok(Self {
             scalars,
             maps,
@@ -399,7 +427,7 @@ impl Durable {
         program: &TypedProgram,
         facts: &mut Vec<FormulaId>,
     ) -> Modelled<Self> {
-        let mut out = Self::arbitrary(arena, fresh, program, facts)?;
+        let mut out = Self::arbitrary(arena, fresh, program, facts, Ledger::arbitrary)?;
         for map in out.maps.values_mut() {
             *map = SymMap::empty(arena, &map.key.clone(), &map.value.clone())?;
         }

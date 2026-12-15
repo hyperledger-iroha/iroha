@@ -282,6 +282,7 @@ fn anchored_chain_with_config(
             source.0.write().push(CommittedLaneBlock {
                 block_hash: hash,
                 result: Hash32(parent.result),
+                payload_len: 0,
                 batch: None,
             });
         }
@@ -1310,14 +1311,7 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     // creation record. Only the scripted remote peer equivocates; production
     // node configuration and signing paths have no fault controls.
     let crypto = BlsCrypto::new();
-    context
-        .authority
-        .visit_members(|key, proof| {
-            let key = iroha_crypto::PublicKey::from_bytes(Algorithm::BlsNormal, key)
-                .expect("original lane member key");
-            crypto.admit(&key, proof).expect("original lane member PoP");
-            Ok(())
-        })
+    crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &context.authority)
         .expect("authenticated original lane committee");
     let config = context.authority.config().clone();
     let genesis = context.authority.genesis();
@@ -1376,13 +1370,13 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     };
     let first = signed_vote(71);
     let second = signed_vote(72);
-    assert!(deliver(&mut kernel, &from, first).is_empty());
-    let mut bad_signature = second;
+    assert!(deliver(&mut kernel, &from, first.clone()).is_empty());
+    let mut bad_signature = second.clone();
     bad_signature.sig.0[0] ^= 1;
-    let mut foreign_epoch = second;
+    let mut foreign_epoch = second.clone();
     foreign_epoch.epoch.epoch += 1;
     foreign_epoch.sig = signer.sign(&foreign_epoch.preimage()).unwrap();
-    let mut foreign_instance = second;
+    let mut foreign_instance = second.clone();
     foreign_instance.instance.0[0] ^= 1;
     foreign_instance.sig = signer.sign(&foreign_instance.preimage()).unwrap();
     for invalid in [bad_signature, foreign_epoch, foreign_instance] {
@@ -1391,14 +1385,17 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
             "unauthenticated or foreign votes cannot become slash evidence"
         );
     }
-    let mut reports = deliver(&mut kernel, &from, second);
+    let mut reports = deliver(&mut kernel, &from, second.clone());
     assert_eq!(
         reports.len(),
         1,
         "the actual detector reports the conflicting slot"
     );
     let report = reports.pop().unwrap();
-    assert_eq!(report, Evidence::VoteEquivocation(first, second));
+    assert_eq!(
+        report,
+        Evidence::VoteEquivocation(first.clone(), second.clone())
+    );
     for replay in [first, second] {
         assert!(
             deliver(&mut kernel, &from, replay).is_empty(),

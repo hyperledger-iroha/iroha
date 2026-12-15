@@ -19,12 +19,12 @@
 telemetry_profile = "operator"  # {disabled, operator, extended, developer, full}
 
 # trusted_peers = [
-#   # Validators must use BLS-Normal keys; non-BLS peers are ignored for consensus.
+#   # Use a single validator suite across the roster. Stock requires ML-DSA-65.
 #   # Supply a matching PoP entry below for every validator.
 #   # "bls0120...@127.0.0.1:1337",
 # ]
 
-## BLS PoP entries corresponding to `trusted_peers`. Required for every validator.
+## Proofs of possession for `trusted_peers`. Required for every validator.
 ## Hex strings may be prefixed with 0x or raw hex.
 # [[trusted_peers_pop]]
 # public_key = "bls0120..."
@@ -142,7 +142,7 @@ expected_hash_file = "genesis.expected_hash"
 # activation_lead_blocks = 1
 # overlap_grace_blocks = 8
 # expiry_grace_blocks = 0
-# allowed_algorithms = ["bls_normal"]
+# allowed_algorithms = ["bls_normal", "ml-dsa"]
 
 [torii]
 # address =

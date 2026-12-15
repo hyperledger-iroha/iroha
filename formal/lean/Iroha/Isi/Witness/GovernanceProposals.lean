@@ -89,8 +89,8 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" 
 def changeSet : ChangeSet := ⟨some 55, 1, true, 200, false, [], []⟩
 
 def rt : RT :=
-  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ => true, fun _ => [],
-   fun _ => none, 5000⟩
+  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ => true,
+   10800, fun _ => false, fun _ => [], fun _ => none, 5000⟩
 
 def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
 
@@ -101,6 +101,14 @@ theorem runtime_succeeds :
     (ProposeRuntimeUpgradeProposal.exec codec rc alice (.schedule changeSet)).succeeds wr = true := by
   decide +kernel
 witness "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" := runtime_succeeds
+
+/-- The last eligible height can be the penultimate u64 even on a one-block cutover. -/
+theorem runtime_window_end :
+    let last := { changeSet with effective := 18446744073709551614 }
+    validProposalWindow rt last = false ∧
+    validProposalWindow { rt with spartan := fun _ => true } last = true ∧
+    validProposalWindow { rt with spartan := fun _ => true }
+      { last with effective := 18446744073709551615 } = false := by decide +kernel
 
 /-- Two of the three trusted signers endorse the change set. -/
 theorem endorsed_succeeds :

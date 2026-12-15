@@ -40,6 +40,7 @@ structure Ready (ctx : Context) (world : ScheduleAdmission.Host) (g : G3Rust.Hos
   network : cs.network = ctx.network
   universal : cs.root = .universal
   future : Iroha.Isi.Runtime.satAdd ctx.atPass.height 1 ≤ cs.effective
+  width : ctx.supportWindow cs = ScheduleAdmission.projectedWindow world cs
   admitted : ScheduleAdmission.Admitted world cs
   fresh : ScheduleAdmission.findRow world cs.id = none
   firstReceipt : existingReceipt = none
@@ -47,7 +48,7 @@ structure Ready (ctx : Context) (world : ScheduleAdmission.Host) (g : G3Rust.Hos
 def receipt (c : Context) (cert : Certificate) : Receipt := ⟨cert.attempt, c.atPass, .enacted⟩
 
 def after (c : Context) (cert : Certificate) (cs : ChangeSet) (proposed : Nat) (notice : Notice) : Rows :=
-  ⟨some (scheduled c.atPass cs proposed notice), some .enacted, some (receipt c cert)⟩
+  ⟨some (scheduled c.atPass cs proposed notice (c.supportWindow cs)), some .enacted, some (receipt c cert)⟩
 
 /-- The model constructs the exact World, receipt and custody append directly from
 the positive branch's inputs. No publication or outcome is assumed. -/
@@ -95,12 +96,13 @@ theorem publish {ctx world g cert cs existingReceipt proposed notice} {e : Recei
     simp [G3Rust.rustGate, id, production, due, guard]
   have scope : c.global = true := conditions.global
   have selected : c.selected = true := conditions.selected
+  have width : c.supportWindow cs = ctx.supportWindow cs := conditions.width.symm
   have native : G3Rust.rustNative g c cert.action none =
-      .ok (some (scheduled ctx.atPass cs proposed notice)) := by
-    simp [G3Rust.rustNative, action, conditions.available.global, scope, envelope, admit, scheduled]
+      .ok (some (scheduled ctx.atPass cs proposed notice (ctx.supportWindow cs))) := by
+    simp [G3Rust.rustNative, action, conditions.available.global, scope, envelope, admit, scheduled, width]
     exact ⟨rfl, rfl⟩
   have prepared : G3Rust.rustPrepare g c cert ⟨none, none, none⟩ =
-      some (⟨some (scheduled ctx.atPass cs proposed notice), some .enacted, none⟩, receipt ctx cert) := by
+      some (⟨some (scheduled ctx.atPass cs proposed notice (ctx.supportWindow cs)), some .enacted, none⟩, receipt ctx cert) := by
     have pos : c.atPass.height ≠ 0 := positive
     cases hp : cert.purpose <;> simp only [hp] at authority <;>
       simp [G3Rust.rustPrepare, G3Rust.rustHead, gate, head, native, conditions.available.effectChild,

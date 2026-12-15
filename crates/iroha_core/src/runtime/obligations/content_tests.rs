@@ -16,7 +16,7 @@ use iroha_data_model::{
         definition::RestrictionEntryV1,
         lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
-            RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1, committee_digest,
+            RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
         },
     },
 };
@@ -117,6 +117,7 @@ fn fixture(selected: bool) -> State {
 fn activate(world: &World, change: &ChangeSetV1) -> ChangeSetStatusV1 {
     let committee = committee();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -136,7 +137,6 @@ fn activate(world: &World, change: &ChangeSetV1) -> ChangeSetStatusV1 {
             change_set: change.id().unwrap(),
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: 1,
             valid_from: 0,
             valid_until: u64::MAX,

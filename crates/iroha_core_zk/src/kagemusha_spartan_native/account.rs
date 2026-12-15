@@ -350,6 +350,103 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             .ok_or_else(|| rejected("future account authorization required"))
     }
 
+    /// Bind the secondary key to precisely the locally admitted credential. An
+    /// enrollment renewal invalidates the pin, even if the wallet ID survives.
+    fn require_pq_original(&self, slot: &Slot, original: &[u8]) -> Result<(), ProviderError> {
+        self.require_account(slot, None)?;
+        if self.admitted_account(slot)?.originals[0] != original {
+            return Err(rejected("Spartan PQ local credential"));
+        }
+        Ok(())
+    }
+
+    /// Verify a Payment against the original request in this account's protected
+    /// storage. The completed quote by itself omits the opening's companions.
+    /// A receiver additionally needs the payment-specific released CreditStatus.
+    ///
+    /// # Errors
+    /// Returns an error on missing history, changed originals or failed native verification.
+    pub fn verify_pq_payment_origin(
+        &mut self,
+        slot: &Slot,
+        origin: pq::PaymentOrigin,
+        request: &[u8],
+        payment: &[u8],
+    ) -> Result<native::VerifiedIncomingPayment, ProviderError> {
+        self.require_account(slot, None)?;
+        let original = match origin {
+            pq::PaymentOrigin::Send(operation) => {
+                let wallet = self.authorized_wallet_id(slot)?;
+                let (capsule, retained) = self.provider.retained_transition(slot, &operation)?;
+                if capsule.wallet() != &wallet
+                    || capsule.kind() != 3
+                    || capsule.operation_id() != &operation
+                    || retained.record.wallet() != &wallet
+                    || retained.record.output_part(1).map_err(provider_error)? != payment
+                {
+                    return Err(rejected("Spartan PQ released Send"));
+                }
+                let (prepared, _) = self.verify_retained_release(slot, &capsule, &retained)?;
+                self.retained_send_request(slot, &prepared)?
+                    .ok_or_else(|| rejected("Spartan PQ missing Send Request"))?
+            }
+            pq::PaymentOrigin::Request(id) => self.issued_request_wire(slot, &id)?,
+        };
+        if original != request {
+            return Err(rejected("Spartan PQ recovered Request"));
+        }
+        self.verify_payment(payment).map_err(provider_error)
+    }
+
+    /// Authenticate the receiver's additional ML-DSA signature and the normal
+    /// signed open Request before handing the same bytes to Send preparation.
+    /// The resulting review still requires the original debit confirmation.
+    ///
+    /// # Errors
+    /// Rejects foreign pins, changed originals or any normal Send refusal.
+    pub fn prepare_pq_send(
+        &mut self,
+        slot: &Slot,
+        pins: &pq::Pins<'_>,
+        request: &[u8],
+        signature: &[u8],
+    ) -> Result<native::PreparedOperation, ProviderError> {
+        self.require_pq_original(slot, pins.payer_credential())?;
+        pq::verify_request(&self.parameters, pins, request, signature).map_err(provider_error)?;
+        self.wallet_prepare_send(slot, request)
+    }
+
+    /// Verify both ML-DSA endorsements, the exact durable Request and the
+    /// installed proof before allowing a normal Receive review or recovery.
+    ///
+    /// # Errors
+    /// Rejects a foreign or stale pin, mismatched Request, invalid signature,
+    /// invalid proof, or any ordinary account, policy or custody refusal.
+    pub fn prepare_pq_receive(
+        &mut self,
+        slot: &Slot,
+        pins: &pq::Pins<'_>,
+        request_id: &[u8; 32],
+        request: (&[u8], &[u8]),
+        payment: (&[u8], &[u8]),
+    ) -> Result<native::PreparedOperation, ProviderError> {
+        self.require_pq_original(slot, pins.receiver_credential())?;
+        if *request_id == [0; 32] || self.issued_request_wire(slot, request_id)? != request.0 {
+            return Err(rejected("Spartan PQ hosted Request"));
+        }
+        let verified = pq::verify_payment_with_engine(
+            &self.engine,
+            &self.parameters,
+            pins,
+            request.0,
+            request.1,
+            payment.0,
+            payment.1,
+        )
+        .map_err(provider_error)?;
+        self.wallet_prepare_receive(slot, request_id, verified.exact_bytes())
+    }
+
     pub(super) fn require_account(
         &self,
         slot: &Slot,

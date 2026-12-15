@@ -1863,7 +1863,7 @@ struct ConstructionUse {
 const CONSTRUCTION_USES: &[ConstructionUse] = &[
     ConstructionUse {
         path: "crates/iroha_core/src/block.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 5)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -1985,15 +1985,15 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Accumulator("confidential_note_tree"),
     },
     ConstructionUse {
-        path: "crates/iroha_core/src/state/output_capacity.rs",
+        path: "crates/iroha_core/src/state/output_publication.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's execution outputs: block content bound by R's output commitment, not State content",
+            Use::Test,
+            "Reference tree over ordered event hashes for the publication and event commitment tests",
         ),
     },
     ConstructionUse {
-        path: "crates/iroha_core/src/state/output_producer.rs",
+        path: "crates/iroha_core/src/state/output_source.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
             Use::BlockContent,
@@ -2051,7 +2051,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
-        uses: &[("MerkleTree", 7), ("smt::", 1)],
+        uses: &[("MerkleTree", 8), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2114,7 +2114,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/payload.rs",
-        uses: &[("MerkleTree", 9)],
+        uses: &[("MerkleTree", 11)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -13602,6 +13602,14 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
             .exists(),
         "the contract is part of specs/sumeragi.md, not a standalone document"
     );
+}
+
+/// A separate failed source scan must not mask a stale policy or recovery citation.
+#[test]
+fn open_defect_evidence_survives_source_changes() {
+    for defect in DEFECTS {
+        let _ = evidence_list(defect.evidence);
+    }
 }
 
 #[test]

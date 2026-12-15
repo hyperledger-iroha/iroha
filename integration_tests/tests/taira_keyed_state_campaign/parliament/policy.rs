@@ -167,6 +167,7 @@ pub(super) fn commit_and_draft_for(
         .ok_or_else(|| eyre!("missing Policy Jury sizing"))?
         .target_seats = policy_seats;
     let notices = RuntimeUpgradePolicyV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         activation: policy.notice,
         disable: policy.notice,
     };

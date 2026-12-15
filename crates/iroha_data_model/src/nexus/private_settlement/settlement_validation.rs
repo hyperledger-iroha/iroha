@@ -241,14 +241,13 @@ impl PrivateSettlementProofStatementV1 {
                 || f.commitment.is_zero()
                 || f.retirement_nonce == [0; 32]
                 || f.root.is_zero()
-                || f.root == self.old_root
+                || f.root == self.anchor_root
         }) || self.proof_profile_digest != self.profile.digest()
             || hash_is_zero(&self.bundle_id)
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
             || hash_is_zero(&self.asset_binding_commitment)
-            || self.old_root.is_zero()
-            || self.new_root.is_zero()
+            || self.anchor_root.is_zero()
             || hash_is_zero(&self.audit_plaintext_commitment)
             || self.audit_input_commitment == [0; 32]
             || hash_is_zero(&self.audit_capsule_digest)
@@ -258,10 +257,8 @@ impl PrivateSettlementProofStatementV1 {
         {
             return Err(PrivateSettlementValidationError::ZeroCommitment);
         }
-        if self.old_root == self.new_root
-            || self.authority_context_height == 0
-            || self.old_epoch == 0
-            || self.old_epoch.checked_add(1) != Some(self.new_epoch)
+        if self.authority_context_height == 0
+            || self.anchor_epoch == 0
             || self.audit_key_epoch == 0
             || self.expiry_height <= self.authority_context_height
         {
@@ -344,8 +341,8 @@ impl PrivateSettlementDeltaV1 {
     ///
     /// # Errors
     ///
-    /// Returns a typed error for a reserved digest, malformed route, invalid
-    /// epoch transition, duplicate state item, or malformed encrypted output.
+    /// Returns a typed error for a reserved digest, malformed route, zero
+    /// anchor epoch, duplicate state item, or malformed encrypted output.
     pub fn validate_public_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         if self.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1 {
             return Err(PrivateSettlementValidationError::UnsupportedVersion {
@@ -356,8 +353,7 @@ impl PrivateSettlementDeltaV1 {
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
             || hash_is_zero(&self.asset_binding_commitment)
-            || self.old_root.is_zero()
-            || self.new_root.is_zero()
+            || self.anchor_root.is_zero()
             || hash_is_zero(&self.statement_digest)
             || hash_is_zero(&self.proof_digest)
             || hash_is_zero(&self.capsule_digest)
@@ -365,11 +361,7 @@ impl PrivateSettlementDeltaV1 {
         {
             return Err(PrivateSettlementValidationError::ZeroCommitment);
         }
-        if self.old_root == self.new_root
-            || self.old_epoch == 0
-            || self.audit_key_epoch == 0
-            || self.old_epoch.checked_add(1) != Some(self.new_epoch)
-        {
+        if self.anchor_epoch == 0 || self.audit_key_epoch == 0 {
             return Err(PrivateSettlementValidationError::InvalidEpoch);
         }
         if self.nullifiers.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1
@@ -455,10 +447,8 @@ impl PrivateSettlementDeltaV1 {
             || self.route != statement.route
             || self.pool_id != statement.pool_id
             || self.asset_binding_commitment != statement.asset_binding_commitment
-            || self.old_root != statement.old_root
-            || self.new_root != statement.new_root
-            || self.old_epoch != statement.old_epoch
-            || self.new_epoch != statement.new_epoch
+            || self.anchor_root != statement.anchor_root
+            || self.anchor_epoch != statement.anchor_epoch
             || self.nullifiers != statement.nullifiers
             || self.output_commitments != statement.output_commitments
             || self.encrypted_outputs != statement.encrypted_outputs

@@ -6,13 +6,14 @@ use iroha_core::{
     state::{State, WorldReadOnly},
     sumeragi::{
         block_store::KuraBlockStore,
+        bodies::FileBodyStore,
         certified_chain::committed_block,
         crypto::{BlsCrypto, KeyPairSigner},
         driver::{
             DriverConfig, Kernel, KernelStart, assemble_init,
             ingress::{Ingress, IngressLimits},
             serve,
-            traits::{LogEntry, RecordStore},
+            traits::{BodyStore as _, LogEntry, RecordStore},
         },
         records::{FileRecordStore, FreshKeyAssertion, install},
         test_chain::{CertifiedTestChain, fixture_keys, fixture_validators},
@@ -50,7 +51,7 @@ pub(super) fn open_kernel(
     blocks: &KuraBlockStore,
     instance: Hash32,
     local: &Arc<KeyPairSigner>,
-    records: &FileRecordStore,
+    (records, bodies): (&FileRecordStore, &FileBodyStore),
     fresh: Option<FreshKeyAssertion>,
     nonce: u64,
 ) -> Kernel {
@@ -101,7 +102,7 @@ pub(super) fn open_kernel(
         nonce,
     )
     .unwrap();
-    Kernel::start(KernelStart {
+    let (mut kernel, _) = Kernel::start(KernelStart {
         allocation_budget: state.ivm_execution_budget(),
         local: LocalParams::default(),
         init,
@@ -112,8 +113,9 @@ pub(super) fn open_kernel(
         ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
         config: DriverConfig::default(),
     })
-    .unwrap()
-    .0
+    .unwrap();
+    kernel.set_body_custody(bodies.custody().unwrap());
+    kernel
 }
 
 pub(super) fn form(
@@ -121,7 +123,7 @@ pub(super) fn form(
     body: &AvailableBody,
     result: Hash32,
     trace: &mut Vec<String>,
-    records: &FileRecordStore,
+    stores: (&FileRecordStore, &FileBodyStore),
 ) -> (Kernel, Qc, Arc<KeyPairSigner>) {
     let h = body.header();
     let state = chain.state();
@@ -158,7 +160,7 @@ pub(super) fn form(
         chain.replay_block_store(),
         h.instance,
         local,
-        records,
+        stores,
         FreshKeyAssertion::from_operator_flag(true),
         1,
     );

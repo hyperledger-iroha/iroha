@@ -1,6 +1,6 @@
 //! Neutral validator signing generations.
 //!
-//! A generation is one network's exact ordered equal-vote BLS roster under a monotonic
+//! A generation is one network's exact ordered equal-vote validator roster under a monotonic
 //! generation number. Scheduling authorizations, committee preparations, threshold-beacon
 //! DKG sessions and prepared-seat readiness bind its fixed-width identity. Scheduling epochs
 //! may retain one generation; only an incumbent-certified activation advances it.
@@ -44,7 +44,7 @@ pub struct ValidatorGenerationV1 {
     pub network_id: NetworkId,
     /// Monotonic generation; genesis uses zero and each activation adds one.
     pub generation: u64,
-    /// Exact `3f + 1` BLS-normal roster in strictly ascending public-key order.
+    /// Exact `3f + 1` single-suite roster in strictly ascending public-key order.
     pub validators: Vec<PeerId>,
 }
 
@@ -66,12 +66,12 @@ impl ValidatorGenerationV1 {
         }
     }
 
-    /// Validate the network, exact committee geometry and canonical BLS roster order.
+    /// Validate the network, exact committee geometry and canonical validator roster order.
     ///
     /// Proofs of possession are checked by the committee owner; this checks only the roster.
     ///
     /// # Errors
-    /// Rejects a zero network, a non-`3f + 1` roster, non-BLS keys and unordered or repeated keys.
+    /// Rejects a zero network, a non-`3f + 1` roster, mixed or unsupported keys and unordered or repeated keys.
     pub fn validate(&self) -> Result<(), ValidatorEpochAuthorizationErrorV1> {
         validate_roster(self.network_id, self.validators.iter())
     }
@@ -120,8 +120,8 @@ where
     }
     let mut previous: Option<&[u8]> = None;
     for validator in validators {
-        let key = bls_key(validator)?;
-        if previous.is_some_and(|previous| previous >= key) {
+        let key = validator_key(validator)?;
+        if previous.is_some_and(|previous| previous.len() != key.len() || previous >= key) {
             return Err(invalid());
         }
         previous = Some(key);
@@ -152,17 +152,20 @@ where
     hasher.update(generation.to_le_bytes());
     hasher.update(count.to_le_bytes());
     for validator in validators {
-        hasher.update(bls_key(validator)?);
+        hasher.update(validator_key(validator)?);
     }
     Ok(hasher.finalize().into())
 }
 
-fn bls_key(validator: &PeerId) -> Result<&[u8], ValidatorEpochAuthorizationErrorV1> {
+fn validator_key(validator: &PeerId) -> Result<&[u8], ValidatorEpochAuthorizationErrorV1> {
     let (algorithm, key) = validator
         .public_key()
         .try_to_bytes()
         .map_err(|_| invalid())?;
-    if algorithm != Algorithm::BlsNormal || key.len() != BLS_PUBLIC_KEY_BYTES {
+    if !matches!(
+        (algorithm, key.len()),
+        (Algorithm::BlsNormal, BLS_PUBLIC_KEY_BYTES) | (Algorithm::MlDsa, 1952)
+    ) {
         return Err(invalid());
     }
     Ok(key)

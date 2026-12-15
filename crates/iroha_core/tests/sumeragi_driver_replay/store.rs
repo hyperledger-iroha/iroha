@@ -145,7 +145,7 @@ fn published_payment_restarts_core_without_consuming_the_pending_acknowledgement
 fn drive_payment(crash_before_ack: bool) {
     use iroha_core::sumeragi::{
         bodies::{BodyLimits, FileBodyStore},
-        driver::persist,
+        driver::{persist, traits::BodyStore as _},
         records::FileRecordStore,
     };
     use iroha_sumeragi::api::{Event, ExecOutcome};
@@ -183,13 +183,6 @@ fn drive_payment(crash_before_ack: bool) {
     let dir = tempfile::tempdir().unwrap();
     let records =
         FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
-    let (mut kernel, qc, local) = super::joined::form(&chain, &body, result, &mut joined, &records);
-    assert_eq!(
-        (qc.block_hash, qc.result, qc.height),
-        (block_hash, result, body.header().height)
-    );
-    let staging = chain.replay_block_store().staging().clone();
-    assert!(staging.get(&block_hash).is_none());
     let bodies = FileBodyStore::open(
         &dir.path().join("bodies"),
         &body.header().instance,
@@ -198,6 +191,14 @@ fn drive_payment(crash_before_ack: bool) {
         state.ivm_execution_budget(),
     )
     .unwrap();
+    let (mut kernel, qc, local) =
+        super::joined::form(&chain, &body, result, &mut joined, (&records, &bodies));
+    assert_eq!(
+        (qc.block_hash, qc.result, qc.height),
+        (block_hash, result, body.header().height)
+    );
+    let staging = chain.replay_block_store().staging().clone();
+    assert!(staging.get(&block_hash).is_none());
     let mut store = Vec::new();
     let mut wire = None;
     let mut refused = false;
@@ -347,6 +348,10 @@ fn drive_payment(crash_before_ack: bool) {
         // Keep these observations solely to compare the files after restart.
         let log = records.log().unwrap();
         let record = records.load(&qc.instance, local.public_key()).unwrap();
+        let stored = bodies.stored().unwrap();
+        assert!(matches!(stored.as_slice(), [(h, hash, bytes)]
+            if (*h, *hash) == (qc.height, block_hash) && *bytes > 0));
+        assert!(!bodies.retirement_authorized(qc.height));
         // Lose the entire feedback queue. The new driver gets only the re-opened
         // safety record, local signer and independently replayed State and store.
         drop((
@@ -356,8 +361,59 @@ fn drive_payment(crash_before_ack: bool) {
         let records =
             FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
         let (state, blocks) = node.replayed_sources_for_test();
-        let restarted =
-            super::joined::open_kernel(state, blocks, node.instance(), &local, &records, None, 2);
+        let bodies = FileBodyStore::open(
+            &dir.path().join("bodies"),
+            &qc.instance,
+            Arc::new(BlsCrypto::new()),
+            BodyLimits::default(),
+            state.ivm_execution_budget(),
+        )
+        .unwrap();
+        assert_eq!(bodies.stored().unwrap(), stored);
+        let mut restarted = super::joined::open_kernel(
+            state,
+            blocks,
+            node.instance(),
+            &local,
+            (&records, &bodies),
+            None,
+            2,
+        );
+        // The lost feedback also lost the queued prune. The restored applied
+        // height must authorize it again before the next body may be written.
+        let (seq, write) = restarted
+            .poll(0)
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Persist { seq, write } => Some((seq, write)),
+                _ => None,
+            })
+            .expect("restart queues the lost body prune");
+        assert_eq!(write, persist::Write::Prune(qc.height));
+        assert!(!bodies.retirement_authorized(qc.height));
+        let pruned = persist::perform(&records, &bodies, &BlsCrypto::new(), write);
+        assert!(pruned.is_ok());
+        restarted.complete(
+            0,
+            Completion::Persisted {
+                seq,
+                result: pruned,
+            },
+        );
+        assert!(bodies.retirement_authorized(qc.height));
+        assert!(bodies.stored().unwrap().is_empty());
+        assert_eq!(state.committed_height(), height);
+        assert_eq!(
+            observation(
+                "published",
+                "ok",
+                state,
+                state.kura(),
+                height,
+                wire.as_deref()
+            ),
+            *store.last().unwrap()
+        );
         assert!(records.log().unwrap() == log);
         assert!(records.load(&qc.instance, local.public_key()).unwrap() == record);
         assert_eq!(restarted.core().committed_qc(), Some(&qc));

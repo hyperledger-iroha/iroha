@@ -34,7 +34,7 @@ use kotodama_verify::{
     model::Model,
     prove,
     search::Limits,
-    term::{Arena, FormulaNode, MapNode, TermNode},
+    term::{Arena, FormulaId, FormulaNode, MapNode, TermNode},
 };
 use std::collections::BTreeSet;
 use value::Unsupported;
@@ -69,7 +69,7 @@ impl core::fmt::Debug for CalleeSpecification {
 }
 
 /// How obligations are discharged.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct VerificationOptions {
     /// Deterministic search limits.
     pub limits: Limits,
@@ -79,6 +79,24 @@ pub struct VerificationOptions {
     pub bytecode: bool,
     /// Proved specifications of seiyaku this one imports, used at the calls to them.
     pub callees: Vec<CalleeSpecification>,
+}
+
+impl Default for VerificationOptions {
+    fn default() -> Self {
+        // Accounting for several conditional payments repeats the same
+        // map-read and decimal axioms on separate branches. Allow more
+        // instances, keeping the decision and nesting budgets unchanged.
+        // Bytecode comparisons still cap each implication independently.
+        Self {
+            limits: Limits {
+                lemmas: 32_000,
+                ..Limits::default()
+            },
+            emit_lean: false,
+            bytecode: false,
+            callees: Vec::new(),
+        }
+    }
 }
 
 /// Whether the program carries any specification.
@@ -95,14 +113,20 @@ pub fn is_specified(program: &TypedProgram) -> bool {
 
 /// Private functions that may, transitively, change durable state or queue ledger effects.
 fn effectful_functions(program: &TypedProgram) -> BTreeSet<String> {
+    transitive_effects(program, |function, effects| {
+        builtins::may_change_state(&function.body, effects) || assigns_durable(program, function)
+    })
+}
+
+fn transitive_effects(
+    program: &TypedProgram,
+    has_effect: impl Fn(&TypedFunction, &BTreeSet<String>) -> bool,
+) -> BTreeSet<String> {
     let mut effectful = BTreeSet::new();
     loop {
         let before = effectful.len();
         for TypedItem::Function(function) in &program.items {
-            if !effectful.contains(&function.name)
-                && (builtins::may_change_state(&function.body, &effectful)
-                    || assigns_durable(program, function))
-            {
+            if !effectful.contains(&function.name) && has_effect(function, &effectful) {
                 effectful.insert(function.name.clone());
             }
         }
@@ -230,6 +254,12 @@ fn needs_verification(
 pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> VerificationReport {
     let mut report = VerificationReport::new(program);
     let effectful = effectful_functions(program);
+    // Only the source summary rule can use this frame. The bytecode
+    // comparison still checks the emitted instructions independently.
+    let may_queue = transitive_effects(program, |function, effects| {
+        builtins::calls_with_effects(&function.body, effects)
+    });
+    let storage_only: BTreeSet<_> = effectful.difference(&may_queue).cloned().collect();
     let callers = precondition_callers(program);
     let declares_hajimari = program
         .items
@@ -244,6 +274,7 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
     }
     if !program.invariants.is_empty() && !declares_hajimari {
         let mut machine = Machine::new(program, effectful.clone());
+        machine.storage_only.clone_from(&storage_only);
         machine.callees.clone_from(&options.callees);
         let outcome = machine.verify_initial_invariants();
         let unit = discharge(
@@ -261,6 +292,7 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
             continue;
         }
         let mut machine = Machine::new(program, effectful.clone());
+        machine.storage_only.clone_from(&storage_only);
         machine.callees.clone_from(&options.callees);
         let outcome = machine.verify(function);
         let unit = discharge(
@@ -294,7 +326,7 @@ fn note_callees(
     }
     if options.bytecode && !imported.is_empty() {
         report.assumptions.push(
-            "a compared nested call assumes deterministic authenticated dispatch with isolated caller storage, no reentry and the same context, ordered transfer and view prefix, binding, receiver and arguments. The callee result and effects are opaque. Views roll back".to_owned(),
+            "a compared nested call assumes deterministic authenticated dispatch with isolated caller storage, no reentry and the same context, ordered effect history, binding, receiver and arguments. Prior mutations determine the provisional child state. The callee result and effects are opaque. Views roll back".to_owned(),
         );
     }
     for callee in &options.callees {
@@ -411,6 +443,38 @@ fn replay_obligation(arena: &mut Arena, original: Obligation, proof: &Certificat
     }
 }
 
+/// Repeated effectful calls introduce bounds on every fresh storage field,
+/// even when the postcondition uses only a local value. Unit propagation on
+/// these bounds alone can exhaust the case depth before reaching the goal.
+/// First try the stronger implication without those facts on long paths.
+/// Only accept a certificate that also checks in the original scope. All
+/// other outcomes, including apparent counterexamples, need full search.
+fn prove_source(
+    arena: &mut Arena,
+    obligation: &Obligation,
+    post_state_facts: &BTreeSet<FormulaId>,
+    limits: Limits,
+) -> Verdict {
+    if obligation.assumptions.len() >= limits.depth / 2 && !post_state_facts.is_empty() {
+        let focused = Obligation {
+            assumptions: obligation
+                .assumptions
+                .iter()
+                .copied()
+                .filter(|fact| !post_state_facts.contains(fact))
+                .collect(),
+            goal: obligation.goal,
+        };
+        if focused.assumptions.len() < obligation.assumptions.len()
+            && let Verdict::Proved(certificate) = prove(arena, &focused, limits)
+            && kernel::check(arena, obligation, &certificate).is_ok()
+        {
+            return Verdict::Proved(certificate);
+        }
+    }
+    prove(arena, obligation, limits)
+}
+
 fn discharge(
     program: &TypedProgram,
     machine: &mut Machine<'_>,
@@ -426,7 +490,12 @@ fn discharge(
             assumptions: item.assumptions.clone(),
             goal: item.goal,
         };
-        let verdict = match prove(&mut machine.arena, &obligation, options.limits) {
+        let verdict = match prove_source(
+            &mut machine.arena,
+            &obligation,
+            &machine.post_state_facts,
+            options.limits,
+        ) {
             Verdict::Refuted(model) => match abstraction(machine, &item, &model) {
                 Some(reason) => Verdict::Unknown(reason),
                 None => Verdict::Refuted(model),

@@ -113,10 +113,8 @@ pub(crate) mod fixtures {
             route: leg.route,
             pool_id: leg.pool_id,
             asset_binding_commitment: leg.asset_binding_commitment,
-            old_root: PrivacyRootV1::new(bytes32(b"old-root", index, 0)),
-            new_root: PrivacyRootV1::new(bytes32(b"new-root", index, 0)),
-            old_epoch: 7,
-            new_epoch: 8,
+            anchor_root: PrivacyRootV1::new(bytes32(b"anchor-root", index, 0)),
+            anchor_epoch: 7,
             nullifiers: (0_u8..2)
                 .map(|slot| PrivacyNullifierV1::new(bytes32(b"nullifier", index, slot)))
                 .collect(),
@@ -915,23 +913,23 @@ const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     ),
     (
         "base_in_01.M",
-        "db5a0296fa6d70d95ad901dd18ddfa01c07da9e6915bf07712066dea5ceec551",
+        "ec8f3c2236e6e1853db70461141a64121fa5af40cf659697dd52d1fe40d6084f",
     ),
     (
         "base_in_01.D",
-        "607ebb83faf8c24dc00ea925f2cd7c6095bfd32c76b3351fae7f7c56fb2ea1ef",
+        "4a0fba97583fcdac08b54f117e099d4ddcfbd2584097a3a1073bca2347806a5b",
     ),
     (
         "base_in_01.R",
-        "15899a3057a3544c29de655a128ed0a18b319e8af4d07efd97ecee72131481d5",
+        "7e32ac32b540b0096f175527882220ac0c0daf3396721accae68a3b299527c37",
     ),
     (
         "base_in_01.commit1.body_digest",
-        "81ad80a1c4567fd7933db4f61520b4b89a2f33ac58681a01258596c92a4a7543",
+        "c9dc084ccb6815d066e05831c94980f7af69fdda01ecf36d3084c43d7d06547b",
     ),
     (
         "base_in_01.commit1.signature_preimage_sha256",
-        "189a69d2f5dcffa7252d44ea1dec42fa327a23489c6ff32a287a59f26a960ff0",
+        "78013c5b85276452790e52dc30e3c4868ec88ff1b66aa01a4b2b21c60a27c3ff",
     ),
 ];
 
@@ -2055,7 +2053,7 @@ fn barrier_validation_rejects_each_misalignment() {
             barrier.deltas.swap(0, 1)
         }),
         ("delta with a malformed public shape", |barrier| {
-            barrier.deltas[0].new_epoch += 1;
+            barrier.deltas[0].anchor_epoch = 0;
             barrier.manifest.legs[0].delta_digest =
                 barrier.deltas[0].digest().expect("delta digest");
         }),
@@ -2677,7 +2675,7 @@ fn continuation_carriers_fit_the_pinned_transaction_bound() {
         PRICED_SETTLEMENT_RESOURCE_LOCKS_V1,
         2 * PRICED_SETTLEMENT_RESOURCE_LOCKS_PER_LEG_V1
     );
-    assert_eq!(PRICED_SETTLEMENT_RESOURCE_LOCKS_V1, 18);
+    assert_eq!(PRICED_SETTLEMENT_RESOURCE_LOCKS_V1, 16);
     assert_eq!(PRIVATE_SWAP_BIN_COUNT_V1, 64);
     const { assert!(PRIVATE_SWAP_MAX_PROOF_BYTES_V1 >= PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1) };
 }

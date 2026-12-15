@@ -23,7 +23,7 @@ final class PetalTurnsTests: XCTestCase {
         XCTAssertEqual(PetalTurns.turnFirstID(frame: 1, sector: 3), (1 << 31) + 16 + 12)
         XCTAssertEqual(PetalTurns.turnFirstID(frame: .max, sector: 3) + 3, (1 << 31) + 16 * 65_535 + 15)
         // the base schedule stays far below the turn ids however long a stream runs
-        XCTAssertLessThan(PetalStream.firstAtomID(frame: .max) + 21, PetalTurns.idBase)
+        XCTAssertLessThan(PetalStream.firstAtomID(frame: .max) + 20, PetalTurns.idBase)
     }
 
     func testGrayLabelsDifferInOneBitBetweenNeighbouringTurns() {

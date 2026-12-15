@@ -39,11 +39,11 @@ Unchanged:
 - The I105 text codec (sentinel, base-105 alphabet, Bech32m `snx` checksum) is
   unchanged; it now encodes the 50 ID bytes.
 
-Why: an ML-DSA-65 account ID is 1,957 bytes and 2,341 I105 characters today,
-ML-DSA-87 is 2,597 bytes, and a 2-of-3 ML-DSA-65 multisig is 5,878 bytes. Every
-reference to an account (balances, permissions, asset IDs, events, instruction
-arguments, storage keys) repeats those bytes, and no ML-DSA account literal fits
-in any QR code. ML-DSA-65 is the default signing algorithm of every SDK.
+The commitment keeps account references small regardless of controller size.
+The ML-DSA-65 preimage in vector V3 is 1,957 bytes. Its account ID is 50 bytes,
+and its complete `sora` address occupies 119 UTF-8 bytes in a version 7-M QR.
+The ML-DSA-87 and 2-of-3 ML-DSA-65 preimages in V4 and V6 occupy 2,597 and
+5,878 bytes respectively. Their IDs also occupy 50 bytes.
 
 ## 2. ID layout
 
@@ -2723,6 +2723,15 @@ symbols).
   (`iroha_config/src/profile.rs` `protocol_custody_account` and
   `keyless_role_account`, already `AccountId::protocol` IDs) is registered in
   that genesis, so no profile role relies on implicit receive.
+- **Contract subjects.** Direct and Parliament deployments first validate the
+  lifecycle binding and reverse address. On the first deployment, the native
+  handler derives the subject from the address (section 6.10) and creates a
+  missing account without a controller. It applies the rekey and escrow
+  exclusions, reopens retained retail state and emits the account creation
+  event. A subject already present at genesis keeps its metadata. A retained
+  binding with a missing account is inconsistent and activation refuses it.
+  Only activation can reuse a binding, even when the contract is inactive.
+  Public `Register<Account>` retains its initial-genesis restriction.
 - **Multisig registration is permissionless.** Anyone may register a multisig
   account by presenting a policy that binds to its ID:
   - Instruction: `Register<Account>` with `NewAccount { id, controller:
@@ -2864,9 +2873,12 @@ symbols).
 
 ## 8. Display and QR
 
-- **I105 is the QR payload.** A QR code encodes the I105 literal as UTF-8 in
-  byte mode. At the explorer's error-correction level M
-  (`ACCOUNT_QR_ERROR_CORRECTION` in `crates/iroha_torii/src/explorer.rs`):
+- **Account sharing.** The explorer emits UTF-8 ECI assignment 26 followed
+  by one byte segment containing the exact I105 literal. For an unsigned
+  payment request with additional fields, see [payment QR](payment_qr.md).
+  Account symbol sizes at the explorer's error-correction level M
+  are selected by `ExplorerAccountQrSnapshot::render` in
+  `crates/iroha_torii_shared/src/qr.rs`.
 
   | Class | UTF-8 bytes (range, typical) | QR version at M (range, typical) |
   | --- | --- | --- |
@@ -2875,11 +2887,17 @@ symbols).
   | Protocol | 68–202, about 128 | 5–10, about 8 |
 
   Ranges run from a two-character sentinel (`n1` to `n9`) with ASCII symbols
-  to a six-character sentinel (`n10000` to `n65535`) with three-byte symbols;
-  "typical" is the
+  to a six-character sentinel (`n10000` to `n65535`) with three-byte symbols.
+  "Typical" is the
   `sora` sentinel with the alphabet's average of 1.9 bytes per symbol. Every
   class, including ML-DSA, typically needs version 8. The QR payload size
   is independent of key size and member count.
+- **Explorer response.** The QR route requires an exact I105 account ID.
+  Resolve aliases separately. The seven response fields are `canonical_id`
+  and `literal` (both equal the requested ID), `network_prefix` (the u16
+  discriminant, including zero for `dev`), `error_correction` (`M`), `modules`
+  (192 display pixels), `qr_version` and `svg`. The symbol has
+  `17 + 4 × qr_version` modules per side plus a four-module quiet zone.
 - **Display:** wallets show the I105 literal with a resolved alias when one
   exists. The alias may change; the I105 literal is the stable identity.
 - **Input:** Torii and SDKs accept canonical I105 IDs only, as today. Inputs
@@ -2988,10 +3006,10 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json`, its `RegisterBox` `Account` case (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `isi/generated_box_identity_tests.rs` `register_box_preserves_captured_variants`, which decodes the captured root frame | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured instruction box: LengthMismatch" | none maintained: the `.md` records one-time captures, and the 2026-10-13 recapture used a temporary capture test, so the case is recaptured the same way |
 | `iroha_kagami/samples/codec/account.json` and `account.bin` (`NewAccount`) | `iroha_kagami` `src/codec.rs` `successful_json_conversion_replaces_output_after_conversion`, `json_norito_roundtrip` and `norito_to_rust_decodes_checked_in_framed_sample`; `tests/codec.rs` `account_roundtrip` | series step 4: the JSON lacks the required `controller` and the binary lacks the field. measured in box `s4` on `a85641095e` plus step 4, all four red: "missing field `controller`" in the two JSON tests, "length mismatch" in the framed sample, and `account_roundtrip` | `"controller": null` added to the JSON by hand, then the ignored `tests/codec.rs` `regenerate_codec_samples`, which writes the `.bin` |
 | The native World schema hash `BEFAAB6E…` and the empty-World root `487F1544…` | `iroha_core` `state/world_state_accumulator_tests.rs` `current_world_schema_and_empty_predecessor_match_the_canonical_inventory` | series step 4: `world.account_controllers` joins the selection schema. Measured in box `s4` on `abe64704d0` plus step 4 alone: the schema hash is red, built as `0B851280…`; the empty-World root is asserted after the hash, so it stays unmeasured until the hash is re-pinned from the integrated tree | none: re-pinned by hand from the test's failure output |
-| `specs/runtime_baseline_catalog.json`, a new `Storage` row for `world.account_controllers` (`ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json`, the anchor's historical copy, is not affected) | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | series step 4, measured in box `s4` on `a85641095e` plus step 4 without the generator run: the selection moves from `56c23286…` (pinned) to `edd6e546…` (built), which also turns the Taira selection pins red (below). It stays red until step 4's compile phase or step 5 rewrites the file; the flip moves it again (the `state_layout` row) | the ignored `regenerate_runtime_baseline_catalog` in the same file. Step 5 runs it for its HostProfile row and selection (section 9.4), which also writes this row; running it in step 4's compile phase keeps step 5's diff to its own rows |
+| `specs/runtime_baseline_catalog.json`, including the `Storage` row for `world.account_controllers` | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | Step 4 on `a85641095e` in box `s4` moved the selection from `56c23286…` to `edd6e546…`. The committed-account catalog now selects `618f1b7d…`. | `regenerate_runtime_baseline_catalog` updates the candidate catalog only. Keep the historical copy in `ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json` unchanged. |
 | `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, its `Register<Account>` row (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `iroha_data_model` `isi/generated_record_identity_tests.rs` `inventory::register_account` | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured Register<Account>: length mismatch" | none maintained for this row: it is recaptured with a temporary capture test, as the box frames' `Account` case is |
 | `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.register` and `iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen`, which hashes each payload's whole schema closure | series step 4, measured in box `s4` on `a85641095e` plus step 4: both rows changed. `iroha.register` reaches `NewAccount`. `RegisterSmartContractCode` reaches the appended error variants through its manifest's trigger filters: `ContractManifest` → `EntrypointDescriptor` → `TriggerDescriptor` → `EventFilterBox` → `PipelineEventFilterBox` → `TransactionEventFilter` → `TransactionStatus` → `TransactionRejectionReason` → `ValidationFail` → `InstructionExecutionError` → `AccountAdmissionError`, and `TransactionRejectionReason` → `FindError`. The appended variants change no existing encoding, but the pin hashes the closure, so both are expected red from step 4 (open item 41) | the ignored `print_baseline_instruction_layouts` in the same module. No separate owner acceptance is needed before step 4. Re-pin both rows in a phase 4 fixture-repair commit and include the two-row diff in the final report (ruling 21, coordinator default of 2026-12-12, which the owner may overturn) |
-| The Taira selection pins: `iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`, the live chain's certified selections | `iroha_cli` library: three `taira_parliament_bootstrap::tests` and seven `taira_read_scope::tests`; `iroha_core` library: twelve tests in `runtime::taira_activation`, `runtime::taira_keyed_state`, `runtime::catalog::parliament_runtime_enactment`, `runtime::ironwood` and `query::native_receipts::lifecycle`, among them `this_release_reconstructs_the_selection_taira_runs`, which compare the selections this release rebuilds from `release_catalog()` with the ones Taira runs | series step 4, measured in box `s4` on `a85641095e` plus step 4, 10 CLI and 12 Core tests: the baseline selection moves (the catalog and layout rows above), so every rebuilt selection differs (`SCOPED_SUCCESSOR` built as `b63614fc…`, pinned `108d5cfd…`; the reconstruction built as `4def57ab…` against `f4f73c12…`, keyed `eb8182bf…` against `fa2c1273…`). Expected red from step 4 (coordinator ruling, open item 26) | none: the constants name the live chain's selections. Phase 4 re-derives them from Taira's fresh genesis once it is qualified locally, or retires them there if the owner decides open item 26 that way (section 9.2) |
+| Selection IDs derived from the release catalog | Core tests of the repair, Time and Ironwood, keyed State, permission, Parliament, lifecycle witnesses and change sets, and the CLI Parliament and read-scope suites | The step 4 measurement in box `s4` on `a85641095e` recorded 10 CLI and 12 Core failures. The early compositions `4def57ab…`, `eb8182bf…` and `b63614fc…` differed from the historical selections `f4f73c12…`, `fa2c1273…` and `108d5cfd…`. | Pin the current synthetic selections separately (item 26). Keep `iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}` bound to the original certificate. |
 | `ivm/tests/fixtures/baseline_v1/` (`abi_v1.descriptor.bin`, `host_profile_abi_v1.descriptor.bin`, `frozen_values.json`, `runtime_baseline_catalog.json`, `manifest.json`, README, the 296 artifacts, `oracle/oracle.jsonl`) | `ivm/tests/baseline_v1_fixtures.rs`, `baseline_v1_differential.rs`, `kotodama_lang/tests/baseline_v1_corpus.rs`, `ivm_artifact_admission` `baseline_profile_tests` | step 5 | preserve the anchor and review only replay differences (section 11 item 25) |
 | `fixtures/kagemusha/wallet_v1_vectors.json`, `wallet_enrollment_worker_configuration_v1.json` and `wallet_account_check_code_v1.json`, and the retained hundred-payer run (`output/merchant-hundred-payers-20261024`, outside the tree) | `iroha_data_model` `kagemusha_wallet_v1/vectors_tests.rs` `kagemusha_wallet_v1_vectors_file_matches_the_generated_vectors` and the vectors' other Rust, Swift and Kotlin readers; `iroha_core_zk` `issuer_worker_configuration_tests.rs` `private_configuration_shared_data_vectors_match_native_projection` and Python `test_native_wallet_worker_configuration.py`; Kotlin `KagemushaWalletAccountCheckCodeV1Test` and Swift `KagemushaWalletAccountCheckCodeV1Tests`; `iroha_core_zk` `tests/kagemusha_suffix_corpus.rs` | the flip; series step 3 leaves them unchanged (drafted, not yet measured). `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json`, which step 3 also leaves unchanged, are red from step 1 (measured; their row above) | `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` for the wallet vectors (`vectors_tests.rs`); the ignored `regenerate_private_configuration_shared_data_vectors` for the configuration; none in the tree for the check codes, whose account frames come from `multisig_wire_v1.json`, or for the retained run |
 | `fixtures/connect/session_vectors.json` (`approval`: `approve_preimage_hex` and the signature over it) and `fixtures/connect/relay_frames_v1.json` | `iroha_torii_shared` `connect_sdk::approve_preimage_tests::canonical_approval_fixture_verifies_end_to_end` and `tests/connect_relay_frame_layout.rs`; the Swift, JS, Kotlin and Python Connect fixture tests | series step 6, when the Approve preimage gains the account key's canonical frame after `account_id` (section 6.4): the first test measured in box `s6` (its preimage assertion), the relay frames drafted by the sdk-jspy lane, not yet measured. Expected red from step 6 (the coordinator's ruling on the s6 lane's Q-S6-6, 2026-12-12) | unit `regen-connect-vector-producer` adds a Rust producer with `--check` for both files in its own regeneration commit after step 6. Neither file is recaptured by hand (Q-S6-6b, ruling 19, coordinator default of 2026-12-12, which the owner may overturn). At `0ebc906a0e`, `xtask nexus-connect-fixture` writes only `fixtures/sdk/nexus_connect_transfer_v1.json` |
@@ -3118,12 +3136,12 @@ the owner; one coordinator ruling is in effect (the selection pins, below).
 | Item | Why it is affected | Decision needed |
 | --- | --- | --- |
 | `specs/runtime_baseline_storage_layouts.tsv` (generator `capture_runtime_baseline_storage_layouts`, which refuses to overwrite, so the file is removed first) and `specs/runtime_baseline_instruction_layouts.tsv` (`print_baseline_instruction_layouts`, which prints to stdout) | pinned by `baseline_storage_layouts_stay_frozen` and `baseline_instruction_layouts_stay_frozen`; layouts containing `AccountId` change at the flip, and the instruction layout of `MutateSorafsStreamTokenGateway` already at series step 3, when the gateway policy's account sets become maps to controllers (section 6.2; section 9.1 lists the row) | regenerate; the instruction layout rows under open item 41; the storage layout rows, red on main before the cutover and moved again at step 4 (`world.account_controllers`, the `NewAccount` controller) and the flip, under open item 44 |
-| `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | its predecessor is the baseline selection `56c23286…` | regenerate, or retire with the Ironwood transition if that is Taira-only history |
+| `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | The original predecessor was `56c23286…`. | The regenerated candidate names `618f1b7d…` and selects `7bff3970…`. |
 | Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
-| The live-selection reconstruction tests (`this_release_reconstructs_the_selection_taira_runs` in `taira_activation` and `taira_keyed_state`) and the other Taira selection pins (`taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`; 10 CLI and 12 Core tests in all, section 9.1) | they rebuild the current chain's selections from this release's catalog, so they fail from series step 4, which moves the baseline selection from `56c23286…` to `edd6e546…` (measured in box `s4`), not first at the fresh genesis | coordinator ruling (2026-12-11), in effect unless the owner decides open item 26 otherwise: they are expected reds from step 4 with their section 9.1 row, and phase 4 re-derives them from the fresh genesis once it is qualified locally, or retires them there if the owner decides item 26 that way. They are not retired at step 4, which would pre-empt item 26, and step 4's table and layout changes do not ship as release additions to keep the selection still, which would be a compatibility path for a chain the owner has decided to restart |
-| The network-identity gates: `runtime/sorafs_repair.rs` `TAIRA_NETWORK` (today's genesis hash), `taira_activation.rs` `is_taira`, `keyed_state.rs` `is_taira_time_ironwood` | a `NetworkId` is the genesis hash, so they never match the new chain | as the row above |
+| Synthetic selection tests and the historical read-scope certificate | The catalog now defines different roots. Section 9.1 records the step 4 failures. | The tests check the candidate's own roots and reject a draft that would use them with the old certificate. Item 26 retains the separate decision on the deployment-specific code and records. |
+| Deployment checks in `runtime/sorafs_repair.rs` (`TAIRA_NETWORK`) and `taira_activation.rs` (`is_taira`) | The fresh genesis changes the `NetworkId`. The selection check `keyed_state.rs` `is_taira_time_ironwood` alone grants no deployment authority. | Keep the original gates while assessing the one-time steps under item 26. |
 | Continuity fixtures `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` and `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | The signed history contains retired account layouts. | Preserve both files as evidence. Item 34(c) resolves the genesis readers. Review the Nexus context readers separately. |
-| The baseline record's gates (`runtime/ivm_baseline_and_c10_profiles.md`, phase 4 and step 6: both `taira_activation` reconstruction tests and unchanged `7531b45d…` and `d50c38a8…` goldens) | they cannot hold after the cutover | amend the baseline record |
+| [IVM baseline and C10 profile checks](runtime/ivm_baseline_and_c10_profiles.md#account-commitment-candidate) | The phase 4 and step 6 gates reconstructed Taira's historical selection `56c23286…` and pinned host `d50c38a8…` and ABI `7531b45d…`. | The candidate checks selection `618f1b7d…`, host `2bbf19c2…` and ABI `9efc1799…`. The reviewed replay preserves the original 499-case capture (item 25). |
 | `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
 | Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
 | Node-local durable stores that a genesis does not clear: Musubi release journals (`PublicationReleaseSubmissionIntentV1.envelope`, `musubi/src/publish.rs`, whose compact release envelope gains `authority_witness` at series step 3) and Musubi software custody directories (their persisted `SignerPurposeBindingV1::MusubiProviderAttestation` binding gains two controller fields at series step 3) | written before the change, they no longer decode: a release intent in flight is lost, and a custody directory fails to reopen | none (first-release rule: no decoder for the old forms is kept); operators discard in-flight release intents and re-provision Musubi software custody before running the cutover build |
@@ -3305,10 +3323,15 @@ digest and its binding to the governance authorization.
 
 `iroha_adoption_import::xor_checkpoint::XorCheckpoint::prepare` checks the
 supplied rows and constructs the balances, controllers and claim inventory.
-`reconcile` checks an independent read-back. Include verified SORA 2 burns,
-the attested derived inventory and current payment exclusions even for
-recipients without a balance. Separate unpaid rights from issued supply.
-Never mint an unpaid claim as part of the balance import.
+`reconcile` checks an independent read-back. Read the target XOR definition
+and its stored total from the same State as the target holdings. Require the
+certified definition ID and exact supply even for an empty ledger. A total
+recomputed from those holdings cannot detect an inconsistent stored supply.
+
+Include verified SORA 2 burns, the attested derived inventory and current
+payment exclusions even for recipients without a balance. Separate unpaid
+rights from issued supply. Never mint an unpaid claim as part of the
+balance import.
 
 For each consumed hash, require one applied mint and one verified burn.
 Resolve the burn with the same table used for unpaid claims. Compare its
@@ -3531,6 +3554,12 @@ The cutover is one first-release change. Intermediate revisions must never
 run against a deployed chain. Keep fixture updates separate from changes to
 what a node accepts.
 
+The six steps below are implemented. The representation and fee change
+(`96a31615f5`) and data model version 5 (`6232541283`) followed the move to
+bridge ABI 34. The local four-validator checks apply to the binaries tested.
+Qualification of the complete candidate and the network decisions in
+sections 9.2 and 9.3 remain separate.
+
 1. Add the transaction witness and enforce section 5.3. Preserve the original
    refusal through every handoff. Genesis and DA verification must defer when
    a verifier is unavailable. Both authorization sets must meet the owner's
@@ -3649,7 +3678,9 @@ its literal, which `pytests/scripts/account_qr_roundtrip_test.py` recomputes
 under every sentinel with this section's generator. The same program
 checks a running node: `--torii URL --account LITERAL` fetches
 `GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
-version and the level with the response.
+version and the level with the response. On macOS,
+`swift scripts/swift/check_account_qr.swift` reads the 50 symbols at 192, 384
+and 576 pixels with Core Image and Vision and checks the exact UTF-8 bytes.
 
 The re-keying function `R` of section 9.3.2 has its own vectors.
 `scripts/account_rekey_vectors.py` writes `fixtures/account/rekey_vectors.json`
@@ -4130,7 +4161,7 @@ The coordinator's provisional rulings:
     recovery-controller decode adds a caller of `decode_tlv_typed` (section
     6.6). It lands before step 2.
 
-    The unit as re-cut by lane ivm (2026-12-12, not landed) puts the rule in
+    The B8 implementation (`7541a1a7ca`) puts the rule in
     one host module, `host::decode_refusal`. An ivm codec failure keeps its
     deferral; a Norito or JSON failure goes through Core's Norito rule (JSON
     through B10's, below); and a fallback reading treats only bytes that are
@@ -4151,7 +4182,7 @@ The coordinator's provisional rulings:
     B8 needs B10. Its host JSON callers do decode nested archives. For each
     caller, `B8-decode-refusal-defers` must say in its commit message whether
     the completed error's detail reaches committed bytes. Where it does, B8
-    commits one ceiling-independent reason until B16 and tests the production
+    requires one ceiling-independent reason and tests of the production
     caller under both ceilings (rulings 16 and 17, coordinator defaults of
     2026-12-12 that the owner may overturn).
 
@@ -4199,12 +4230,12 @@ The coordinator's provisional rulings:
     a test covers the changed allocator reason; and `queue/router.rs`
     `account_matches_literal_or_encoded`, which maps every address resource
     error to `ActiveMemoryCapacity`, goes through the rule.
-  - F1, the configured archive ceiling: Norito's slice decoders check the
-    node-configured archive ceiling (`norito::core::max_archive_len`, which
-    `irohad`'s `apply_norito_config` sets) before they check that the declared
-    payload exists. A short frame that declares a length between two nodes'
-    ceilings therefore completes `ArchiveLengthExceeded` on one node and a
-    length mismatch on the other. B10 keeps that refusal a completed error,
+  - F1, the configured archive ceiling. Before B16, Norito's slice decoders
+    checked the node-configured ceiling (`norito::core::max_archive_len`, set
+    by `irohad`'s `apply_norito_config`) before checking for the declared
+    payload. A short frame declaring a length between two nodes'
+    ceilings therefore produced `ArchiveLengthExceeded` on one node and a
+    length mismatch on the other. B10 kept that refusal a completed error,
     because a deferral would let one short forged frame stall every node that
     runs the same ceiling, the default included. The second review below sets
     B10's landing condition. A genuine payload between the ceilings cannot
@@ -4220,9 +4251,9 @@ The coordinator's provisional rulings:
     expansion allowance for compressed data. No completed error may depend on
     the node's configuration. Streaming readers return a distinct error
     because they cannot check existence in advance. Once the input checks
-    pass, a configured ceiling refusal defers. `norito.md` changes in the
-    same unit. B16 does not gate step 2 and is decided before any network
-    qualification. Open item 50 records the alternative protocol bound.
+    pass, a configured ceiling refusal defers. Commit `500c8753e0` implemented
+    B16 and updated `norito.md`. Item 50 records the current two-ceiling test
+    and the alternative protocol bound.
   - F2 and F4 form `B15-multisig-recognizers-carry-refusals` (lane ivm, after B8
     and before B13; it lands before step 2). The multisig recognizers
     (`tx/authority_admission.rs`
@@ -4238,8 +4269,8 @@ The coordinator's provisional rulings:
     recognizers return an attempt result that carries a deferral, under one
     observer over the whole multisig parse.
   - F3 goes to B12 (below).
-  - F5 is an instance of open item 48: an instruction frame of length L whose
-    nested sequence count exceeds its own canonical ceiling of 8L defers on a
+  - F5 illustrates item 48. An instruction frame of length L whose nested
+    sequence count exceeds its own canonical ceiling of 8L defers on a
     node whose unobserved outer sequence ceiling is also 8L, while a node with a
     wider ceiling rejects it. B13 fixes it at the source with one shared Norito
     helper for every base64 form, which observes the nested decode before it
@@ -4259,7 +4290,8 @@ The coordinator's provisional rulings:
     and `queue::router::account_pattern_refusal`. Each must take the same
     branch and yield the same verdict class under both ceilings. Compare
     committed bytes for the executor, block and router for exact equality.
-    Pin the differing trigger and SNS internal diagnostics under `TODO(B16)`.
+    The interim `TODO(B16)` pinned the differing trigger and SNS internal
+    diagnostics. B16 now requires identical results there too (item 50).
     One test build must revert all five callers together and show that the
     test detects all five reversions.
   - Ruling 17 adopts P1. Delete `completed_json_error`. B10 normalizes
@@ -4268,7 +4300,7 @@ The coordinator's provisional rulings:
     work there. `ArchiveLengthExceeded` can also reflect an explicit caller
     bound or compressed expansion. A wider decoder may report
     `TotalAllocationExceeded` instead of `LengthMismatch`. The decoder
-    ordering change stays in B16.
+    ordering change was implemented in B16 (item 50).
   - Finish F7 by checking the exact resource cause and ceiling in both
     the observed and unrelated-scope cases. `Rejected(_)` alone is too weak.
   - B10's message must describe the changed grant, trigger and SNS outcomes,
@@ -4288,7 +4320,7 @@ The coordinator's provisional rulings:
     sites, `block.rs` `AuthenticatedGenesisOutputSource::transaction_for` and
     `authenticate_genesis_block_intents`, are in B3, which edits them anyway.
     B9 is its own commit on top of B3 (`B9-genesis-refusal-typed-cause`, lane
-    b3, not landed): the data model's genesis readers keep a local encode
+    b3, `9463949adb`): the data model's genesis readers keep a local encode
     refusal as `GenesisReadError::MessageUnencoded`, through
     `GenesisReadError::from_transaction_signature` (which B3 adds) and
     `authenticate_signed_genesis_v1`, including that function's re-encode of
@@ -4470,13 +4502,9 @@ The coordinator's provisional rulings:
     as an enclosing budget, a local deferral. If an FI assertion can exceed
     the ceiling, which nobody has shown either way, every node would defer it
     forever. That contradicts the rule B8's module states.
-  - Open item 48: a parse that no observer watches, under a node-local outer
-    scope whose ceiling equals the inner one, can have a forged inner length
-    absorbed by the outer layer. It stays open (coordinator default, 2026-12-12;
-    the owner may overturn it): B13 fixes the instance the B10 review found (F5,
-    above); lane ivm then lists every unobserved parse under a node-local outer
-    scope that installs an inner scope derived from its input; and the
-    coordinator decides the rest before any network qualification.
+  - Item 48 covers coincident input and caller limits. B13 fixes F5 above.
+    The entry below records the HTTP witness correction and the review
+    of the other production callers.
   - Lane ivm's two query notes, outside the consensus path, form
     `B14-query-decode-resource-classification` (the above-Core lane, after
     `1b-torii-handler-work`; it gates network qualification, not step 2;
@@ -4540,8 +4568,8 @@ The coordinator's provisional rulings:
     stands; the draft must quote a `MultisigApprove` only when it executes the
     proposal, quote nothing for a `MultisigPropose`, and give the generic
     carrier the same bound as the other contract code.
-  - The Taira selection pins fail from step 4: the coordinator's ruling (a) of
-    open item 26, recorded in sections 9.1 and 9.2.
+  - The Taira selection pins first failed in step 4. Item 26 distinguishes
+    candidate test pins from the original certificate's authority.
   - The baseline instruction layout rows that the cutover alone moves (series
     steps 3 and 4 and the flip): the coordinator's ruling of open item 41.
   - `/v1/multisig/spec` assembles the spec from the controller record and the
@@ -4719,10 +4747,10 @@ list hold the evidence.
     only coarsely (a short `SetAccountQuorum` can write a policy close to
     `max_tx_bytes`, and several fit in one block). None recorded for
     triggers.
-  - Blocks: the form of `enforce_transaction_gas_fits_block` and the step 4
-    gas goldens.
-  - Meanwhile: step 4 is drafted with (b) and record gas counted toward the
-    block as separate components; `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
+  - The candidate implements (b) with record gas counted toward the block.
+    The owner's decision affects `enforce_transaction_gas_fits_block` and
+    the gas fixtures. Setting
+    `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
     false` (`executor_execution_fee.rs`) would stop the count and skip the
     reservation's block check, leaving the fee basis unchanged.
   - Quote and charge: ruled in section 7.1 (spec lane, at the coordinator's
@@ -4762,8 +4790,7 @@ list hold the evidence.
   - Ruling: Torii reads the record, from series step 4, by the spec lane at
     the coordinator's request (2026-12-11), in effect unless the owner
     decides otherwise.
-  - Blocks: nothing under the ruling; Torii changes in step 4.
-  - Meanwhile: until step 4 Torii reads the policy from the ID.
+  - Torii now reads the committed record for this check (step 4).
 - **Item 23, account inspection response size.**
   - Options: a bound that fits the largest record, or a large controller only
     through `FindAccountController`.
@@ -4787,13 +4814,10 @@ list hold the evidence.
   - Options: retire it with the fresh genesis, or keep it as history no test
     executes.
   - Recommended: none recorded.
-  - Measured: the Taira selection pins already fail from series step 4, which
-    moves the baseline selection (sections 9.1 and 9.2).
-  - Coordinator ruling for those pins (2026-12-11), in effect unless the owner
-    decides otherwise: expected reds from step 4, re-derived from the fresh
-    genesis in phase 4 or retired there under this item.
-  - Blocks: phase 4's deletions.
-  - Meanwhile: the series, with the selection pins red from step 4.
+  - The selection tests now use independent candidate pins. The original
+    certificate constraints and historical captures are unchanged. The
+    owner decision concerns the remaining deployment-specific code and
+    retention of the evidence (sections 9.1 and 9.2).
 - **Item 27, code-default accounts with no recorded derivation.**
   - Options: they stay single-key IDs, or become protocol or profile accounts;
     and the sponsor-vault key's provenance.
@@ -4872,11 +4896,10 @@ list hold the evidence.
     solely because of the cutover (series steps 2 to 6 and the flip). The
     regeneration commit lists each such row with its step and cause; a row that
     moves for any other reason is not covered and stops the regeneration.
-  - Blocks: phase 4's regeneration of
-    `specs/runtime_baseline_instruction_layouts.tsv`.
-  - Meanwhile: each row is expected red from the step that moves it. The two
-    step 4 rows need no separate acceptance before step 4 (ruling 21,
-    coordinator default of 2026-12-12 that the owner may overturn).
+  - Commit `f5e842ff23` refreshed 148 rows in
+    `specs/runtime_baseline_instruction_layouts.tsv`, including the two step 4
+    rows covered by ruling 21 (coordinator default of 2026-12-12 that the
+    owner may overturn). All 410 wire IDs kept their order.
 - **Item 42, telling the changed KAGEMUSHA exports apart before step 6.**
   - Question: during series steps 3 to 5 old and new bridge builds both report
     ABI 33 and wallet revision 1, so a caller built against the old header or
@@ -4889,8 +4912,8 @@ list hold the evidence.
   - Ruling: (b), by the coordinator (2026-12-11), in effect unless the owner
     decides otherwise; the bridge ABI still moves once, to 34, at step 6, and
     the wallet revision stays 1. Section 6.7 states the general rule.
-  - Blocks: series step 3.
-  - Meanwhile: nothing has landed; the names are in section 6.7.
+  - Step 3 renamed the affected exports and callers (section 6.7).
+    Step 6 moved the bridge to ABI 34. The wallet revision remains 1.
 - **Item 43, SCCP refunds to a sender without an account row.**
   - Question: from series step 4 an unregistered multisig ID cannot be
     registered without its controller, so `refund` would strand a voided
@@ -4902,8 +4925,8 @@ list hold the evidence.
   - Ruling: (b), by the spec lane at the coordinator's request (2026-12-11), in
     effect unless the owner decides otherwise: it returns all the value the base
     commit returned and needs no new stored state (section 7.3).
-  - Blocks: series step 4.
-  - Meanwhile: nothing has landed.
+  - Step 4 implemented (b). `ensure_refund_sender_registered` uses the
+    retained controller for an eligible unregistered multisig sender.
 - **Item 44, baseline storage layouts.** The local capture records earlier
   drift separately. Retaining a changed storage definition still requires
   an explicit decision. See the evidence in item 44.
@@ -4919,8 +4942,7 @@ list hold the evidence.
   - Ruling: the first, 262,144 bytes, with a 1 MiB floor on `max_tx_bytes`, by
     the spec lane at the coordinator's request (2026-12-11), in effect unless
     the owner decides otherwise (section 7.1).
-  - Blocks: series step 4, which must land with it.
-  - Meanwhile: nothing has landed; the largest multisig falls from 65,535
+  - Step 4 applied the bound. The largest stored multisig fell from 65,535
     members to about 3,318 for Ed25519 and 50 for ML-DSA-87.
 - **Item 47, checkpoint tooling.** Assign an operator and author for the
   authenticated export, target import and independent read-back of section
@@ -4928,18 +4950,16 @@ list hold the evidence.
 - **Item 49, SDK downloads.** Approved. See the scope of the SDK checks in
   item 49.
 - **Item 50, the configured archive ceiling in consensus decoding.**
-  - Question: how a refusal at the node-configured Norito archive ceiling is
-    classified, given that two nodes with different ceilings complete different
-    errors for the same short frame (the B10 review's F1, section 11).
+  - How should a refusal at the configured ceiling be classified? The B10
+    review found different errors for the same short frame under two
+    ceilings (F1 above).
   - Option (a) puts all input-derived checks before the configured ceiling
     in B16's slice decoders. Option (b) sets a protocol archive bound for
     consensus decoding and keeps the configured ceiling for operational
     readers.
   - Rulings 16 and 17 (coordinator defaults of 2026-12-12 that the owner may
-    overturn) keep the refusal a completed error in B10 without normalization.
-    B8 accounts for committed error detail per caller. B16 implements (a).
-  - Blocks: network qualification, before which B16 is decided; not step 2.
-  - B10's second review above gives the five-caller test under two ceilings.
+    overturn) adopted (a). B16 implemented it in `500c8753e0`. The detailed
+    entry below updates the five-caller test from B10's second review.
 - **Item 51, Connect's default frame bound.**
   - Question: whether a relay with the default `torii.connect.frame_max_bytes`
     carries an ML-DSA-87 approval from series step 6 (section 6.4).
@@ -4948,8 +4968,7 @@ list hold the evidence.
     keeps 64,000, so ML-DSA-87 wallets need an operator-raised bound.
   - Rulings 18 and 27 adopt (a) as the coordinator default of 2026-12-12,
     which the owner may overturn.
-  - Blocks: series step 6.
-  - Meanwhile: nothing has landed.
+  - Step 6 raised the default to 96,000 bytes (section 6.4).
 - **Item 52, the controller status in the App API's fan-out.**
   - Question: whether `GET /v1/accounts/{account_id}` and the internal account
     read decide the controller status against the node-configured route bound
@@ -4959,15 +4978,13 @@ list hold the evidence.
     two routes.
   - Ruling: the first, pinned by a test (coordinator default, 2026-12-12; the
     owner may overturn it).
-  - Blocks: series step 6.
-  - Meanwhile: nothing has landed.
+  - Step 6 implemented the route-specific bound. The regression is
+    `account_object_controller_state_follows_the_configured_route_bound`.
 
-Open work and evidence that need no owner decision: items 7 (SCCP workstream),
-10 (Norito frame vectors), 13 (access to the claim application, adoption blocker
-1) and 19 (the authenticated XOR inventory at `H`, adoption blocker 2). Item 48 (a
-decode-scope question from lane ivm) stays open for the coordinator: B13 fixes
-the instance the B10 review found, lane ivm sizes the rest after B13, and the
-coordinator decides it before any network qualification.
+Outstanding work includes the SCCP codec (item 7), access to the claim
+application (item 13) and the authenticated XOR inventory at `H` (item 19).
+Item 10 records the Rust-produced frame vectors. Item 48 records the
+decode-budget review.
 
 Decisions and open items in detail
 
@@ -5162,19 +5179,23 @@ Decisions and open items in detail
     remain separate operator decisions.
 26. Retiring the code, tests and fixtures that exist only for the current Taira
     chain (section 9.2 inventory): retire them with the fresh genesis, or keep
-    them as history that no test executes. Owner decision. Measured in box `s4`
-    (2026-12-11): the selection pins, the `taira_read_scope` constants and the
-    live-selection reconstruction tests (10 CLI and 12 Core tests), fail from
-    series step 4, not first at the fresh genesis as this record assumed,
-    because step 4's storage table and instruction layouts move the baseline
-    selection from `56c23286…` to `edd6e546…`. Coordinator ruling, in effect
-    unless the owner decides otherwise: (a) they are expected reds from step 4
-    with a section 9.1 row, and phase 4 re-derives them from the fresh genesis
-    once it is qualified locally, or retires them there if the owner decides
-    this item that way. Not (b), retiring them at step 4, which pre-empts this
-    decision, and not (c), shipping step 4's table and layout changes as release
-    additions so that the selection does not move, which is a compatibility path
-    for a chain the owner has decided to restart.
+    them as history that no test executes. The disposition of the remaining
+    deployment-specific code and records is an owner decision. The step 4
+    measurements of 2026-12-11 and the original selection IDs are recorded
+    in section 9.1. The coordinator deferred that decision without adding
+    compatibility definitions to keep the previous selection.
+
+    The Core and CLI tests now exercise the release catalog on synthetic
+    networks. The repair (`978941e6…`), Time and Ironwood (`4af02819…`),
+    kernel adoption (`e3e30b21…`), keyed profile (`17e1b8a8…`) and scoped
+    permission (`bfc1fdc0…`) are test expectations. They convey no authority
+    to schedule a change on Taira or to select a new genesis.
+
+    The read-scope certificate still requires `fdda49f6…` followed by
+    `108d5cfd…`. The CLI refuses to draft that certificate for the candidate
+    and writes no output. Its roster, signing and custody tests use a
+    separate synthetic network with the certificate's fixed IDs. The
+    original deployment identity, evidence and certificate remain unchanged.
 27. Owner question, not a defect report: code-default accounts with no
     recorded protocol derivation. `GAS_TECH_ACCOUNT_ID`
     (`iroha_config/src/parameters/defaults.rs` `pipeline`), which
@@ -5488,31 +5509,51 @@ Decisions and open items in detail
     writer and independent read-back. Assign their implementation and
     operation, verify source completeness and rehearse against the
     predecessor's root rule before adoption (section 9.3.1).
-48. An unobserved parse under a node-local outer decode scope (lane ivm,
-    2026-12-12, while re-cutting B8; section 11). Where no observer watches a
-    parse, and a node-local outer scope has the same ceiling as an inner scope
-    that the parse derives from its input, the outer layer can absorb a forged
-    inner length: the refusal then matches the live outer scope and is
-    classified as local, so that node defers what other nodes reject. It stays
-    open (coordinator default, 2026-12-12; the owner may overturn it). The B10
-    review found one instance (its F5, section 11): an instruction frame whose
-    nested sequence count exceeds its own canonical ceiling defers on a node
-    whose outer ceiling coincides and is rejected by a node with a wider one.
-    B13 fixes it at the source, with a shared Norito helper that observes the
-    nested decode before installing the limits the input derives, and an
-    equal-ceiling control. Lane ivm then lists every unobserved parse under a
-    node-local outer scope that installs an inner scope derived from its input,
-    and the coordinator decides the rest before any network qualification.
+48. **Decode limits and caller ownership.** A malformed frame can exceed
+    an input-derived ceiling that happens to equal a node's outer budget.
+    If a decoder classifies the error after dropping the inner scope, the
+    remaining outer ceiling can turn a deterministic rejection into a local
+    deferral. B10 found this for nested sequence counts in instructions.
+    B13 uses Norito's `decode_nested_attempt` to observe the nested decode
+    before installing the limits derived from the input. Its equal-ceiling
+    regression distinguishes the two causes.
+
+    The same issue occurred in Torii HTTP authentication, outside consensus
+    execution. In `app_auth.rs`, `decode_witness_value` now observes both
+    the bounded canonical decode and witness conversion (`ef53d3322a`).
+    `bounded_witness_attributes_field_limits_to_the_frame_or_the_caller`
+    checks that an invalid field length is rejected at equal and wider
+    caller limits. A valid witness that exhausts a narrower HTTP budget
+    still returns `CapacityLimit`.
+
+    Static review of the remaining candidate callers found no independent
+    node-local Norito ceiling active during error classification.
+
+    - The Sumeragi execution worker starts with an empty thread-local
+      budget chain. Transaction dispatch, the VM host, key-session
+      instructions, Musubi, retail fees and reward settlement carry
+      resource reservations without installing another decode scope.
+      The raw beacon envelope helper has only test callers in this tree.
+    - Signed-query JSON closes its ingress scope before classifying
+      errors. Authentication also closes its decode scope before the
+      receipt readers run. Signer checks use a distinct read scope.
+    - Body and lane record readers retain storage credits through restart,
+      replay, merge and evidence reads. Those credits install no Norito
+      ceiling around the layout decoders.
+
+    Recheck ownership whenever a caller wraps these operations in
+    `DecodeBudgetContext::with`. Keep the observer outside input-derived
+    limits and retain tests for both coincident and wider caller budgets.
 49. The owner approved the Android downloads. Both `:client-android` and
     `:kagemusha-wallet-android` passed `testDebugUnitTest` and
     `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
     The external BOI activation corpus belongs to BOI and is outside the
     Iroha cutover. These checks do not qualify physical devices.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
-    section 11). Norito's slice decoders check the node-configured archive
-    ceiling before they check that a declared payload exists, so a short frame
-    that declares a length between two nodes' ceilings completes different
-    errors on the two. In option (a),
+    section 11). Before B16, Norito's slice decoders checked the configured
+    ceiling before establishing that the declared payload existed. A short
+    frame declaring a length between two nodes' ceilings produced different
+    errors. In option (a),
     `B16-norito-existence-before-configured-cap` moves all input-derived
     checks, including payload existence and the frame's expansion allowance,
     ahead of the configured ceiling in every slice decoder. Streaming readers
@@ -5521,13 +5562,17 @@ Decisions and open items in detail
     the configured ceiling for operational readers.
 
     Rulings 16 and 17 (coordinator defaults of 2026-12-12 that the owner may
-    overturn) adopt (a) after B13 and series step 5, before any network
-    qualification. Until then B10 keeps the error distinct and completed.
-    Its two-ceiling test requires equal branches and verdict classes at all
-    five callers, byte-identical committed results at the executor, block and
-    router, and explicit pins for the differing internal trigger and SNS
-    diagnostics. B8 must show per host JSON caller whether detail reaches
-    committed bytes and use one ceiling-independent reason wherever it does.
+    overturn) adopted (a). B16 now checks the frame extent, integrity and
+    applicable expansion bound before the configured ceiling (see
+    [Norito](../norito.md)). Only a verified envelope can produce
+    `ConfiguredArchiveLimit`, a local refusal. A stream's excessive length
+    declaration still yields `ArchiveLengthExceeded`, a completed error.
+
+    The Core test `two_archive_ceilings_complete_a_short_frame_without_deferral`
+    now requires identical results at all five callers, including the trigger
+    and SNS diagnostics that differed under B10. It also checks that a complete
+    frame exceeding only the configured ceiling defers and can be retried
+    unchanged.
 51. Connect's default frame bound (Q-S6-7 and Q-S6-8, section 6.4). From
     series step 6 an ML-DSA-87 approval carries a key field of 23,345 bytes and
     no longer fits the pre-step 6 default of 64,000 bytes.

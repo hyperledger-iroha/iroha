@@ -906,11 +906,9 @@ const PRE_MAGIC: &[u8; 4] = b"I2P2";
 const PRE_VERSION: u8 = 5;
 const SORANET_TRANSPORT_DELEGATION_CHALLENGE_BYTES: usize = 32;
 const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1_952;
-/// Exact first-release allocation ceiling for one complete V5 certificate and proof frame.
-///
-/// The current canonical V5 wire image is exactly 4,459 bytes without a channel binding and
-/// 4,525 bytes with one. The latter is the admitted transport shape and defines the ceiling.
-const MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES: usize = 4_525;
+/// Bounded V5 delegation with an ML-DSA-65 validator identity, full certificate
+/// signature, independent online key, channel binding and canonical framing.
+const MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES: usize = 12 * 1024;
 const SORANET_TRANSPORT_CERTIFICATE_SIGNATURE_DOMAIN: &[u8] =
     b"iroha:p2p:soranet-transport-certificate:v5|";
 const SORANET_TRANSPORT_CERTIFICATE_DIGEST_DOMAIN: &[u8] =
@@ -950,7 +948,7 @@ struct SignedSoranetTransportDelegationV5 {
     certificate: SignedSoranetTransportCertificateV5,
     proof: SignedSoranetTransportProofV5,
 }
-/// Process-lifetime BLS authorization and dual online-authentication signer.
+/// Process-lifetime validator authorization and dual online-authentication signer.
 #[derive(Debug)]
 pub(crate) struct LocalSoranetTransportCertificateV5 {
     signed_certificate: SignedSoranetTransportCertificateV5,
@@ -1019,7 +1017,10 @@ pub(crate) fn create_soranet_transport_certificate_v5(
     network_id: &iroha_data_model::NetworkId,
 ) -> Result<Arc<LocalSoranetTransportCertificateV5>, crate::Error> {
     use crate::SoranetTransportDelegationError as DelegationError;
-    if node_key_pair.algorithm() != iroha_crypto::Algorithm::BlsNormal {
+    if !matches!(
+        node_key_pair.algorithm(),
+        iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+    ) {
         return Err(DelegationError::LocalNodeAlgorithmMismatch {
             found: node_key_pair.algorithm(),
         }
@@ -1031,7 +1032,9 @@ pub(crate) fn create_soranet_transport_certificate_v5(
         }
         .into());
     }
-    if relay_authentication_mldsa65_key_pair.algorithm() != iroha_crypto::Algorithm::MlDsa {
+    if relay_authentication_mldsa65_key_pair.public_key() == node_key_pair.public_key()
+        || relay_authentication_mldsa65_key_pair.algorithm() != iroha_crypto::Algorithm::MlDsa
+    {
         return Err(Error::HandshakeSoranet(format!(
             "local SoraNet online-authentication identity must be ML-DSA-65, found {:?}",
             relay_authentication_mldsa65_key_pair.algorithm()
@@ -1218,7 +1221,10 @@ fn verify_soranet_transport_delegation_v5(
         .public_key()
         .try_algorithm()
         .map_err(|error| DelegationError::NonCanonicalEncoding(error.to_string()))?;
-    if node_algorithm != iroha_crypto::Algorithm::BlsNormal {
+    if !matches!(
+        node_algorithm,
+        iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+    ) {
         return Err(DelegationError::NodeAlgorithmMismatch {
             found: node_algorithm,
         }
@@ -1267,7 +1273,12 @@ fn verify_soranet_transport_delegation_v5(
             relay_authentication_public_key.len()
         )));
     }
-    let expected_signature_len = iroha_crypto::Algorithm::BlsNormal.signature_payload_len();
+    if expected_peer_id.public_key().to_bytes().1 == relay_authentication_public_key {
+        return Err(Error::HandshakeSoranet(
+            "online authentication must use a separate key".into(),
+        ));
+    }
+    let expected_signature_len = node_algorithm.signature_payload_len();
     if signed.certificate.node_signature.len() != expected_signature_len {
         return Err(DelegationError::NodeSignatureLength {
             expected: expected_signature_len,
@@ -4556,10 +4567,15 @@ mod run {
     pub fn data_message_wire_len_from_payload_len<T>(payload_len: usize) -> usize {
         checked_data_message_wire_len_from_payload_len::<T>(payload_len).unwrap_or(usize::MAX)
     }
-    fn encode_wire_message<T: Pload>(msg: &T, out: &mut Vec<u8>) -> Result<(), ncore::Error> {
+    /// Write the canonical message after the transport header and nonce slot.
+    pub(super) fn receive_credit_encode_with_prefix<T: Pload>(
+        msg: &T,
+        out: &mut Vec<u8>,
+        prefix: &[u8],
+    ) -> Result<(), Error> {
         let flags = ncore::default_encode_flags();
         let _guard = ncore::DecodeFlagsGuard::enter(flags);
-        ncore::to_bytes_in(msg, out)
+        ncore::to_bytes_in_with_prefix(msg, out, prefix).map_err(Error::NoritoCodec)
     }
     pub(super) fn receive_credit_encoded_len<T: Pload, E: Enc>(
         message: &T,
@@ -4568,11 +4584,12 @@ mod run {
         let max_encrypted = super::receive_credit::record::encrypted_len::<E>(max_plaintext)?;
         checked_encoded_frame_len::<T, E>(message, max_encrypted)
     }
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn receive_credit_encode<T: Pload>(
         message: &T,
         output: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        encode_wire_message(message, output).map_err(Error::NoritoCodec)
+        receive_credit_encode_with_prefix(message, output, &[])
     }
     fn copy_to_aligned_scratch<'a>(scratch: &'a mut Vec<u8>, src: &[u8], align: usize) -> &'a [u8] {
         debug_assert!(align.is_power_of_two());
@@ -4602,6 +4619,7 @@ mod run {
         frame: &[u8],
         admitted: crate::TransportAdmissionClass,
         caps: crate::network::TopicFrameCaps,
+        required_topic: Option<Topic>,
     ) -> Result<T, Error> {
         let alignment = ncore::archived_payload_align::<T>();
         if !alignment.is_power_of_two() || alignment > super::receive_credit::ENVELOPE_BYTES {
@@ -4624,6 +4642,9 @@ mod run {
         let raw_topic = T::inbound_topic(payload, flags)
             .map_err(Error::NoritoCodec)?
             .ok_or(Error::Format)?;
+        if required_topic.is_some_and(|expected| expected != raw_topic) {
+            return Err(Error::Format);
+        }
         let limits = inbound_frame_decode_limits::<T>(frame, padding, caps).map_err(|error| {
             iroha_logger::debug!(%error, "Rejected grant-framed peer payload");
             Error::Format
@@ -5709,7 +5730,7 @@ mod run {
         #[test]
         fn data_envelope_applies_nested_decode_limits_before_sequence_allocation() {
             let mut frame = Vec::new();
-            encode_wire_message(&Message::Data(GuardedBlob(vec![7; 64])), &mut frame)
+            receive_credit_encode(&Message::Data(GuardedBlob(vec![7; 64])), &mut frame)
                 .expect("encode guarded data envelope");
             let error = decode_inbound_frame::<Message<GuardedBlob>>(
                 &frame,
@@ -5728,7 +5749,7 @@ mod run {
         #[test]
         fn payload_without_inbound_policy_retains_large_message_compatibility() {
             let mut frame = Vec::new();
-            encode_wire_message(&Message::Data(Blob(vec![9; 64 * 1024])), &mut frame)
+            receive_credit_encode(&Message::Data(Blob(vec![9; 64 * 1024])), &mut frame)
                 .expect("encode unrestricted data envelope");
             let decoded = decode_inbound_frame::<Message<Blob>>(
                 &frame,
@@ -6137,14 +6158,9 @@ mod state {
                     .ok_or_else(|| crate::Error::HandshakeConsensusMismatch {
                         reason: "missing consensus runtime config".to_string(),
                     })?;
-            if let Some(reason) = consensus_config_mismatch(&caps.config, peer_config) {
-                iroha_logger::warn!(
-                    ?peer_config,
-                    expected=?caps.config,
-                    %reason,
-                    "peer rejected due to consensus config mismatch"
-                );
-                return Err(crate::Error::HandshakeConsensusMismatch { reason });
+            if let Some(error) = consensus_config_mismatch(&caps.config, peer_config) {
+                iroha_logger::warn!(%error, "peer rejected due to consensus config mismatch");
+                return Err(error);
             }
             let required = caps.required_host_profiles.map_or_else(
                 crate::HostProfileSet::default,
@@ -6160,27 +6176,33 @@ mod state {
     pub(super) fn consensus_config_mismatch(
         expected: &ConsensusConfigCaps,
         got: &ConsensusConfigCaps,
-    ) -> Option<String> {
-        if expected.execution_policy_hash != got.execution_policy_hash {
-            return Some(format!(
-                "execution_policy_hash mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.execution_policy_hash),
-                hex_bytes(&got.execution_policy_hash),
-            ));
+    ) -> Option<crate::Error> {
+        if got.execution_policy_hash == [0; 32]
+            || (expected.execution_policy_hash != got.execution_policy_hash
+                && !cfg!(all(test, sumeragi_p2p_mutation = "HC840")))
+        {
+            return Some(crate::Error::HandshakeExecutionPolicyMismatch {
+                expected: expected.execution_policy_hash,
+                found: got.execution_policy_hash,
+            });
         }
         if expected.nexus_policy_digest != got.nexus_policy_digest {
-            return Some(format!(
-                "nexus_policy_digest mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.nexus_policy_digest),
-                hex_bytes(&got.nexus_policy_digest),
-            ));
+            return Some(crate::Error::HandshakeConsensusMismatch {
+                reason: format!(
+                    "nexus_policy_digest mismatch (expected 0x{}, got 0x{})",
+                    hex_bytes(&expected.nexus_policy_digest),
+                    hex_bytes(&got.nexus_policy_digest),
+                ),
+            });
         }
         if expected.native_config_fingerprint != got.native_config_fingerprint {
-            return Some(format!(
-                "native_config_fingerprint mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.native_config_fingerprint),
-                hex_bytes(&got.native_config_fingerprint),
-            ));
+            return Some(crate::Error::HandshakeConsensusMismatch {
+                reason: format!(
+                    "native_config_fingerprint mismatch (expected 0x{}, got 0x{})",
+                    hex_bytes(&expected.native_config_fingerprint),
+                    hex_bytes(&got.native_config_fingerprint),
+                ),
+            });
         }
         None
     }
@@ -7093,7 +7115,7 @@ mod state {
             if let Err(e) = write_server_pre_handshake_header(&mut connection.write).await {
                 return Err(crate::Error::from(e));
             }
-            // The process-lifetime BLS certificate is cached at Network
+            // The process-lifetime validator certificate is cached at Network
             // startup. An unauthenticated connection therefore triggers only a
             // cheap Ed25519 proof over its nonce and exact transport binding.
             let local_transport_delegation = sign_soranet_transport_delegation_v5(
@@ -7280,7 +7302,10 @@ mod state {
             let write_half = &mut connection.write;
             let our_addr = our_public_address;
             let (alg, pk_bytes) = key_pair.public_key().to_bytes();
-            if alg != iroha_crypto::Algorithm::BlsNormal {
+            if !matches!(
+                alg,
+                iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+            ) {
                 return Err(crate::Error::HandshakeNodeAlgorithmMismatch { found: alg });
             }
             let mut hello = HandshakeHello {
@@ -7419,7 +7444,7 @@ mod state {
                 )
             };
             let remote_pub_key =
-                match PublicKey::from_bytes(iroha_crypto::Algorithm::BlsNormal, &public_key) {
+                match PublicKey::from_bytes(local_peer_id.public_key().algorithm(), &public_key) {
                     Ok(pk) => pk,
                     Err(e) => return Err(crate::Error::from(iroha_crypto::error::Error::from(e))),
                 };
@@ -8441,7 +8466,7 @@ mod cryptographer {
         pub fn new_with_raw_key_bytes(key_bytes: &[u8]) -> Result<Self, Error> {
             let session_binding = Self::session_binding(key_bytes);
             let disambiguator = Self::disambiguator(&session_binding);
-            let encryptor = SymmetricEncryptor::<E>::new_with_key(key_bytes)?;
+            let encryptor = SymmetricEncryptor::<E>::new_for_transport(key_bytes)?;
             Ok(Self {
                 disambiguator,
                 session_binding,
@@ -8471,7 +8496,7 @@ mod cryptographer {
         pub fn new(shared_key: &SessionKey) -> Result<Self, Error> {
             let session_binding = Self::session_binding(shared_key.payload());
             let disambiguator = Self::disambiguator(&session_binding);
-            let encryptor = SymmetricEncryptor::<E>::new_from_session_key(shared_key)?;
+            let encryptor = SymmetricEncryptor::<E>::new_for_transport(shared_key.payload())?;
             Ok(Self {
                 disambiguator,
                 session_binding,

@@ -30,31 +30,24 @@ def collect (read : ReadTable) (obs : Observe) (ks : List Key) : List Work :=
 def work (height : Nat) (table : Table) (obs : Observe) : List Work :=
   collect (fun id => table.lookup id) obs (keys height table)
 
-/-- Once its key has been selected Rust calls ready on the retrieved record.
-This dispatch has no second scheduled-status or lateness filter. -/
-def dispatch (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult := do
-  let candidate := if ActivationRust.ready b.verify b.digest b.committee id b.height b.nowMs r then
-    (ActivationRust.apply s r x).filter (fun _ => ActivationRust.common x) else none
-  let accepted ← ActivationRust.filterRelease x candidate
-  match accepted with
-  | none => return ⟨.lapsed, {r with status := .lapsed b.height}, s, some (.lapsed, id, b.height, none)⟩
-  | some applied =>
-    if !x.installs then none else
-      return ⟨.activated, {r with status := .activated b.height},
-        ⟨applied.selection, ActivationRust.insertAll s.definitions applied.published⟩,
-        some (.activated, id, b.height, some r.changeSet.successor)⟩
+/-- A selected key has no second status or lateness filter. -/
+def dispatch (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult :=
+  ActivationRust.runDue b id r s x
 
-/-- The native loop reads its record by ID on each iteration. Earlier installer
-effects precede insertion of this iteration's new record under the same key. -/
-def journal (b : Block) (obs : Observe) (effects : Effects) :
+/-- A waiting row writes nothing. The loop carries its barrier across every
+later due row, including those that lapse at their own deadlines. -/
+def journalFrom (b : Block) (obs : Observe) (effects : Effects) (waiting : Bool) :
     List Key → ReadTable → Store → Option (List RowResult × Store)
   | [], _, s => some ([], s)
   | (_, id) :: rest, read, s => do
-    let some r := read id | journal b obs effects rest read s
-    let row ← dispatch b id r s (obs id r s)
-    let (later, last) ← journal b obs effects rest
-      (fun k => if k = id then some row.record else effects id row read k) row.store
+    let some r := read id | journalFrom b obs effects waiting rest read s
+    let row ← if waiting then some (ActivationRust.blockedRow b id r s) else dispatch b id r s (obs id r s)
+    let skip := row.outcome == .skipped
+    let next := if skip then read else fun k => if k = id then some row.record else effects id row read k
+    let (later, last) ← journalFrom b obs effects (waiting || skip) rest next row.store
     return (row :: later, last)
+
+def journal (b : Block) (obs : Observe) (effects : Effects) := journalFrom b obs effects false
 
 def loop (b : Block) (obs : Observe) (effects : Effects) (ks : List Key) (read : ReadTable) (s : Store) :=
   (journal b obs effects ks read s).map Prod.snd

@@ -1944,6 +1944,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_public_finding_phase_blocks", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_sortition_pulse_delay_blocks", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_timed_ovn.*", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.parliament_tle_key_lifecycle.*", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.plain_voting_enabled", 2],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.slash_double_vote_bps", 2],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "governance.slash_ineligible_proof_bps", 1],
@@ -2155,6 +2156,25 @@
    ],
    "sites": [
     ["crates/iroha_core/src/state/state_block_construction.rs", "node_policy_read", "settlement.router.*", 1]
+   ]
+  },
+  {
+   "id": "cfg.execution_policy.chain",
+   "kind": "node_local_config",
+   "status": "open",
+   "owner": "F.4",
+   "path": "crates/iroha_config/src/parameters/actual.rs",
+   "symbol": "pub fn execution_policy_digest_v1(",
+   "gates": "Signed chain identity for the Sumeragi instance and the state.chain_id cell.",
+   "decided_by": "The execution-policy hash binds the configured chain ID. A different label fails native genesis validation before publication.",
+   "attribution": "read",
+   "open_reason": "Move the chain ID to signed genesis metadata before retiring the execution-policy digest.",
+   "sites": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/sumeragi/node/tests/root_owner_tests.rs",
+     "name": "prepared_root_refuses_a_different_chain_id_before_publication"
+    }
    ]
   },
   {
@@ -3426,11 +3446,13 @@
    "gates": "IVM execution proof: code that names a qualification, a readiness record or a reviewer.",
    "decided_by": "Remove as a prerequisite of use. Proof validity under the committed relation, key and policy State decides; qualification and review records stay evidence outside consensus.",
    "attribution": "read",
-   "note": "`race_profile_is_qualified_v1()` is a constant `false` documented as a fail-closed release gate (crates/iroha_core_privacy/src/execution_proofs/proof.rs); it sets the `qualified` flag of `ExecutionProofProfileV1` (crates/iroha_data_model/src/execution_proofs.rs).",
+   "note": "`race_profile_is_qualified_v1()` is a constant `false` documented as a fail-closed release gate (crates/iroha_core_privacy/src/execution_proofs/proof.rs); it sets the `qualified` flag of `ExecutionProofProfileV1` (crates/iroha_data_model/src/execution_proofs.rs). The arena registry also checks the selected adapter’s qualified flag and allocation coverage. The stock profile sets qualified to false.",
    "sites": [
-    ["crates/iroha_core_privacy/src/execution_proofs/mod.rs", "qualification", "qualification", 1],
+    ["crates/iroha_core_privacy/src/execution_proofs/mod.rs", "qualification", "qualification", 2],
     ["crates/iroha_core_privacy/src/execution_proofs/proof.rs", "qualification", "qualification", 3],
-    ["crates/iroha_data_model/src/execution_proofs.rs", "qualification", "qualification", 1]
+    ["crates/iroha_data_model/src/execution_proofs.rs", "qualification", "qualification", 1],
+    ["crates/iroha_core_privacy/src/execution_proofs/registry.rs", "qualification", "qualification", 2],
+    ["crates/iroha_core_privacy/src/execution_proofs/stock.rs", "qualification", "qualification", 1]
    ]
   },
   {
@@ -3891,10 +3913,11 @@
    "gates": "Kaigi: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation.",
+   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation. CertifiedRosterError::Unavailable reports a missing certified membership view to the SDK reader.",
    "sites": [
     ["crates/iroha_cli/src/commands/kaigi.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha_data_model/src/kaigi.rs", "unavailable", "unavailable", 3]
+    ["crates/iroha_data_model/src/kaigi.rs", "unavailable", "unavailable", 3],
+    ["crates/iroha/src/kaigi/certified.rs", "unavailable", "unavailable", 2]
    ]
   },
   {
@@ -4413,7 +4436,7 @@
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
-    ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "local_resource", 1],
+    ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "local_resource", 4],
     ["crates/iroha_crypto/src/ram_lfe/canonical.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_crypto/src/ram_lfe/phone_control.rs", "unavailable", "local_resource", 2]
    ]
@@ -4448,8 +4471,8 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "suspended", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs", "activation", "activation", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs", "activation", "activation", 3],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "activation", "activation", 9],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "activation", "activation", 15],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "activation", "activation", 13],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "activation", "activation", 19],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "activation", "activation", 2],
@@ -4467,7 +4490,7 @@
     ["crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "unavailable", "suspended", 3],
     ["crates/iroha_core/src/state/authority_registry/world.rs", "unavailable", "suspended", 2],
     ["crates/iroha_core/src/state/deserialize_world.rs", "unavailable", "suspended", 1],
-    ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "activation", "activation", 2],
+    ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "activation", "activation", 25],
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 8],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
@@ -4479,7 +4502,18 @@
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/sccp/registry.rs", "activation", "activation", 11],
-    ["crates/irohad/src/sccp_keeper/l5.rs", "activation", "activation", 5]
+    ["crates/irohad/src/sccp_keeper/l5.rs", "activation", "activation", 5],
+    ["crates/iroha_cli/src/sccp/monitor.rs", "activation", "activation", 1],
+    ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
+    ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs", "activation", "activation", 4],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "activation", "activation", 8],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs", "activation", "activation", 6],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs", "activation", "activation", 10],
+    ["crates/irohad/src/sccp_keeper/watch.rs", "activation", "activation", 1]
    ]
   },
   {
@@ -4494,18 +4528,24 @@
    "attribution": "path_rule",
    "note": "SCCP is outside the products of the ZK delivery plan. These deadlines are committed coordinates: generation/read projections retain immutable trust deadlines. registration::retained_pin binds until_ms to the exact retained generation and checks the canonical block timestamp plus committed committee_heartbeat_ms and the fixed protocol PIN_MARGIN_MS against every retained successor. The moved native message projection and its separate local request deadlines are distinguished in sccp.native_read_controls. No Instant-based request timeout is classified as a committed route deadline here. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/generation_record.rs", "time_budget", "deadline", 5],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/generation_record.rs", "time_budget", "deadline", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generations.rs", "time_budget", "deadline", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance/registration.rs", "time_budget", "deadline", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs", "time_budget", "deadline", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs", "time_budget", "deadline", 8],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs", "time_budget", "deadline", 11],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "time_budget", "deadline", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/committee.rs", "time_budget", "deadline", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/views.rs", "time_budget", "deadline", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/self_claim.rs", "time_budget", "deadline", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "time_budget", "deadline", 2],
     ["crates/iroha_data_model/src/sccp/generation.rs", "time_budget", "deadline", 2],
-    ["crates/iroha_data_model/src/sccp/outbound.rs", "time_budget", "deadline", 1]
+    ["crates/iroha_data_model/src/sccp/outbound.rs", "time_budget", "deadline", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "time_budget", "deadline", 7],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "time_budget", "deadline", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs", "time_budget", "deadline", 7],
+    ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "time_budget", "deadline", 11],
+    ["crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs", "time_budget", "deadline", 4],
+    ["crates/iroha_data_model/src/sccp/risk.rs", "time_budget", "deadline", 1]
    ]
   },
   {
@@ -4529,7 +4569,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "time_budget", "deadline", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution.rs", "time_budget", "deadline", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "time_budget", "deadline", 9],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "time_budget", "deadline", 10],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "time_budget", "deadline", 30],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/evidence.rs", "time_budget", "deadline", 5],
@@ -4649,7 +4689,7 @@
    "gates": "SoraCloud FHE: lifecycle actions and hooks of hosted services, containers and model hosts.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation.",
+   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. Service permission activation uses a governed change set.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "activation", "lifecycle", 42],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "activation", 10],
@@ -4658,7 +4698,12 @@
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "activation", 3],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/soracloud/schema.rs", "activation", "lifecycle", 10],
-    ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 37]
+    ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 37],
+    ["crates/iroha_cli/src/soracloud.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "activation", 2],
+    ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "lifecycle", 1],
+    ["crates/iroha_core/src/soracloud_runtime.rs", "activation", "activation", 2],
+    ["crates/iroha_core/src/soracloud_runtime.rs", "activation", "lifecycle", 1]
    ]
   },
   {
@@ -4723,10 +4768,15 @@
    "gates": "SoraCloud FHE: command-line records of an Inrou preseed qualification run and of SoraFS pin readiness.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`InrouPreseedQualificationOutput`, `read_inrou_preseed_qualification_file`, `require_active_inrou_qualification_targets`, `SorafsPinManifestReadiness` and `TairaInrouCanaryPinReadinessV1` in crates/iroha_cli/src/soracloud.rs: files and probes of the operator's rehearsal workflow. AGENTS.md states that these qualification verdicts are engineering diagnostics, never signing or deployment prerequisites; no node reads them.",
+   "note": "`InrouPreseedQualificationOutput`, `read_inrou_preseed_qualification_file`, `require_active_inrou_qualification_targets`, `SorafsPinManifestReadiness` and `TairaInrouCanaryPinReadinessV1` in crates/iroha_cli/src/soracloud.rs: files and probes of the operator's rehearsal workflow. AGENTS.md states that these qualification verdicts are engineering diagnostics, never signing or deployment prerequisites; no node reads them. InrouReadiness reports the observed deployed service state.",
    "sites": [
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 60],
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 32]
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 50],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 42],
+    ["crates/iroha_cli/src/soracloud/availability.rs", "qualification", "qualification", 1],
+    ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 7],
+    ["crates/iroha_cli/src/soracloud/rolling_preseed.rs", "qualification", "qualification", 15],
+    ["crates/iroha_cli/src/soracloud/wait.rs", "qualification", "readiness", 2],
+    ["crates/iroha_torii/src/soracloud.rs", "qualification", "readiness", 8]
    ]
   },
   {
@@ -4742,7 +4792,7 @@
    "note": "Production refuses the unqualified BFV profile. require_fhe_support in crates/iroha_data_model/src/soracloud.rs permits the FheUnavailable error only on Taira. Provenance, admissibility, key and proof checks still apply to test inputs. The eight-party share verifier remains unavailable. Suspended is a hosting state, max_unavailable_replicas is a rollout bound and SERVICE_UNAVAILABLE is a Torii HTTP status.",
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "suspended", 3],
-    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unsupported", 7],
     ["crates/iroha_core/src/soracloud_runtime.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_crypto/src/fhe_bfv.rs", "unavailable", "unavailable", 3],
@@ -4920,7 +4970,7 @@
     ["crates/irohad/src/runtime_provider_broker/protocol_operation_validation.rs", "qualification", "qualification", 1],
     ["crates/irohad/src/runtime_provider_registry.rs", "qualification", "qualification", 12],
     ["crates/irohad/src/runtime_provider_registry/catalog.rs", "qualification", "qualification", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 40],
+    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 38],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "qualification", "qualification", 77],
     ["crates/irohad/src/sorafs_native_software_signers.rs", "qualification", "qualification", 1]
    ]
@@ -4974,7 +5024,7 @@
     ["crates/iroha_torii/src/soranet_privacy_ingress.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/stream_token_custody_proof.rs", "unavailable", "unavailable", 5],
     ["crates/irohad/src/runtime_provider_broker/protocol/platform/operation_dispatch/privacy.rs", "unavailable", "unavailable", 6],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 30],
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 38],
     ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unsupported", 6],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unavailable", 7],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unsupported", 4]
@@ -5057,9 +5107,9 @@
    "gates": "Torii: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "Responses of Torii services to requests they cannot serve (unsupported media type or proof mode, service unavailable, unsupported X.509 extensions in an uploaded attachment): local service outcomes, not consensus validity. AMX debit approval proof unavailability retains the original read outcome without altering the approval, escrow or transaction result. The AMX approval producer now returns typed capacity, invalid-source and advanced-cut outcomes through the shared projection response owner, so its former generic unavailable detector row is removed. Reserve account and policy readers still return local service unavailability after unsuccessful original proof production; the updated count does not reclassify these outcomes as consensus validity. The lib.rs unavailable row is the two Bootle-Lantern issuance service-response helpers (bootle_lantern_issuance_unavailable_response_v1); the two AnonymousBallotUnavailable projections that once shared the row are deleted with the boundary (voting.anonymous_entrypoint_unavailable, done).",
+   "note": "Responses of Torii services to requests they cannot serve (unsupported media type or proof mode, service unavailable, unsupported X.509 extensions in an uploaded attachment): local service outcomes, not consensus validity. AMX debit approval proof unavailability retains the original read outcome without altering the approval, escrow or transaction result. The AMX approval producer now returns typed capacity, invalid-source and advanced-cut outcomes through the shared projection response owner, so its former generic unavailable detector row is removed. Reserve account and policy readers still return local service unavailability after unsuccessful original proof production; the updated count does not reclassify these outcomes as consensus validity. The lib.rs unavailable row is the two Bootle-Lantern issuance service-response helpers (bootle_lantern_issuance_unavailable_response_v1); the two AnonymousBallotUnavailable projections that once shared the row are deleted with the boundary (voting.anonymous_entrypoint_unavailable, done). Game proof and Taira affine read handlers also report service failures locally.",
    "sites": [
-    ["crates/iroha_torii/src/identifier_resolution.rs", "unavailable", "unsupported", 3],
+    ["crates/iroha_torii/src/identifier_resolution.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_torii/src/iso20022_bridge.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_torii/src/lib.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_torii/src/reserve_account_proof.rs", "unavailable", "unavailable", 4],
@@ -5067,7 +5117,10 @@
     ["crates/iroha_torii/src/zk_attachments.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/zk_attachments.rs", "unavailable", "unsupported", 12],
     ["crates/iroha_torii/src/zk_prover.rs", "unavailable", "unsupported", 5],
-    ["crates/iroha_torii/src/zk_prover/attachment_discovery_and_report_storage.rs", "unavailable", "unsupported", 3]
+    ["crates/iroha_torii/src/zk_prover/attachment_discovery_and_report_storage.rs", "unavailable", "unsupported", 3],
+    ["crates/iroha_torii/src/game/proof.rs", "unavailable", "unavailable", 15],
+    ["crates/iroha_torii/src/identifier_resolution/owner_prf.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_torii/src/ram_lfe_taira.rs", "unavailable", "unavailable", 4]
    ]
   },
   {
@@ -5814,7 +5867,7 @@
     ["javascript/iroha_js/src/crypto.js", "sdk_availability", "capability_manifest", 1],
     ["javascript/iroha_js/src/crypto.js", "sdk_availability", "exact12", 1],
     ["javascript/iroha_js/src/index.js", "sdk_availability", "exact12", 6],
-    ["javascript/iroha_js/src/norito.js", "sdk_availability", "exact12", 159],
+    ["javascript/iroha_js/src/norito.js", "sdk_availability", "exact12", 165],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "capability_manifest", 32],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "exact12", 95],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "readiness", 27],
@@ -5875,7 +5928,7 @@
    "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record.",
    "sites": [
     ["javascript/iroha_js/src/governanceProposalV1.js", "sdk_availability", "qualification", 4],
-    ["javascript/iroha_js/src/parliamentApiV1.js", "sdk_availability", "qualification", 2]
+    ["javascript/iroha_js/src/parliamentApiV1.js", "sdk_availability", "qualification", 3]
    ]
   },
   {
@@ -5965,7 +6018,7 @@
    "attribution": "read",
    "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record. The anonymous-ballot client documentation says network-origin hiding needs a qualified anonymity transport that the client does not provide (design §6): it names an absent capability, not a gate or a qualification record.",
    "sites": [
-    ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ParliamentApiV1.kt", "sdk_availability", "qualification", 2],
+    ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ParliamentApiV1.kt", "sdk_availability", "qualification", 3],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ParliamentProposalValidatorV1.kt", "sdk_availability", "qualification", 2],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotApiV1.kt", "sdk_availability", "qualification", 1]
    ]
@@ -5990,7 +6043,7 @@
     ["python/iroha_python/src/iroha_python/crypto.py", "sdk_availability", "exact12", 49],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "capability_manifest", 1],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "exact12", 2],
-    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 277],
+    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 284],
     ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "capability_manifest", 12],
     ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "exact12", 8]
    ]
@@ -6036,7 +6089,7 @@
    "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record.",
    "sites": [
     ["python/iroha_torii_client/governance_proposals.py", "sdk_availability", "qualification", 3],
-    ["python/iroha_torii_client/parliament_api.py", "sdk_availability", "qualification", 2],
+    ["python/iroha_torii_client/parliament_api.py", "sdk_availability", "qualification", 3],
     ["python/iroha_torii_client/parliament_api.py", "sdk_availability", "readiness", 3]
    ]
   },
@@ -6058,7 +6111,7 @@
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "exact12", 63],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "qualification", 1],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "sdk_availability", "readiness", 23],
-    ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "sdk_availability", "exact12", 145],
+    ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "sdk_availability", "exact12", 147],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "capability_manifest", 16],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "exact12", 31],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift", "sdk_availability", "exact12", 8],
@@ -6127,7 +6180,7 @@
    "attribution": "read",
    "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients.",
    "sites": [
-    ["IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "sdk_availability", "qualification", 6]
+    ["IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "sdk_availability", "qualification", 7]
    ]
   },
   {
@@ -6161,7 +6214,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs", "unavailable", "unavailable", 14],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "unavailable", "unavailable", 14],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs", "unavailable", "unavailable", 12],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "unavailable", "unavailable", 23],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "unavailable", "unavailable", 27],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unavailable", 25],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "unavailable", "unavailable", 3],
@@ -6175,7 +6228,10 @@
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
-    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 3]
+    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 3],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "unavailable", "unavailable", 20]
    ],
    "anchors": [
     {
@@ -6215,13 +6271,14 @@
     ["crates/iroha/src/blocking/sccp.rs", "qualification", "readiness", 3],
     ["crates/iroha/src/client/sccp.rs", "qualification", "readiness", 4],
     ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "qualification", 1],
-    ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "readiness", 3],
+    ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "readiness", 8],
     ["crates/iroha_cli/src/taira_doctor_accounts.rs", "qualification", "readiness", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "qualification", "readiness", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "qualification", "readiness", 5],
     ["crates/iroha_torii/src/sccp.rs", "qualification", "readiness", 1],
     ["crates/iroha_torii/src/sccp/native.rs", "qualification", "readiness", 1],
-    ["crates/iroha_torii/src/sccp/native/governance_metadata.rs", "qualification", "readiness", 7]
+    ["crates/iroha_torii/src/sccp/native/governance_metadata.rs", "qualification", "readiness", 7],
+    ["crates/iroha_core/src/runtime/catalog/sccp.rs", "qualification", "qualification", 2]
    ],
    "anchors": [
     {
@@ -6313,7 +6370,7 @@
     },
     {
      "path": "crates/iroha_torii/src/private_settlement.rs",
-     "function": "active_config_at_view",
+     "function": "validate_phase_manifest_policy_at_view",
      "contains": "PrivateSettlementPolicyV1::from_parameters"
     }
    ],
@@ -6719,19 +6776,19 @@
    "anchors": [
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "at_level",
+     "function": "plan_arithmetic_at_level",
      "contains": "precision.modulus() != u64::from(RAM_LFE_V1_PLAINTEXT_MODULUS)",
      "count": 1
     },
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "at_level",
+     "function": "plan_arithmetic_at_level",
      "contains": "encoding.slots() != SLOTS",
      "count": 1
     },
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "at_level",
+     "function": "plan_arithmetic_at_level",
      "contains": ".broadcast_elements()",
      "count": 1
     }
@@ -6920,7 +6977,8 @@
     ["crates/iroha_core/src/runtime/lifecycle_preflight.rs", "activation", "lifecycle", 4],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs", "activation", "lifecycle", 18],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs", "activation", "lifecycle", 1],
-    ["crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs", "activation", "lifecycle", 17]
+    ["crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs", "activation", "lifecycle", 17],
+    ["crates/iroha_core/src/runtime.rs", "activation", "activation", 1]
    ]
   },
   {
@@ -6938,12 +6996,64 @@
     ["javascript/iroha_js/src/noritoGameCodecs.js", "sdk_availability", "qualification", 1],
     ["javascript/iroha_js/src/gameProofWorker.js", "sdk_availability", "qualification", 1]
    ]
+  },
+  {
+   "id": "private_settlement.receipt_lineage",
+   "kind": "activation_lifecycle",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_data_model/src/nexus/private_settlement/context/proof.rs",
+   "symbol": "pub fn verify_receipt",
+   "gates": "Matching a certified receipt to its pool and historical governance revision.",
+   "decided_by": "The authenticated governance row and receipt at the selected Global cut.",
+   "attribution": "read",
+   "note": "The revision must cover both the authority context and finalization. Its retirement height also bounds the signed expiry.",
+   "sites": [
+    ["crates/iroha_data_model/src/nexus/private_settlement/context/proof.rs", "activation", "lifecycle", 2]
+   ]
+  },
+  {
+   "id": "runtime.addition_qualification_field",
+   "kind": "readiness_qualification",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/runtime/soracloud_service_permission.rs",
+   "symbol": "pub fn activation(",
+   "gates": "Drafting a governed change set for a service permission.",
+   "decided_by": "The change set carries its qualification field and the execution root selects the addition.",
+   "attribution": "read",
+   "note": "The draft copies qualification into the proposed change set. These sites do not consult a local release verdict.",
+   "sites": [
+    ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "qualification", "qualification", 2]
+   ]
+  },
+  {
+   "id": "ram_lfe.exercise_response",
+   "kind": "readiness_qualification",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_torii/src/ram_lfe_taira.rs",
+   "symbol": "production_qualified: false",
+   "gates": "Reporting the result of the Taira affine exercise.",
+   "decided_by": "The response always reports production_qualified as false.",
+   "attribution": "read",
+   "note": "This flag describes the diagnostic response and cannot authorize production execution.",
+   "sites": [
+    ["crates/iroha_torii/src/ram_lfe_taira.rs", "qualification", "qualification", 1],
+    ["crates/iroha_torii_shared/src/ram_lfe.rs", "qualification", "qualification", 1]
+   ]
   }
  ],
  "config_catalogs": [
   {
    "catalog": "execution_policy_digest_v1",
    "groups": [
+    {
+     "entry": "cfg.execution_policy.chain",
+     "fields": [
+      "chain_id"
+     ]
+    },
     {
      "entry": "cfg.pipeline.bounds",
      "fields": [
@@ -7111,6 +7221,11 @@
       "governance.parliament_timed_ovn.opening_phase_blocks",
       "governance.parliament_timed_ovn.max_ballot_retries",
       "governance.parliament_timed_ovn.max_corpus_entries",
+      "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+      "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+      "governance.parliament_tle_partial_release_signer_provider_handle",
+      "governance.parliament_tle_partial_release_signer_provider_revision",
+      "governance.parliament_tle_partial_release_signer_provider_policy_digest",
       "governance.rules_committee_size",
       "governance.agenda_council_size",
       "governance.interest_panel_size",
@@ -7382,7 +7497,7 @@
   "iroha_core": {
    "app_api": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bench": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 13},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 12},
    "cuda": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
@@ -7434,20 +7549,22 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 111},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 116},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tools": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "ecc-batch": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "ed25519-native": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 32},
+   "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 33},
    "json": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
+   "mldsa-metal": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "node-crypto": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
-   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 67},
+   "p2p-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
+   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 81},
    "rand": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "rayon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 34},
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 35},
    "sm-ccm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 9},
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 14},
    "sm-neon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
@@ -7493,10 +7610,12 @@
    "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0}
   },
   "iroha_p2p": {
+   "bench": {"class": "development_or_test", "reason": "Non-shipping Criterion adapters expose the existing authenticated record path through peer::benchmark and receive_credit::stream::benchmark; the bench target requires this feature. No alternate admission or validation branch."},
+   "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "mutation-testing": {"class": "development_or_test", "reason": "Test-only mutation feature: the crate unconditionally includes its p2p_mutation_guard.rs, whose compile_error rejects this feature outside cfg(test). No shipping dependency/library build can enable it."},
+   "p2p-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "quic": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
-   "test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bench": {"class": "development_or_test", "reason": "Non-shipping Criterion adapters expose the existing authenticated record path through peer::benchmark and receive_credit::stream::benchmark; the bench target requires this feature. No alternate admission or validation branch."}
+   "test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."}
   },
   "iroha_plonk_oracle": {},
   "iroha_test_network": {
@@ -7511,7 +7630,7 @@
    "connect": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
-   "ipa-commitment": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 4},
+   "ipa-commitment": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 2},
    "iso-native-payment-verifier": {"class": "service_surface", "reason": "Builds only the standalone iroha-verify-iso-native-payment binary, an offline checker of the native-payment value in a Torii ISO journal record; no source is compiled under it and no node validation reads it."},
    "mutation-testing": {"class": "development_or_test", "reason": "Test-only mutation feature: the crate unconditionally includes its *_mutation_guard.rs, whose compile_error rejects this feature outside cfg(test). No shipping dependency/library build can enable it."},
    "node-api": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
@@ -7560,7 +7679,7 @@
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
    "telegram-alerts": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
-   "test-network-disposable-broker": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 5},
+   "test-network-disposable-broker": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 6},
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 4},
    "test-network-private-settlement-route-control": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0}
   },
@@ -7578,9 +7697,9 @@
   }
  },
  "summary": {
-  "entries": 248,
-  "sites": 1592,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 128, "open": 38, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 149, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 252,
+  "sites": 1635,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 131, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 152, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

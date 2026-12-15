@@ -68,7 +68,11 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
             .is_none()
     );
     assert_eq!(reading.body.capacity(), 0);
-    assert!(ledger.grants[Class::Payload.index()].is_some());
+    assert!(
+        ledger.requests[Class::Payload.index()][0]
+            .reservation
+            .is_some()
+    );
     writer.write_all(&header[5..]).await.unwrap();
 
     // Cancel when the buffered header has spent its grant but no body has arrived.
@@ -161,10 +165,9 @@ async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
         record::encrypted_len::<ChaCha20Poly1305>(payload.len()).unwrap()
     );
     assert_eq!(reading.body.capacity(), 0);
-    assert_eq!(
-        ledger.grants[Class::Lane.index()].as_ref().unwrap().header,
-        grant
-    );
+    let head = &ledger.requests[Class::Lane.index()][0];
+    assert_eq!(head.header.with_kind(Kind::Grant), grant);
+    assert!(head.reservation.is_some());
 }
 
 #[tokio::test]

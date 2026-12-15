@@ -111,6 +111,8 @@ fn priced_apz1_validates_the_order_network_lifetime_and_note_only_profile() {
         commitment: fixture.plaintext.inputs[0].commitment,
         retirement_nonce: [0x43; 32],
         root: PrivacyRootV1::new([0x44; 32]),
+        position: 0,
+        path: [[0; 32]; 32],
     });
     account.validate().expect("otherwise valid account funding");
     assert_eq!(
@@ -210,10 +212,8 @@ fn funded_priced_leg() -> (
         secrets,
     )
     .unwrap();
-    statement.old_root = plan.old_root;
-    statement.new_root = plan.new_root;
-    statement.old_epoch = plan.old_epoch;
-    statement.new_epoch = plan.new_epoch;
+    statement.anchor_root = plan.anchor_root;
+    statement.anchor_epoch = plan.anchor_epoch;
     let witness = plan.into_prover_witness(plaintext).unwrap();
     (ordinary, priced, statement, witness)
 }

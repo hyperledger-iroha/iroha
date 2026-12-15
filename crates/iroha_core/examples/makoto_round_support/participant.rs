@@ -49,7 +49,7 @@ impl Signer for Observed {
         self.signatures
             .lock()
             .unwrap()
-            .push((preimage.to_vec(), signature));
+            .push((preimage.to_vec(), signature.clone()));
         Ok(signature)
     }
 }
@@ -108,7 +108,7 @@ fn release(
         .lock()
         .unwrap()
         .iter()
-        .find_map(|(p, s)| (*p == preimage).then_some(*s))
+        .find_map(|(p, s)| (*p == preimage).then(|| s.clone()))
         .ok_or("Core withheld its share")?;
     verifier.verify_vote(vote).map_err(|_| "unverified share")?;
     // An observed signer invocation alone does not authorize a network action.
@@ -123,7 +123,9 @@ fn release(
         result: vote.result,
     };
     let retained = match vote.kind {
-        VoteKind::Prepare => record.prepare_signature == Some(vote.sig) && record.lock.is_none(),
+        VoteKind::Prepare => {
+            record.prepare_signature.as_ref() == Some(&vote.sig) && record.lock.is_none()
+        }
         VoteKind::Commit => record.lock.as_ref().is_some_and(|qc| {
             qc.kind == VoteKind::Prepare
                 && qc.height == vote.height
@@ -323,7 +325,7 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             };
             let record =
                 SafetyRecord::decode(&verify, &bytes).map_err(|_| "invalid authored record")?;
-            if record.proposal_signature != Some(proposal.proposal.sig)
+            if record.proposal_signature.as_ref() != Some(&proposal.proposal.sig)
                 || record
                     .proposal
                     .as_ref()

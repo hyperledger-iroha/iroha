@@ -193,7 +193,7 @@ fn a_private_swap_snapshot_restores_both_cuts_of_every_table() {
     assert!(rows(&restored.private_settlement_lock_expiries.view()).is_empty());
     assert_eq!(rows(&restored.private_swap_transitions.view()).len(), 1);
 
-    // Predecessor cut: the live registration with its head lock, its eighteen
+    // The predecessor cut retains the live registration with its swap-head lock, its sixteen
     // resource locks and its derived owner count, and no ordinary expiry entry.
     assert_eq!(
         ledger_at!(&restored, block_and_revert),

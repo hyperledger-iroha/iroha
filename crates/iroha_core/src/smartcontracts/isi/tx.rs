@@ -1378,9 +1378,11 @@ fn kaigi_signal_index_error(error: KaigiSignalCandidateIndexError) -> QueryExecu
 /// Returns `Expired` when the anchored canonical prefix changed,
 /// `CursorMismatch` when the exclusive position is not an exact candidate for
 /// this call, or a fail-closed conversion/history error when the index or
-/// authenticated carrier evidence is unavailable.
+/// authenticated carrier evidence is unavailable. A refusal by the caller's
+/// frame or decoder owner returns `CapacityLimit` without advancing a cursor.
 pub fn indexed_kaigi_signal_candidates_page(
     state_ro: &impl StateReadOnly,
+    read_budget: &CanonicalHistoryReadBudget,
     call_id: &KaigiId,
     anchor: Option<KaigiSignalHistoryAnchor>,
     after: Option<KaigiSignalCandidatePosition>,
@@ -1414,9 +1416,9 @@ pub fn indexed_kaigi_signal_candidates_page(
         .get_kaigi_signal_candidate_locators(call_id, anchor_height, after, limit)
         .map_err(kaigi_signal_index_error)?;
     let mut candidates = Vec::new();
-    candidates
-        .try_reserve(locator_page.candidates.len())
-        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+    crate::execution_attempt::query_reservation(
+        candidates.try_reserve(locator_page.candidates.len()),
+    )?;
     let locator_has_more = locator_page.has_more;
     let locator_count = locator_page.candidates.len();
     let mut processed_locators = 0_usize;
@@ -1429,19 +1431,25 @@ pub fn indexed_kaigi_signal_candidates_page(
                 .ok()
                 .and_then(NonZeroUsize::new)
                 .ok_or(QueryExecutionFail::CursorMismatch)?;
-            let loaded = (|| {
+            let loaded = read_budget.with(|| {
+                use crate::execution_attempt::ExecutionAttemptError;
                 let block = state_ro
                     .canonical_history()
+                    .with_read_budget(read_budget)
                     .executed_block(height, |source_blocks, wire_bytes| {
                         if work.try_charge(limits, wire_bytes, 0, source_blocks) {
                             Ok(())
                         } else {
-                            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                                ivm::error::ExecutionDeferral::CanonicalHistoryCapacity.into(),
+                            Err(ExecutionAttemptError::Rejected(
+                                QueryExecutionFail::GasBudgetExceeded,
                             ))
                         }
                     })
-                    .map_err(crate::smartcontracts::isi::query::history_transport_error)?;
+                    // A work cap can end a page. A refused physical read cannot.
+                    .map_err(|error| match error {
+                        ExecutionAttemptError::Rejected(error) => error,
+                        ExecutionAttemptError::Deferred(_) => QueryExecutionFail::CapacityLimit,
+                    })?;
                 if block.hash() != position.block_hash() {
                     return Err(QueryExecutionFail::Expired);
                 }
@@ -1462,7 +1470,7 @@ pub fn indexed_kaigi_signal_candidates_page(
                         |_| canonical_transaction_history_error("carrier timestamp exceeds u64"),
                     )?;
                 Ok((position.block_height(), timestamp, projection))
-            })();
+            });
             match loaded {
                 Ok(carrier) => cached_carrier = Some(carrier),
                 Err(QueryExecutionFail::GasBudgetExceeded) if !candidates.is_empty() => break,
@@ -2153,9 +2161,7 @@ pub fn committed_transactions_bounded_snapshot(
     let capacity = usize::try_from(max_projected_transactions).unwrap_or(usize::MAX);
     let mut retained_bytes = 0_u64;
     let mut transactions = Vec::new();
-    transactions
-        .try_reserve_exact(capacity)
-        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+    crate::execution_attempt::query_reservation(transactions.try_reserve_exact(capacity))?;
     visit_committed_transactions_with_work_budget(
         state_ro,
         filter,
@@ -2282,6 +2288,64 @@ pub(crate) mod tests {
         assert!(KaigiSignalHistoryAnchor::new(1, Some(tip)).is_some());
         assert!(KaigiSignalHistoryAnchor::new(0, Some(tip)).is_none());
         assert!(KaigiSignalHistoryAnchor::new(1, None).is_none());
+    }
+
+    #[test]
+    fn kaigi_signal_history_uses_the_request_pool_and_retries_the_same_indexed_input() {
+        use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+        use iroha_data_model::isi::Log;
+        let setup = TestChainConfig::new(crate::state::World::new(), 1_000);
+        let signer = setup.genesis_key.clone();
+        let mut chain = CertifiedTestChain::start(setup).unwrap();
+        let call = KaigiId::new(
+            iroha_model_base::domain::DomainId::try_new("kaigi", "universal").unwrap(),
+            "indexed".parse().unwrap(),
+        );
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "kaigi_signal".parse().unwrap(),
+            Json::new(norito::json!({
+                "schema": "iroha-demo-kaigi-chain-signal/v1",
+                "callId": (call.to_string())
+            })),
+        );
+        let mut builder = TransactionBuilder::new(
+            chain.network_id(),
+            chain.genesis_account().clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(Duration::from_millis(1_001));
+        let signal = builder
+            .with_instructions([Log::new(
+                iroha_data_model::Level::INFO,
+                "indexed signal".to_owned(),
+            )])
+            .with_metadata(metadata)
+            .sign(signer.private_key());
+        let expected = signal.hash_as_entrypoint();
+        assert_eq!(chain.commit(vec![signal]), vec![true]);
+
+        let view = chain.state().view();
+        let execution = view.execution_budget();
+        let read_budget = history_page_read_budget();
+        let frames = read_budget.frames();
+        let limits = KaigiSignalCandidateWorkLimits::from_work_cap(1_000).unwrap();
+        let read =
+            || indexed_kaigi_signal_candidates_page(&view, &read_budget, &call, None, None, limits);
+        let blocked = frames.try_reserve_bytes(frames.limit_bytes()).unwrap();
+        assert!(matches!(read(), Err(QueryExecutionFail::CapacityLimit)));
+        assert!(execution.try_reserve_bytes(1).is_ok());
+        drop(blocked);
+
+        let old_limit = execution.limit_bytes();
+        execution.set_limit_bytes(0);
+        let page = read();
+        execution.set_limit_bytes(old_limit);
+        let page = page.unwrap();
+        assert_eq!(page.candidates().len(), 1);
+        assert_eq!(page.candidates()[0].position().entrypoint_hash(), expected);
+        assert!(!page.has_more());
+        assert_eq!(frames.reserved_bytes(), 0);
     }
 
     #[test]

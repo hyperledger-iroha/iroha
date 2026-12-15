@@ -97,10 +97,12 @@ signed terms and outputs. An exact retry reopens the original authorization
 without asking the controller to sign again. Membership paths and input
 secrets stay in native custody. To retain payer change, initialize the pool
 checkpoint and bind the change keys with `watch_outputs` after staging and
-before reservation by the prover. Verified settlement updates the checkpoint,
-removes spent notes, retains watched positive notes and consumes the original
-reservations in one write. Retry pending cleanup on the same wallet before
-scanning beyond that payment. See the [pool replay rules](../../specs/private_settlement.md#private-note-proof-profile).
+before reservation by the prover. Verified settlement consumes the original
+reservations and binds the watched keys to the exact receipt. Retry pending
+cleanup on the same wallet before scanning beyond that payment. Call
+`scan_pool` with the receipt suffix and omit keys already supplied to
+`watch_outputs`. The scan verifies the actual append order and publishes
+the new checkpoint, removing spent notes and retaining positive change. See the [pool replay rules](../../specs/private_settlement.md#private-note-proof-profile).
 
 For initial funding, `stage_authorized` rejects a substituted pool or policy
 opening before creating the wallet lock or reconciling any interrupted write.

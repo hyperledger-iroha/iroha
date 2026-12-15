@@ -86,6 +86,7 @@ fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding(
     use iroha_data_model::{events::data::DataEvent, isi::error::AccountAdmissionError};
 
     original_alice_state_transaction!(state, header, block, stx);
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
     let address = ContractAddress::derive(stx.network_id(), &ALICE_ID, 41, DataSpaceId::UNIVERSAL)
         .expect("valid payout contract address");
     let subject = address.subject_id();
@@ -105,6 +106,7 @@ fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding(
     );
     assert!(stx.world.contract_subject_bindings.get(&address).is_none());
     assert!(stx.world.account(&subject).is_err());
+    assert!(stx.world.contract_subject_addresses.get(&subject).is_none());
     assert!(stx.world.internal_event_buf.is_empty());
 
     for new_binding in [Some(binding), None] {
@@ -114,6 +116,10 @@ fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding(
             subject
         );
         assert!(stx.world.account(&subject).is_ok());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&subject),
+            Some(&address)
+        );
         assert!(stx.world.account_controller(&subject).is_none());
         assert_eq!(stx.world.internal_event_buf.len(), 1);
         assert!(matches!(
@@ -121,6 +127,18 @@ fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding(
             DataEvent::Account(AccountEvent::Created(_))
         ));
     }
+
+    let replay = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(replay))
+            .is_err()
+    );
+    stx.world
+        .accounts
+        .remove(subject.clone())
+        .expect("simulate missing retained subject");
+    assert!(super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, None).is_err());
+    assert!(stx.world.account(&subject).is_err());
 }
 #[test]
 fn contract_subject_binding_materializes_missing_account_and_preserves_existing_account() {

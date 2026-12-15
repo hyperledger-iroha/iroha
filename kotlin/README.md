@@ -14,7 +14,8 @@ Account and public-key admission requires the ABI-34 `connect_norito_bridge`
 native library. `nativeValidateAccountAddressCanonical` checks the exact 50-byte
 account ID. A single-key ID may name any nonzero curve byte because its digest
 is opaque. Construction from a controller checks the policy and admits each
-key through `nativeAdmitAccountPublicKey` before deriving the ID. Missing native
+key through `nativeAdmitAccountPublicKey` before deriving the ID.
+Parsing an ID alone establishes no control over the account. Missing native
 admission returns `ERR_NATIVE_BRIDGE_UNAVAILABLE`; account literals must be exact
 I105 strings without surrounding whitespace. For host tests, set
 `IROHA_NATIVE_LIBRARY_PATH` to the absolute directory containing the freshly
@@ -723,6 +724,12 @@ Lane observations do not confer finality.
 
 ### KAGEMUSHA wallet peer transports
 
+The experimental [Spartan ML-DSA exchange](../specs/kagemusha_spartan_pq.md)
+uses `KagemushaSpartanPqWalletV1` with an installed Spartan owner and
+hardware-backed Android endorsement key. Both endpoints must explicitly
+select its bounded Norito records. It does not change the ordinary wallet
+transport or the cryptographic assumptions of the monetary proof.
+
 `KagemushaWalletWorkerMetricsV1.snapshot()` exposes an immutable, oldest-first
 32-record diagnostic ring with cumulative completion and eviction counts. Its
 process-local monotonic microseconds separate permit waiting, worker startup,
@@ -908,26 +915,33 @@ newly signed Load transaction with that identity is rejected.
 
 Petal Stream (`org.hyperledger.iroha.sdk.offline.petal`) is the animated
 "streaming QR" used to hand an offline payload such as an `IPM1` peer message
-from one screen to a phone camera. Each frame (format 5) is a portrait card of
+from one screen to a phone camera. Each frame (format 6) is a portrait card of
 1024 × 1668 design units: a square with a band of 306 katakana tiles above and
 below it. The square shows four sakura-blossom finders, a field of 3,376 petals
 on 34 concentric bands cut into four sectors (field lanes `F0`–`F3`, one bit per
 petal; petals inside the SORA `天` are drawn light over a faint `天`, the others
-pink) and three dotted rings (lane `D`). On top of each field lane, the first
+pink) and three dotted rings (lane `D`). Each blossom has a pink centre and
+five pink stamens. The ring dots and glyphs on dark tiles fade from pink to
+ice blue towards the edges of the card. On top of each field lane, the first
 360 of its lit petals (in a fixed shuffled order) are turned by 0°, 45°, 90° or
 135° about their centres: two more bits each, one turn lane per sector
 (`T0`–`T3`) carrying four atoms whose check binds them to their field lane's
 header. Eight tiles of each band are pilots; each of the other 298 shows one bit
-in its polarity (a light tile with its katakana in ink, or a dark one with it in
-pink: lanes `P0`, `P1`, one atom each) and four in its katakana (one of
+in its polarity (light or dark tiles, lanes `P0`, `P1`, one atom each)
+and four in its katakana (one of
 イロハニヘトワカレムノケアヒスン: lanes `K0`, `K1`, seven atoms each), bound by a
-CRC-32C to the stream tag, the frame and the lane: up to 53 atoms a frame. Every
-lane is one whitened GF(256) Reed–Solomon codeword carrying fountain-coded
-16-byte atoms, and every fourth frame's lane `D` carries the stream beacon
-(version `0x50`; formats 3, 2 and 1 are refused), so any readable lane of any
-frame helps and lost frames only cost time. The Kotlin port is pure JVM in
-`core-jvm` and follows the normative Rust crate `crates/iroha_petal`; encoding
-and rendering are bit-identical to it.
+CRC-32C to the stream tag, frame and lane. Each lane is a whitened GF(256)
+Reed–Solomon codeword carrying fountain-coded 16-byte atoms.
+
+Every frame carries a checked stream beacon (`0x60`) in the final slot of
+one rotating field sector. The four sectors carry 19 atoms in total. Lane
+`D` repeats the beacon every fourth frame and adds one atom otherwise. With
+turns and both katakana bands, a frame carries up to 52 atoms (832 bytes).
+A receiver can join through any one field sector, even in a mirrored capture
+with the rings obscured.
+
+The pure JVM implementation in `core-jvm` follows the normative Rust
+crate `crates/iroha_petal`. Encoding and rendering are bit-identical to it.
 
 ```kotlin
 // Sender: frame n of the endless stream, drawn natively or in software.
@@ -940,8 +954,16 @@ val rgb = PetalRenderer.render(encoder.cells(n), PetalRenderOptions(1024, 3)) //
 // Receiver: camera luma planes into one session; the payload arrives once.
 val session = PetalScanSession()
 val luma = PetalLumaAdapter.fromYPlane(y.buffer, y.rowStride, y.pixelStride, width, height)
-session.push(luma, SystemClock.elapsedRealtime()).completed?.let { deliver(it.payload) }
+val outcome = session.push(luma, SystemClock.elapsedRealtime())
+outcome.completed?.let { deliver(it.payload) }
 ```
+
+Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
+out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
+the card, synchronizes on a checked beacon and receives independent atoms.
+After 1.5 seconds without rank growth it suggests reframing. Completion
+requires a verified payload CRC. A new stream restarts the idle and
+absolute timeouts.
 
 `PetalDecoder.decode` locates the finders, tries four rotations and mirrored
 front-camera previews ranked by the ring gates, reads lane `D` first and turns
@@ -1004,19 +1026,17 @@ a capture (`P0K0P1K1` for all four), `stats().kanaTries` and
 the captures that had time for the turn lanes too, and `PetalKana.observeBand`
 reports every tile's decision. `PetalFrameCells.kanaGlyph`, `isKanaLight` and
 `withKana` expose the tiles of a frame.
-On a Pixel 6 held to its four Cortex-A55 cores, decoding simulated 720p
-captures, a tracked capture costs about 14 ms, the turn lanes about 75 ms and
-both bands about 36 ms. Read on one capture, turns and bands together took
-longer than a frame is shown at 12 fps, and the session decoded only six camera
-frames a second; with the bands first (no capture there has time to spare
-for the turns as well) it decodes 14–19, and a 12 KB Payment
-shown upright at 12 fps arrives in 1.7–1.9 s on a sharp camera (format 3:
-1.8 s), 1.9–2.1 s on an older one (2.5 s) and 1.8–1.9 s on one too soft for the
-turns (3.1 s). In the reference simulation it takes 1.2, 1.3 and 1.75 s where
-the decoder keeps up with every camera frame, and a fast decoder whose camera
-gives it only 15 frames a second still reads both on one capture (1.2 s on the
-sharp camera, against 1.6 s with the turns always left to a later capture); see
+For the camera budget and simulation methodology, see
 `specs/petal_stream.md` §8.
+
+Before the first beacon the assembler stores one copy of each distinct
+combination of tag, atom ID and bytes. Beacons bind the lane header, lane
+number and metadata with CRC-32C. The tag must match the low payload CRC
+byte and all three reserved bytes must be zero. The assembler consumes a
+field beacon before its atoms, including after a merge. A stream change
+requires consecutive sightings of the new identity on two distinct frames.
+The scanner skips repair lanes when it rejects a checked identity, even
+if the short stream tags match.
 `PetalStreamAssembler` and `PetalScanSession` bound pending atoms, payload
 size (64 KiB by default) and stream lifetime (30 s idle, 180 s absolute), and
 deliver a payload only after its CRC-32C matches the beacon. `client-android`
@@ -1028,10 +1048,10 @@ rounded and their katakana stroked with round caps) and the dependency-free
 `ImageAnalysis`, Camera2 `ImageReader` and Camera1 NV21 previews); they use
 API 19 or older platform calls.
 
-The tests check every section of `../fixtures/petal/petal_stream_v5.json`
+The tests check every section of `../fixtures/petal/petal_stream_v6.json`
 (carrier orders, the katakana tiles and glyphs, turn and kana whitening, atom
 ids and both readers' template probes included), decode the golden camera
-captures of `../fixtures/petal/petal_captures_v5.json` with exactly the lanes,
+captures of `../fixtures/petal/petal_captures_v6.json` with exactly the lanes,
 turn lanes, kana lanes, inferred corners, poses and Reed–Solomon corrections the
 reference reads, track its golden frame pairs, recover the missing lanes of its
 noisy merge set, and refuse lanes from mixed-frame captures:
@@ -1188,6 +1208,30 @@ the first history page in `AccountHistoryStreamListener.onOpen` and
 deduplicating by row id is gap-free. `accountHistorySubscription(...)` returns a
 reconnecting `ToriiEventStreamSubscription.Builder` that calls `onOpen` for
 every connection.
+
+### Payment requests by QR
+
+For account sharing, encode the complete I105 address as UTF-8. For an unsigned
+payment request, use `org.hyperledger.iroha.sdk.client.PaymentQrV1` in
+`core-jvm`. Pass the returned ASCII digits directly to the QR library in
+numeric mode at error correction level M. Keep a four-module quiet zone.
+Use the smallest version that fits starting at version 10. See the
+[payment QR format](../specs/payment_qr.md).
+
+```kotlin
+val digits = PaymentQrV1.encode(
+    networkId, chainDiscriminant, recipientI105,
+    amount = "12.5", assetDefinitionId = tokenDefinition, description = "Coffee",
+)
+val request = PaymentQrV1.decode(scannedDigits, networkId, chainDiscriminant)
+```
+
+Supply both network settings from the wallet configuration. An amount must
+be a positive canonical decimal string and requires a Base58 asset definition.
+Descriptions accept up to 128 UTF-8 bytes. The complete frame is capped at
+512 bytes. The checksum detects accidental edits. Before signing, check the
+asset precision and show the network, recipient, asset, amount and fees to the
+payer for approval. Decoding alone never signs or submits a payment.
 
 ### Native payment workflow
 

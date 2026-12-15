@@ -101,10 +101,10 @@ def observation(peer: int, finalized: bool, *, staged: bool = False, local_only:
             counts[name] += delta
     replicated = registered or (staged and not local_only)
     if replicated:
-        counts["replicated_staged_locks"] = 28
+        counts["replicated_staged_locks"] = 25
     if staged:
-        counts.update(staged_pool_heads=1, staged_nullifiers=2, staged_output_commitments=3,
-                      staged_locks=6)
+        counts.update(staged_nullifiers=2, staged_output_commitments=3,
+                      staged_locks=5)
     response = {"format_version": 1, "height": finalized_height if finalized else baseline_height,
                 "commitment": hash_literal(24 if finalized else 23),
                 "ledger_commitment": hash_literal(12 if finalized else 11),
@@ -229,13 +229,25 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
     req = request(index)
     identities = [f"ea0130{index * 16 + peer + 1:096X}" for peer in range(16)]
     network = [hash_literal(900 + 2 * index)]
-    manifest = {"version": 1, "bundle_id": hash_literal(1000 + 2 * index), "network_id": network,
+    manifest = {"version": 1, "bundle_id": hash_literal(1000 + 2 * index), "network_id": network, "sponsor_policy": None,
                 "authority_context_height": authority_height, "expiry_height": expiry_height, "legs": []}
     authorities, rosters, deltas, prepares, commits, legs = [], [], [], [], [], []
     prepared_digest = hash_literal(3000 + index)
     for ordinal in range(3):
         route = {"lane_id": ordinal + 1, "dataspace_id": ordinal + 1, "lane_incarnation": hash_literal(3100 + ordinal)}
-        delta = {"leg_ordinal": ordinal, "route": route}
+        pool = {"pool_id": [[ordinal + 1] * 32], "asset_binding_commitment": hash_literal(4000 + 2 * ordinal),
+                "audit_policy_digest": hash_literal(4100 + 2 * ordinal)}
+        outputs = [[[20 + 3 * ordinal + slot] * 32] for slot in range(3)]
+        delta = {**pool, "version": 1, "bundle_id": manifest["bundle_id"], "leg_ordinal": ordinal,
+                 "route": route, "account_batch_digest": None, "anchor_epoch": 1,
+                 "anchor_root": [[5 + ordinal] * 32], "audit_key_epoch": 1,
+                 "nullifiers": [[[10 + 2 * ordinal + slot] * 32] for slot in range(2)],
+                 "output_commitments": outputs,
+                 "encrypted_outputs": [{"commitment": commitment, "recipient": [[40 + slot] * 32],
+                                        "ephemeral_public_key": [[50 + slot] * 32], "ciphertext": "AQID"}
+                                       for slot, commitment in enumerate(outputs)],
+                 "statement_digest": hash_literal(4200 + 2 * ordinal), "proof_digest": hash_literal(4300 + 2 * ordinal),
+                 "capsule_digest": hash_literal(4400 + 2 * ordinal)}
         authority = {"route": route, "validator_set_hash": hash_literal(3200 + ordinal),
             "validators": identities[(ordinal+1)*4:(ordinal+2)*4], "validator_pops": [[1]*96 for _ in range(4)]}
         body = {"network_id": network, "bundle_id": manifest["bundle_id"], "manifest_digest": hash_literal(3300),
@@ -252,7 +264,7 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
         prepares.append(certificates[0])
         commits.append(certificates[1])
         legs.append({"delta": delta, "prepare": certificates[0], "commit": certificates[1]})
-        manifest["legs"].append({"ordinal": ordinal, "route": route, "delta_digest": body["delta_digest"]})
+        manifest["legs"].append({**pool, "ordinal": ordinal, "route": route, "delta_digest": body["delta_digest"]})
     catalog = {"rosters": rosters, "leg_roster_indices": [0, 1, 2]}
     inventory = [{"peer_index": peer, "peer_id": identity, "committee_index": peer // 4,
         "validator_index": peer % 4, "pid": 100 + peer, "executable_sha256": validator_sha,
@@ -646,6 +658,55 @@ class SmokeEvidenceTests(unittest.TestCase):
         self.assertEqual(self.validate()["continuous_checks"], 64)
         self.assertEqual(len(M.EVIDENCE_NAMES), 114)
 
+    def test_retained_sdk_vectors_use_the_same_norito_delta_shape(self) -> None:
+        path = SCRIPT.parents[1] / "fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"
+        vectors = M.release_runner.strict_json_loads(path.read_text(), "SDK vectors")["retained_vectors"]
+        for name in ("proof_response", "capsule_response"):
+            with self.subTest(name=name):
+                delta, manifest = vectors[name]["delta"], vectors[name]["manifest"]
+                M.validate_smoke_delta(delta, manifest["legs"][delta["leg_ordinal"]], manifest["bundle_id"])
+
+    def test_rehashed_agreeing_certificates_still_require_fresh_private_note_legs(self) -> None:
+        # Both carriers share the synthetic manifest and deltas. Rehashing both
+        # records must not let another profile or a retired delta qualify.
+        original = self.evidence["receipt.json"]["legs"][1]["delta"]
+        replacements = {
+            "account": {"account_batch_digest": hash_literal(5010)},
+            "extra root": {"new_root": [[7] * 32]},
+            "zero root": {"anchor_root": [[0] * 32]},
+            "short root": {"anchor_root": [[1] * 31]},
+            "boolean root": {"anchor_root": [[True] * 32]},
+            "unwrapped root": {"anchor_root": [1] * 32},
+            "boolean epoch": {"anchor_epoch": True},
+            "later epoch": {"anchor_epoch": 2},
+            "other pool": {"pool_id": [[99] * 32]},
+            "other bundle": {"bundle_id": hash_literal(5012)},
+            "duplicate input": {"nullifiers": original["nullifiers"][:1] * 2},
+            "missing output": {"output_commitments": original["output_commitments"][:2]},
+            "swapped ciphertexts": {"encrypted_outputs": original["encrypted_outputs"][::-1]},
+            "other policy": {"audit_policy_digest": hash_literal(5014)},
+        }
+        for case in (*replacements, "missing account", "multisig", "missing policy", "retired roots", "barrier boolean"):
+            with self.subTest(case=case):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                manifest = self.evidence["receipt.json"]["manifest"]
+                delta = self.evidence["receipt.json"]["legs"][1]["delta"]
+                if case == "missing account":
+                    del delta["account_batch_digest"]
+                elif case == "multisig":
+                    manifest["sponsor_policy"] = {}
+                elif case == "missing policy":
+                    del manifest["sponsor_policy"]
+                elif case == "retired roots":
+                    delta.update(old_root=delta.pop("anchor_root"), old_epoch=delta.pop("anchor_epoch"),
+                                 new_root=[[7] * 32], new_epoch=2)
+                elif case == "barrier boolean":
+                    self.evidence["prepare-barrier.json"]["deltas"][1] = {**delta, "anchor_epoch": True}
+                else:
+                    delta.update(replacements[case])
+                with self.assertRaises(M.release_runner.RunnerError):
+                    self.validate()
+
     def test_size_measurements_are_required_and_retained_hash_bound(self) -> None:
         for name in size_evidence():
             with self.subTest(artifact=name):
@@ -845,7 +906,7 @@ class SmokeEvidenceTests(unittest.TestCase):
                                       finalized_height=306)
         pending = M.state_identity(observation(0, True, staged=True, local_only=True), 0, "pending")
         local = M.release_runner._validate_finalized_local_reconciliation(pending, after, None)
-        self.assertEqual(local[0], 6)
+        self.assertEqual(local[0], 5)
         M.release_runner._validate_finalized_local_reconciliation(after, after, local)
         for invalid in (
                 M.state_identity(observation(0, True, staged=True), 0, "replicated"),
@@ -1012,6 +1073,16 @@ class SmokeEvidenceTests(unittest.TestCase):
                                        response_hex=encoded.hex(), response_sha256=M.sha(encoded))
                         with self.assertRaisesRegex(M.CampaignError, "replicated Prepare"):
                             self.validate()
+
+    def test_note_registration_rejects_an_account_pin_per_leg_after_rehash(self) -> None:
+        for phase in ("registered", "commit-certified"):
+            for row in self.evidence[f"state-{phase}.json"]["validators"]:
+                raw = M.release_runner.strict_json_loads(bytes.fromhex(row["response_hex"]).decode(), "state")
+                raw["counts"]["replicated_staged_locks"] = 28
+                encoded = M.canonical(raw)
+                row.update(counts=raw["counts"], response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+        with self.assertRaisesRegex(M.release_runner.RunnerError, "replicated staged-lock shape"):
+            self.validate()
 
     def test_replicated_map_cannot_precede_registration(self) -> None:
         self.evidence["state-prepared.json"]["validators"][0] = observation(0, False, registered=True)

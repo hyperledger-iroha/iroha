@@ -2642,7 +2642,7 @@ function inspectTransactionPayloadBindings(
 }
 
 /**
- * @internal Restrict a validated Stock signable to one direct native settlement or claim
+ * @internal Restrict a validated Stock signable to one direct native Stock operation
  * with the wallet's exact, independently chosen fee. Canonical re-encoding of
  * the whole fee archive also excludes sponsorship, gas and additional charges.
  */
@@ -2682,7 +2682,7 @@ export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmo
     if (destination.algorithm !== "ml-dsa") {
       fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
     }
-  } else if (operation !== "SettleGameSessionV1") {
+  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1"].includes(operation)) {
     fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
   }
   const instruction = decodeGameInstructionArchiveV1(archive, destination);

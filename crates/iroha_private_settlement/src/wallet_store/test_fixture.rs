@@ -326,10 +326,8 @@ pub(super) fn complete_materials(
             [[0x81; 32], [0x82; 32]],
         )
         .unwrap();
-        statement.old_root = transition.old_root;
-        statement.new_root = transition.new_root;
-        payload.delta.old_root = transition.old_root;
-        payload.delta.new_root = transition.new_root;
+        statement.anchor_root = transition.anchor_root;
+        payload.delta.anchor_root = transition.anchor_root;
         assert_eq!(
             plaintext.commitment().unwrap(),
             inspected.audit_plaintext_commitment

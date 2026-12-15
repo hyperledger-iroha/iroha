@@ -225,8 +225,7 @@ impl BindingInvocation {
     /// Rejoin the actual State read and complete only its original funded decoder.
     pub(crate) fn read(
         &self,
-        path: &impl AsRef<str>,
-        row: Option<&[u8]>,
+        binding: Option<(&str, &[u8])>,
         definition: &AssetDefinitionId,
         account: &AccountId,
         pool: &AllocationBudget,
@@ -238,7 +237,7 @@ impl BindingInvocation {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
         let identity = (self.transaction, read);
-        let path = path.as_ref().as_bytes();
+        let binding = binding.map(|(path, row)| (path.as_bytes(), row));
         // Completion retires decoder controls while the bank is locked. Keep
         // arbitrary original-pool callbacks outside this physical guard.
         let read_locked = || {
@@ -271,6 +270,9 @@ impl BindingInvocation {
                 match identity.cmp(&current.identity) {
                     std::cmp::Ordering::Equal => {
                         bank.current_seen = true;
+                        let Some((path, row)) = binding else {
+                            return Err(ExecutionAttemptError::Deferred(invariant()));
+                        };
                         return bank
                             .current
                             .as_mut()
@@ -280,7 +282,7 @@ impl BindingInvocation {
                     std::cmp::Ordering::Less => {
                         // Only an absent lookup may precede the next retained positive
                         // occurrence. A new row here changes the original read sequence.
-                        return if row.is_none() {
+                        return if binding.is_none() {
                             Ok(None)
                         } else {
                             Err(ExecutionAttemptError::Deferred(invariant()))
@@ -296,7 +298,7 @@ impl BindingInvocation {
                     }
                 }
             }
-            let Some(row) = row else {
+            let Some((path, row)) = binding else {
                 return Ok(None);
             };
             // Preserve the ordinary header error before path/source/metadata admission.
@@ -324,7 +326,7 @@ impl BindingInvocation {
             bank.current
                 .as_mut()
                 .expect("original inserted binding occurrence")
-                .read(path, Some(row), definition, account, pool)
+                .read(path, row, definition, account, pool)
         };
         // SPEC: §13.4 HC977 flushes actual refunds before the bank mutex unlocks.
         if cfg!(all(test, sumeragi_core_mutation = "HC977")) {
@@ -338,14 +340,11 @@ impl Entry {
     fn read(
         &mut self,
         path: &[u8],
-        row: Option<&[u8]>,
+        row: &[u8],
         definition: &AssetDefinitionId,
         account: &AccountId,
         pool: &AllocationBudget,
     ) -> Result<Option<[u8; 32]>, ExecutionAttemptError<Error>> {
-        let Some(row) = row else {
-            return Err(ExecutionAttemptError::Deferred(invariant()));
-        };
         if path.len() != self.path_len
             || row.len() != self.row_len
             || iroha_crypto::Hash::new(path) != self.path_hash

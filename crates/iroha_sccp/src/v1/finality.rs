@@ -19,7 +19,7 @@
 //!
 //! The header `X`, the result `R` and the reader of `X ‖ body` live in
 //! `iroha_data_model::sumeragi_finality::certified_result`, below this crate, because nodes
-//! produce and read them. They are re-exported here. This module adds [`QcFixedV1`], the
+//! produce and read them. The external SCCP reader retains its independent 64 KiB ceiling. This module adds [`QcFixedV1`], the
 //! signer bitmap conversion, the Commit preimage and message, [`checkpoint_id`] and the
 //! relation. The Commit preimage is built here independently of `iroha_sumeragi` and proved
 //! equal to its `vote_preimage` by a test: the layout is a frozen external surface.
@@ -35,15 +35,30 @@ use iroha_crypto::bls::consensus::{
 };
 use iroha_data_model::sccp::{deployment::SccpCommitteePinV1, generation::SccpGenerationCauseV1};
 pub use iroha_data_model::sumeragi_finality::{
-    MAX_RESULT_PREIMAGE_BYTES, RESULT_TAG,
+    RESULT_TAG,
     certified_result::{
         CertifiedResultError, CertifiedResultScope, CertifiedResultV1, FLAG_ACTIVE, FLAG_ROTATION,
-        FinalityHeaderError, MAX_HISTORY_SIZE, MAX_RESULT_BODY_BYTES, MAX_VALIDITY_MS,
-        RESULT_BODY_TAG, SccpFinalityHeaderFieldsV1, SccpFinalityHeaderV1, X_HEAD_LEN, X_LEN,
-        X_MAGIC, X_TAIL_LEN, body_digest, outer_result, result_of_preimage,
+        FinalityHeaderError, MAX_HISTORY_SIZE, MAX_VALIDITY_MS, RESULT_BODY_TAG,
+        SccpFinalityHeaderFieldsV1, SccpFinalityHeaderV1, X_HEAD_LEN, X_LEN, X_MAGIC, X_TAIL_LEN,
+        body_digest, outer_result,
     },
 };
 use sha2::{Digest as _, Sha256};
+
+/// The destination certificate protocol fixes its own length independently of
+/// the larger native result that can carry an ML-DSA epoch transition.
+pub const MAX_RESULT_PREIMAGE_BYTES: usize = 64 * 1024;
+/// Largest SCCP body with the fixed finality header.
+pub const MAX_RESULT_BODY_BYTES: usize = MAX_RESULT_PREIMAGE_BYTES - X_LEN;
+
+/// Compute the shared result only for a preimage within the SCCP V1 wire limit.
+#[must_use]
+pub fn result_of_preimage(preimage: &[u8]) -> Option<iroha_sumeragi::types::Hash32> {
+    if preimage.len() > MAX_RESULT_PREIMAGE_BYTES {
+        return None;
+    }
+    iroha_data_model::sumeragi_finality::result_of_preimage(preimage)
+}
 
 use super::{
     committee::{

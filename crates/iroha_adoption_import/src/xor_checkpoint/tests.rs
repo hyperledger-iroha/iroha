@@ -8,7 +8,26 @@ use crate::{
     },
     tests::{bytes, list, nested, rekey_with_derived, vectors},
 };
-use iroha_data_model::asset::AssetBalanceScope;
+use iroha_data_model::{
+    Registrable,
+    account::AccountId,
+    asset::{AssetBalancePolicy, AssetBalanceScope},
+};
+
+fn target_definition(id: &AssetDefinitionId, total: &Quantity) -> AssetDefinition {
+    let root = vectors();
+    let owner = AccountIdBytes::parse(&bytes(&list(&root, "positive")[0], "new_id_hex")).unwrap();
+    let asset = AssetDefinition::numeric(id.clone(), "XOR", AssetBalancePolicy::Global, None)
+        .build(&AccountId::from_id_bytes(owner));
+    // Registration initializes the total to zero. Read back a persisted
+    // definition whose total is independent of the imported holding rows.
+    let mut value = norito::json::to_value(&asset).unwrap();
+    value.as_object_mut().unwrap().insert(
+        "total_quantity".into(),
+        norito::json::to_value(total).unwrap(),
+    );
+    norito::json::from_value(value).unwrap()
+}
 
 fn exercise(test: impl FnOnce(XorSource<'_>, &AdoptionRekey)) {
     let root = vectors();
@@ -126,6 +145,7 @@ fn one_inventory_preserves_balances_and_unpaid_claims_without_repaying_mints() {
 #[test]
 fn refuses_missing_controller_consumption_burn_and_reservation_even_with_matching_supply() {
     exercise(|source, rekey| {
+        let definition = target_definition(source.definition, source.total.as_quantity());
         let snapshot = XorCheckpoint::prepare(source, rekey).unwrap();
         let target = || {
             snapshot
@@ -136,14 +156,14 @@ fn refuses_missing_controller_consumption_burn_and_reservation_even_with_matchin
         };
         let claims = snapshot.claims();
         snapshot
-            .reconcile(target(), snapshot.controllers(), claims)
+            .reconcile(&definition, target(), snapshot.controllers(), claims)
             .unwrap();
         assert!(matches!(
-            snapshot.reconcile([], snapshot.controllers(), claims),
+            snapshot.reconcile(&definition, [], snapshot.controllers(), claims),
             Err(XorCheckpointError::Balance(_))
         ));
         assert!(matches!(
-            snapshot.reconcile(target(), &BTreeMap::new(), claims),
+            snapshot.reconcile(&definition, target(), &BTreeMap::new(), claims),
             Err(XorCheckpointError::Controllers)
         ));
         let missing = XorClaimInventory {
@@ -167,7 +187,7 @@ fn refuses_missing_controller_consumption_burn_and_reservation_even_with_matchin
         };
         for changed in [missing, unreserved, unpaid] {
             assert!(matches!(
-                snapshot.reconcile(target(), snapshot.controllers(), &changed),
+                snapshot.reconcile(&definition, target(), snapshot.controllers(), &changed),
                 Err(XorCheckpointError::Claims)
             ));
         }
@@ -302,6 +322,7 @@ fn a_scoped_protocol_holding_keeps_its_derived_owner_without_a_signing_key() {
             iroha_data_model::account::AccountId::from_id_bytes(owner),
             scope,
         );
+        let definition = target_definition(source.definition, source.total.as_quantity());
         let total = source.total;
         let snapshot = XorCheckpoint::prepare(source, rekey).unwrap();
         assert_eq!(snapshot.balances().balances().get(&asset), Some(total));
@@ -312,11 +333,78 @@ fn a_scoped_protocol_holding_keeps_its_derived_owner_without_a_signing_key() {
         changed.derived = DerivedInventory::of(&AdoptionRekey::new(), 100);
         assert!(matches!(
             snapshot.reconcile(
+                &definition,
                 [(asset, total.as_quantity().clone())],
                 snapshot.controllers(),
                 &changed,
             ),
             Err(XorCheckpointError::Claims)
+        ));
+    });
+}
+
+#[test]
+fn unchanged_holdings_cannot_cover_a_wrong_stored_supply() {
+    exercise(|source, rekey| {
+        let id = source.definition;
+        let checkpoint = XorCheckpoint::prepare(source, rekey).unwrap();
+        let target = || {
+            checkpoint
+                .balances()
+                .balances()
+                .iter()
+                .map(|(asset, amount)| (asset.clone(), amount.as_quantity().clone()))
+        };
+        for total in ["15", "15.000000002"] {
+            let definition = target_definition(id, &total.parse().unwrap());
+            assert!(matches!(
+                checkpoint.reconcile(
+                    &definition,
+                    target(),
+                    checkpoint.controllers(),
+                    checkpoint.claims()
+                ),
+                Err(XorCheckpointError::StoredSupply { .. })
+            ));
+        }
+    });
+}
+
+#[test]
+fn empty_ledger_still_requires_the_certified_xor_definition() {
+    exercise(|mut source, rekey| {
+        source.holdings.clear();
+        let zero = XorQuantity::zero();
+        let source = XorSource {
+            total: &zero,
+            ..source
+        };
+        let definition = target_definition(source.definition, source.total.as_quantity());
+        let checkpoint = XorCheckpoint::prepare(source, rekey).unwrap();
+        checkpoint
+            .reconcile(
+                &definition,
+                [],
+                checkpoint.controllers(),
+                checkpoint.claims(),
+            )
+            .unwrap();
+        let mut uuid = [0; 16];
+        uuid[6] = 0x40;
+        uuid[8] = 0x80;
+        uuid[15] = 2;
+        let other = AssetDefinitionId::from_uuid_bytes(uuid).unwrap();
+        let definition = target_definition(&other, zero.as_quantity());
+        assert!(matches!(
+            checkpoint.reconcile(
+                &definition,
+                [],
+                checkpoint.controllers(),
+                checkpoint.claims()
+            ),
+            Err(XorCheckpointError::Balance(
+                XorBalanceError::WrongDefinition { .. }
+            ))
         ));
     });
 }

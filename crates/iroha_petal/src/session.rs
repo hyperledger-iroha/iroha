@@ -152,9 +152,55 @@ pub struct ScanStats {
     pub spare_turns: u32,
 }
 
+/// Delay before guiding the user to reframe a locked stream that has stopped advancing.
+pub const STALL_MS: u64 = 1_500;
+
+/// Display state after one camera sample. Progress uses independent equations only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    /// No card located.
+    Searching,
+    /// Card located, awaiting a checked beacon.
+    Synchronizing,
+    /// Locked to a stream, gathering independent atoms.
+    Receiving,
+    /// Locked, but rank has not grown for at least [`STALL_MS`].
+    Stalled,
+    /// Payload recovered and verified against its CRC.
+    Complete,
+}
+
+impl ScanPhase {
+    /// Stable machine-readable name for scan reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Searching => "searching",
+            Self::Synchronizing => "synchronizing",
+            Self::Receiving => "receiving",
+            Self::Stalled => "stalled",
+            Self::Complete => "complete",
+        }
+    }
+
+    /// Suggested camera guidance. Apps may localize by phase.
+    #[must_use]
+    pub const fn guidance(self) -> &'static str {
+        match self {
+            Self::Searching => "Fit all four blossoms in view.",
+            Self::Synchronizing => "Hold the card steady and in focus.",
+            Self::Receiving => "Keep the card in view.",
+            Self::Stalled => "Adjust the angle to avoid glare and bring the whole card into focus.",
+            Self::Complete => "Transfer verified.",
+        }
+    }
+}
+
 /// The result of offering one camera frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOutcome {
+    /// Scanner feedback for the current capture.
+    pub phase: ScanPhase,
     /// Why the frame produced nothing, when it did not. `NoOrientation` means a
     /// code was located but no lane could be read (too far, too blurry).
     pub error: Option<DecodeError>,
@@ -217,7 +263,6 @@ pub struct ScanSession {
     stats: ScanStats,
     started_ms: Option<u64>,
     progress_ms: u64,
-    last_rank: usize,
     last_pose: Option<(DecodedFrame, u64)>,
     held: VecDeque<Held>,
     tried: VecDeque<(LaneHeader, u8)>,
@@ -252,7 +297,6 @@ impl ScanSession {
             stats: ScanStats::default(),
             started_ms: None,
             progress_ms: 0,
-            last_rank: 0,
             last_pose: None,
             held: VecDeque::new(),
             tried: VecDeque::new(),
@@ -287,7 +331,6 @@ impl ScanSession {
     pub fn reset(&mut self) {
         self.assembler.reset();
         self.started_ms = None;
-        self.last_rank = 0;
         self.last_pose = None;
         self.held.clear();
         self.forget_turns();
@@ -311,6 +354,7 @@ impl ScanSession {
         {
             self.reset();
         }
+        let previous = self.assembler.progress();
         self.stats.frames += 1;
         let started = Instant::now();
         let tracked = self
@@ -369,20 +413,33 @@ impl ScanSession {
                 String::new(),
             ),
         };
-        if !matches!(
+        let located = !matches!(
             error,
             Some(DecodeError::NoFinders | DecodeError::UnsupportedImage)
-        ) {
-            self.stats.located += 1;
-        }
+        );
+        self.stats.located += u32::from(located);
         let progress = self.assembler.progress();
-        if progress.rank > self.last_rank || (progress.meta.is_some() && self.started_ms.is_none())
-        {
+        if progress.meta != previous.meta {
+            self.started_ms = Some(now_ms);
             self.progress_ms = now_ms;
-            self.started_ms.get_or_insert(now_ms);
+        } else if progress.rank > previous.rank {
+            self.progress_ms = now_ms;
         }
-        self.last_rank = progress.rank;
+        let phase = if progress.complete {
+            ScanPhase::Complete
+        } else if progress.meta.is_some() {
+            if now_ms.saturating_sub(self.progress_ms) >= STALL_MS {
+                ScanPhase::Stalled
+            } else {
+                ScanPhase::Receiving
+            }
+        } else if located {
+            ScanPhase::Synchronizing
+        } else {
+            ScanPhase::Searching
+        };
         ScanOutcome {
+            phase,
             error,
             lanes,
             merged,
@@ -559,6 +616,7 @@ impl ScanSession {
         }
         self.stats.merges += 1;
         let results = merge_fields(held.evidence.make_contiguous(), held.done);
+        let mut packets = Vec::with_capacity(SECTORS);
         let mut merged = String::new();
         for (lane, result) in Lane::FIELDS.into_iter().zip(results) {
             let Lane::Field(sector) = lane else {
@@ -572,12 +630,18 @@ impl ScanSession {
                 continue;
             }
             held.done[usize::from(sector)] = true;
-            self.assembler.push_atoms(&packet);
+            packets.push(packet);
             self.stats.merged_lanes += 1;
             merged.push(lane.letter());
         }
         if held.done.iter().all(|d| *d) {
             held.evidence.clear();
+        }
+        let previous_meta = self.assembler.progress().meta;
+        self.assembler.push_packets(None, &packets);
+        if previous_meta.is_some() && self.assembler.progress().meta != previous_meta {
+            self.held.clear();
+            self.forget_turns();
         }
         merged
     }
@@ -844,6 +908,38 @@ mod tests {
     }
 
     #[test]
+    fn feedback_follows_rank_and_requires_crc_for_completion() {
+        let encoder = StreamEncoder::new(&payload(3000), 2).unwrap();
+        let mut session = costed(|_| 0.0);
+        let image = source(&encoder.cells(1)).to_luma();
+        let mut blank = image.clone();
+        blank.data.fill(0);
+        assert_eq!(session.push(&blank, 0).phase, ScanPhase::Searching);
+        // An odd frame has an ordinary D atom. Remove the field beacon.
+        let mut cells = encoder.cells(1);
+        cells.petals.fill(false);
+        let only_rings = source(&cells).to_luma();
+        assert_eq!(session.push(&only_rings, 1).phase, ScanPhase::Synchronizing);
+        let first = session.push(&image, 100);
+        assert_eq!(first.phase, ScanPhase::Receiving);
+        let again = session.push(&image, 100 + STALL_MS - 1);
+        assert_eq!(again.phase, ScanPhase::Receiving);
+        let stalled = session.push(&image, 100 + STALL_MS);
+        assert_eq!(stalled.phase.name(), "stalled");
+        assert!(stalled.phase.guidance().contains("angle"));
+        assert!(stalled.progress.atoms_received > first.progress.atoms_received);
+        assert_eq!(stalled.progress.rank, first.progress.rank);
+        let resumed = session.push(&source(&encoder.cells(2)).to_luma(), 2000);
+        assert_eq!(resumed.phase, ScanPhase::Receiving);
+        assert!(resumed.progress.rank > first.progress.rank);
+        let small = StreamEncoder::new(&[1, 2, 3], 3).unwrap();
+        session.reset();
+        let done = session.push(&source(&small.cells(0)).to_luma(), 2100);
+        assert_eq!(done.phase, ScanPhase::Complete);
+        assert_eq!(done.completed.unwrap().payload, [1, 2, 3]);
+    }
+
+    #[test]
     fn idle_sessions_forget_partial_streams() {
         let encoder = StreamEncoder::new(&payload(12_000), 1).unwrap();
         let limits = ScanLimits {
@@ -950,8 +1046,10 @@ mod tests {
         let stats = session.stats();
         assert_eq!(stats.merged_lanes as usize, merged.len());
         assert!(stats.merges >= 1);
-        // the merged atoms wait for the beacon, whose lane D the same camera reads
-        assert_eq!(session.progress().atoms_received, 0);
+        // The rotating beacon in field 3 locks the stream without a ring beacon.
+        assert!(merged.contains('3'));
+        assert_eq!(session.progress().meta, Some(encoder.meta()));
+        assert!(session.progress().rank >= 5 * merged.len() - 1);
         let beacon = capture(
             &source(&encoder.cells(4)),
             &CaptureConfig {
@@ -961,7 +1059,7 @@ mod tests {
         );
         session.push(&beacon, 200);
         assert_eq!(session.progress().meta, Some(encoder.meta()));
-        assert!(session.progress().atoms_received as usize >= 5 * merged.len());
+        assert!(session.progress().atoms_received as usize >= 5 * merged.len() - 1);
     }
 
     /// A clean capture of frame `petals` whose decoded lanes are replaced by lane `D` of
@@ -1078,7 +1176,11 @@ mod tests {
             session.merge(&old_image, &previous);
             assert!(!session.held.is_empty());
             session.absorb(&new_partial, 33);
-            session.absorb(&new_partial, 66);
+            session.absorb(&new_partial, 50);
+            assert_eq!(session.progress().meta, Some(old.meta()));
+            let mut confirmation = new_partial.clone();
+            confirmation.d.as_mut().unwrap().data = new.lane_data(4).d;
+            session.absorb(&confirmation, 66);
             assert_eq!(session.progress().meta, Some(new.meta()));
             assert!(session.held.is_empty());
             assert_eq!(session.merge(&new_image, &new_partial), "");

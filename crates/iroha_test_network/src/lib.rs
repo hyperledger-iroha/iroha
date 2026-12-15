@@ -5320,6 +5320,7 @@ impl ParliamentTestSignerSelection {
 /// ports, which lets startup retries remain isolated from prior durable state.
 #[derive(Clone)]
 pub struct NetworkBuilder {
+    native_pq: bool,
     n_peers: usize,
     max_validator_capacity: Option<usize>,
     committee_validator_p2p_bootstrap: Option<CommitteeValidatorP2pBootstrap>,
@@ -6245,6 +6246,7 @@ impl NetworkBuilder {
         // Default to a fast signed localnet cadence; callers can explicitly use
         // the protocol default when timing fidelity matters more than test speed.
         let mut builder = Self {
+            native_pq: false,
             n_peers: DEFAULT_NETWORK_PEERS,
             max_validator_capacity: None,
             committee_validator_p2p_bootstrap: None,
@@ -6296,6 +6298,13 @@ impl NetworkBuilder {
         builder.config_layers.push(default_layer);
         builder
     }
+    /// Use native ML-DSA-65 keys for all consensus votes and P2P node identities.
+    #[must_use]
+    pub fn with_ml_dsa_validators(mut self) -> Self {
+        self.native_pq = true;
+        self
+    }
+
     /// Set the exact revision-4 `3f + 1` validator count for the network.
     ///
     /// Four by default. Invalid or out-of-range committee sizes panic before
@@ -7037,6 +7046,7 @@ impl NetworkBuilder {
         permit: NetworkPermit,
     ) -> (Network, Option<SecretString>, u16) {
         let NetworkBuilder {
+            native_pq,
             n_peers,
             max_validator_capacity,
             committee_validator_p2p_bootstrap,
@@ -7134,6 +7144,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-peer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .with_parliament_beacon_signer_mode(
                         parliament_beacon_signer_modes
                             .as_ref()
@@ -7149,6 +7160,7 @@ impl NetworkBuilder {
                     .map(|x| format!("{x}-committee-validator-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(&env, validator_program)
             })
             .collect();
@@ -7157,6 +7169,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-observer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(
                         &env,
                         if private_settlement_route_control {
@@ -7179,7 +7192,7 @@ impl NetworkBuilder {
         assert_eq!(
             collected_entries.len(),
             peers.len(),
-            "every network peer must provide a BLS PoP"
+            "every network peer must provide a validator proof of possession"
         );
         let topology_entries: Vec<GenesisTopologyEntry> = collected_entries.clone();
         let committee_validator_entries: Vec<GenesisTopologyEntry> = committee_validators
@@ -7189,7 +7202,7 @@ impl NetworkBuilder {
         assert_eq!(
             committee_validator_entries.len(),
             committee_validators.len(),
-            "every supplementary committee validator must provide a BLS PoP"
+            "every supplementary committee validator must provide a validator proof of possession"
         );
         let observer_entries: Vec<GenesisTopologyEntry> = observers
             .iter()
@@ -7198,7 +7211,7 @@ impl NetworkBuilder {
         assert_eq!(
             observer_entries.len(),
             observers.len(),
-            "every signed observer must provide a BLS PoP"
+            "every signed observer must provide a validator proof of possession"
         );
         let peer_topology: Vec<PeerId> = peer_ids.iter().cloned().collect();
         for build in &topology_genesis_isi {
@@ -8295,13 +8308,12 @@ impl NetworkPeer {
     ///
     /// Passed configuration must contain network topology in the `trusted_peers` parameter.
     ///
-    /// This function waits for peer server to start working,
-    /// in particular it waits for `/status` response and connects to event stream.
-    /// However it doesn't wait for genesis block to be committed.
+    /// Use [`Self::start_checked`] to wait for startup readiness.
     /// See [`Self::events`]/[`Self::once`]/[`Self::once_block`] to monitor peer's lifecycle.
     ///
-    /// # Panics
-    /// If peer was not started.
+    /// # Errors
+    /// Returns an error if an earlier run still needs [`Self::shutdown_if_started`]
+    /// or the child cannot be configured or launched.
     pub async fn start<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
@@ -8316,7 +8328,8 @@ impl NetworkPeer {
     /// The ordinary peer, provider broker and local consensus-custody startup rules still apply.
     ///
     /// # Errors
-    /// A release invocation, fresh or running seat, invalid executable or process startup fails.
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
     pub async fn restart_with_development_daemon<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
@@ -8334,7 +8347,8 @@ impl NetworkPeer {
     /// Subscribe to [`Self::events`] before launching to observe its exact exit status.
     ///
     /// # Errors
-    /// Refuses a release invocation, fresh or running seat, invalid executable or failed launch.
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
     pub async fn restart_with_amx_crash_daemon<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
@@ -8365,6 +8379,16 @@ impl NetworkPeer {
         genesis: Option<&PreparedPeerGenesis>,
         comparison: Option<DevelopmentRestart<'_>>,
     ) -> Result<()> {
+        let storage_layers: Vec<Table> =
+            config_layers.map(|layer| layer.as_ref().clone()).collect();
+        // A child can exit while its monitor and optional broker still belong
+        // to the previous run. Only explicit shutdown releases that slot.
+        let mut run_guard = self.run.lock().await;
+        if run_guard.is_some() {
+            return Err(eyre!(
+                "previous peer run still requires cleanup with shutdown_if_started"
+            ));
+        }
         let comparison = if let Some(restart) = comparison {
             if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
                 return Err(eyre!(
@@ -8375,16 +8399,12 @@ impl NetworkPeer {
         } else {
             None
         };
-        let storage_layers: Vec<Table> =
-            config_layers.map(|layer| layer.as_ref().clone()).collect();
         if self.should_run_bind_preflight() {
             let preflight = preflight_bind_addresses([self.p2p_address(), self.api_address()]);
             if let Err(err) = preflight {
                 return Err(err).wrap_err("preflight bind failed for peer");
             }
         }
-        let mut run_guard = self.run.lock().await;
-        assert!(run_guard.is_none(), "already running");
         let run_num = self.runs_count.fetch_add(1, Ordering::Relaxed) + 1;
         let span = info_span!(parent: &self.span, "peer_run", run_num);
         let has_genesis = genesis.is_some();
@@ -10017,6 +10037,21 @@ impl NetworkPeerBuilder {
         self.seed = seed.map(Into::into);
         self
     }
+    fn select_native_pq(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let key = match &self.seed {
+            Some(seed) => checked_key_pair_from_seed(
+                [seed.as_slice(), b":sumeragi-ml-dsa-65"].concat(),
+                Algorithm::MlDsa,
+            ),
+            None => KeyPair::try_random_with_algorithm(Algorithm::MlDsa)
+                .expect("generate ML-DSA-65 validator"),
+        };
+        self.with_validator_key(key)
+    }
+
     fn with_validator_key(mut self, key: KeyPair) -> Self {
         self.validator_key = Some(key);
         self
@@ -10072,8 +10107,8 @@ impl NetworkPeerBuilder {
             KeyPair::try_random_with_algorithm(Algorithm::BlsNormal)
                 .expect("generate checked random BLS keypair")
         };
-        let pop =
-            iroha_crypto::bls_normal_pop_prove(bls_key.private_key()).expect("BLS PoP generation");
+        let pop = iroha_crypto::consensus_pop_prove(bls_key.private_key())
+            .expect("validator proof of possession");
         let key_pair = bls_key.clone();
         let bls_key_pair = Some(bls_key);
         let bls_pop = Some(pop);
@@ -11325,6 +11360,56 @@ mod tests {
         }
         peer.is_running.store(false, Ordering::Relaxed);
     }
+
+    #[tokio::test]
+    async fn development_restarts_preserve_exited_run_until_explicit_cleanup() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        // The child exited on its own. Its remaining tasks and shutdown
+        // channels still belong to the original run.
+        peer.runs_count.store(1, Ordering::Relaxed);
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let (fatal_tx, fatal_rx) = watch::channel(false);
+        *peer.run.lock().await = Some(PeerRun {
+            tasks: JoinSet::new(),
+            shutdown,
+            fatal_tx,
+            pid: None,
+            #[cfg(unix)]
+            broker_child: None,
+            #[cfg(unix)]
+            broker_shutdown: None,
+        });
+        assert!(!peer.is_running());
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+        for result in [
+            peer.restart_with_development_daemon(layers(), &missing)
+                .await,
+            peer.restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await,
+            peer.start(layers(), None).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("shutdown_if_started"));
+        }
+        assert_eq!(peer.runs_count.load(Ordering::Relaxed), 1);
+        assert!(!*fatal_rx.borrow());
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(peer.shutdown_if_started().await);
+        shutdown_rx.try_recv().unwrap();
+        assert!(*fatal_rx.borrow());
+        assert!(peer.run.lock().await.is_none());
+    }
+
     #[test]
     fn startup_warn_gate_waits_for_grace() {
         let grace = Duration::from_millis(25);

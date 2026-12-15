@@ -57,20 +57,24 @@ _DEFINITIVE_REJECTION_CODES_V1: Mapping[int, frozenset[str]] = {
             "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
             "ED07",
             "PRTRY:ROUTE_UNRESOLVED",
+            "PRTRY:SCCP_EVIDENCE_REJECTED",
+            "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+            "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+            "PRTRY:RUNTIME_REJECTED",
         }
     ),
     403: frozenset(
         {
+            "PRTRY:UNREGISTERED_AUTHORITY",
             "PRTRY:QUEUE_GOVERNANCE_REJECTED",
             "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
             "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-            "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
-            "PRTRY:CONFIDENTIAL_POLICY_REJECTED",
         }
     ),
     406: frozenset(),
     413: frozenset(),
     415: frozenset(),
+    422: frozenset({"PRTRY:NEXUS_FEE_ADMISSION_REJECTED"}),
 }
 _HTTP_ADAPTER_SEND = requests.adapters.HTTPAdapter.send
 _HTTP_ADAPTER_CLOSE = requests.adapters.HTTPAdapter.close
@@ -213,7 +217,7 @@ class AmbiguousTransactionSubmissionError(RuntimeError):
 def transaction_submission_status_is_ambiguous(status_code: int) -> bool:
     """Return whether an HTTP status cannot prove that admission did not occur."""
 
-    return status_code != 202 and status_code not in _DEFINITIVE_REJECTION_CODES_V1
+    return status_code != 202 and not _has_definitive_rejection_evidence(status_code, None)
 
 
 def _has_definitive_rejection_evidence(
@@ -221,7 +225,10 @@ def _has_definitive_rejection_evidence(
     reject_code: Optional[str],
 ) -> bool:
     allowed_codes = _DEFINITIVE_REJECTION_CODES_V1.get(status_code)
-    return allowed_codes is not None and (reject_code is None or reject_code in allowed_codes)
+    if reject_code is None:
+        # Only the queue emits the documented 422 and it always sends the fee code.
+        return allowed_codes is not None and status_code != 422
+    return allowed_codes is not None and reject_code in allowed_codes
 
 
 def _validate_submission_inputs(
@@ -744,13 +751,7 @@ def submit_transaction_once_v1(
 
         if outcome.kind == "ambiguous" or (
             outcome.status_code is not None
-            and (
-                transaction_submission_status_is_ambiguous(outcome.status_code)
-                or not _has_definitive_rejection_evidence(
-                    outcome.status_code,
-                    outcome.reject_code,
-                )
-            )
+            and not _has_definitive_rejection_evidence(outcome.status_code, outcome.reject_code)
         ):
             raise AmbiguousTransactionSubmissionError(
                 hash_hex=canonical_hash,

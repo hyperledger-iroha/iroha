@@ -215,7 +215,6 @@ fn a_certified_chain_refuses_the_takeover_on_both_sides_of_the_activation() {
         isi::InstructionBox,
         runtime::lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-            committee_digest,
         },
         sns::{NameControllerV1, NameRecordV1, NameSelectorV1},
     };
@@ -335,11 +334,6 @@ fn a_certified_chain_refuses_the_takeover_on_both_sides_of_the_activation() {
         ms: 0,
         approval_cushion_ms: 0,
     };
-    let committee: Vec<_> = chain
-        .validators()
-        .iter()
-        .map(|(peer, _)| peer.public_key().clone())
-        .collect();
     let id = {
         let view = chain.state().view();
         change_set::admit(
@@ -354,6 +348,7 @@ fn a_certified_chain_refuses_the_takeover_on_both_sides_of_the_activation() {
         .expect("admitted change set")
     };
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -369,7 +364,6 @@ fn a_certified_chain_refuses_the_takeover_on_both_sides_of_the_activation() {
             change_set: id,
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).expect("committee digest"),
             tested_checkpoint: chain.height(),
             valid_from: chain.height(),
             valid_until: effective_height + 1,

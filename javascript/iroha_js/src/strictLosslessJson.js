@@ -131,6 +131,18 @@ export function parseStrictLosslessIntegerJson(text, context) {
 }
 
 /**
+ * Require a selected top-level value to be a bounded JSON string when
+ * present. The limit counts UTF-16 code units after JSON escape decoding.
+ * The field still consumes a node and all other values use the usual limits.
+ */
+export function parseStrictIntegerJsonWithBoundedString(text, context, field, maximumLength) {
+  if (typeof field !== "string" || !field || !Number.isSafeInteger(maximumLength) || maximumLength < 1) {
+    throw new TypeError("bounded string requires a field name and a positive length limit");
+  }
+  return parseStrictLosslessJsonValue(text, context, [], { field, maximumLength });
+}
+
+/**
  * Preserve integer tokens while admitting finite JSON floats only inside named
  * metadata subtrees. Numeric spellings elsewhere remain canonical integers.
  */
@@ -144,7 +156,7 @@ export function parseStrictLosslessJson(text, context, { floatingPointPaths = []
   return parseStrictLosslessJsonValue(text, context, floatingPointPaths);
 }
 
-function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
+function parseStrictLosslessJsonValue(text, context, floatingPointPaths, boundedString = null) {
   if (typeof text !== "string") {
     throw new TypeError(`${context} JSON source must be a string`);
   }
@@ -209,11 +221,22 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     }
     return result + String.fromCharCode(codeUnit);
   };
-  const parseString = () => {
+  const parseString = (maximumLength = Infinity) => {
     if (text[index] !== "\"") fail("expected a string");
     index += 1;
     let result = "";
     while (index < text.length) {
+      // Keep long unescaped spans as slices. In particular, a full proof
+      // should not allocate a concatenated string for each base64 character.
+      const start = index;
+      while (index < text.length) {
+        const unit = text.charCodeAt(index);
+        if (unit < 0x20 || unit === 0x22 || unit === 0x5c || (unit >= 0xd800 && unit <= 0xdfff)) break;
+        index += 1;
+      }
+      if (result.length + (index - start) > maximumLength) fail("string exceeds its limit", RangeError);
+      if (index > start) result += text.slice(start, index);
+      if (index === text.length) break;
       const character = text[index];
       if (character === "\"") {
         index += 1;
@@ -325,10 +348,11 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     }
     return integer;
   };
-  const parseValue = (depth) => {
+  const parseValue = (depth, stringLimit) => {
     consumeNode(depth);
     skipWhitespace();
     if (index >= text.length) fail("unexpected end of input");
+    if (stringLimit !== undefined) return parseString(stringLimit);
     switch (text[index]) {
       case "{": {
         index += 1;
@@ -348,7 +372,10 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
           if (text[index] !== ":") fail("expected ':' after object key");
           index += 1;
           if (path !== null) path.push(key);
-          const value = parseValue(depth + 1);
+          const limit = depth === 0 && boundedString?.field === key
+            ? boundedString.maximumLength
+            : undefined;
+          const value = parseValue(depth + 1, limit);
           if (path !== null) path.pop();
           Object.defineProperty(record, key, {
             value,

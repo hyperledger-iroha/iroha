@@ -53,13 +53,11 @@ impl Dependencies {
         section: Option<&SumeragiLaneMergeSection>,
     ) -> Result<(), String> {
         let first = self.floor.saturating_sub(1);
-        if height < first {
+        let before_undo = first.saturating_sub(1);
+        if height < before_undo {
             for record in &lanes.lanes {
-                // Require the original closing incarnation just before retirement.
-                if record
-                    .retirement_height()
-                    .is_some_and(|r| r == height + 1 && r < first)
-                {
+                // Nominate each closing incarnation once, just before its earliest removal.
+                if record.retirement_height() == Some(height + 1) {
                     self.candidates
                         .try_push(Candidate {
                             lane: record.lane,
@@ -72,7 +70,7 @@ impl Dependencies {
             return Ok(());
         }
         let candidates = self.candidates.as_mut_slice();
-        if height == first {
+        if height == before_undo {
             candidates.sort_unstable_by_key(|candidate| candidate.incarnation);
             if candidates
                 .windows(2)
@@ -86,8 +84,16 @@ impl Dependencies {
                 candidates[index].retained = true;
             }
         };
-        for record in &lanes.lanes {
-            hold(&record.incarnation);
+        // A registered bundle can delay removal past the nominal deadline. The original
+        // record must already be absent *before* the undo block, even if that block
+        // releases the bundle and recreates the same lane number.
+        if height >= first || !cfg!(all(test, sumeragi_core_mutation = "HC893")) {
+            for record in &lanes.lanes {
+                hold(&record.incarnation);
+            }
+        }
+        if height < first {
+            return Ok(());
         }
         if !cfg!(all(test, sumeragi_core_mutation = "HC860")) {
             for obligation in &lanes.custody {

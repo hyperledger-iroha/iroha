@@ -419,14 +419,12 @@ FAULT_STATE_COUNT_FIELDS = {
     "replay_markers",
     "receipts",
     "abort_markers",
-    "staged_pool_heads",
     "staged_nullifiers",
     "staged_output_commitments",
     "replicated_staged_locks",
     "staged_locks",
 }
 FAULT_STAGED_COUNT_FIELDS = {
-    "staged_pool_heads",
     "staged_nullifiers",
     "staged_output_commitments",
     "replicated_staged_locks",
@@ -2529,21 +2527,23 @@ def _validate_fault_state_response(
         for field in sorted(FAULT_STATE_COUNT_FIELDS)
     )
     normalized_by_name = dict(normalized_counts)
-    staged_pool_heads = normalized_by_name["staged_pool_heads"]
+    # A committee-local leg reserves two nullifiers and three output
+    # commitments; no reservation names a pool head.
     staged_nullifiers = normalized_by_name["staged_nullifiers"]
     staged_outputs = normalized_by_name["staged_output_commitments"]
     staged_total = normalized_by_name["staged_locks"]
+    staged_legs = staged_outputs // 3
     if (
-        staged_nullifiers != staged_pool_heads * 2
-        or staged_outputs != staged_pool_heads * 3
-        or staged_total != staged_pool_heads + staged_nullifiers + staged_outputs
+        staged_outputs != staged_legs * 3
+        or staged_nullifiers != staged_legs * 2
+        or staged_total != staged_nullifiers + staged_outputs
     ):
         raise RunnerError(f"{label}.counts has an impossible local staged-lock shape")
     replicated_total = normalized_by_name["replicated_staged_locks"]
     if replicated_total != 0 and (
         replicated_total <= 1
-        or (replicated_total - 1) % 9 != 0
-        or not 2 <= (replicated_total - 1) // 9 <= 255
+        or (replicated_total - 1) % 8 != 0
+        or not 2 <= (replicated_total - 1) // 8 <= 255
     ):
         raise RunnerError(f"{label}.counts has an impossible replicated staged-lock shape")
     # JSON booleans and integral floats compare equal to integers in Python.
@@ -2573,7 +2573,7 @@ def _validate_live_registration(
     count = dict(identity[3])["replicated_staged_locks"]
     if count == 0 and identity[1] == empty and not seen:
         return False
-    if count == 1 + 9 * participants and identity[1] == registered and registered != empty:
+    if count == 1 + 8 * participants and identity[1] == registered and registered != empty:
         return True
     raise RunnerError("attempt stream does not bind the replicated Prepare reservation")
 
@@ -2785,8 +2785,10 @@ def _fault_attempt_response(
     *,
     label: str,
     peer_index: int,
+    participants: int,
+    empty_local: str,
 ) -> tuple[str, tuple[str, str, str, tuple[tuple[str, int], ...]]]:
-    """Decode one canonical public state response carried by an attempt run."""
+    """Decode one poll and bind its local reservations to this fault trial."""
 
     raw, decoded = _decode_bound_evidence_json_hex(evidence, label)
     response_sha256 = hashlib.sha256(raw).hexdigest()
@@ -2803,11 +2805,20 @@ def _fault_attempt_response(
         "staged_lock_commitment": decoded.get("staged_lock_commitment"),
         "counts": decoded.get("counts"),
     }
-    return response_sha256, _validate_fault_state_response(
+    identity = _validate_fault_state_response(
         observation,
         label=label,
         expected_peer_index=peer_index,
     )
+    # Match Rust's validate_fault_lock_shape_v1. A poll covers the entire
+    # sidecar store, possibly during asynchronous cleanup. Bound the number
+    # of complete legs per response, independently of the run's repetitions.
+    counts = dict(identity[3])
+    if counts["staged_output_commitments"] // 3 > participants:
+        raise RunnerError(f"{label} has too many staged legs for this trial")
+    if (counts["staged_locks"] == 0) != (identity[2] == empty_local):
+        raise RunnerError(f"{label} contradicts the empty local staging commitment")
+    return response_sha256, identity
 
 
 def _fault_ledger_attempt_identity(
@@ -2977,7 +2988,6 @@ def validate_fault_observation_records(
         if requires_full_prepare_locks:
             before_counts = dict(before[0][3])
             lock_fields = {
-                "staged_pool_heads",
                 "staged_nullifiers",
                 "staged_output_commitments",
                 "replicated_staged_locks",
@@ -2987,7 +2997,7 @@ def validate_fault_observation_records(
                 raise RunnerError(
                     f"fault observation evidence[{index}] Prepare-lock baseline is not empty"
                 )
-            expected_replicated_count = 1 + participants * 9
+            expected_replicated_count = 1 + participants * 8
             replicated_states = {
                 (replicated_staged, dict(counts)["replicated_staged_locks"])
                 for _ledger, replicated_staged, _staged, counts in nonfinalized
@@ -3008,7 +3018,6 @@ def validate_fault_observation_records(
                         any(
                             counts[field] != 0
                             for field in {
-                                "staged_pool_heads",
                                 "staged_nullifiers",
                                 "staged_output_commitments",
                                 "staged_locks",
@@ -3021,10 +3030,9 @@ def validate_fault_observation_records(
                         )
                     continue
                 if (
-                    counts["staged_pool_heads"] != 1
-                    or counts["staged_nullifiers"] != 2
+                    counts["staged_nullifiers"] != 2
                     or counts["staged_output_commitments"] != 3
-                    or counts["staged_locks"] != 6
+                    or counts["staged_locks"] != 5
                     or local_commitment == before[0][2]
                 ):
                     raise RunnerError(
@@ -3074,7 +3082,6 @@ def validate_fault_observation_records(
                 "governance",
                 "pools",
                 "abort_markers",
-                "staged_pool_heads",
                 "staged_nullifiers",
                 "staged_output_commitments",
                 "replicated_staged_locks",
@@ -3345,6 +3352,8 @@ def validate_fault_observation_records(
                                 f".attempts[{run_index}].evidence"
                             ),
                             peer_index=peer_index,
+                            participants=participants,
+                            empty_local=before_identity[2],
                         )
                         if attempt_class == "baseline":
                             if (
@@ -4596,8 +4605,8 @@ def _validate_leakage_atomicity_observations(
             normalized = dict(identity[3])
             staged_total = normalized["staged_locks"]
             replicated_staged_total = normalized["replicated_staged_locks"]
-            if normalized["staged_pool_heads"] > participants:
-                raise RunnerError("atomicity observation has too many staged pool heads")
+            if normalized["staged_output_commitments"] // 3 > participants:
+                raise RunnerError("atomicity observation has too many staged legs")
             if replicated_staged_total == 0:
                 if empty_replicated_staged_commitment is None:
                     empty_replicated_staged_commitment = observation[
@@ -4639,7 +4648,7 @@ def _validate_leakage_atomicity_observations(
                     raise RunnerError("atomicity baseline contains staged locks")
                 if (
                     registered_state[1] == empty_replicated_staged_commitment
-                    or dict(registered_state[3])["replicated_staged_locks"] != 1 + participants * 9
+                    or dict(registered_state[3])["replicated_staged_locks"] != 1 + participants * 8
                 ):
                     raise RunnerError(
                         "atomicity evidence lacks one complete registered replicated Prepare lock"
@@ -4761,8 +4770,7 @@ def _validate_leakage_atomicity_observations(
             )
         if peer_index < VALIDATORS_PER_DATASPACE:
             if (
-                counts["staged_pool_heads"] != 0
-                or counts["staged_nullifiers"] != 0
+                counts["staged_nullifiers"] != 0
                 or counts["staged_output_commitments"] != 0
                 or counts["staged_locks"] != 0
                 or registered_local != empty_local
@@ -4772,10 +4780,9 @@ def _validate_leakage_atomicity_observations(
                 )
             continue
         if (
-            counts["staged_pool_heads"] != 1
-            or counts["staged_nullifiers"] != 2
+            counts["staged_nullifiers"] != 2
             or counts["staged_output_commitments"] != 3
-            or counts["staged_locks"] != 6
+            or counts["staged_locks"] != 5
             or registered_local == empty_local
         ):
             raise RunnerError(

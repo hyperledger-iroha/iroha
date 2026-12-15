@@ -3,17 +3,13 @@
 use super::{catch_unwind_to_java, read_java_byte_array_bounded, throw_java_illegal_state};
 use iroha_data_model::account::{
     address::{AccountAddress, AccountAddressError},
+    commitment::ACCOUNT_ID_LEN,
     curve::CurveId,
 };
 use jni::objects::{JThrowable, JValue};
 
-/// Maximum raw account-address input accepted by the SDK JNI resource boundary.
-const MAX_CANONICAL_ADDRESS_BYTES_V1: usize = 64 * 1024 * 1024;
-
 #[derive(Debug)]
 enum AddressAdmissionError {
-    InputBound,
-    NonCanonical,
     /// A JNI curve identifier outside `0..=255`.
     CurveRange,
     Model(AccountAddressError),
@@ -21,9 +17,7 @@ enum AddressAdmissionError {
 impl AddressAdmissionError {
     fn code(&self) -> &'static str {
         match self {
-            Self::InputBound => "ERR_INVALID_LENGTH",
             Self::CurveRange => "ERR_UNKNOWN_CURVE",
-            Self::NonCanonical => "ERR_INVALID_PUBLIC_KEY",
             Self::Model(original) => original.code_str(),
         }
     }
@@ -37,10 +31,6 @@ impl AddressAdmissionError {
     }
     fn message(&self) -> String {
         match self {
-            Self::InputBound => "canonical account address exceeds the JNI input bound".to_owned(),
-            Self::NonCanonical => {
-                "account address is not its exact canonical representation".to_owned()
-            }
             Self::CurveRange => "curve identifier is outside 0..=255".to_owned(),
             Self::Model(original) => original.to_string(),
         }
@@ -48,30 +38,9 @@ impl AddressAdmissionError {
 }
 
 fn validate_canonical_address(bytes: &[u8]) -> Result<(), AddressAdmissionError> {
-    if bytes.is_empty() || bytes.len() > MAX_CANONICAL_ADDRESS_BYTES_V1 {
-        return Err(AddressAdmissionError::InputBound);
-    }
-    let address =
-        AccountAddress::from_canonical_bytes(bytes).map_err(AddressAdmissionError::Model)?;
-    let encoded = address
-        .canonical_hex()
-        .map_err(AddressAdmissionError::Model)?;
-    let expected_len = 2 + bytes.len() * 2;
-    let hex = b"0123456789abcdef";
-    if encoded.len() != expected_len
-        || !encoded.starts_with("0x")
-        || !encoded.as_bytes()[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(bytes)
-            .all(|(pair, byte)| {
-                pair[0] == hex[usize::from(byte >> 4)] && pair[1] == hex[usize::from(byte & 0x0f)]
-            })
-    {
-        return Err(AddressAdmissionError::NonCanonical);
-    }
-    Ok(())
+    AccountAddress::from_canonical_bytes(bytes)
+        .map(|_| ())
+        .map_err(AddressAdmissionError::Model)
 }
 
 fn throw_address_error(env: &mut jni::Env<'_>, original: AddressAdmissionError) {
@@ -112,7 +81,8 @@ fn throw_address_error(env: &mut jni::Env<'_>, original: AddressAdmissionError) 
     }
 }
 
-/// Validate the fixed-size account ID and return its exact bytes. Key admission is separate.
+/// Check the commitment structure and return the exact admitted bytes.
+/// A controller key is admitted separately when a caller supplies it.
 ///
 /// # Safety
 /// The JVM must provide the native environment and a valid byte-array handle for this call.
@@ -123,12 +93,9 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
     input: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     crate::platform_jni::with_java_env(env, |env| {
-        let Some(bytes) = read_java_byte_array_bounded(
-            env,
-            &input,
-            "canonicalAccountAddress",
-            MAX_CANONICAL_ADDRESS_BYTES_V1,
-        ) else {
+        let Some(bytes) =
+            read_java_byte_array_bounded(env, &input, "canonicalAccountAddress", ACCOUNT_ID_LEN)
+        else {
             return std::ptr::null_mut();
         };
         let Some(result) = catch_unwind_to_java(env, "canonical account validation", || {
@@ -235,36 +202,51 @@ mod tests {
     }
 
     #[test]
-    fn address_jni_separates_commitment_parsing_from_key_admission() {
-        // The digest is opaque and an unassigned nonzero curve is valid in an ID.
-        let mut id = [0; iroha_data_model::account::commitment::ACCOUNT_ID_LEN];
-        id[0] = 0x04;
-        assert_eq!(
-            validate_canonical_address(&id).unwrap_err().code(),
-            "ERR_INVALID_CURVE_BYTE"
-        );
-        id[1] = 255;
-        validate_canonical_address(&id).unwrap();
-        assert_eq!(
-            validate_canonical_address(&[2, 0, 255, 1, 1])
-                .unwrap_err()
-                .code(),
-            "ERR_INVALID_NORM_VERSION"
-        );
-        let unknown = admit_public_key(255, &[1]).unwrap_err();
+    fn key_admission_keeps_capability_errors_distinct_from_invalid_material() {
+        // Exercise the projection even when every parser is present in this build.
+        let expected = iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::BlsNormal,
+            operation: iroha_crypto::CryptoOperation::ParsePublicKey,
+        };
+        let error =
+            AddressAdmissionError::Model(AccountAddressError::UnsupportedImplementation(expected));
+        assert_eq!(error.code(), "ERR_UNSUPPORTED_IMPLEMENTATION");
+        assert_eq!(error.capability(), Some(expected));
+        let unknown = admit_public_key(255, &[1; 32]).unwrap_err();
         assert_eq!(unknown.code(), "ERR_UNKNOWN_CURVE");
         assert!(unknown.capability().is_none());
         let error = admit_public_key(1, &[0; 32]).unwrap_err();
         assert_eq!(error.code(), "ERR_INVALID_PUBLIC_KEY");
         assert!(error.capability().is_none());
-        assert_eq!(
-            validate_canonical_address(&[]).unwrap_err().code(),
-            "ERR_INVALID_LENGTH"
-        );
     }
 
     #[test]
-    fn multisig_id_fixture_is_accepted_without_byte_normalization() {
+    fn commitments_check_header_then_length_then_curve_without_reading_a_key() {
+        let mut id = [0; ACCOUNT_ID_LEN];
+        id[0] = 0x04;
+        id[1] = 255;
+        validate_canonical_address(&id).expect("opaque ID with an unassigned nonzero curve");
+        id[1] = 0;
+        assert_eq!(
+            validate_canonical_address(&id).unwrap_err().code(),
+            "ERR_INVALID_CURVE_BYTE"
+        );
+        for bytes in [&[][..], &id[..ACCOUNT_ID_LEN - 1], &[4; ACCOUNT_ID_LEN + 1]] {
+            assert_eq!(
+                validate_canonical_address(bytes).unwrap_err().code(),
+                "ERR_INVALID_LENGTH"
+            );
+        }
+        for header in [0x02, 0x0a] {
+            assert_eq!(
+                validate_canonical_address(&[header]).unwrap_err().code(),
+                "ERR_INVALID_NORM_VERSION"
+            );
+        }
+    }
+
+    #[test]
+    fn multisig_commitment_fixtures_are_accepted_without_byte_normalization() {
         let fixture: norito::json::Value = norito::json::from_str(include_str!(
             "../../../../fixtures/account/multisig_wire_v1.json"
         ))
@@ -289,17 +271,15 @@ mod tests {
             (4, [vec![2], vec![0xff; 32]].concat()),
             (3, vec![0xff; 48]),
             (5, vec![0xff; 96]),
-            (2, vec![0; 1952]),
+            (2, vec![0; iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES]),
+            (16, vec![0; iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES]),
+            (17, vec![0; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES]),
             (15, [vec![0, 0, 4], vec![0xff; 64]].concat()),
         ];
         for curve in [10, 11, 12, 13, 14] {
             vectors.push((curve, vec![0xff; if curve < 13 { 64 } else { 128 }]));
         }
-        assert_eq!(vectors.len(), 12);
-        vectors.extend([
-            (16, vec![0; iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES]),
-            (17, vec![0; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES]),
-        ]);
+        assert_eq!(vectors.len(), iroha_crypto::Algorithm::ALL.len() + 1);
         for &algorithm in iroha_crypto::Algorithm::ALL {
             let curve = CurveId::from_algorithm(algorithm).as_u8();
             assert!(vectors.iter().any(|(id, _)| *id == curve), "{algorithm}");
@@ -330,7 +310,5 @@ mod tests {
                 "curve {curve}"
             );
         }
-        assert!(validate_canonical_address(&[]).is_err());
-        assert!(validate_canonical_address(&vec![0; MAX_CANONICAL_ADDRESS_BYTES_V1 + 1]).is_err());
     }
 }

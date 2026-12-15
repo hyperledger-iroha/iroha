@@ -14,17 +14,17 @@ SPEC.loader.exec_module(MODULE)
 def test_parse_metric_value_sums_labeled_samples():
     text = "\n".join(
         [
-            "# HELP pipeline_dag_vertices transactions per block",
-            "pipeline_dag_vertices{lane=\"1\"} 7",
-            "pipeline_dag_vertices{lane=\"2\"} 9",
+            "# HELP sumeragi_global_work_inputs_total inputs per lane",
+            "sumeragi_global_work_inputs_total{lane=\"1\"} 7",
+            "sumeragi_global_work_inputs_total{lane=\"2\"} 9",
         ]
     )
-    assert MODULE.parse_metric_value(text, "pipeline_dag_vertices") == 16.0
+    assert MODULE.parse_metric_value(text, "sumeragi_global_work_inputs_total") == 16.0
 
 
 def test_parse_metric_value_reads_plain_metric():
-    text = "pipeline_dag_vertices 42\n"
-    assert MODULE.parse_metric_value(text, "pipeline_dag_vertices") == 42.0
+    text = "sumeragi_global_work_block_inputs 42\n"
+    assert MODULE.parse_metric_value(text, "sumeragi_global_work_block_inputs") == 42.0
 
 
 def test_extract_status_snapshot_defaults():

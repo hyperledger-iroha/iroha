@@ -118,10 +118,30 @@ public enum PetalWorkKind
 /// <param name="Count">The bands read for <see cref="PetalWorkKind.Bands"/>; one otherwise.</param>
 public readonly record struct PetalWork(PetalWorkKind Kind, int Count = 1);
 
+/// <summary>Display state after one camera capture.</summary>
+public enum PetalScanPhase
+{
+    /// <summary>No card located.</summary>
+    Searching,
+
+    /// <summary>Card located, awaiting a checked beacon.</summary>
+    Synchronizing,
+
+    /// <summary>Locked to a stream, gathering independent atoms.</summary>
+    Receiving,
+
+    /// <summary>Locked, but rank has stopped growing.</summary>
+    Stalled,
+
+    /// <summary>Payload recovered and verified against its CRC.</summary>
+    Complete,
+}
+
 /// <summary>The result of offering one camera frame.</summary>
 public sealed class PetalScanOutcome
 {
     internal PetalScanOutcome(
+        PetalScanPhase phase,
         PetalDecodeError? error,
         string lanes,
         string merged,
@@ -130,6 +150,7 @@ public sealed class PetalScanOutcome
         PetalProgress progress,
         PetalCompletedPayload? completed)
     {
+        Phase = phase;
         Error = error;
         Lanes = lanes;
         Merged = merged;
@@ -138,6 +159,20 @@ public sealed class PetalScanOutcome
         Progress = progress;
         Completed = completed;
     }
+
+    /// <summary>Display state after this capture.</summary>
+    public PetalScanPhase Phase { get; }
+
+    /// <summary>Framing guidance. Applications can localize this using <see cref="Phase"/>.</summary>
+    public string Guidance => Phase switch
+    {
+        PetalScanPhase.Searching => "Fit all four blossoms in view.",
+        PetalScanPhase.Synchronizing => "Hold the card steady and in focus.",
+        PetalScanPhase.Receiving => "Keep the card in view.",
+        PetalScanPhase.Stalled => "Adjust the angle to avoid glare and bring the whole card into focus.",
+        PetalScanPhase.Complete => "Transfer verified.",
+        _ => throw new InvalidOperationException("Unknown scan phase."),
+    };
 
     /// <summary>
     /// Why the frame produced nothing, when it did not.
@@ -244,6 +279,9 @@ public sealed class PetalScanSession
     /// <summary>How long (in milliseconds) a decoded pose stays usable for tracking the next frames.</summary>
     public const long TrackWindowMilliseconds = 500;
 
+    /// <summary>Delay before guiding a user to reframe when rank stops advancing.</summary>
+    public const long StallMilliseconds = 1_500;
+
     /// <summary>Shown frames whose captures are held for merging.</summary>
     public const int MergeWindow = 6;
 
@@ -276,6 +314,7 @@ public sealed class PetalScanSession
     private long? startedMs;
     private long progressMs;
     private int lastRank;
+    private bool captureAccepted = true;
     private uint frames;
     private uint located;
     private uint readable;
@@ -333,9 +372,16 @@ public sealed class PetalScanSession
     public void Reset()
     {
         assembler.Reset();
-        startedMs = null;
-        lastRank = 0;
         lastPose = null;
+        ForgetStream();
+    }
+
+    private void ForgetStream()
+    {
+        startedMs = null;
+        progressMs = 0;
+        lastRank = 0;
+        captureAccepted = true;
         held.Clear();
         ForgetTurns();
     }
@@ -376,31 +422,37 @@ public sealed class PetalScanSession
             var spent = Cost(new PetalWork(followed is not null ? PetalWorkKind.Track : PetalWorkKind.Search), pushStarted);
             var mergesBefore = merges;
             var partStarted = Stopwatch.GetTimestamp();
-            merged = Merge(image, result.Frame);
+            if (captureAccepted)
+                merged = Merge(image, result.Frame);
             if (merges > mergesBefore)
                 spent += Cost(new PetalWork(PetalWorkKind.Merge), partStarted);
-            var bandsBefore = kanaTries;
-            partStarted = Stopwatch.GetTimestamp();
-            kanaLanesRead = Kana(image, result.Frame);
-            var bands = (int)(kanaTries - bandsBefore);
-            if (bands > 0)
-                spent += Cost(new PetalWork(PetalWorkKind.Bands, bands), partStarted);
-            // a capture whose bands read a lane tries the turn lanes only with time to spare (see the
-            // class remarks)
-            if (kanaLanesRead.Length == 0)
+            // A rejected identity can share the active stream's short tag.
+            if (captureAccepted)
             {
-                turnedLanes = Turn(image, result.Frame);
-            }
-            else if (spent + (turnCostMs ?? 2 * spent) <= CaptureBudgetMilliseconds)
-            {
-                var triesBefore = turnTries;
-                turnedLanes = Turn(image, result.Frame);
-                if (turnTries > triesBefore)
-                    spareTurns++;
+                var bandsBefore = kanaTries;
+                partStarted = Stopwatch.GetTimestamp();
+                kanaLanesRead = Kana(image, result.Frame);
+                var bands = (int)(kanaTries - bandsBefore);
+                if (bands > 0)
+                    spent += Cost(new PetalWork(PetalWorkKind.Bands, bands), partStarted);
+                // a capture whose bands read a lane tries the turn lanes only with time to spare (see the
+                // class remarks)
+                if (kanaLanesRead.Length == 0)
+                {
+                    turnedLanes = Turn(image, result.Frame);
+                }
+                else if (spent + (turnCostMs ?? 2 * spent) <= CaptureBudgetMilliseconds)
+                {
+                    var triesBefore = turnTries;
+                    turnedLanes = Turn(image, result.Frame);
+                    if (turnTries > triesBefore)
+                        spareTurns++;
+                }
             }
         }
 
-        if (result.Error is not (PetalDecodeError.NoFinders or PetalDecodeError.UnsupportedImage))
+        var found = result.Error is not (PetalDecodeError.NoFinders or PetalDecodeError.UnsupportedImage);
+        if (found)
             located++;
         var progress = assembler.Progress;
         if (progress.Rank > lastRank || (progress.Meta is not null && startedMs is null))
@@ -410,8 +462,17 @@ public sealed class PetalScanSession
         }
 
         lastRank = progress.Rank;
-        return new PetalScanOutcome(result.Error, lanes, merged, turnedLanes, kanaLanesRead, progress, assembler.TakeCompleted());
+        var phase = PhaseAt(nowMilliseconds, found);
+        return new PetalScanOutcome(phase, result.Error, lanes, merged, turnedLanes, kanaLanesRead, progress, assembler.TakeCompleted());
     }
+
+    internal PetalScanPhase PhaseAt(long nowMilliseconds, bool found) => Progress switch
+    {
+        { Complete: true } => PetalScanPhase.Complete,
+        { Meta: null } => found ? PetalScanPhase.Synchronizing : PetalScanPhase.Searching,
+        _ when Elapsed(nowMilliseconds, progressMs) >= StallMilliseconds => PetalScanPhase.Stalled,
+        _ => PetalScanPhase.Receiving,
+    };
 
     /// <summary>What <paramref name="work"/> cost, given that it started at <paramref name="started"/> (a <see cref="Stopwatch"/> timestamp).</summary>
     private double Cost(PetalWork work, long started) =>
@@ -432,11 +493,10 @@ public sealed class PetalScanSession
         if (lanes.Length > 0)
             readable++;
         var previousMeta = assembler.Progress.Meta;
-        frame.Feed(assembler);
+        captureAccepted = frame.TryFeed(assembler);
         if (previousMeta is not null && assembler.Progress.Meta != previousMeta)
         {
-            held.Clear();
-            ForgetTurns();
+            ForgetStream();
         }
 
         return lanes;
@@ -637,6 +697,7 @@ public sealed class PetalScanSession
             return string.Empty;
         merges++;
         var results = PetalDecoder.MergeFields(item.Evidence, item.Done);
+        var packets = new List<PetalAtomPacket>(PetalLayout.Sectors);
         var merged = string.Empty;
         foreach (var lane in PetalLanes.Fields)
         {
@@ -647,13 +708,17 @@ public sealed class PetalScanSession
             if (packet.Header != shown)
                 continue;
             item.Done[sector] = true;
-            assembler.PushAtoms(packet);
+            packets.Add(packet);
             mergedLanes++;
             merged += PetalLanes.Letter(lane);
         }
 
         if (item.AllDone)
             item.Evidence.Clear();
+        var previousMeta = assembler.Progress.Meta;
+        captureAccepted = assembler.PushPackets(null, packets);
+        if (previousMeta is not null && assembler.Progress.Meta != previousMeta)
+            ForgetStream();
         return merged;
     }
 

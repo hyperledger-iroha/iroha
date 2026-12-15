@@ -949,6 +949,53 @@ fn require_exact_terminal(stdout: &[u8], filter: &str) -> Result<()> {
     );
     Ok(())
 }
+// Never forward either stream or a child error chain. Accept only a single
+// complete marker with a closed vocabulary, even from a failed child.
+fn wallet_failure_marker(stderr: &[u8]) -> Option<&str> {
+    let mut markers = std::str::from_utf8(stderr)
+        .ok()?
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("APS_N16_FAILURE_V1"));
+    let line = markers.next()?.strip_suffix('\n')?;
+    let (phase, category) = line
+        .strip_prefix("APS_N16_FAILURE_V1 phase=")?
+        .split_once(" category=")?;
+    (markers.next().is_none()
+        && matches!(
+            phase,
+            "input"
+                | "initialization"
+                | "finality_read"
+                | "finality_decode"
+                | "finality_verify"
+                | "read_limit"
+                | "context_read"
+                | "context_verify"
+                | "wallet"
+        )
+        && matches!(category, "timeout" | "connection" | "admission" | "other"))
+    .then_some(line)
+}
+
+#[test]
+fn wallet_failure_diagnostics_reject_untrusted_or_ambiguous_output() {
+    let marker = "APS_N16_FAILURE_V1 phase=finality_read category=connection";
+    let stderr = format!("private canary\n{marker}\nmore private text\n");
+    assert_eq!(wallet_failure_marker(stderr.as_bytes()), Some(marker));
+    for invalid in [
+        marker.to_owned(),
+        format!("{marker}\n{marker}\n"),
+        format!("{marker} secret\n"),
+        format!("{marker}\nAPS_N16_FAILURE_V1"),
+        format!("{}\n", marker.replace("connection", "secret")),
+        format!("{}\n", marker.replace("finality_read", "secret")),
+        format!("prefix {marker}\n"),
+    ] {
+        assert_eq!(wallet_failure_marker(invalid.as_bytes()), None);
+    }
+    assert_eq!(wallet_failure_marker(&[255]), None);
+}
+
 // Only the exact ignored test selected by its module may report success.
 pub(super) fn run_child(
     runtime: &tokio::runtime::Runtime,
@@ -992,13 +1039,9 @@ pub(super) fn run_child(
                 stdin.write_all(original).await?;
                 stdin.shutdown().await?;
                 drop(stdin);
-                let status = child.wait().await?;
-                ensure!(status.success(), "fresh cold SDK child failed: {status}");
-                Ok::<_, eyre::Report>(())
+                Ok::<_, eyre::Report>(child.wait().await?)
             };
-            let ((), stdout, stderr) =
-                tokio::try_join!(send_and_wait, read_log(stdout), read_log(stderr))?;
-            Ok::<_, eyre::Report>((stdout, stderr))
+            tokio::try_join!(send_and_wait, read_log(stdout), read_log(stderr))
         })
         .await;
         if !matches!(outcome, Ok(Ok(_))) {
@@ -1009,7 +1052,12 @@ pub(super) fn run_child(
                 .await
                 .wrap_err("cold child cleanup did not reap original process")??;
         }
-        let (stdout, stderr) = outcome.wrap_err("original cold SDK deadline elapsed")??;
+        let (status, stdout, stderr) = outcome.wrap_err("original cold SDK deadline elapsed")??;
+        ensure!(
+            status.success(),
+            "fresh cold SDK child failed: {status} {}",
+            wallet_failure_marker(&stderr).unwrap_or("no diagnostic")
+        );
         require_exact_terminal(&stdout, filter)?;
         Ok::<_, eyre::Report>((pid, stdout, stderr))
     })

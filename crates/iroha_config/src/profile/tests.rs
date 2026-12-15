@@ -77,13 +77,39 @@ fn every_compiled_profile_loads_with_its_identity() {
 }
 
 #[test]
-fn shipping_gossip_profiles_and_execution_overlay_carry_the_default_frame() {
-    let expected = i64::try_from(defaults::network::MAX_PLAINTEXT_FRAME_BYTES.get())
-        .expect("default plaintext frame bound fits the TOML integer");
+fn compiled_validator_key_policy_matches_genesis_and_runtime_defaults() {
+    let genesis =
+        norito::json::to_value(&iroha_data_model::parameter::system::SumeragiParameters::default())
+            .expect("serialize public genesis parameters");
+    let algorithms = defaults::sumeragi::key_allowed_algorithms();
     assert_eq!(
-        i64::try_from(defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get())
-            .expect("default gossip frame bound fits the TOML integer"),
-        expected
+        genesis.as_object().unwrap().get("key_allowed_algorithms"),
+        Some(&norito::json::to_value(&algorithms).unwrap()),
+    );
+    let expected = algorithms
+        .iter()
+        .map(|algorithm| toml::Value::String(algorithm.as_static_str().to_owned()))
+        .collect::<Vec<_>>();
+    for id in ProfileId::ALL {
+        let profile = Profile::compiled(id).unwrap();
+        assert_eq!(
+            value_at(profile.static_config(), "sumeragi.keys.allowed_algorithms")
+                .as_array()
+                .unwrap(),
+            &expected,
+            "{id} must admit the exact committed consensus policy"
+        );
+    }
+}
+
+#[test]
+fn shipping_gossip_profiles_and_execution_overlay_carry_the_default_frame() {
+    let expected = i64::try_from(defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get())
+        .expect("default gossip frame bound fits the TOML integer");
+    assert_eq!(expected, 17 * 1024 * 1024);
+    assert!(
+        defaults::network::MAX_FRAME_BYTES_TX_GOSSIP
+            <= defaults::network::MAX_PLAINTEXT_FRAME_BYTES
     );
     for id in [ProfileId::SoraNexusV1, ProfileId::SoraNexusV1Qual] {
         let profile = Profile::compiled(id).unwrap();
@@ -161,12 +187,6 @@ fn sora_nexus_v1_carries_the_deployed_taira_shape() {
             .collect::<Vec<_>>(),
         ["keys"],
         "the profile binds only the consensus key policy; block limits are chain parameters"
-    );
-    assert_eq!(
-        value_at(profile.static_config(), "sumeragi.keys.allowed_algorithms")
-            .as_array()
-            .unwrap(),
-        &[toml::Value::String("bls_normal".to_owned())]
     );
     assert!(
         profile
@@ -601,6 +621,7 @@ fn digests_are_stable_across_loads_and_formatting() {
 fn digests_are_pinned() {
     let profile = sora();
     // The first-release profile admits complete 17 MiB transaction-gossip frames.
+    // The validator policy admits homogeneous BLS-normal and ML-DSA-65 rosters.
     // Pipeline fee and ZK validity policies belong to committed parameters.
     // The signed staking recipe binds 21-day unbonding and 10000-bps maximum slashing.
     // The root fee policy is part of the signed genesis recipe (`[genesis_recipe.root_fees]`),
@@ -608,7 +629,7 @@ fn digests_are_pinned() {
     // The profile binds the account commitments for custody and keyless roles.
     assert_eq!(
         profile.consensus_digest(4).unwrap().to_string(),
-        "5ba024889d92a78dfd783393d51cbd5d77fc76c34e83e5bb5e6f9295a481f107"
+        "d037c271f2063a250f65ff6632f4e8c3489f0147a066678429eb18242604da77"
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.

@@ -105,15 +105,14 @@ This crate hosts cross-component tests for Iroha.
   `cargo test --locked -p integration_tests --test core_api contracts::ivm_proved::four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state -- --exact --ignored --nocapture --test-threads=1`
   with the same mandatory-network and same-candidate artifact environment. It
   deploys a real Kotodama counter and requires an ordinary authenticated call to
-  increment it on all four validators. Each peer must reject IvmProved with the
-  exact unavailable-execution-relation reason for empty and nonempty claimed
-  overlays and different caller-supplied commitments. Each signed request uses
-  its exact fee quote. Typed admission refusals are distinguished from committed
-  rejections, whose exact signed transaction and result must converge on every
-  peer. A separately Applied barrier and unchanged counter distinguish rejection from
-  transport failure or a stalled network. This does not qualify proof-backed
-  IVM execution: the complete native execution relation and State-owned anchor
-  remain unfinished, and no derive or commitment-binding producer is restored.
+  increment it on all four validators. For empty and nonempty claimed overlays
+  and different caller-supplied commitments, each peer receives a fresh
+  `IvmProved` transaction signed with its exact fee quote. The response must have status
+  400 and exactly one `x-iroha-reject-code` header equal to
+  `PRTRY:PROVED_EXECUTION_UNAVAILABLE`. All four validators must then report the
+  same Applied height for a separate barrier transaction and the counter must
+  still equal one. The complete native execution relation and State-owned
+  finalized anchor remain open.
 - Feature flags: `telemetry` (default), `fault_injection`, `js_host_parity`, `stark-network-tests` (the opt-in STARK and ZK-ACE network suites; it adds their prover and conformance-fixture dependencies and no daemon feature, because native STARK/FRI verification is compiled into every build), and the non-shipping `privacy-release-evidence` gate. Enable with `cargo test -p integration_tests --features "<feature list>"`.
 - The `js_host_parity` local test runs the Rust fetch owner, the actual Node module through the SDK's authenticated native loader, and the actual C ABI through `ctypes`. Build the current JavaScript native artifact first, then select the rebuilt host bridge directory with `IROHA_NATIVE_LIBRARY_PATH=/absolute/bridge/directory cargo test -p integration_tests --features js_host_parity --test nexus_and_streaming orchestrator_parity_across_runtimes`. `IROHA_PARITY_NODE` and `IROHA_PARITY_PYTHON` can select installed runtimes; absent or stale native artifacts fail the test. Comparisons cover payload bytes, scoreboard weights/eligibility, provider reports, receipts and native-call timing, excluding process startup.
 - Norito FEC parity, missing-chunk recovery and corruption tests run in the ordinary `nexus_and_streaming` harness using its local GF(256) helpers; no optional external Reed–Solomon dependency is needed.
@@ -356,16 +355,23 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to its absolute path,
   `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and `RAYON_NUM_THREADS=8`.
   Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_wallet_pool_reuse -- --ignored --exact --nocapture --test-threads=1`.
-  On Unix this starts 16 validators and performs five settlements on the same
-  three pools. Wallet steps and payment preparation give SDK context reads an
-  absolute deadline capped by the remaining case budget and the 300 s finality
-  timeout. A rate-limited read can honor `Retry-After` within that deadline.
+  On Unix this starts 16 validators and 16 separate wallet processes for five
+  settlements on the same three pools. Each payment has a fresh post-Finalize
+  scan to verify the append order and full frontier before change can be reused.
+  Wallet steps and payment preparation retain the 300 s finality timeout and
+  remaining case budget. Every finality GET, including a permitted retry after
+  a typed capacity refusal, counts against the same 64 reads for that scan.
   Before approving each leg the auditor waits for all four committee members
   to present the same signed view at the selected height, then checks each
   member's audited proof. This observation uses the original payment deadline.
   Eleven `APS_N16_V1` records report reopened wallet positions.
   Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
   effects. Require the test to pass after the final recipient scans the history.
+  For repeated runs, set `IROHA_TEST_NETWORK_START_ATTEMPTS=1` and run the exact
+  test once per empty private temporary directory with the same two binaries.
+  Count every attempt, including startup failures. Record only public counters
+  and closed failure categories. A failed wallet child can report its phase
+  and category in `APS_N16_FAILURE_V1`. Keep its private streams out of reports.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

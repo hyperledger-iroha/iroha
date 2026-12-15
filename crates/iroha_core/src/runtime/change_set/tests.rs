@@ -1,5 +1,9 @@
 //! Change-set admission, attestation and activation readiness.
 
+mod height_committee;
+mod scheduling_window;
+mod support_window;
+
 use std::collections::BTreeMap;
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
@@ -13,7 +17,10 @@ use iroha_data_model::{
 };
 use mv::storage::Storage;
 
-use super::{test_support, *};
+use super::{
+    test_support::{self, support_validators as validators},
+    *,
+};
 use crate::runtime::release_catalog;
 
 fn network() -> NetworkId {
@@ -267,6 +274,7 @@ fn a_change_set_meets_the_selection_scheduled_changes_leave() {
     scheduled.insert(
         first_id,
         ChangeSetRecordV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             change_set: first.clone(),
             status: ChangeSetStatusV1::Scheduled,
             proposed_ms: 0,
@@ -300,6 +308,7 @@ fn a_change_set_meets_the_selection_scheduled_changes_leave() {
 
 fn record(change: ChangeSetV1) -> ChangeSetRecordV1 {
     ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change,
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 1_000,
@@ -310,18 +319,13 @@ fn record(change: ChangeSetV1) -> ChangeSetRecordV1 {
     }
 }
 
-fn attest(
-    change: &ChangeSetV1,
-    committee: &[PublicKey],
-    pair: &KeyPair,
-) -> SignedSupportAttestationV1 {
+fn attest(change: &ChangeSetV1, pair: &KeyPair) -> SignedSupportAttestationV1 {
     SupportAttestationV1 {
         network: change.network,
         root: change.root,
         change_set: change.id().unwrap(),
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(committee).unwrap(),
         tested_checkpoint: 90,
         valid_from: 100,
         valid_until: 1_000,
@@ -345,7 +349,7 @@ fn activation_needs_every_validator_and_the_notice() {
     let id = change.id().unwrap();
     let mut record = record(change.clone());
     for pair in &validators[..3] {
-        let signed = attest(&change, &committee, pair);
+        let signed = attest(&change, pair);
         check_attestation(&record, id, &signed, &committee).expect("valid attestation");
         record_attestation(&mut record, signed);
     }
@@ -353,7 +357,7 @@ fn activation_needs_every_validator_and_the_notice() {
         !ready(&record, id, 200, 10_000, &committee),
         "three of four"
     );
-    let last = attest(&change, &committee, &validators[3]);
+    let last = attest(&change, &validators[3]);
     record_attestation(&mut record, last.clone());
     record_attestation(&mut record, last);
     assert_eq!(
@@ -372,25 +376,112 @@ fn activation_needs_every_validator_and_the_notice() {
     );
 
     let outsider = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+    assert!(check_attestation(&record, id, &attest(&change, &outsider), &committee).is_err());
+}
+
+fn keys(pairs: &[&KeyPair]) -> Vec<PublicKey> {
+    pairs.iter().map(|pair| pair.public_key().clone()).collect()
+}
+
+#[test]
+fn retained_attestation_activates_after_rotation() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let before = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let mut record = record(change.clone());
+    for pair in &pairs[..4] {
+        let signed = attest(&change, pair);
+        check_attestation(&record, id, &signed, &before).expect("member of the sitting committee");
+        record_attestation(&mut record, signed);
+    }
+    assert!(ready(&record, id, 200, 10_000, &before));
     assert!(
-        check_attestation(
-            &record,
-            id,
-            &attest(&change, &committee, &outsider),
-            &committee
-        )
-        .is_err()
+        !ready(&record, id, 200, 10_000, &after),
+        "the rotated-in member has not attested yet"
     );
-    let rotated = &committee[1..];
+    assert_eq!(
+        missing_supporters(&after, &record.attestations, id, 200),
+        vec![pairs[4].public_key().clone()],
+        "the three continuing members keep their support"
+    );
+    let joined = attest(&change, &pairs[4]);
+    check_attestation(&record, id, &joined, &after).expect("member of the rotated committee");
+    record_attestation(&mut record, joined);
+    assert!(ready(&record, id, 200, 10_000, &after));
+    assert_eq!(
+        record.attestations.len(),
+        5,
+        "the departed member's row stays, counting for nothing"
+    );
+}
+
+#[test]
+fn joining_key_is_admitted_only_in_the_supplied_roster() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let before = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let record = record(change.clone());
+    let joined = attest(&change, &pairs[4]);
     assert!(
-        check_attestation(
-            &record,
-            id,
-            &attest(&change, rotated, &validators[1]),
-            &committee
-        )
-        .is_err(),
-        "an attestation for another committee does not count"
+        check_attestation(&record, id, &joined, &before).is_err(),
+        "not yet a member"
+    );
+    check_attestation(&record, id, &joined, &after).expect("member of the supplied roster");
+}
+
+#[test]
+fn non_member_attestation_is_refused() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let mut record = record(change.clone());
+    let departed = attest(&change, &pairs[3]);
+    let refusal = check_attestation(&record, id, &departed, &after)
+        .expect_err("a departed member cannot attest")
+        .to_string();
+    assert!(
+        refusal.contains("not in the current committee"),
+        "{refusal}"
+    );
+    record_attestation(&mut record, departed);
+    for pair in [&pairs[0], &pairs[1], &pairs[2]] {
+        record_attestation(&mut record, attest(&change, pair));
+    }
+    assert!(
+        !ready(&record, id, 200, 10_000, &after),
+        "a recorded non-member signature does not stand in for a member"
+    );
+}
+
+#[test]
+fn attestation_for_another_change_set_is_refused() {
+    let committee = keys(&validators().iter().collect::<Vec<_>>());
+    let change = add_instruction(200);
+    let other = add_instruction(201);
+    let id = change.id().unwrap();
+    let record = record(change);
+    let foreign = attest(&other, &validators()[0]);
+    let refusal = check_attestation(&record, id, &foreign, &committee)
+        .expect_err("names another change set")
+        .to_string();
+    assert!(refusal.contains("another change set"), "{refusal}");
+    let mut expired = attest(&record.change_set, &validators()[0]).attestation;
+    expired.valid_until = 200;
+    let expired = expired.sign(validators()[0].private_key()).unwrap();
+    assert!(
+        check_attestation(&record, id, &expired, &committee).is_err(),
+        "it must count at the effective height"
     );
 }
 
@@ -411,17 +502,10 @@ fn restricting_takes_the_disable_notice() {
     };
 }
 
-fn validators() -> Vec<KeyPair> {
-    (1..=4)
-        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
-        .collect()
-}
-
-/// A State whose committee is `validators` and whose World records `change` as scheduled,
-/// attested by the first `attesting` validators.
+/// Schedule `change` with evidence from the first `attesting` signers.
 fn scheduled_state(
     change: &ChangeSetV1,
-    validators: &[KeyPair],
+    signers: &[KeyPair],
     attesting: usize,
 ) -> crate::state::State {
     let state = crate::state::State::new_for_testing(
@@ -429,26 +513,12 @@ fn scheduled_state(
         crate::kura::Kura::blank_kura_for_testing(),
         crate::query::store::LiveQueryStore::start_test(),
     );
-    let committee: Vec<PublicKey> = validators
-        .iter()
-        .map(|pair| pair.public_key().clone())
-        .collect();
-    {
-        let mut topology = state.commit_topology.block();
-        topology.clear();
-        topology.extend(
-            committee
-                .iter()
-                .cloned()
-                .map(iroha_model_base::peer::PeerId::new),
-        );
-        topology.commit();
-    }
+    test_support::install_support_committee(&state, change.effective_height);
     let mut scheduled = record(change.clone());
     scheduled.proposed_ms = 0;
     scheduled.approved_ms = 0;
-    for pair in &validators[..attesting] {
-        record_attestation(&mut scheduled, attest(change, &committee, pair));
+    for pair in &signers[..attesting] {
+        record_attestation(&mut scheduled, attest(change, pair));
     }
     let mut change_sets = state.world.runtime_change_sets.block();
     change_sets.insert(change.id().unwrap(), scheduled);
@@ -551,6 +621,35 @@ fn block_start_lapses_a_change_set_without_every_validator() {
         baseline(),
         "a lapsed change set never applies"
     );
+}
+
+#[test]
+fn lapse_reason_names_each_missing_member() {
+    let pairs: Vec<KeyPair> = (1..=6)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let change = test_support::deprecate_baseline_bundle(network(), 150);
+    let id = change.id().unwrap();
+    let state = scheduled_state(&change, &pairs[..4], 4);
+    let committee = keys(&[&pairs[0], &pairs[1], &pairs[4], &pairs[5]]);
+    let mut block = state.try_block(header_at(149)).expect("block start");
+    let tx = block.transaction();
+    let reason = lapse_reason(&tx.world, id, 150, 10_000, &committee).expect("unsupported");
+    for missing in [&pairs[4], &pairs[5]] {
+        assert!(
+            reason.contains(&missing.public_key().to_string()),
+            "{reason} names {}",
+            missing.public_key()
+        );
+    }
+    for retained in [&pairs[0], &pairs[1]] {
+        assert!(
+            !reason.contains(&retained.public_key().to_string()),
+            "continuing members keep their support: {reason}"
+        );
+    }
+    let full = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    assert_eq!(lapse_reason(&tx.world, id, 150, 10_000, &full), None);
 }
 
 #[test]
@@ -1300,7 +1399,9 @@ fn borrowed_ordered_timeline_matches_existing_successor_and_refuses_noncanonical
     let id = follow.id().unwrap();
     let borrowed: Vec<_> = scheduled.iter().collect();
     assert_eq!(
-        successor_from_ordered_records(&follow, id, &current, &borrowed, &lookup).unwrap(),
+        successor_from_ordered_records(&follow, id, &current, &borrowed, &lookup)
+            .unwrap()
+            .selection,
         successor(&follow, id, &current, &scheduled, &lookup).unwrap(),
     );
     let mut duplicate = borrowed.clone();

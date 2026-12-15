@@ -1363,7 +1363,7 @@ mod committed_crypto_policy_admission {
         let expiring = build("expiring input", before, window);
         let early_offset = window
             .checked_sub(Duration::from_millis(500))
-            .expect("the early input must cross the drift bound within the window");
+            .expect("the batch window exceeds the half-second margin");
         let early = build(
             "early input",
             before + admission.max_clock_drift + early_offset,

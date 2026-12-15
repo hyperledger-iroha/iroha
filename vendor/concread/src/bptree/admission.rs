@@ -1442,6 +1442,7 @@ where
     /// not advanced, so an untouched checkpoint costs no copy-on-write generation
     /// and no work to apply or abort. Only untracked writers defer, because
     /// prepaid planning observes the cursor generation before an edit.
+    #[inline]
     pub fn deferred_checkpoint(&mut self) -> Result<BptreeMapCheckpoint<'_, K, V>, PlanningError> {
         crate::internals::bptree::cursor::CursorCheckpoint::new_deferred(self.inner.as_mut())
             .map(|inner| BptreeMapCheckpoint { inner })

@@ -359,8 +359,9 @@ fn try_exact_uninit_box<T>(len: usize) -> Result<ExactRowStorage<T>, Error> {
         // SAFETY: `layout` describes exactly `len` consecutive slots. Null is
         // handled before ownership is constructed; `Box` later deallocates the
         // identical slice layout.
-        NonNull::new(unsafe { alloc(layout).cast::<MaybeUninit<T>>() })
-            .ok_or(Error::CapacityLimit)?
+        crate::execution_attempt::query_allocation(|| {
+            NonNull::new(unsafe { alloc(layout).cast::<MaybeUninit<T>>() })
+        })?
     };
     let slice = core::ptr::slice_from_raw_parts_mut(allocation.as_ptr(), len);
     // SAFETY: `slice` is the exact allocation above (or the aligned dangling

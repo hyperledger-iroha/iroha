@@ -10,7 +10,7 @@ use iroha_data_model::nexus::{
     PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedSettlementIntentV1, PrivateSettlementAuditApprovalV1,
     PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPolicyV1,
     PrivateSettlementAuthorityCatalogV1, PrivateSettlementCommitteeAuthorityV1,
-    PrivateSettlementPoolKeyV1, PrivateSettlementSidecarAvailabilityBodyV1,
+    PrivateSettlementPoolKeyV1, PrivateSettlementSidecarAvailabilityBodyV1, SwapPoolConfigV1,
     priced_authority_for_leg_v1, private_settlement_sidecar_material_bytes_len_v1,
     private_settlement_sidecar_material_digest_v1, validate_priced_authority_catalog_v1,
     validate_private_settlement_authority_cryptography_v1,
@@ -23,9 +23,9 @@ use super::{
     auditor::priced_approval_body_v1,
     committee::{
         PricedCommitteeRefusalV1, PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1,
-        check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
+        check_priced_note_for_vote_v1, check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
     },
-    planner::{PricedLegKeysSeenV1, PrivateSwapLedgerReadV1, plan_note_leg_v1},
+    planner::{PricedExecutionContextV1, PrivateSwapLedgerReadV1},
     protocol::{Apx1PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
@@ -41,6 +41,44 @@ const SIGNATURE_DOMAIN: &[u8] =
     b"iroha:nexus:priced-private-settlement:availability-signature:v1\0";
 const CERTIFICATE_DOMAIN: &[u8] =
     b"iroha:nexus:priced-private-settlement:availability-certificate:v1\0";
+
+/// Only the native availability check below can mint this local verification.
+pub(crate) struct VerifiedPricedProofsV1(Hash);
+
+impl VerifiedPricedProofsV1 {
+    /// Consume a successful check after the second live view and durable admission.
+    pub(crate) fn into_key(self) -> Hash {
+        self.0
+    }
+}
+
+/// The two addresses cover every byte of both wires, their public statements
+/// and the restricted delta. They must be computed from the actual objects,
+/// never copied from a certificate or a manifest. The remaining arguments
+/// bind the validator's identity and the exact native verifier inputs.
+pub(super) fn priced_proof_key_v1(
+    member: &PeerId,
+    context: &PricedExecutionContextV1,
+    intent: &PricedSettlementIntentV1,
+    config: &SwapPoolConfigV1,
+    shared: Hash,
+    local: Hash,
+) -> Option<Hash> {
+    // Fixed-width fields only. Encoding failure disables reuse.
+    let member = Hash::new(norito::encode_canonical(member).ok()?);
+    let intent = Hash::new(norito::encode_canonical(intent).ok()?);
+    let config = Hash::new(norito::encode_canonical(config).ok()?);
+    Some(Hash::new_from_chunks(&[
+        b"iroha:nexus:priced-private-settlement:verified-apx1-apz1:v1\0".as_slice(),
+        member.as_ref(),
+        context.network_id.as_bytes(),
+        &context.position.height.to_le_bytes(),
+        intent.as_ref(),
+        config.as_ref(),
+        shared.as_ref(),
+        local.as_ref(),
+    ]))
+}
 
 /// The certificate-free request for a single committee. It contains no other
 /// leg's ciphertext capsule, proof, audit policy or approvals.
@@ -98,7 +136,8 @@ pub struct PricedAvailabilityCertificateV1 {
 }
 
 /// Restricted evidence supplied to the local Prepare signer.
-#[derive(Clone)]
+#[derive(Clone, Decode, Encode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::private_swap::PricedPrepareEvidenceV1")]
 pub struct PricedPrepareEvidenceV1 {
     /// Governed audit policy.
     pub policy: PrivateSettlementAuditPolicyV1,
@@ -393,7 +432,7 @@ impl PricedAvailabilityRequestV1<'_> {
         Ok((body, authority))
     }
 
-    /// Only issue shares over a live predecessor and unspent payment inputs.
+    /// Require a live book predecessor, a fresh retained anchor and unspent inputs.
     pub(crate) fn check_head(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
         let refused = Error::Rejected;
         let material = &self.intent.material;
@@ -429,21 +468,15 @@ impl PricedAvailabilityRequestV1<'_> {
         {
             return Err(refused);
         }
-        plan_note_leg_v1(
-            ledger,
-            material,
-            self.intent.bundle_id.0,
-            self.local.statement.leg_ordinal,
-            &self.local.delta,
-            height,
-            Hash::prehashed([0; Hash::LENGTH]),
-            &mut PricedLegKeysSeenV1::default(),
-        )
-        .map_err(|_| refused)?;
-        Ok(())
+        check_priced_note_for_vote_v1(ledger, self.intent, &self.local.delta, height)
+            .map_err(|_| refused)
     }
 
-    pub(crate) fn verify_proofs(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
+    pub(crate) fn verify_proofs(
+        &self,
+        view: &PricedCommitteeViewV1<'_, '_>,
+        member: &PeerId,
+    ) -> Result<Option<VerifiedPricedProofsV1>, Error> {
         let pool = view
             .ledger
             .swap_pool(&self.intent.swap.pool_id)
@@ -462,7 +495,21 @@ impl PricedAvailabilityRequestV1<'_> {
             view.context.position.height,
             &self.local.apz_proof,
         )
-        .map_err(|e| PricedCommitteeRefusalV1::LegProof(e).redact())
+        .map_err(|e| PricedCommitteeRefusalV1::LegProof(e).redact())?;
+        // Hash the same immutable objects just verified. A missing memory entry
+        // is harmless: Prepare runs both native verifiers on a miss.
+        let (Ok(shared), Ok(local)) = (self.shared.digest(), self.local.digest()) else {
+            return Ok(None);
+        };
+        Ok(priced_proof_key_v1(
+            member,
+            &view.context,
+            self.intent,
+            &pool.config,
+            shared,
+            local,
+        )
+        .map(VerifiedPricedProofsV1))
     }
 }
 

@@ -298,6 +298,48 @@ pub fn private_settlement_funding_path_v1(
     })
 }
 
+/// Verify a temporary funding append against the leg's retained pool root.
+///
+/// The same path must open the next empty leaf under the anchor and the
+/// funded commitment under the membership root. The canonical prefix at
+/// that position has occupied left siblings and empty right siblings.
+/// Subsequent appends to the ledger do not change either opening.
+///
+/// # Errors
+/// Rejects invalid namespaces, zero commitments, non-prefix paths or
+/// a mismatch with either root.
+pub fn verify_private_settlement_funding_path_v1(
+    namespace: PrivacyRuntimeNamespaceV1,
+    anchor: PrivacyRootV1,
+    funding: &iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1,
+) -> Result<(), ProofManagedAccumulatorErrorV1> {
+    let mut empty = NoteTreeNodeV1::empty_leaf();
+    let mut original = empty.clone();
+    let mut funded = commitment_leaf_v1(namespace, funding.commitment, 0)?;
+    for (height, sibling) in funding.path.iter().enumerate() {
+        let level = Level::from(height as u8);
+        let sibling = NoteTreeNodeV1(*sibling);
+        let sibling_on_right = funding.position & (1 << height) == 0;
+        if (sibling == empty) != sibling_on_right {
+            return Err(ProofManagedAccumulatorErrorV1::FrontierShape);
+        }
+        let ascend = |child: &NoteTreeNodeV1| {
+            if sibling_on_right {
+                NoteTreeNodeV1::combine(level, child, &sibling)
+            } else {
+                NoteTreeNodeV1::combine(level, &sibling, child)
+            }
+        };
+        original = ascend(&original);
+        funded = ascend(&funded);
+        empty = NoteTreeNodeV1::combine(level, &empty, &empty);
+    }
+    if PrivacyRootV1::new(original.0) != anchor || PrivacyRootV1::new(funded.0) != funding.root {
+        return Err(ProofManagedAccumulatorErrorV1::RootMismatch);
+    }
+    Ok(())
+}
+
 /// Return the unique depth-32 authentication path for the sole leaf in a
 /// canonical proof-managed frontier.
 ///
@@ -522,6 +564,82 @@ mod tests {
                 program_id: PrivacyProgramIdV1::new([0x42; 32]),
             }),
         )
+    }
+    #[test]
+    fn account_funding_append_binds_the_retained_prefix_and_both_roots() {
+        use ProofManagedAccumulatorErrorV1::{FrontierShape, RootMismatch};
+        use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+
+        let namespace = ivm_namespace();
+        let mut frontier = build_proof_managed_frontier_v1(namespace, &[commitment(1)]).unwrap();
+        for value in 2..=18 {
+            let anchor = frontier.root;
+            let next = commitment(value);
+            let temporary = private_settlement_funding_path_v1(
+                namespace,
+                frontier.tree_size,
+                frontier.leaf,
+                &frontier.ommers,
+                anchor,
+                next,
+            )
+            .unwrap();
+            let funding = PrivateSettlementFundingRootV1 {
+                batch_digest: iroha_crypto::Hash::new([0x41]),
+                commitment: next,
+                retirement_nonce: [0x43; 32],
+                root: temporary.root,
+                position: temporary.position,
+                path: temporary.path,
+            };
+            frontier = append_proof_managed_commitments_v1(
+                namespace,
+                frontier.tree_size,
+                frontier.leaf,
+                &frontier.ommers,
+                anchor,
+                &[commitment(value + 32)],
+            )
+            .unwrap();
+            let verify = |candidate: &PrivateSettlementFundingRootV1| {
+                verify_private_settlement_funding_path_v1(namespace, anchor, candidate)
+            };
+            assert_eq!(verify(&funding), Ok(()));
+            assert_eq!(
+                verify_private_settlement_funding_path_v1(namespace, frontier.root, &funding),
+                Err(RootMismatch)
+            );
+            assert_eq!(
+                verify(&PrivateSettlementFundingRootV1 {
+                    root: frontier.root,
+                    ..funding
+                }),
+                Err(RootMismatch)
+            );
+            assert_eq!(
+                verify(&PrivateSettlementFundingRootV1 {
+                    commitment: commitment(value + 32),
+                    ..funding
+                }),
+                Err(RootMismatch)
+            );
+            assert_eq!(
+                verify(&PrivateSettlementFundingRootV1 {
+                    position: funding.position ^ 1,
+                    ..funding
+                }),
+                Err(FrontierShape)
+            );
+            let mut altered = funding;
+            altered.path[31][0] ^= 1;
+            assert_eq!(verify(&altered), Err(FrontierShape));
+            let left = funding.position.trailing_zeros() as usize;
+            altered = funding;
+            altered.path[left][0] ^= 1;
+            assert_eq!(verify(&altered), Err(RootMismatch));
+            altered.path[left] = NoteTreeNodeV1::empty_root(Level::from(left as u8)).0;
+            assert_eq!(verify(&altered), Err(FrontierShape));
+        }
     }
     #[test]
     fn account_funding_overlay_rewrites_exactly_the_changed_prior_subtree() {

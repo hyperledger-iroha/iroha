@@ -847,6 +847,94 @@ mod tests {
         });
     }
 
+    #[test]
+    fn restart_rejects_oversized_unused_beneficiary_roots_and_owner_revisions() {
+        use iroha_data_model::validation_fee_rewards::{
+            ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
+            validation_fee_beneficiary_alias_key, validation_fee_beneficiary_revision_key,
+        };
+        // Multisig membership does not change the 50-byte ID. Model a corrupt
+        // stored record by extending just the counted identity, keeping the
+        // real schema, field order, framing, and checksum. Check both payload
+        // projections against their canonical records before changing the ID.
+        #[derive(norito::SerializePayload)]
+        struct AliasFields(AccountId, Vec<u8>);
+        #[derive(norito::SerializePayload)]
+        struct RevisionFields(AccountId, u64, AccountId, Option<Vec<u8>>, u64);
+
+        fn frame<T: norito::core::NoritoSerialize>(
+            fields: &impl norito::SerializePayload,
+        ) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            norito::core::write_canonical_payload_bounded::<T, _, _, _>(
+                fields,
+                &mut bytes,
+                norito::core::EncodeWorkLimits {
+                    max_frame_bytes: 1024,
+                    max_byte_visits: 1 << 16,
+                    max_operations: 1 << 16,
+                    max_depth: 32,
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            bytes
+        }
+
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            let beneficiary = multisig(99, 16);
+            let mut bytes = beneficiary.id_bytes().as_bytes().to_vec();
+            let alias = ValidationFeeRewardBeneficiaryAlias {
+                account_id: ALICE_ID.clone(),
+                beneficiary_id: beneficiary.clone(),
+            };
+            let revision = ValidationFeeRewardBeneficiaryRevision {
+                beneficiary_id: ALICE_ID.clone(),
+                revision: 1,
+                account_id: ALICE_ID.clone(),
+                previous_account_id: Some(beneficiary),
+                authorized_at_height: stx.block_height(),
+            };
+            let alias_frame = |id| {
+                frame::<ValidationFeeRewardBeneficiaryAlias>(&AliasFields(
+                    alias.account_id.clone(),
+                    id,
+                ))
+            };
+            let revision_frame = |id| {
+                frame::<ValidationFeeRewardBeneficiaryRevision>(&RevisionFields(
+                    revision.beneficiary_id.clone(),
+                    revision.revision,
+                    revision.account_id.clone(),
+                    Some(id),
+                    revision.authorized_at_height,
+                ))
+            };
+            assert_eq!(
+                alias_frame(bytes.clone()),
+                norito::to_bytes(&alias).unwrap()
+            );
+            assert_eq!(
+                revision_frame(bytes.clone()),
+                norito::to_bytes(&revision).unwrap()
+            );
+            bytes.resize(257, 0);
+            let alias_key = validation_fee_beneficiary_alias_key(&binding, &ALICE_ID).unwrap();
+            stx.world
+                .smart_contract_state
+                .insert(alias_key.clone(), alias_frame(bytes.clone()));
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            assert!(beneficiary::ensure(stx, &binding, &ALICE_ID).is_err());
+            stx.world.smart_contract_state.remove(alias_key);
+            stx.world.smart_contract_state.insert(
+                validation_fee_beneficiary_revision_key(&binding, &ALICE_ID, 1).unwrap(),
+                revision_frame(bytes),
+            );
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+        });
+    }
+
     fn page() -> ValidationFeeExposurePage {
         ValidationFeeExposurePage {
             earning_period_start_ms: 0,

@@ -932,6 +932,7 @@ mod tests {
 
     fn execution_policy_hash(config: &Root) -> [u8; 32] {
         execution_policy_digest_v1(
+            &config.common.chain,
             &config.pipeline,
             &config.oracle,
             &config.fraud_monitoring,
@@ -1008,6 +1009,94 @@ mod tests {
     }
 
     #[test]
+    fn execution_policy_binds_parliament_tle_limits_and_public_provider_identity() {
+        let mut baseline = super::sora_profile_tests::minimal_root();
+        let unbound = execution_policy_hash(&baseline);
+        baseline
+            .gov
+            .parliament_tle_partial_release_signer_provider_handle =
+            Some("software://iroha/parliament-tle/primary".into());
+        baseline
+            .gov
+            .parliament_tle_partial_release_signer_provider_revision = Some(1);
+        baseline
+            .gov
+            .parliament_tle_partial_release_signer_provider_policy_digest = Some([7; 32]);
+        let expected = execution_policy_hash(&baseline);
+        assert_ne!(unbound, expected, "provider presence");
+        let check = |field, alter: fn(&mut Governance)| {
+            let mut changed = baseline.clone();
+            alter(&mut changed.gov);
+            assert_ne!(execution_policy_hash(&changed), expected, "{field}");
+        };
+        check("session lifetime", |gov| {
+            gov.parliament_tle_key_lifecycle.session_lifetime_blocks += 1;
+        });
+        check("fresh ballots", |gov| {
+            gov.parliament_tle_key_lifecycle
+                .max_fresh_ballots_per_session += 1;
+        });
+        check("provider handle", |gov| {
+            gov.parliament_tle_partial_release_signer_provider_handle =
+                Some("software://iroha/parliament-tle/secondary".into());
+        });
+        check("provider revision", |gov| {
+            gov.parliament_tle_partial_release_signer_provider_revision = Some(2);
+        });
+        check("provider policy", |gov| {
+            gov.parliament_tle_partial_release_signer_provider_policy_digest = Some([8; 32]);
+        });
+    }
+
+    #[test]
+    fn execution_policy_binds_governance_sequences_as_stored_in_state() {
+        let mut baseline = super::sora_profile_tests::minimal_root();
+        let first = Hash::new("first");
+        let second = Hash::new("second");
+        let viral = &mut baseline.gov.viral_incentives;
+        viral.deny_uaids = vec![
+            UniversalAccountId::from_hash(first),
+            UniversalAccountId::from_hash(second),
+        ];
+        viral.deny_binding_digests = vec![first, second];
+        let telemetry = &mut baseline.gov.sorafs_telemetry;
+        let account = viral.incentive_pool_account.clone();
+        telemetry.submitters = vec![account.clone()];
+        let provider = ProviderId::new([1; 32]);
+        telemetry
+            .per_provider_submitters
+            .insert(provider, vec![account.clone()]);
+
+        let expected = execution_policy_hash(&baseline);
+        let mut changed = baseline.clone();
+        changed.gov.viral_incentives.deny_uaids.reverse();
+        assert_ne!(execution_policy_hash(&changed), expected, "UAID order");
+        let mut changed = baseline.clone();
+        changed.gov.viral_incentives.deny_binding_digests.reverse();
+        assert_ne!(execution_policy_hash(&changed), expected, "digest order");
+        let mut changed = baseline.clone();
+        changed
+            .gov
+            .sorafs_telemetry
+            .submitters
+            .push(account.clone());
+        assert_ne!(execution_policy_hash(&changed), expected, "submitter count");
+        let mut changed = baseline;
+        changed
+            .gov
+            .sorafs_telemetry
+            .per_provider_submitters
+            .get_mut(&provider)
+            .unwrap()
+            .push(account);
+        assert_ne!(
+            execution_policy_hash(&changed),
+            expected,
+            "provider submitter count"
+        );
+    }
+
+    #[test]
     fn execution_policy_digest_binds_every_process_local_decision_family() {
         let baseline = super::sora_profile_tests::minimal_root();
         let expected = execution_policy_hash(&baseline);
@@ -1018,6 +1107,9 @@ mod tests {
                 "{label} must change the execution-policy identity"
             );
         };
+        let mut changed = baseline.clone();
+        changed.common.chain = ChainId::from("another-chain");
+        assert_changed("chain identity", changed);
         let mut changed = baseline.clone();
         changed.pipeline.overlay_max_bytes = changed.pipeline.overlay_max_bytes.saturating_add(1);
         assert_changed("pipeline validity policy", changed);
@@ -1094,6 +1186,7 @@ mod tests {
         ] {
             assert_ne!(
                 execution_policy_digest_v1(
+                    &fixed.common.chain,
                     &fixed.pipeline,
                     &fixed.oracle,
                     &fixed.fraud_monitoring,

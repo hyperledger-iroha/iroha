@@ -2,7 +2,7 @@
 //!
 //! The decoder locates the corner finders (four, or three with the fourth
 //! inferred), derives a pose for each orientation hypothesis, ranks the
-//! orientations by how well the ring gates line up (lane `D` must check out),
+//! orientations by how well the ring gates line up,
 //! then reads the dots and the petal field. Every petal is one bit: its level,
 //! normalised by the finder levels, is compared with a threshold computed for its
 //! codeword and colour class (the petals inside the `天` are lighter than the pink
@@ -123,13 +123,15 @@ impl DecodedFrame {
         self.d.as_ref().and_then(|lane| parse_d_lane(&lane.data))
     }
 
-    /// The beacon, when lane `D` decoded on a beacon frame.
+    /// First checked beacon, preferring the rings when both copies are readable.
     #[must_use]
     pub fn beacon(&self) -> Option<Beacon> {
-        match self.d_lane()? {
-            DLane::Beacon(beacon) => Some(beacon),
-            DLane::Atoms(_) => None,
+        if let Some(DLane::Beacon(beacon)) = self.d_lane() {
+            return Some(beacon);
         }
+        Lane::FIELDS
+            .into_iter()
+            .find_map(|lane| parse_atom_lane(lane, &self.lane(lane)?.data)?.beacon)
     }
 
     /// Atom packets from every lane that decoded.
@@ -147,14 +149,11 @@ impl DecodedFrame {
 
     /// Offers everything this frame carries to `assembler`.
     pub fn feed(&self, assembler: &mut StreamAssembler) {
-        if let Some(lane) = self.d_lane() {
-            assembler.push_d_lane(&lane);
-        }
-        for lane in Lane::FIELDS {
-            if let Some(packet) = self.lane(lane).and_then(|r| parse_atom_lane(lane, &r.data)) {
-                assembler.push_atoms(&packet);
-            }
-        }
+        let ring = match self.d_lane() {
+            Some(DLane::Beacon(beacon)) => Some(beacon),
+            _ => None,
+        };
+        assembler.push_packets(ring, &self.atom_packets());
     }
 }
 
@@ -776,8 +775,7 @@ fn is_decodable(image: &Luma, options: &DecodeOptions) -> bool {
 /// Tries the finder candidates of [`candidates`] in order and returns the first
 /// that reads. For each, the orientation hypotheses (four quarter turns,
 /// optionally mirrored) are ranked by the ring gates; lane `D` is tried under the
-/// best three whose gate score is at least 0.2, then the field lanes under the best
-/// four.
+/// best three whose gate score is at least 0.2, then field lanes in score order.
 ///
 /// # Errors
 /// [`DecodeError::NoFinders`] when no code is visible and
@@ -848,7 +846,7 @@ fn decode_candidate(
     //    distortion can hide both lane D and the field from a plain pose, so the distortion
     //    is searched under the best orientation whose gates line up even when its plain
     //    pose reads nothing.
-    for (index, (gate, rotation, mirrored, dst, _, _)) in scored.iter().take(4).enumerate() {
+    for (index, (gate, rotation, mirrored, dst, _, _)) in scored.iter().enumerate() {
         let inferred = inferred_at(*rotation, *mirrored);
         let Some(plain) = read_field_at(image, dst, 0.0, inferred) else {
             continue;
@@ -1210,6 +1208,21 @@ mod tests {
         let decoded = decode(&rotated, &DecodeOptions::default()).expect("decodes");
         assert!(decoded.d.is_none());
         assert_eq!(decoded.rotation, 1);
+        assert_eq!(decoded.beacon().unwrap().meta, encoder.meta());
+        let mut assembler = StreamAssembler::new(crate::stream::AssemblerLimits {
+            max_pending_atoms: 0,
+            ..Default::default()
+        });
+        decoded.feed(&mut assembler);
+        assert_eq!(assembler.progress().meta, Some(encoder.meta()));
+        assert_eq!(assembler.progress().atoms_received, 19);
+        let mut mirrored = rotated.clone();
+        for row in mirrored.data.chunks_exact_mut(n) {
+            row.reverse();
+        }
+        let reflected = decode(&mirrored, &DecodeOptions::default()).expect("ringless reflection");
+        assert!(reflected.mirrored && reflected.d.is_none());
+        assert_eq!(reflected.beacon(), decoded.beacon());
         let truth = encoder.lane_data(9);
         for sector in 0..SECTORS {
             assert_eq!(

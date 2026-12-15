@@ -67,7 +67,14 @@ fn read_table(path: &Path) -> toml::Table {
 fn published_node_config(out_dir: &Path) -> actual::Root {
     let path = out_dir.join(NETWORK_CONFIG_FILE);
     let shared = read_table(&path);
-    let rendered = ReferenceNode::generate()
+    let algorithm = shared["trusted_peers_pop"][0]["public_key"]
+        .as_str()
+        .unwrap()
+        .parse::<iroha_crypto::PublicKey>()
+        .unwrap()
+        .try_algorithm()
+        .unwrap();
+    let rendered = ReferenceNode::generate(algorithm)
         .expect("reference node")
         .config(&shared, NetworkGenesisIdentity::Published)
         .expect("render reference node");
@@ -183,6 +190,28 @@ fn network_roster_requires_an_exact_committee_of_distinct_validators() {
 }
 
 #[test]
+fn ml_dsa_validator_requires_its_own_proof_and_a_homogeneous_roster() {
+    let key = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+    let pop = iroha_crypto::consensus_pop_prove(key.private_key()).unwrap();
+    let entry =
+        |bytes: &[u8]| format!("{}@127.0.0.1:1337={}", key.public_key(), hex::encode(bytes));
+    let validator = entry(&pop).parse::<NetworkValidator>().unwrap();
+    assert_eq!(validator.algorithm(), Algorithm::MlDsa);
+    assert_eq!(validator.to_string(), entry(&pop));
+    let mut corrupt = pop;
+    corrupt[0] ^= 1;
+    assert!(entry(&corrupt).parse::<NetworkValidator>().is_err());
+    let mut mixed = roster(4);
+    mixed[0] = validator;
+    assert!(
+        validate_network_roster(&mixed)
+            .unwrap_err()
+            .to_string()
+            .contains("same consensus algorithm")
+    );
+}
+
+#[test]
 fn network_chain_ids_are_fresh_by_default_and_never_public() {
     let first = resolve_network_chain_id(None).unwrap();
     let second = resolve_network_chain_id(None).unwrap();
@@ -226,6 +255,40 @@ fn network_client_torii_url_defaults_to_the_node_init_api_address() {
             "{rejected}"
         );
     }
+}
+
+#[test]
+fn ml_dsa_validator_network_refuses_npos_before_creating_output() {
+    let parent = tempfile::tempdir().unwrap();
+    let out_dir = output_path(&parent);
+    let validators = (0..4)
+        .map(|index| {
+            let key = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+            let pop = iroha_crypto::consensus_pop_prove(key.private_key()).unwrap();
+            format!(
+                "{}@127.0.0.1:{}={}",
+                key.public_key(),
+                1337 + index,
+                hex::encode(pop)
+            )
+            .parse::<NetworkValidator>()
+            .unwrap()
+        })
+        .collect();
+    let error = generate_network(
+        &NetworkOptions {
+            validators,
+            chain_id: None,
+            chain_discriminant: None,
+            consensus_mode: SumeragiConsensusMode::Npos,
+            torii_url: None,
+            out_dir: out_dir.clone(),
+        },
+        &mut BufWriter::new(Vec::new()),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("threshold beacon"));
+    assert!(!out_dir.exists());
 }
 
 #[test]

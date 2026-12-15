@@ -237,10 +237,13 @@ pub fn leader_turns_bound(
 }
 
 /// Build a committed chain of `len` transaction blocks at view 0 using one exact quorum
-/// from `signers` at each height (F17), selected in canonical committee order.
+/// from `signers` whose keys are in `certifiers` at each height (F17), selected in canonical
+/// committee order. Only members that hold the history certify it: a key whose node never
+/// took part would carry signatures its safety record does not cover (SR46, §12.5).
 pub fn build_chain(
     inst: &Inst,
     signers: &[SimSigner],
+    certifiers: &[PublicKey],
     len: u64,
     crypto: &dyn Crypto,
 ) -> Vec<(AvailableBody, Qc)> {
@@ -303,6 +306,7 @@ pub fn build_chain(
         let mut sigs = Vec::new();
         let members: BTreeMap<_, _> = signers
             .iter()
+            .filter(|signer| certifiers.contains(signer.public_key()))
             .filter_map(|signer| {
                 committee
                     .index_of(signer.public_key())
@@ -536,21 +540,31 @@ impl World {
             ));
         }
         // Durable bodies remain available for delayed certificates until their height
-        // applies. Model the production store's finite 1 GiB capacity; local memory
-        // remains independently bounded above. A view count is not a custody proof.
-        let limit = 1_u64 << 30;
+        // applies. The production store has one finite capacity per instance (§7.4, 1 GiB
+        // unless the committed maximum block needs more): the bound is on the total of all
+        // unapplied heights, never per height. Local memory remains independently bounded
+        // above. A view count is not a custody proof.
+        let m = self.replicas[r].machine;
+        let limit = self.machines[m]
+            .profile
+            .body_capacity
+            .unwrap_or(1_u64 << 30);
         let applied = self.replicas[r].applied.0;
-        let mut per_height: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut total = 0_u64;
         for block in self.replicas[r].bodies.values() {
-            *per_height.entry(block.header().height).or_default() +=
-                u64::try_from(block.payload().as_slice().len()).unwrap_or(u64::MAX);
+            let h = block.header().height;
+            if h <= applied {
+                return self.fail(format!(
+                    "O-MEM: replica {r} body store holds a body at applied height {h} (applied {applied})"
+                ));
+            }
+            total = total.saturating_add(
+                u64::try_from(block.payload().as_slice().len()).unwrap_or(u64::MAX),
+            );
         }
-        if let Some((h, bytes)) = per_height
-            .iter()
-            .find(|(h, bytes)| **h <= applied || **bytes > limit)
-        {
+        if total > limit {
             return self.fail(format!(
-                "O-MEM: replica {r} body store holds {bytes} payload bytes at height {h} (applied {applied}, limit {limit})"
+                "O-MEM: replica {r} body store holds {total} payload bytes of unapplied heights (applied {applied}, limit {limit})"
             ));
         }
         // O-MEM of the queues of a host that owns its scheduling (§13.5).
@@ -1343,8 +1357,8 @@ impl World {
                 self.own_in_proposal(r, proposal, &mut own);
             }
             Evidence::VoteEquivocation(a, b) => {
-                self.own_in_msg(r, &WireMessage::Vote(*a), &mut own);
-                self.own_in_msg(r, &WireMessage::Vote(*b), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(a.clone()), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(b.clone()), &mut own);
             }
             Evidence::TimeoutEquivocation(a, b) => {
                 self.own_in_msg(r, &WireMessage::Timeout(a.clone()), &mut own);

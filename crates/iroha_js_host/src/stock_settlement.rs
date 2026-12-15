@@ -1,11 +1,22 @@
 //! Native Stock entry points used by permissionless builders and wallet-owned review.
 //! Source selection and finalized ledger authentication belong to the caller.
+#[path = "stock_history.rs"]
+mod history;
+pub use history::{
+    JsStockEvidencePartsV1, JsStockHistoryV1, advance_stock_history_v1,
+    clear_stock_history_review_v1, create_stock_history_v1, fork_stock_history_v1,
+    receipt_stock_history_v1, review_stock_history_v1, split_stock_evidence_v1,
+};
+
 use iroha_core_privacy::execution_proofs;
+use iroha_crypto::{Hash, HashOf};
+use iroha_data_model::transaction::TransactionEntrypoint;
 use iroha_data_model::{
     execution_proofs::ExecutionProofEnvelopeV1,
     game::{GameOutcomeV1, GamePayoutPolicyV1, GameSessionRecordV1, game_winner_amounts_v1},
 };
 use iroha_primitives::numeric::Quantity;
+use iroha_wallet::stock::{StockFinalityPolicyV1, StockPositionV1, StockSourceV1};
 use napi::bindgen_prelude::Uint8Array;
 use napi_derive::napi;
 use norito::codec::{Decode, Encode};
@@ -304,7 +315,7 @@ pub fn verify_stock_receipt_v1(
         network_prefix,
         approval_height,
         approval_digest,
-        Some((approved, transaction_hash)),
+        Some((Some(approved), transaction_hash)),
     )
 }
 
@@ -317,50 +328,34 @@ fn verify_source(
     network_prefix: f64,
     previous_height: String,
     previous_digest: Uint8Array,
-    receipt: Option<(Uint8Array, Uint8Array)>,
+    receipt: Option<(Option<Uint8Array>, Uint8Array)>,
 ) -> napi::Result<String> {
-    use iroha_wallet::stock::{StockFinalityPolicyV1, StockPositionV1};
     let _network = network_guard(network_prefix)?;
     let network = crate::parse_transaction_network_id_bytes(network.as_ref())?;
-    let session = crate::parse_hash_value(
-        norito::json::Value::String(session_id.clone()),
-        "Stock session",
-    )?;
-    if hash_literal(&session)? != session_id {
-        return Err(invalid("noncanonical Stock session"));
-    }
-    let previous = if previous_height.is_empty() && previous_digest.is_empty() {
-        None
-    } else {
-        let height = previous_height
-            .parse::<u64>()
-            .map_err(|_| invalid("invalid Stock prior height"))?;
-        if height < 2 || height.to_string() != previous_height {
-            return Err(invalid("noncanonical Stock prior height"));
-        }
-        let digest = previous_digest
-            .as_ref()
-            .try_into()
-            .map_err(|_| invalid("invalid Stock prior digest"))?;
-        Some(StockPositionV1 { height, digest })
-    };
+    let session = stock_session_id(session_id)?;
+    let previous = stock_position(&previous_height, &previous_digest)?;
     let source = if let Some((approved, expected)) = receipt {
-        let hash = iroha_crypto::Hash::from_marked_bytes(
-            expected
-                .as_ref()
-                .try_into()
-                .map_err(|_| invalid("invalid Stock transaction hash width"))?,
-        )
-        .ok_or_else(|| invalid("invalid Stock transaction hash"))?;
-        StockFinalityPolicyV1::verify_receipt(
-            policy.as_ref(),
-            approved.as_ref(),
-            evidence.as_ref(),
-            network,
-            session,
-            previous.ok_or_else(|| invalid("missing Stock approval position"))?,
-            iroha_crypto::HashOf::from_untyped_unchecked(hash),
-        )
+        let hash = stock_transaction(&expected)?;
+        if let Some(approved) = approved {
+            StockFinalityPolicyV1::verify_receipt(
+                policy.as_ref(),
+                approved.as_ref(),
+                evidence.as_ref(),
+                network,
+                session,
+                previous.ok_or_else(|| invalid("missing Stock approval position"))?,
+                hash,
+            )
+        } else {
+            StockFinalityPolicyV1::verify_open_receipt(
+                policy.as_ref(),
+                evidence.as_ref(),
+                network,
+                session,
+                previous,
+                hash,
+            )
+        }
     } else {
         StockFinalityPolicyV1::read(
             policy.as_ref(),
@@ -371,6 +366,53 @@ fn verify_source(
         )
     }
     .map_err(|e| invalid(format!("rejected Stock finality evidence: {e}")))?;
+    finalized_source(&source)
+}
+
+fn stock_session_id(session_id: String) -> napi::Result<Hash> {
+    let session = crate::parse_hash_value(
+        norito::json::Value::String(session_id.clone()),
+        "Stock session",
+    )?;
+    if hash_literal(&session)? != session_id {
+        return Err(invalid("noncanonical Stock session"));
+    }
+    Ok(session)
+}
+
+fn stock_height(input: &str) -> napi::Result<u64> {
+    let height = input
+        .parse::<u64>()
+        .map_err(|_| invalid("invalid Stock height"))?;
+    if height < 2 || height.to_string() != input {
+        return Err(invalid("noncanonical Stock height"));
+    }
+    Ok(height)
+}
+
+fn stock_position(height: &str, digest: &[u8]) -> napi::Result<Option<StockPositionV1>> {
+    if height.is_empty() && digest.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(StockPositionV1 {
+        height: stock_height(height)?,
+        digest: digest
+            .try_into()
+            .map_err(|_| invalid("invalid Stock prior digest"))?,
+    }))
+}
+
+fn stock_transaction(bytes: &[u8]) -> napi::Result<HashOf<TransactionEntrypoint>> {
+    let hash = Hash::from_marked_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| invalid("invalid Stock transaction hash width"))?,
+    )
+    .ok_or_else(|| invalid("invalid Stock transaction hash"))?;
+    Ok(HashOf::from_untyped_unchecked(hash))
+}
+
+fn finalized_source(source: &StockSourceV1) -> napi::Result<String> {
     norito::json::to_json(&FinalizedSource {
         network_id: source.session.network_id.to_string(),
         session_id: hash_literal(&source.session.session_id)?,
@@ -380,4 +422,114 @@ fn verify_source(
         record_hex: hex::encode(source.session.encode()),
     })
     .map_err(|error| invalid(error.to_string()))
+}
+
+/// Authenticate the first successful opening and its freshly witnessed ledger row.
+#[napi(js_name = "verifyStockOpenReceiptV1")]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_stock_open_receipt_v1(
+    policy: Uint8Array,
+    execution: Uint8Array,
+    network: Uint8Array,
+    session_id: String,
+    network_prefix: f64,
+    previous_height: String,
+    previous_digest: Uint8Array,
+    transaction_hash: Uint8Array,
+) -> napi::Result<String> {
+    verify_source(
+        policy,
+        execution,
+        network,
+        session_id,
+        network_prefix,
+        previous_height,
+        previous_digest,
+        Some((None, transaction_hash)),
+    )
+}
+
+#[derive(norito::derive::JsonSerialize)]
+struct LobbyEntrant {
+    account: String,
+    input_key_hex: String,
+    car: u8,
+}
+
+#[derive(norito::derive::JsonSerialize)]
+struct Lobby {
+    network_id: String,
+    session_id: String,
+    manifest_hash: String,
+    manifest_hex: String,
+    asset_definition_id: String,
+    stake: String,
+    revision: String,
+    deadline_height: String,
+    phase: String,
+    entrants: Vec<LobbyEntrant>,
+}
+
+/// Inspect an authenticated lobby. The signed terms and owner order are derived
+/// from the retained canonical session and its registered Stock adapter.
+#[napi(js_name = "inspectStockLobbyV1")]
+pub fn inspect_stock_lobby_v1(
+    session_record_bytes: Uint8Array,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    let _network = network_guard(network_prefix)?;
+    let row = source(session_record_bytes.as_ref())?;
+    iroha_wallet::stock::validate_stock_lobby_v1(&row).map_err(|e| invalid(e.to_string()))?;
+    let entrants = row
+        .participants
+        .iter()
+        .map(|p| LobbyEntrant {
+            account: p.account.to_string(),
+            input_key_hex: hex::encode(p.input_key.to_bytes().1),
+            car: p.application_data[0],
+        })
+        .collect();
+    norito::json::to_json(&Lobby {
+        network_id: row.network_id.to_string(),
+        session_id: hash_literal(&row.session_id)?,
+        manifest_hash: hash_literal(&row.manifest_hash)?,
+        manifest_hex: hex::encode(row.manifest.encode()),
+        asset_definition_id: row.asset_definition.to_string(),
+        stake: row.stake.to_string(),
+        revision: row.revision.to_string(),
+        deadline_height: row.deadline_height.to_string(),
+        phase: if row.phase == iroha_data_model::game::GamePhaseV1::Lobby {
+            "lobby"
+        } else {
+            "playing"
+        }
+        .to_owned(),
+        entrants,
+    })
+    .map_err(|e| invalid(e.to_string()))
+}
+
+#[derive(norito::derive::JsonSerialize)]
+struct CheckpointResult {
+    terminal_tick: u32,
+    winner_slots: Vec<u8>,
+}
+
+/// Verify the complete signed terminal prefix in the admitted playing session.
+#[napi(js_name = "verifyStockCheckpointV1")]
+pub fn verify_stock_checkpoint_v1(
+    session_record_bytes: Uint8Array,
+    checkpoint_bytes: Uint8Array,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    let _network = network_guard(network_prefix)?;
+    let row = source(session_record_bytes.as_ref())?;
+    let signed = canonical(checkpoint_bytes.as_ref(), 524_288)?;
+    let outcome = iroha_wallet::stock::stock_checkpoint_result_v1(&row, &signed)
+        .map_err(|e| invalid(e.to_string()))?;
+    norito::json::to_json(&CheckpointResult {
+        terminal_tick: outcome.terminal_tick,
+        winner_slots: outcome.winner_slots,
+    })
+    .map_err(|e| invalid(e.to_string()))
 }

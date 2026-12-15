@@ -95,15 +95,14 @@ theorem certifiedPayloadAgreement {c : Committee} {hist : History c} (rules : Ho
   payloadAgreement bindHeader bindPayload left right
     (leftTarget.trans ((congrArg Value.blockHash (agreement rules first second)).trans rightTarget.symm))
 
-/-- The Rust dissemination cursor after the manifest, in stripe-major signed
-indices. The sentinel is the total row count. -/
+/-- A completed send advances to the same column of the next stripe. At the
+last stripe it wraps to the next column, or stops at the total row count.
+Signed indices keep their stripe-major layout throughout. -/
 def nextRow (data parity stripes i : Nat) : Nat :=
   let width := data + parity
   let count := stripes * width
-  let last := i % width + 1
-  if last = data then
-    if i + 1 + parity = count then data else i + 1 + parity
-  else if last = width then min (i + 1 + data) count else i + 1
+  if i + width < count then i + width
+  else if i + 1 < count then i % width + 1 else count
 
 /-- Count only completed per-peer row sends. A refused ticket retains its index. -/
 def cursor (data parity stripes : Nat) : Nat → Nat
@@ -114,98 +113,64 @@ private theorem column (stripe width j : Nat) (hj : j < width) :
     (stripe * width + j) % width = j := by
   simp [Nat.add_mod, Nat.mod_eq_of_lt hj]
 
-private theorem contiguous {data parity stripes base start len : Nat}
-    (head : cursor data parity stripes start = base)
-    (step : ∀ j, j+1 < len → nextRow data parity stripes (base+j) = base+j+1)
-    {j : Nat} (hj : j < len) : cursor data parity stripes (start+j) = base+j := by
-  induction j with
+private theorem columnRun {d p s j : Nat} (hj : j < d+p)
+    (head : cursor d p s (j*s) = j) {i : Nat} (hi : i < s) :
+    cursor d p s (j*s+i) = i*(d+p)+j := by
+  induction i with
   | zero => simpa using head
-  | succ j ih =>
-    rw [show start + (j+1) = (start+j)+1 by omega, cursor, ih (by omega), step j hj]
+  | succ i ih =>
+    have bound := Nat.mul_le_mul_right (d+p) (show i+1+1 ≤ s from hi)
+    rw [Nat.succ_mul, Nat.succ_mul] at bound
+    rw [← Nat.add_assoc, cursor, ih (by omega), Nat.succ_mul]
+    simp only [nextRow, if_pos (show i*(d+p)+j+(d+p) < s*(d+p) by omega)]
     omega
 
-private theorem dataRun {d p s i start : Nat} (hp : 0 < p)
-    (head : cursor d p s start = i*(d+p)) {j : Nat} (hj : j < d) :
-    cursor d p s (start+j) = i*(d+p)+j := by
-  apply contiguous head (len := d) _ hj
-  intro col inside
-  simp [nextRow, column i (d+p) col (by omega), show col+1 ≠ d by omega,
-    show col+1 ≠ d+p by omega]
+private theorem afterColumn {d p s j : Nat} (hs : 0 < s) (hj : j < d+p)
+    (head : cursor d p s (j*s) = j) :
+    cursor d p s ((j+1)*s) = if j+1 = d+p then s*(d+p) else j+1 := by
+  have last := columnRun hj head (i := s-1) (by omega)
+  have count : (s-1)*(d+p)+(d+p) = s*(d+p) := by
+    rw [← Nat.succ_mul, show (s-1).succ = s by omega]
+  rw [show (j+1)*s = j*s+(s-1)+1 by rw [Nat.succ_mul]; omega, cursor, last]
+  simp only [nextRow, column (s-1) (d+p) j hj,
+    if_neg (show ¬ (s-1)*(d+p)+j+(d+p) < s*(d+p) by omega)]
+  split <;> split <;> omega
 
-private theorem afterData {d p s i : Nat} (hd : 0 < d) (hp : 0 < p) :
-    nextRow d p s (i*(d+p)+(d-1)) =
-      (if (i+1)*(d+p) = s*(d+p) then d else (i+1)*(d+p)) := by
-  have last : d-1+1 = d := by omega
-  simp only [nextRow, column i (d+p) (d-1) (by omega), last, if_true, Nat.add_mul,
-    Nat.one_mul]
-  rw [show i*(d+p)+(d-1)+1+p = i*(d+p)+(d+p) by omega]
-
-/-- For every stripe, the first stripes × data completed sends include each of
-its systematic rows at the stated ordinal. -/
-theorem systematicRow {d p s : Nat} (hd : 0 < d) (hp : 0 < p) {i j : Nat}
-    (hi : i < s) (hj : j < d) : cursor d p s (i*d+j) = i*(d+p)+j := by
-  suffices head : ∀ i < s, cursor d p s (i*d) = i*(d+p) from dataRun hp (head i hi) hj
-  intro i less
-  induction i with
+private theorem columnHead {d p s j : Nat} (hs : 0 < s) (hj : j < d+p) :
+    cursor d p s (j*s) = j := by
+  induction j with
   | zero => simp [cursor]
-  | succ i ih =>
-    have last := dataRun hp (ih (by omega)) (j := d-1) (by omega)
-    rw [show (i+1)*d = (i*d+(d-1))+1 by rw [Nat.add_mul]; simp; omega, cursor, last,
-      afterData hd hp, if_neg]
-    exact Nat.ne_of_lt (Nat.mul_lt_mul_of_pos_right less (by omega))
+  | succ j ih =>
+    rw [afterColumn hs (by omega) (ih (by omega)), if_neg (by omega)]
 
-private theorem parityRun {d p s i start : Nat}
-    (head : cursor d p s start = i*(d+p)+d) {j : Nat} (hj : j < p) :
-    cursor d p s (start+j) = i*(d+p)+d+j := by
-  apply contiguous head (len := p) _ hj
-  intro col inside
-  rw [Nat.add_assoc, nextRow, column i (d+p) (d+col) (by omega)]
-  rw [if_neg (show d+col+1 ≠ d by omega), if_neg (show d+col+1 ≠ d+p by omega)]
+/-- Transposing the transmission order visits every signed index at the
+ordinal given by its column and stripe. -/
+theorem interleavedRow {d p s i j : Nat} (hi : i < s) (hj : j < d+p) :
+    cursor d p s (j*s+i) = i*(d+p)+j :=
+  columnRun hj (columnHead (by omega) hj) hi
 
-private theorem afterParity {d p s i : Nat} (hp : 0 < p) :
-    nextRow d p s (i*(d+p)+d+(p-1)) = min ((i+1)*(d+p)+d) (s*(d+p)) := by
-  rw [Nat.add_assoc, nextRow, column i (d+p) (d+(p-1)) (by omega)]
-  have last : d+(p-1)+1 = d+p := by omega
-  rw [last, if_neg (show d+p ≠ d by omega), if_pos rfl, Nat.add_mul, Nat.one_mul]
-  congr 1
-  omega
-
-/-- Every repair row follows the entire systematic pass, once at its canonical
-signed index. In particular parity for stripe zero cannot delay data for later stripes. -/
-theorem parityRow {d p s : Nat} (hd : 0 < d) (hp : 0 < p) {i j : Nat}
-    (hi : i < s) (hj : j < p) : cursor d p s (s*d+i*p+j) = i*(d+p)+d+j := by
-  suffices head : ∀ i < s, cursor d p s (s*d+i*p) = i*(d+p)+d from parityRun (head i hi) hj
-  intro i less
-  induction i with
-  | zero =>
-    have prior : s-1 < s := by omega
-    have last := systematicRow hd hp prior (j := d-1) (by omega)
-    have succ : s-1+1 = s := by omega
-    have ordinal : s*d = ((s-1)*d+(d-1))+1 := by
-      conv => lhs; rw [← succ, Nat.add_mul, Nat.one_mul]
-      omega
-    simp only [Nat.zero_mul, Nat.add_zero, Nat.zero_add]
-    rw [ordinal, cursor, last, afterData hd hp, succ, if_pos rfl]
-  | succ i ih =>
-    have last := parityRun (ih (by omega)) (j := p-1) (by omega)
-    have ordinal : s*d+(i+1)*p = (s*d+i*p+(p-1))+1 := by
-      rw [Nat.add_mul, Nat.one_mul]; omega
-    rw [ordinal, cursor, last, afterParity hp, Nat.min_eq_left]
-    have bound := Nat.mul_le_mul_right (d+p) (show i+1+1 ≤ s by omega)
-    rw [Nat.add_mul (i+1) 1, Nat.one_mul] at bound
-    omega
+/-- Every repair row follows all systematic rows across all stripes. -/
+theorem parityRow {d p s i j : Nat} (hi : i < s) (hj : j < p) :
+    cursor d p s (s*d+j*s+i) = i*(d+p)+d+j := by
+  rw [Nat.mul_comm s d, ← Nat.add_mul, interleavedRow hi (by omega), Nat.add_assoc]
 
 /-- The next index after the last parity row is the one-past-end sentinel. -/
 theorem streamEnds {d p s : Nat} (hd : 0 < d) (hp : 0 < p) (hs : 0 < s) :
     cursor d p s (s*(d+p)) = s*(d+p) := by
-  have last := parityRow (s := s) hd hp (i := s-1) (j := p-1) (by omega) (by omega)
-  have succ : s-1+1 = s := by omega
-  have ordinal : s*(d+p) = (s*d+(s-1)*p+(p-1))+1 := by
-    rw [Nat.mul_add]
-    conv => lhs; arg 2; rw [← succ, Nat.add_mul, Nat.one_mul]
-    omega
-  conv => lhs; arg 4; rw [ordinal]
-  rw [cursor, last, afterParity hp, succ, Nat.min_eq_right (by omega)]
+  have last : d+p-1 < d+p := by omega
+  have endColumn := afterColumn hs last (columnHead hs last)
+  rw [Nat.sub_add_cancel (show 1 ≤ d+p by omega), if_pos rfl, Nat.mul_comm (d+p) s] at endColumn
+  exact endColumn
+
+theorem sentinelFixed (d p s : Nat) :
+    nextRow d p s (s*(d+p)) = s*(d+p) := by
+  simp only [nextRow, if_neg (Nat.not_lt.mpr (Nat.le_add_right _ _))]
+
+private theorem ordinal_lt {i s stripes width : Nat} (hs : s < stripes) (hi : i < width) :
+    i*stripes+s < stripes*width := by
+  have bound := Nat.mul_le_mul_right stripes (show i+1 ≤ width from hi)
+  rw [Nat.succ_mul, Nat.mul_comm width stripes] at bound
+  omega
 
 /-- A repairer forwards a row of its original codeword with the original signed
 flat index. Shape arithmetic translates that index to the receiver's coordinates. -/
@@ -233,10 +198,8 @@ theorem losslessRowService {p src f h g rows body schedule}
   intro i inRange
   have inside := List.mem_range.mp inRange
   have colBound : i < g.width := Nat.lt_trans inside layout.2
-  have endStripe := Nat.mul_le_mul_right g.k (show s+1 ≤ g.stripes by omega)
-  rw [Nat.add_mul, Nat.one_mul] at endStripe
-  obtain ⟨t, arrived⟩ := sent (s*g.k+i) (by omega)
-  have emitted := systematicRow (s := g.stripes) layout.1 (p := g.width-g.k) (by omega) hs inside
+  obtain ⟨t, arrived⟩ := sent (i*g.stripes+s) (ordinal_lt hs inside)
+  have emitted := interleavedRow (d := g.k) (p := g.width-g.k) (j := i) hs (by omega)
   rw [show g.k+(g.width-g.k) = g.width by omega] at emitted
   rw [emitted] at arrived
   have stripeEq : (s*g.width+i) / g.width = s := by
@@ -246,39 +209,54 @@ theorem losslessRowService {p src f h g rows body schedule}
   exact ⟨colBound, t, _, arrived,
     ⟨rfl, rfl, rfl, hs, colBound, original.matchesRow s hs i colBound⟩, rfl, rfl⟩
 
-/-- Ordinal at which a retained source sends this coordinate. All systematic
-rows of every stripe precede the first parity row. -/
-def sendOrdinal (g : Shape) (s i : Nat) : Nat :=
-  if i < g.k then s*g.k+i
-  else g.stripes*g.k + s*(g.width-g.k) + (i-g.k)
+/-- Rows of one stripe are separated by exactly one complete column of sends. -/
+def sendOrdinal (g : Shape) (s i : Nat) : Nat := i*g.stripes + s
 
-/-- Both cases are real sends before the one-past-end sentinel. -/
-theorem sendOrdinal_lt {g : Shape} (hk : g.k ≤ g.width) {s i}
-    (hs : s < g.stripes) (hi : i < g.width) : sendOrdinal g s i < g.stripes*g.width := by
-  by_cases data : i < g.k
-  · rw [sendOrdinal, if_pos data]
-    have endStripe := Nat.mul_le_mul_right g.k (show s+1 ≤ g.stripes from hs)
-    have endData := Nat.mul_le_mul_left g.stripes hk
-    rw [Nat.add_mul, Nat.one_mul] at endStripe
-    omega
-  · rw [sendOrdinal, if_neg data]
-    have endStripe := Nat.mul_le_mul_right (g.width-g.k) (show s+1 ≤ g.stripes from hs)
-    rw [Nat.add_mul, Nat.one_mul] at endStripe
-    have endStream := Nat.mul_add g.stripes g.k (g.width-g.k)
-    rw [show g.k + (g.width-g.k) = g.width by omega] at endStream
-    omega
+theorem sendOrdinal_lt {g : Shape} {s i}
+    (hs : s < g.stripes) (hi : i < g.width) : sendOrdinal g s i < g.stripes*g.width :=
+  ordinal_lt hs hi
 
-theorem cursor_at_sendOrdinal {g : Shape} (hk : 0 < g.k) (hp : g.k < g.width)
+theorem cursor_at_sendOrdinal {g : Shape} (hk : g.k ≤ g.width)
     {s i} (hs : s < g.stripes) (hi : i < g.width) :
     cursor g.k (g.width-g.k) g.stripes (sendOrdinal g s i) = s*g.width+i := by
-  have width : g.k+(g.width-g.k) = g.width := by omega
-  by_cases data : i < g.k
-  · simpa only [sendOrdinal, if_pos data, width] using
-      (systematicRow (p := g.width-g.k) hk (by omega) hs data)
-  · have row := parityRow (d := g.k) (p := g.width-g.k) hk (by omega) hs
-      (j := i-g.k) (by omega)
-    simp only [sendOrdinal, if_neg data, row, width]
-    omega
+  have width := Nat.add_sub_of_le hk
+  simpa only [sendOrdinal, width] using
+    (interleavedRow (d := g.k) (p := g.width-g.k) (j := i) hs (by omega))
+
+-- After the first erased column, every later erasure in this stripe is at
+-- least one full stride into the interval. Remove that stride and repeat.
+private theorem spacedLossBound {stride s : Nat} {indices : List Nat}
+    (ordered : indices.Pairwise (· < ·)) (start n : Nat)
+    (inside : ∀ i ∈ indices, start ≤ i*stride+s ∧ i*stride+s < start+n*stride) :
+    indices.length ≤ n := by
+  induction indices generalizing start n with
+  | nil => simp
+  | cons a rest ih =>
+    obtain ⟨first, later⟩ := List.pairwise_cons.mp ordered
+    obtain ⟨left, right⟩ := inside a (by simp)
+    cases n with
+    | zero => simp at right; omega
+    | succ n =>
+      apply Nat.succ_le_succ
+      apply ih later (start+stride)
+      intro i hi
+      have top := (inside i (by simp [hi])).2
+      have jump := Nat.mul_le_mul_right stride (show a+1 ≤ i from first i hi)
+      rw [Nat.succ_mul] at top jump
+      omega
+
+/-- A burst spanning at most parity × stripes consecutive row sends consumes
+at most the per-stripe erasure budget required by bounded-loss repair. -/
+theorem burstLossBound {g : Shape} {lost : Nat → Bool} {start len s : Nat}
+    (hs : s < g.stripes) (bound : len ≤ (g.width-g.k)*g.stripes)
+    (burst : ∀ t < g.stripes*g.width, lost t = true → start ≤ t ∧ t < start+len) :
+    (List.range g.width).countP (fun i => lost (sendOrdinal g s i)) ≤ g.width-g.k := by
+  rw [List.countP_eq_length_filter]
+  apply spacedLossBound (stride := g.stripes) (s := s) (List.pairwise_lt_range.filter _) start
+  intro i hi
+  obtain ⟨mem, erased⟩ := List.mem_filter.mp hi
+  obtain ⟨left, right⟩ := burst _ (sendOrdinal_lt hs (List.mem_range.mp mem)) erased
+  exact ⟨left, Nat.lt_of_lt_of_le right (Nat.add_le_add_left bound _)⟩
 
 /-- Each requester can lose different send ordinals. In each stripe at most
 its parity count may be lost. The remaining sends reach a funded receiver
@@ -290,7 +268,18 @@ def BoundedRowLoss (src : Source) (g : Shape) (rows : WordRows)
     ∀ i < g.width, lost (sendOrdinal g s i) = false → ∃ t, schedule t = .row
       (chunkAt src g rows (cursor g.k (g.width-g.k) g.stripes (sendOrdinal g s i))) true
 
-/-- Counting loss over the native sender's two passes supplies the receiver's
+/-- If every surviving send gets a funded turn, one burst within the
+interleaver's span meets the delivery hypothesis for certified repair. -/
+theorem boundedLossOfBurst {src g rows schedule} {lost : Nat → Bool} {start len : Nat}
+    (bound : len ≤ (g.width-g.k)*g.stripes)
+    (burst : ∀ t < g.stripes*g.width, lost t = true → start ≤ t ∧ t < start+len)
+    (delivered : ∀ k < g.stripes*g.width, lost k = false → ∃ t, schedule t = .row
+      (chunkAt src g rows (cursor g.k (g.width-g.k) g.stripes k)) true) :
+    BoundedRowLoss src g rows schedule :=
+  ⟨lost, fun _ hs => ⟨burstLossBound hs bound burst,
+    fun _ hi => delivered _ (sendOrdinal_lt hs hi)⟩⟩
+
+/-- Counting loss over the native sender's interleaved rows supplies the receiver's
 distinct, authenticated row threshold even when systematic rows are lost. -/
 theorem boundedLossRowService {p src f h g rows body schedule}
     (layout : 0 < g.k ∧ g.k < g.width) (original : Progress.Original p f h g rows body)
@@ -313,7 +302,7 @@ theorem boundedLossRowService {p src f h g rows body schedule}
   obtain ⟨inRange, delivered⟩ := List.mem_filter.mp member
   have hi := List.mem_range.mp inRange
   obtain ⟨t, row⟩ := arrived i hi (by simpa [omitted] using delivered)
-  rw [cursor_at_sendOrdinal layout.1 layout.2 hs hi] at row
+  rw [cursor_at_sendOrdinal (Nat.le_of_lt layout.2) hs hi] at row
   have stripe : (s*g.width+i) / g.width = s := by
     rw [Nat.mul_comm s g.width, Nat.mul_add_div (by omega), Nat.div_eq_of_lt hi, Nat.add_zero]
   simp only [chunkAt, stripe, column s g.width i hi] at row

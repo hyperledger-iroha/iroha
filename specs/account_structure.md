@@ -135,9 +135,12 @@ Accept exactly the I105 alphabet, including half-width katakana and `ãƒ°` and `ã
 Reject out-of-alphabet characters. Width folding, NFKC normalization or silent
 IME corrections can change the bytes and invalidate the checksum.
 
-`GET /v1/explorer/accounts/{account_id}/qr` encodes the canonical UTF-8 bytes
-at error correction level M. [QR vectors](../fixtures/account/id_commitment_qr_vectors.json)
+`GET /v1/explorer/accounts/{account_id}/qr` declares UTF-8 with ECI 26 and
+encodes one byte segment at error correction level M.
+[QR vectors](../fixtures/account/id_commitment_qr_vectors.json)
 cover the three named sentinels and both numeric extremes.
+Wallets use the separate [payment request format](payment_qr.md) for an
+amount, asset definition or description.
 
 ### Torii response formats
 

@@ -328,6 +328,9 @@ impl ZkAssetState {
             self.persisted_root,
             commitments,
         )?;
+        // TODO: no execution path appends through this method yet. A caller that
+        // does must reserve through `execution_attempt::reserve_for_execution`, so an
+        // allocator refusal defers rather than surfacing as this `String` error.
         self.commitments
             .try_reserve(commitments.len())
             .map_err(|error| {

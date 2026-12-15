@@ -197,6 +197,11 @@ impl PricedMaterialAdmissionV1<'_> {
                 return Err(Error::Conflict);
             }
             let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+            state.inventory.check_priced(
+                &store.inventory_directory,
+                PricedRecordV1::Local(key),
+                held.file_digest,
+            )?;
             return if &read_priced_local_v1(directory, key)? == held {
                 Ok(())
             } else {
@@ -238,9 +243,9 @@ impl PricedMaterialAdmissionV1<'_> {
         }
         state.inventory.change_priced(
             store,
-            key,
-            held.file_digest,
-            PricedInventoryV1::Creating,
+            PricedRecordV1::Local(key),
+            None,
+            Some(held.file_digest),
             || {
                 store.persist_priced_record_v1(
                     directory,
@@ -361,6 +366,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .ok_or(Error::InvalidTransition)?;
         let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.inventory.check_priced(
+            &self.inventory_directory,
+            PricedRecordV1::Local(key),
+            pinned.file_digest,
+        )?;
         if &read_priced_local_v1(directory, key)? != pinned {
             return Err(Error::Corrupt);
         }

@@ -32,6 +32,22 @@ private struct AtomicPrivateSettlementAcceptingVerifierV1:
 {
     func requireAvailable() throws {}
 
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
+    }
+
     func verifyCommitteeProof(
         responseJSON: Data,
         expectedNetworkID: Data,
@@ -59,6 +75,22 @@ private struct AtomicPrivateSettlementRejectingVerifierV1:
     AtomicPrivateSettlementResponseVerifyingV1
 {
     func requireAvailable() throws {}
+
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
+    }
 
     func verifyCommitteeProof(
         responseJSON: Data,
@@ -94,6 +126,22 @@ private struct AtomicPrivateSettlementUnavailableVerifierV1:
 {
     func requireAvailable() throws {
         throw AtomicPrivateSettlementNativeVerifierErrorV1.bridgeUnavailable
+    }
+
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
     }
 
     func verifyCommitteeProof(
@@ -139,6 +187,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     func testNativeResponseVerifierLinkageProbeResolvesAllRestrictedSymbols() throws {
         #if canImport(Darwin)
         try AtomicPrivateSettlementNativeResponseVerifierV1().requireAvailable()
+        try AtomicPrivateSettlementNativeResponseVerifierV1().requireRetainedReadsAvailable()
         #else
         XCTAssertThrowsError(try AtomicPrivateSettlementNativeResponseVerifierV1().requireAvailable()) { error in
             XCTAssertEqual(error as? AtomicPrivateSettlementNativeVerifierErrorV1, .bridgeUnavailable)
@@ -149,6 +198,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     func testSharedNoritoJSONFixturePinsEveryPreparedRouteAndShape() throws {
         let root = try fixture()
         let routes = try XCTUnwrap(root["request_routes"] as? [[String: Any]])
+            + XCTUnwrap(root["retained_read_routes"] as? [[String: Any]])
         XCTAssertEqual(routes.count, AtomicPrivateSettlementOperationV1.allCases.count)
         for route in routes {
             let operation = try XCTUnwrap(
@@ -473,6 +523,81 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
             )
             XCTFail("native approval rejection must fail closed")
         } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+    }
+
+    func testRetainedReadsSignTheirExactRequestAndRequireTypedVerification() async throws {
+        let vectors = try XCTUnwrap(fixture()["retained_vectors"] as? [String: Any])
+        let network = try NetworkId(bytes: AtomicPrivateSettlementIdentifierV1(
+            XCTUnwrap(vectors["network_hex"] as? String)
+        ).bytes)
+        let payload = try AtomicPrivateSettlementIdentifierV1(XCTUnwrap(vectors["payload_hex"] as? String))
+        let role = try ToriiOperatorSigningContext(
+            networkId: network,
+            signingKey: .ed25519(privateKey: Data(repeating: 0x7B, count: 32))
+        )
+        for (kind, operation): (String, AtomicPrivateSettlementOperationV1) in [
+            ("proof", .retainedProof), ("capsule", .retainedCapsule),
+        ] {
+            let requestBytes = try JSONSerialization.data(
+                withJSONObject: XCTUnwrap(vectors[kind + "_request"]), options: [.prettyPrinted, .sortedKeys]
+            )
+            let request = try AtomicPrivateSettlementPreparedRequestV1(
+                operation: operation, nativePreparedJSON: requestBytes
+            )
+            let fetch = { (client: AtomicPrivateSettlementToriiClientV1, digest: AtomicPrivateSettlementIdentifierV1) async throws in
+                if operation == .retainedProof {
+                    return try await client.getRetainedProof(
+                        payloadDigest: digest, request: request, validatorSigningContext: role
+                    )
+                }
+                return try await client.getRetainedCapsule(
+                    payloadDigest: digest, request: request, auditorSigningContext: role
+                )
+            }
+            let prior = AtomicPrivateSettlementStubURLProtocolV1.dispatchCount
+            do {
+                _ = try await fetch(makeClient(network: network, responseVerifier: AtomicPrivateSettlementUnavailableVerifierV1()), payload)
+                XCTFail("missing verifier reached retained route")
+            } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+            XCTAssertEqual(AtomicPrivateSettlementStubURLProtocolV1.dispatchCount, prior)
+
+            let object = try XCTUnwrap(vectors[kind + "_response"] as? [String: Any])
+            install(object)
+            let client = try makeClient(network: network, responseVerifier: AtomicPrivateSettlementNativeResponseVerifierV1())
+            let received = try await fetch(client, payload)
+            let captured = try XCTUnwrap(AtomicPrivateSettlementStubURLProtocolV1.lastRequest)
+            XCTAssertEqual(captured.httpMethod, "POST")
+            XCTAssertEqual(
+                captured.url?.path,
+                "/api" + operation.path.replacingOccurrences(of: "{payload_digest}", with: payload.pathComponent)
+            )
+            XCTAssertEqual(try requestBody(captured), requestBytes)
+            XCTAssertNotNil(captured.value(forHTTPHeaderField: "X-Iroha-Operator-Signature"))
+            XCTAssertTrue(received.description.contains("[REDACTED]"))
+            var other = payload.bytes
+            other[0] ^= 1
+            do {
+                _ = try await fetch(client, AtomicPrivateSettlementIdentifierV1(bytes: other))
+                XCTFail("response from another leg reached the caller")
+            } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+
+            if operation == .retainedProof {
+                let encoded = try XCTUnwrap(object["proof"] as? String)
+                let proof = try XCTUnwrap(Data(base64Encoded: encoded))
+                XCTAssertTrue(encoded.hasSuffix("=") && proof.base64EncodedString() == encoded)
+                // Keep the signed bytes intact and vary only their JSON representation.
+                let alternatives: [Any] = [Array(proof), String(encoded.dropLast())]
+                for alternative in alternatives {
+                    var substituted = object
+                    substituted["proof"] = alternative
+                    install(substituted)
+                    do {
+                        _ = try await fetch(client, payload)
+                        XCTFail("noncanonical retained proof reached the caller")
+                    } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+                }
+            }
+        }
     }
 
     func testRestrictedRoutesRequireNativeVerifierBeforeHTTPDispatch() async throws {
@@ -1014,6 +1139,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     }
 
     private func makeClient(
+        network: NetworkId = TestNetworkIds.canonical,
         responseVerifier: any AtomicPrivateSettlementResponseVerifyingV1 =
             AtomicPrivateSettlementAcceptingVerifierV1()
     ) throws -> AtomicPrivateSettlementToriiClientV1 {
@@ -1021,7 +1147,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         configuration.protocolClasses = [AtomicPrivateSettlementStubURLProtocolV1.self]
         return try AtomicPrivateSettlementToriiClientV1(
             baseURL: try XCTUnwrap(URL(string: "https://torii.example/api/")),
-            localSigningContext: ToriiLocalSigningContext(networkId: TestNetworkIds.canonical),
+            localSigningContext: ToriiLocalSigningContext(networkId: network),
             session: URLSession(configuration: configuration),
             responseVerifier: responseVerifier
         )
@@ -1114,8 +1240,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
             "proof_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "capsule_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "delta_digest": try XCTUnwrap(ids["payload_json"] as? String),
-            "old_root": String(repeating: "11", count: 32),
-            "new_root": String(repeating: "22", count: 32),
+            "anchor_root": String(repeating: "11", count: 32),
             "authority_digest": try XCTUnwrap(attestationBody["authority_digest"] as? String),
             "authority_context_height": 100,
             "expiry_height": 200,

@@ -27,13 +27,17 @@ const fn account_get(id: &'static str, path: &'static str) -> RouteDescriptor {
 }
 
 const fn account_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    signed_post(id, path, RouteEffect::Mutation)
+}
+
+const fn signed_post(id: &'static str, path: &'static str, effect: RouteEffect) -> RouteDescriptor {
     RouteDescriptor::new(
         id,
         HttpMethod::Post,
         path,
         ApiSurface::Public,
         Listener::Torii,
-        RouteEffect::Mutation,
+        effect,
         AdmissionPolicy::AuthenticatedAccount,
     )
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
@@ -63,6 +67,22 @@ const fn validator_get(id: &'static str, path: &'static str) -> RouteDescriptor 
     RouteDescriptor::new(
         id,
         HttpMethod::Get,
+        path,
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::ValidatorRosterMember,
+    )
+    .with_authentication(AuthenticationPolicy::IdentityBoundSignature)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_private_no_store()
+}
+
+const fn validator_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Post,
         path,
         ApiSurface::Public,
         Listener::Torii,
@@ -140,6 +160,43 @@ pub const CONTEXT: RouteDescriptor = RouteDescriptor::new(
 .with_private_no_store()
 .with_cors_options(true);
 
+/// Persist the committee's APZ1 payment and the common APX1 evidence before signing.
+pub const PRICED_AVAILABILITY_SHARE: RouteDescriptor = account_post(
+    "private_swap.availability.share",
+    "/v1/nexus/private-swaps/availability-shares",
+);
+/// Verify the two proofs and local audit approvals and stage one priced leg.
+pub const PRICED_PREPARE_VOTE: RouteDescriptor = account_post(
+    "private_swap.phase.prepare_vote",
+    "/v1/nexus/private-swaps/prepare-votes",
+);
+/// Vote on an outstanding leg of a registered priced barrier.
+pub const PRICED_COMMIT_VOTE: RouteDescriptor = account_post(
+    "private_swap.phase.commit_vote",
+    "/v1/nexus/private-swaps/commit-votes",
+);
+/// Select one committed public price book and its configuration.
+pub const PRICED_POOL: RouteDescriptor = signed_post(
+    "private_swap.pool",
+    "/v1/nexus/private-swaps/pool",
+    RouteEffect::ReadOnly,
+);
+/// Read a priced registration, receipt or release as its authenticated sponsor.
+pub const PRICED_BUNDLE: RouteDescriptor = signed_post(
+    "private_swap.bundle",
+    "/v1/nexus/private-swaps/bundle",
+    RouteEffect::ReadOnly,
+);
+
+/// Priced exchanges use separate canonical binary requests from ordinary payments.
+pub const PRICED_ROUTES: &[RouteDescriptor] = &[
+    PRICED_AVAILABILITY_SHARE,
+    PRICED_PREPARE_VOTE,
+    PRICED_COMMIT_VOTE,
+    PRICED_POOL,
+    PRICED_BUNDLE,
+];
+
 /// Upload one complete encrypted leg through restricted confidential DA.
 pub const LEG_UPLOAD: RouteDescriptor = account_post(
     "private_settlement.leg.upload",
@@ -185,6 +242,20 @@ pub const AUDITOR_CAPSULE: RouteDescriptor = auditor_read_post(
     "private_settlement.auditor.capsule",
     "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
 );
+/// Fetch the material this validator's availability share covers, promoted or
+/// not, as an exact participant committee validator naming the final manifest
+/// and certificate.
+pub const RETAINED_PROOF: RouteDescriptor = validator_read_post(
+    "private_settlement.committee.retained_proof",
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+);
+/// Fetch the retained encrypted audit capsule this validator's availability
+/// share covers, as an authorized local auditor naming the final manifest and
+/// certificate.
+pub const RETAINED_CAPSULE: RouteDescriptor = auditor_read_post(
+    "private_settlement.auditor.retained_capsule",
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+);
 /// Submit a purpose-separated local-auditor approval for one leg.
 pub const AUDITOR_APPROVAL: RouteDescriptor = auditor_post(
     "private_settlement.auditor.approval",
@@ -227,7 +298,9 @@ pub const ROUTES: &[RouteDescriptor] = &[
     LEG_UPLOAD,
     LEG_STATUS,
     COMMITTEE_PROOF,
+    RETAINED_PROOF,
     AUDITOR_CAPSULE,
+    RETAINED_CAPSULE,
     AUDITOR_APPROVAL,
     BUNDLE_SUBMIT,
     BUNDLE_STATUS,
@@ -298,7 +371,7 @@ mod tests {
             );
             assert!(route.requires_private_no_store());
         }
-        for route in [AUDITOR_CAPSULE, AUDITOR_APPROVAL] {
+        for route in [AUDITOR_CAPSULE, RETAINED_CAPSULE, AUDITOR_APPROVAL] {
             assert_eq!(route.admission(), AdmissionPolicy::GovernedAuditor);
             assert_eq!(
                 route.authentication(),
@@ -306,15 +379,59 @@ mod tests {
             );
             assert!(route.requires_private_no_store());
         }
-        assert_eq!(
-            COMMITTEE_PROOF.admission(),
-            AdmissionPolicy::ValidatorRosterMember
-        );
-        assert_eq!(
-            COMMITTEE_PROOF.authentication(),
-            AuthenticationPolicy::IdentityBoundSignature
-        );
-        assert!(COMMITTEE_PROOF.requires_private_no_store());
+        for route in [COMMITTEE_PROOF, RETAINED_PROOF] {
+            assert_eq!(route.admission(), AdmissionPolicy::ValidatorRosterMember);
+            assert_eq!(
+                route.authentication(),
+                AuthenticationPolicy::IdentityBoundSignature
+            );
+            assert!(route.requires_private_no_store());
+        }
+        // Custody reads write nothing, whichever method carries their request.
+        for route in [
+            COMMITTEE_PROOF,
+            RETAINED_PROOF,
+            AUDITOR_CAPSULE,
+            RETAINED_CAPSULE,
+        ] {
+            assert_eq!(route.effect(), RouteEffect::ReadOnly);
+        }
+    }
+
+    #[test]
+    fn priced_exchanges_use_signed_account_post_even_for_reads() {
+        let features = EnabledFeatures::new(&["app_api"]);
+        let catalog = RouteCatalog::new(PRICED_ROUTES);
+        assert_eq!(catalog.validate(), Ok(()));
+        for projection in [
+            CatalogProjection::Mounted,
+            CatalogProjection::OpenApi,
+            CatalogProjection::Sdk,
+        ] {
+            assert_eq!(
+                catalog.project(projection, features).len(),
+                PRICED_ROUTES.len()
+            );
+        }
+        for route in PRICED_ROUTES {
+            assert!(route.path().starts_with("/v1/nexus/private-swaps/"));
+            assert_eq!(route.method(), HttpMethod::Post);
+            assert_eq!(
+                route.authentication(),
+                AuthenticationPolicy::CanonicalAccountSignature
+            );
+            assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
+            assert!(route.requires_private_no_store());
+            let read = [PRICED_POOL.path(), PRICED_BUNDLE.path()].contains(&route.path());
+            assert_eq!(
+                route.effect(),
+                if read {
+                    RouteEffect::ReadOnly
+                } else {
+                    RouteEffect::Mutation
+                }
+            );
+        }
     }
 
     #[test]

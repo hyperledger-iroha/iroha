@@ -158,6 +158,28 @@ impl PendingLane {
     }
 }
 
+/// The authenticated catalog fixes the first possible signing height of each
+/// incarnation at creation + 2. Under the installation lock, an import mark
+/// (including id reconciliation after quarantine) revokes every older G entry.
+fn may_seed_lane(
+    log: &[LogEntry],
+    key: &PublicKey,
+    global: Hash32,
+    boot_height: Option<u64>,
+    active_from: u64,
+) -> bool {
+    let continuous = log.iter().rev().find_map(|entry| match entry {
+        LogEntry::Key { key: k, .. } if k == key => Some(false),
+        LogEntry::Instance {
+            instance, key: k, ..
+        } if *instance == global && k == key => Some(true),
+        _ => None,
+    });
+    continuous == Some(true)
+        && (cfg!(all(test, sumeragi_core_mutation = "HC839"))
+            || boot_height.is_some_and(|height| active_from > height))
+}
+
 impl Inner {
     /// Check committed current eligibility without cloning a record or opening storage.
     fn startup_eligible(&self, key: LaneKey) -> bool {
@@ -327,32 +349,29 @@ impl Inner {
             .map_err(StartupPreparationError::Io)?;
         let key = core_key(inputs.key_pair.public_key())
             .map_err(|error| StartupPreparationError::Message(error.to_string()))?;
-        let Some(log) = retry_preparation(
-            context,
-            || inputs.records.log().map_err(Attempt::Rejected),
-            retry_startup_io,
-        )?
-        else {
-            return Ok(None);
-        };
-        let custody = log.iter().any(|entry| {
-            matches!(entry,
-                LogEntry::Instance { instance, key: logged, .. }
-                if *instance == inputs.global_instance && *logged == key)
-        });
-        drop(log);
+        node_gate
+            .bind_signing_key(&inputs.records, &key, inputs.driver.backoff)
+            .map_err(StartupPreparationError::Io)?;
         let keys = [(key, false)];
         let Some(found) = retry_preparation(
             context,
             || {
-                install_records(
+                install_records_with(
                     &*inputs.records,
                     &*shared,
                     &instance,
                     config.epoch.id,
                     &keys,
                     0,
-                    custody,
+                    |log, key, _generated| {
+                        may_seed_lane(
+                            log,
+                            key,
+                            inputs.global_instance,
+                            self.boot_height,
+                            record.active_from,
+                        )
+                    },
                     &mut fresh_store_id,
                 )
                 .map_err(Attempt::Rejected)

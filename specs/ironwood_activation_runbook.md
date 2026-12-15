@@ -38,21 +38,22 @@ Taira has no account able to propose, so its one owner-authorized route is the
    `NETWORK_HEX` is the exact 32-byte marked network identity in lowercase hex.
    The emitter uses `activation_change_set_for_selection` and the authenticated
    current/projected predecessor; it neither signs nor submits. Keep its stderr
-   preflight report and emitted JSON. The proposal transaction is exactly `ProposeRuntimeUpgradeProposal { action:
-   RuntimeUpgradeActionV1::Schedule(change_set), provenance }`, under an authority
-   holding `CanProposeRuntimeChangeSet`. Supply the committed provenance policy's
-   endorsements. The CLI `iroha runtime upgrade propose --file <change_set.json>
+   preflight report and emitted JSON. The authority needs
+   `CanProposeRuntimeChangeSet`. The action is `RuntimeUpgradeActionV1::Schedule(change_set)`.
+   Without endorsements the CLI submits `ProposeRuntimeUpgradeProposal { action }`.
+   Where the endorsed proposal is active, supply the committed policy's endorsements
+   for `ProposeEndorsedRuntimeUpgradeProposal { action, provenance }`.
+   The CLI `iroha ops runtime upgrade propose --file <change_set.json>
    [--endorsement <file>...]` constructs this transaction; its HTTP counterpart only
    drafts it. The current Parliament prerequisites below are incomplete; submission
    alone leaves a `Proposed` governance record and does not schedule the change set.
 4. After scheduling, every current validator supplies its exact signed
-   `AttestRuntimeSupportV1 { attestation }`. The deployed-target CLI signs with
-   an explicitly selected runtime-only validator key file, not a node signing endpoint:
-   `iroha runtime upgrade attest --id <change-set-id> --validator-key-file
-   <private-runtime-path> --release <qualified-release-digest> --tested-checkpoint
-   <tested-height>`. Run each validator owner’s selected credentials locally; never
-   copy private keys into a runbook or evidence bundle. Check
-   network, current committee digest, successor, validity at H and release evidence.
+   `AttestRuntimeSupportV1 { attestation }`. With each validator's configured
+   endpoint, `iroha ops runtime upgrade attest --id <change-set-id>` relays the
+   instruction signed by that node. The node checks release support and keeps
+   its own key. Verify network, signer membership, successor, validity at H
+   and release evidence. Recheck support after any roster change. Each key
+   on the activation roster needs a valid statement before block H starts.
    Wait for certified `Activated(H)` and the exact successor selection. Three of
    four attestations are insufficient. A lapse is not activation.
 5. Select a new nonzero pool ID and a dedicated reserve account, already registered

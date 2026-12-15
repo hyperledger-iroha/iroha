@@ -22,7 +22,7 @@ def aggregate_rows(mir):
 
 
 def fields(mir, typ):
-    return reader.fields(aggregate_rows(mir), typ)
+    return reader.fields(aggregate_rows(mir), "message::Proposal" if typ == "Proposal" else typ)
 
 
 SCHEMA_ITEMS = {
@@ -31,7 +31,7 @@ SCHEMA_ITEMS = {
     "persist": ("machine", "persist", "(_1: &mut Core) -> ()"),
     "cache_filter": ("votes", "record_vote::{closure#0}", "(_1: @cache_filter, _2: &&SafetyRecord) -> bool"),
     "cache_match": ("votes", "record_vote::{closure#0}::{closure#0}", "(_1: @cache_match, _2: RecordedVote) -> bool"),
-    "cache_get": ("votes", "record_vote::{closure#1}", "(_1: @cache_get, _2: &SafetyRecord) -> std::option::Option<Signature>"),
+    "cache_get": ("votes", "record_vote::{closure#1}", "(_1: @cache_get, _2: &SafetyRecord) -> std::option::Option<IndividualWire>"),
     "cfg_dead": ("votes", "record_vote::{closure#2}", "(_1: @cfg_dead, _2: &SafetyRecord) -> std::option::Option<RecordedVote>"),
     "phase_eq": ("message", "eq", "(_1: &VoteKind, _2: &VoteKind) -> bool"),
     "is_commit": ("votes", "record_vote::promoted[0]", ": &VoteKind ="),
@@ -165,98 +165,115 @@ def walk_normal(name, graph, execute, start):
 # also prevents an unsupported jump from reading an uninitialized MIR local.
 RECORD_GRAMMAR = r"""
 record
-0 3,2,1 _5 = copy (_4.0: types::Hash32); _6 = copy (_4.1: types::Hash32); _8 = discriminant(_3); switchInt(move _8) -> [0: @, 1: @, otherwise: @];
+0 3,2,1 _135 = const false; _5 = copy (_4.0: types::Hash32); _6 = copy (_4.1: types::Hash32); _8 = discriminant(_3); switchInt(move _8) -> [0: @, 1: @, otherwise: @];
 1 - unreachable;
 2 4 _7 = SigningKind::Commit; goto -> @;
 3 4 _7 = SigningKind::Prepare; goto -> @;
-4 76 _10 = &((*_1).3: types::Hash32); _124 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _127 = copy (_124.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _140 = copy _127 as *const () (PtrToPtr); _141 = copy _140 as usize (Transmute); _142 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _143 = BitAnd(copy _141, copy _142); _144 = Eq(copy _143, const 0_usize); assert(copy _144, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _141) -> [success: @, unwind unreachable];
-5 6,72 _18 = &_3; _19 = const machine::votes::<impl machine::Core>::record_vote::promoted[1]; _17 = <VoteKind as PartialEq>::eq(move _18, move _19) -> [return: @, unwind: @];
-6 51,7 switchInt(move _17) -> [0: @, otherwise: @];
-7 8,72 _23 = &((*_1).32: Option<safety::SafetyRecord>); _22 = Option::<SafetyRecord>::as_ref(move _23) -> [return: @, unwind: @];
-8 9,72 _25 = &((*_1).21: u64); _26 = &_5; _27 = &_6; _24 = @cache_filter { self: move _25, bh: move _26, result: move _27 }; _21 = Option::<&SafetyRecord>::filter::<@cache_filter>(move _22, move _24) -> [return: @, unwind: @];
-9 10,72 _20 = Option::<&SafetyRecord>::and_then::<Signature, @cache_get>(move _21, const ZeroSized: @cache_get) -> [return: @, unwind: @];
+4 91 _10 = &((*_1).3: types::Hash32); _132 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _136 = copy (_132.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _149 = copy _136 as *const () (PtrToPtr); _150 = copy _149 as usize (Transmute); _151 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _152 = BitAnd(copy _150, copy _151); _153 = Eq(copy _152, const 0_usize); assert(copy _153, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _150) -> [success: @, unwind unreachable];
+5 6,85 _18 = &_3; _19 = const machine::votes::<impl machine::Core>::record_vote::promoted[1]; _17 = <VoteKind as PartialEq>::eq(move _18, move _19) -> [return: @, unwind: @];
+6 55,7 switchInt(move _17) -> [0: @, otherwise: @];
+7 8,85 _23 = &((*_1).32: Option<safety::SafetyRecord>); _22 = Option::<SafetyRecord>::as_ref(move _23) -> [return: @, unwind: @];
+8 9,85 _25 = &((*_1).21: u64); _26 = &_5; _27 = &_6; _24 = @cache_filter { self: move _25, bh: move _26, result: move _27 }; _21 = Option::<&SafetyRecord>::filter::<@cache_filter>(move _22, move _24) -> [return: @, unwind: @];
+9 10,85 _20 = Option::<&SafetyRecord>::and_then::<IndividualWire, @cache_get>(move _21, const ZeroSized: @cache_get) -> [return: @, unwind: @];
 10 11,12,1 _28 = discriminant(_20); switchInt(move _28) -> [1: @, 0: @, otherwise: @];
-11 57 _29 = copy ((_20 as Some).0: types::Signature); _16 = copy _29; goto -> @;
-12 13,72 _34 = &((*_1).61: std::collections::BTreeMap<types::Hash32, machine::ExecState>); _35 = &_5; _33 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _34, copy _35) -> [return: @, unwind: @];
-13 14,72 _32 = <Option<&ExecState> as Try>::branch(move _33) -> [return: @, unwind: @];
+11 61 _29 = move ((_20 as Some).0: types::signatures::IndividualWire); _16 = move _29; goto -> @;
+12 13,85 _34 = &((*_1).61: std::collections::BTreeMap<types::Hash32, machine::ExecState>); _35 = &_5; _33 = BTreeMap::<Hash32, ExecState>::get::<Hash32>(move _34, copy _35) -> [return: @, unwind: @];
+13 14,85 _32 = <Option<&ExecState> as Try>::branch(move _33) -> [return: @, unwind: @];
 14 15,16,1 _36 = discriminant(_32); switchInt(move _36) -> [0: @, 1: @, otherwise: @];
-15 17,72 _37 = copy ((_32 as Continue).0: &machine::ExecState); _31 = <ExecState as Clone>::clone(copy _37) -> [return: @, unwind: @];
-16 80,72 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
+15 17,85 _37 = copy ((_32 as Continue).0: &machine::ExecState); _31 = <ExecState as Clone>::clone(copy _37) -> [return: @, unwind: @];
+16 95,85 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
 17 18,19 _38 = discriminant(_31); switchInt(move _38) -> [1: @, otherwise: @];
-18 20,71 _30 = move ((_31 as Valid).0: prepare_admission::ExecutionAdmission); _42 = &_30; _41 = ExecutionAdmission::result(move _42) -> [return: @, unwind: @];
-19 68 _0 = Option::<Vote>::None; goto -> @;
-20 21,71 _40 = &_41; _43 = &_6; _39 = <Hash32 as PartialEq>::ne(move _40, move _43) -> [return: @, unwind: @];
+18 20,84 _30 = move ((_31 as Valid).0: prepare_admission::ExecutionAdmission); _42 = &_30; _41 = ExecutionAdmission::result(move _42) -> [return: @, unwind: @];
+19 79 _0 = Option::<Vote>::None; goto -> @;
+20 21,84 _40 = &_41; _43 = &_6; _39 = <Hash32 as PartialEq>::ne(move _40, move _43) -> [return: @, unwind: @];
 21 23,22 switchInt(move _39) -> [0: @, otherwise: @];
-22 67 _0 = Option::<Vote>::None; goto -> @;
-23 75 _45 = copy ((*_1).3: types::Hash32); _125 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _128 = copy (_125.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _135 = copy _128 as *const () (PtrToPtr); _136 = copy _135 as usize (Transmute); _137 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _138 = BitAnd(copy _136, copy _137); _139 = Eq(copy _138, const 0_usize); assert(copy _139, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _136) -> [success: @, unwind unreachable];
-24 25,70 _52 = &_53; _51 = <Vec<Hash32> as Deref>::deref(move _52) -> [return: @, unwind: @];
-25 26,70 _55 = &_6; _50 = core::slice::<impl [Hash32]>::contains(copy _51, copy _55) -> [return: @, unwind: @];
+22 78 _0 = Option::<Vote>::None; goto -> @;
+23 90 _45 = copy ((*_1).3: types::Hash32); _133 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _137 = copy (_133.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _144 = copy _137 as *const () (PtrToPtr); _145 = copy _144 as usize (Transmute); _146 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _147 = BitAnd(copy _145, copy _146); _148 = Eq(copy _147, const 0_usize); assert(copy _148, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _145) -> [success: @, unwind unreachable];
+24 25,83 _52 = &_53; _51 = <Vec<Hash32> as Deref>::deref(move _52) -> [return: @, unwind: @];
+25 26,83 _55 = &_6; _50 = core::slice::<impl [Hash32]>::contains(copy _51, copy _55) -> [return: @, unwind: @];
 26 29,27 switchInt(move _50) -> [0: @, otherwise: @];
-27 28,71 drop(_53) -> [return: @, unwind: @];
+27 28,84 drop(_53) -> [return: @, unwind: @];
 28 31 _49 = const true; goto -> @;
-29 30,71 drop(_53) -> [return: @, unwind: @];
+29 30,84 drop(_53) -> [return: @, unwind: @];
 30 31 _49 = const false; goto -> @;
-31 32,71 _44 = PrepareSigningRequest { instance: move _45, epoch: move _46, height: move _47, view: move _48, block_hash: copy _5, result: copy _6, certified: move _49 }; _62 = &((*_1).6: Vec<machine::LocalKey>); _61 = <Vec<machine::LocalKey> as Deref>::deref(move _62) -> [return: @, unwind: @];
-32 33,71 _63 = copy (_2.0: usize); _60 = core::slice::<impl [machine::LocalKey]>::get::<usize>(copy _61, move _63) -> [return: @, unwind: @];
-33 34,71 _59 = <Option<&machine::LocalKey> as Try>::branch(move _60) -> [return: @, unwind: @];
+31 32,84 _44 = PrepareSigningRequest { instance: move _45, epoch: move _46, height: move _47, view: move _48, block_hash: copy _5, result: copy _6, certified: move _49 }; _62 = &((*_1).6: Vec<machine::LocalKey>); _61 = <Vec<machine::LocalKey> as Deref>::deref(move _62) -> [return: @, unwind: @];
+32 33,84 _63 = copy (_2.0: usize); _60 = core::slice::<impl [machine::LocalKey]>::get::<usize>(copy _61, move _63) -> [return: @, unwind: @];
+33 34,84 _59 = <Option<&machine::LocalKey> as Try>::branch(move _60) -> [return: @, unwind: @];
 34 35,36,1 _64 = discriminant(_59); switchInt(move _64) -> [0: @, 1: @, otherwise: @];
-35 37,71 _65 = copy ((_59 as Continue).0: &machine::LocalKey); _58 = &((*_65).1: Option<std::sync::Arc<dyn crypto::Signer>>); _57 = Option::<Arc<dyn Signer>>::as_ref(move _58) -> [return: @, unwind: @];
-36 81,71 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
-37 38,71 _56 = <Option<&Arc<dyn Signer>> as Try>::branch(move _57) -> [return: @, unwind: @];
+35 37,84 _65 = copy ((_59 as Continue).0: &machine::LocalKey); _58 = &((*_65).1: Option<std::sync::Arc<dyn crypto::Signer>>); _57 = Option::<Arc<dyn Signer>>::as_ref(move _58) -> [return: @, unwind: @];
+36 96,84 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
+37 38,84 _56 = <Option<&Arc<dyn Signer>> as Try>::branch(move _57) -> [return: @, unwind: @];
 38 39,40,1 _66 = discriminant(_56); switchInt(move _66) -> [0: @, 1: @, otherwise: @];
-39 41,71 _67 = copy ((_56 as Continue).0: &std::sync::Arc<dyn crypto::Signer>); _69 = <Arc<dyn Signer> as Deref>::deref(copy _67) -> [return: @, unwind: @];
-40 82,71 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
-41 42,71 _70 = &_44; _71 = &_30; _68 = <dyn Signer as Signer>::sign_prepare(copy _69, copy _70, copy _71) -> [return: @, unwind: @];
-42 44,43,1 _72 = discriminant(_68); switchInt(move _72) -> [0: @, 1: @, otherwise: @];
-43 45,71 _74 = copy ((_68 as Err).0: crypto::SigningError); _77 = copy _7; _78 = copy ((*_1).20: u64); _79 = copy ((*_1).21: u64); _76 = LocalFault::SigningFailed { kind: move _77, height: move _78, view: move _79, error: copy _74 }; _75 = Core::local_fault(copy _1, move _76) -> [return: @, unwind: @];
-44 46,71 _73 = copy ((_68 as Ok).0: types::Signature); _80 = Option::<Signature>::Some(copy _73); _83 = &mut ((*_1).32: Option<safety::SafetyRecord>); _82 = Option::<SafetyRecord>::as_mut(move _83) -> [return: @, unwind: @];
-45 67 _0 = Option::<Vote>::None; goto -> @;
-46 47,71 _81 = <Option<&mut SafetyRecord> as Try>::branch(move _82) -> [return: @, unwind: @];
-47 48,49,1 _84 = discriminant(_81); switchInt(move _84) -> [0: @, 1: @, otherwise: @];
-48 50,71 _85 = move ((_81 as Continue).0: &mut safety::SafetyRecord); ((*_85).8: Option<types::Signature>) = move _80; _86 = Core::persist(copy _1) -> [return: @, unwind: @];
-49 83,71 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
-50 57,72 _16 = copy _73; drop(_30) -> [return: @, unwind: @];
-51 52,72 _89 = copy (_2.0: usize); _90 = copy _7; _91 = copy ((*_1).20: u64); _92 = copy ((*_1).21: u64); _94 = &_9; _93 = <Vec<u8> as Deref>::deref(copy _94) -> [return: @, unwind: @];
-52 53,72 _88 = Core::sign(copy _1, move _89, move _90, move _91, move _92, copy _93) -> [return: @, unwind: @];
-53 54,72 _87 = <Option<Signature> as Try>::branch(move _88) -> [return: @, unwind: @];
-54 55,56,1 _95 = discriminant(_87); switchInt(move _95) -> [0: @, 1: @, otherwise: @];
-55 57 _96 = copy ((_87 as Continue).0: types::Signature); _16 = copy _96; goto -> @;
-56 84,72 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
-57 74 _98 = copy ((*_1).3: types::Hash32); _126 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _129 = copy (_126.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _130 = copy _129 as *const () (PtrToPtr); _131 = copy _130 as usize (Transmute); _132 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _133 = BitAnd(copy _131, copy _132); _134 = Eq(copy _133, const 0_usize); assert(copy _134, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _131) -> [success: @, unwind unreachable];
-58 60 _106 = Option::<Vote>::Some(copy _97); (((*_1).40: machine::Mine).2: Option<message::Vote>) = move _106; goto -> @;
-59 60 _105 = Option::<Vote>::Some(copy _97); (((*_1).40: machine::Mine).1: Option<message::Vote>) = move _105; goto -> @;
-60 61,72 _108 = copy ((*_1).12: u64); _107 = Option::<u64>::Some(move _108); ((*_1).39: Option<u64>) = move _107; _110 = &((*_1).64: pacemaker::Pacemaker); _111 = copy ((*_1).21: u64); _109 = Pacemaker::t_retx(move _110, move _111) -> [return: @, unwind: @];
-61 62,72 _115 = copy ((*_1).12: u64); _117 = copy (((*_1).2: api::LocalParams).4: u64); _116 = retransmit_spacing(const 1_u32, copy _109, move _117) -> [return: @, unwind: @];
-62 63,72 _114 = core::num::<impl u64>::saturating_add(move _115, move _116) -> [return: @, unwind: @];
-63 64,72 _118 = copy ((*_1).12: u64); _113 = Retx { next: move _114, k: const 1_u32, sent: move _118 }; _112 = Option::<Retx>::Some(move _113); _121 = &_3; _122 = const machine::votes::<impl machine::Core>::record_vote::promoted[0]; _120 = <VoteKind as PartialEq>::eq(move _121, move _122) -> [return: @, unwind: @];
-64 65,72 _119 = <usize as From<bool>>::from(move _120) -> [return: @, unwind: @];
-65 66,72 _123 = Lt(copy _119, const 2_usize); assert(move _123, "index out of bounds: the length is {} but the index is {}", const 2_usize, copy _119) -> [success: @, unwind: @];
-66 69 ((*_1).41: [Option<machine::Retx>; 2])[_119] = move _112; _0 = Option::<Vote>::Some(copy _97); drop(_9) -> [return: @, unwind continue];
-67 68,72 drop(_30) -> [return: @, unwind: @];
-68 69 drop(_9) -> [return: @, unwind continue];
-69 - return;
-!70 71 drop(_53) -> [return: @, unwind terminate(cleanup)];
-!71 72 drop(_30) -> [return: @, unwind terminate(cleanup)];
-!72 73 drop(_9) -> [return: @, unwind terminate(cleanup)];
-!73 - resume;
-74 79 _156 = copy _129 as *const () (PtrToPtr); _157 = copy _156 as usize (Transmute); _158 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _159 = Eq(copy _157, const 0_usize); _160 = BitAnd(copy _159, copy _158); _161 = Not(copy _160); assert(copy _161, "null pointer dereference occurred") -> [success: @, unwind unreachable];
-75 78 _150 = copy _128 as *const () (PtrToPtr); _151 = copy _150 as usize (Transmute); _152 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _153 = Eq(copy _151, const 0_usize); _154 = BitAnd(copy _153, copy _152); _155 = Not(copy _154); assert(copy _155, "null pointer dereference occurred") -> [success: @, unwind unreachable];
-76 77 _145 = copy _127 as *const () (PtrToPtr); _146 = copy _145 as usize (Transmute); _147 = Eq(copy _146, const 0_usize); _148 = BitAnd(copy _147, const true); _149 = Not(copy _148); assert(copy _149, "null reference produced") -> [success: @, unwind unreachable];
-77 5 _11 = &((*_127).1: types::EpochId); _12 = copy ((*_1).20: u64); _13 = copy ((*_1).21: u64); _14 = &_5; _15 = &_6; _9 = vote_preimage(copy _3, copy _10, copy _11, move _12, move _13, copy _14, copy _15) -> [return: @, unwind continue];
-78 24,71 _46 = copy ((*_128).1: types::EpochId); _47 = copy ((*_1).20: u64); _48 = copy ((*_1).21: u64); _54 = &(*_1); _53 = proposal::<impl Core>::certified_results(move _54, copy _5) -> [return: @, unwind: @];
-79 59,58,1 _99 = copy ((*_129).1: types::EpochId); _100 = copy ((*_1).20: u64); _101 = copy ((*_1).21: u64); _102 = copy (_2.1: u32); _103 = copy _16; _97 = Vote { kind: copy _3, instance: move _98, epoch: move _99, height: move _100, view: move _101, block_hash: copy _5, result: copy _6, signer: move _102, sig: move _103 }; _104 = discriminant(_3); switchInt(move _104) -> [0: @, 1: @, otherwise: @];
-80 68 goto -> @;
-81 67 goto -> @;
-82 67 goto -> @;
-83 67 goto -> @;
-84 68 goto -> @;
+39 41,84 _67 = copy ((_56 as Continue).0: &std::sync::Arc<dyn crypto::Signer>); _70 = <Arc<dyn Signer> as Deref>::deref(copy _67) -> [return: @, unwind: @];
+40 97,84 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
+41 42,84 _71 = &_44; _72 = &_30; _69 = <dyn Signer as Signer>::sign_prepare(copy _70, copy _71, copy _72) -> [return: @, unwind: @];
+42 44,43,1 _73 = discriminant(_69); switchInt(move _73) -> [0: @, 1: @, otherwise: @];
+43 45,84 _75 = copy ((_69 as Err).0: crypto::SigningError); _78 = copy _7; _79 = copy ((*_1).20: u64); _80 = copy ((*_1).21: u64); _77 = LocalFault::SigningFailed { kind: move _78, height: move _79, view: move _80, error: copy _75 }; _76 = Core::local_fault(copy _1, move _77) -> [return: @, unwind: @];
+44 46,82 _74 = move ((_69 as Ok).0: types::signatures::IndividualWire); _68 = move _74; _83 = &_68; _82 = <IndividualWire as Clone>::clone(move _83) -> [return: @, unwind: @];
+45 78 _0 = Option::<Vote>::None; goto -> @;
+46 47,88 _135 = const true; _81 = Option::<IndividualWire>::Some(move _82); _86 = &mut ((*_1).32: Option<safety::SafetyRecord>); _85 = Option::<SafetyRecord>::as_mut(move _86) -> [return: @, unwind: @];
+47 48,88 _84 = <Option<&mut SafetyRecord> as Try>::branch(move _85) -> [return: @, unwind: @];
+48 49,50,1 _87 = discriminant(_84); switchInt(move _87) -> [0: @, 1: @, otherwise: @];
+49 52,53 _88 = move ((_84 as Continue).0: &mut safety::SafetyRecord); drop(((*_88).8: Option<types::signatures::IndividualWire>)) -> [return: @, unwind: @];
+50 51,88 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
+51 77,82 drop(_81) -> [return: @, unwind: @];
+52 54,82 _135 = const false; ((*_88).8: Option<types::signatures::IndividualWire>) = move _81; _135 = const false; _89 = Core::persist(copy _1) -> [return: @, unwind: @];
+!53 88 _135 = const false; ((*_88).8: Option<types::signatures::IndividualWire>) = move _81; goto -> @;
+54 61,85 _16 = move _68; drop(_30) -> [return: @, unwind: @];
+55 56,85 _92 = copy (_2.0: usize); _93 = copy _7; _94 = copy ((*_1).20: u64); _95 = copy ((*_1).21: u64); _97 = &_9; _96 = <Vec<u8> as Deref>::deref(copy _97) -> [return: @, unwind: @];
+56 57,85 _91 = Core::sign(copy _1, move _92, move _93, move _94, move _95, copy _96) -> [return: @, unwind: @];
+57 58,85 _90 = <Option<IndividualWire> as Try>::branch(move _91) -> [return: @, unwind: @];
+58 59,60,1 _98 = discriminant(_90); switchInt(move _98) -> [0: @, 1: @, otherwise: @];
+59 61 _99 = move ((_90 as Continue).0: types::signatures::IndividualWire); _16 = move _99; goto -> @;
+60 98,85 _0 = <Option<Vote> as FromResidual<Option<Infallible>>>::from_residual(const Option::<Infallible>::None) -> [return: @, unwind: @];
+61 89 _101 = copy ((*_1).3: types::Hash32); _134 = no_retag copy (((*_1).22: types::HeightConfig).0: std::boxed::Box<types::EpochConfig>); _138 = copy (_134.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _139 = copy _138 as *const () (PtrToPtr); _140 = copy _139 as usize (Transmute); _141 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _142 = BitAnd(copy _140, copy _141); _143 = Eq(copy _142, const 0_usize); assert(copy _143, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _140) -> [success: @, unwind unreachable];
+62 67,81 _113 = &_100; _112 = <Vote as Clone>::clone(move _113) -> [return: @, unwind: @];
+63 64,81 _110 = &_100; _109 = <Vote as Clone>::clone(move _110) -> [return: @, unwind: @];
+64 65,66 _108 = Option::<Vote>::Some(move _109); drop((((*_1).40: machine::Mine).1: Option<message::Vote>)) -> [return: @, unwind: @];
+65 70 (((*_1).40: machine::Mine).1: Option<message::Vote>) = move _108; goto -> @;
+!66 81 (((*_1).40: machine::Mine).1: Option<message::Vote>) = move _108; goto -> @;
+67 68,69 _111 = Option::<Vote>::Some(move _112); drop((((*_1).40: machine::Mine).2: Option<message::Vote>)) -> [return: @, unwind: @];
+68 70 (((*_1).40: machine::Mine).2: Option<message::Vote>) = move _111; goto -> @;
+!69 81 (((*_1).40: machine::Mine).2: Option<message::Vote>) = move _111; goto -> @;
+70 71,81 _115 = copy ((*_1).12: u64); _114 = Option::<u64>::Some(move _115); ((*_1).39: Option<u64>) = move _114; _117 = &((*_1).64: pacemaker::Pacemaker); _118 = copy ((*_1).21: u64); _116 = Pacemaker::t_retx(move _117, move _118) -> [return: @, unwind: @];
+71 72,81 _122 = copy ((*_1).12: u64); _124 = copy (((*_1).2: api::LocalParams).4: u64); _123 = retransmit_spacing(const 1_u32, copy _116, move _124) -> [return: @, unwind: @];
+72 73,81 _121 = core::num::<impl u64>::saturating_add(move _122, move _123) -> [return: @, unwind: @];
+73 74,81 _125 = copy ((*_1).12: u64); _120 = Retx { next: move _121, k: const 1_u32, sent: move _125 }; _119 = Option::<Retx>::Some(move _120); _128 = &_3; _129 = const machine::votes::<impl machine::Core>::record_vote::promoted[0]; _127 = <VoteKind as PartialEq>::eq(move _128, move _129) -> [return: @, unwind: @];
+74 75,81 _126 = <usize as From<bool>>::from(move _127) -> [return: @, unwind: @];
+75 76,81 _130 = Lt(copy _126, const 2_usize); assert(move _130, "index out of bounds: the length is {} but the index is {}", const 2_usize, copy _126) -> [success: @, unwind: @];
+76 80 ((*_1).41: [Option<machine::Retx>; 2])[_126] = move _119; _131 = move _100; _0 = Option::<Vote>::Some(move _131); drop(_9) -> [return: @, unwind continue];
+77 78,84 _135 = const false; drop(_68) -> [return: @, unwind: @];
+78 79,85 drop(_30) -> [return: @, unwind: @];
+79 80 drop(_9) -> [return: @, unwind continue];
+80 - return;
+!81 85 drop(_100) -> [return: @, unwind terminate(cleanup)];
+!82 84 drop(_68) -> [return: @, unwind terminate(cleanup)];
+!83 84 drop(_53) -> [return: @, unwind terminate(cleanup)];
+!84 85 drop(_30) -> [return: @, unwind terminate(cleanup)];
+!85 86 drop(_9) -> [return: @, unwind terminate(cleanup)];
+!86 - resume;
+!87 82 drop(_81) -> [return: @, unwind terminate(cleanup)];
+!88 82,87 switchInt(copy _135) -> [0: @, otherwise: @];
+89 94 _165 = copy _138 as *const () (PtrToPtr); _166 = copy _165 as usize (Transmute); _167 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _168 = Eq(copy _166, const 0_usize); _169 = BitAnd(copy _168, copy _167); _170 = Not(copy _169); assert(copy _170, "null pointer dereference occurred") -> [success: @, unwind unreachable];
+90 93 _159 = copy _137 as *const () (PtrToPtr); _160 = copy _159 as usize (Transmute); _161 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _162 = Eq(copy _160, const 0_usize); _163 = BitAnd(copy _162, copy _161); _164 = Not(copy _163); assert(copy _164, "null pointer dereference occurred") -> [success: @, unwind unreachable];
+91 92 _154 = copy _136 as *const () (PtrToPtr); _155 = copy _154 as usize (Transmute); _156 = Eq(copy _155, const 0_usize); _157 = BitAnd(copy _156, const true); _158 = Not(copy _157); assert(copy _158, "null reference produced") -> [success: @, unwind unreachable];
+92 5 _11 = &((*_136).1: types::EpochId); _12 = copy ((*_1).20: u64); _13 = copy ((*_1).21: u64); _14 = &_5; _15 = &_6; _9 = vote_preimage(copy _3, copy _10, copy _11, move _12, move _13, copy _14, copy _15) -> [return: @, unwind continue];
+93 24,84 _46 = copy ((*_137).1: types::EpochId); _47 = copy ((*_1).20: u64); _48 = copy ((*_1).21: u64); _54 = &(*_1); _53 = proposal::<impl Core>::certified_results(move _54, copy _5) -> [return: @, unwind: @];
+94 63,62,1 _102 = copy ((*_138).1: types::EpochId); _103 = copy ((*_1).20: u64); _104 = copy ((*_1).21: u64); _105 = copy (_2.1: u32); _106 = move _16; _100 = Vote { kind: copy _3, instance: move _101, epoch: move _102, height: move _103, view: move _104, block_hash: copy _5, result: copy _6, signer: move _105, sig: move _106 }; _107 = discriminant(_3); switchInt(move _107) -> [0: @, 1: @, otherwise: @];
+95 79 goto -> @;
+96 78 goto -> @;
+97 78 goto -> @;
+98 79 goto -> @;
 cast
 0 1 _5 = copy (_4.0: types::Hash32); _6 = copy (_4.1: types::Hash32); _8 = (copy _5, copy _6); _7 = votes::<impl Core>::record_vote(copy _1, copy _2, copy _3, move _8) -> [return: @, unwind continue];
-1 2,4,5 _9 = discriminant(_7); switchInt(move _9) -> [1: @, 0: @, otherwise: @];
-2 3 _10 = copy ((_7 as Some).0: message::Vote); _12 = &_10; _11 = votes::<impl Core>::route(copy _1, copy _12) -> [return: @, unwind continue];
-3 4 _14 = &_10; _13 = votes::<impl Core>::pool_insert(copy _1, copy _14) -> [return: @, unwind continue];
-4 - return;
-5 - unreachable;
+1 2,5,8 _9 = discriminant(_7); switchInt(move _9) -> [1: @, 0: @, otherwise: @];
+2 3,6 _10 = move ((_7 as Some).0: message::Vote); _12 = &_10; _11 = votes::<impl Core>::route(copy _1, copy _12) -> [return: @, unwind: @];
+3 4,6 _14 = &_10; _13 = votes::<impl Core>::pool_insert(copy _1, copy _14) -> [return: @, unwind: @];
+4 5 drop(_10) -> [return: @, unwind continue];
+5 - return;
+!6 7 drop(_10) -> [return: @, unwind terminate(cleanup)];
+!7 - resume;
+8 - unreachable;
 persist
 0 1 _3 = &mut ((*_1).32: Option<safety::SafetyRecord>); _2 = Option::<SafetyRecord>::as_mut(move _3) -> [return: @, unwind continue];
 1 2,7,8 _4 = discriminant(_2); switchInt(move _4) -> [1: @, 0: @, otherwise: @];
@@ -278,7 +295,8 @@ cache_match
 4 5 _0 = const false; goto -> @;
 5 - return;
 cache_get
-0 - _0 = copy ((*_2).8: Option<types::Signature>); return;
+0 1 _3 = &((*_2).8: Option<types::signatures::IndividualWire>); _0 = <Option<IndividualWire> as Clone>::clone(move _3) -> [return: @, unwind continue];
+1 - return;
 cfg_dead
 0 - _0 = copy ((*_2).7: Option<safety::RecordedVote>); return;
 phase_eq
@@ -298,6 +316,7 @@ def generate_snapshot_clone(mir):
     return. Follow the register supplying each aggregate member; the opaque "other"
     component can be carried forward only when *all* of its constituent fields match.
     """
+    reader.check_vote_clone(mir)
     item = reader.method(mir, "crates/iroha_sumeragi/src/safety.rs", "clone",
                          "(_1: &SafetyRecord) -> SafetyRecord")
     graph = record_graph(item[item.index("\n"):-2], {})
@@ -305,8 +324,8 @@ def generate_snapshot_clone(mir):
     expected = {
         "instance": "types::Hash32", "epoch": "types::EpochId", "key": "types::PublicKey",
         "height": "u64", "parent_commit_qc": "Option<message::Qc>",
-        "proposal": "Option<safety::RecordedProposal>", "proposal_signature": "Option<types::Signature>",
-        "prepare": "Option<safety::RecordedVote>", "prepare_signature": "Option<types::Signature>",
+        "proposal": "Option<safety::RecordedProposal>", "proposal_signature": "Option<types::signatures::IndividualWire>",
+        "prepare": "Option<safety::RecordedVote>", "prepare_signature": "Option<types::signatures::IndividualWire>",
         "timeout": "Option<safety::RecordedTimeout>", "lock": "Option<message::Qc>",
         "high_tc": "Option<message::TimeoutCert>",
     }
@@ -314,11 +333,11 @@ def generate_snapshot_clone(mir):
         if not condition:
             raise Unsupported(f"SafetyRecord::clone: {reason}")
     require(set(layout.values()) == set(expected), "changed record members")
-    require(set(graph) == set(range(18)), "unexpected basic block set")
+    require(set(graph) == set(range(20)), "unexpected basic block set")
 
     # The first three field clones cannot require dropping an earlier field.
     # Subsequent unwinds enter exactly the destructor chain emitted by rustc.
-    unwinds = [None, None, None, 16, 15, 14, 14, 14, 14, 13, 12]
+    unwinds = [None, None, None, 18, 17, 16, 15, 15, 14, 13, 12]
     refs, values = {}, {}
     for pc, unwind in enumerate(unwinds):
         cleanup, shape, successors = graph[pc]
@@ -345,7 +364,10 @@ def generate_snapshot_clone(mir):
         dst, owner, ref, handler = call.groups()
         require(ref in refs and dst not in values and dst not in refs, f"bad call local at bb{pc}")
         field = refs[ref]
-        require(owner == re.sub(r"(?:types|safety|message)::", "", expected[field]),
+        expected_owner = (expected[field].replace("types::signatures::IndividualWire", "IndividualWire")
+                          .replace("types::Hash32", "Hash32").replace("types::EpochId", "EpochId")
+                          .replace("safety::", "").replace("message::", ""))
+        require(owner == expected_owner,
                 f"wrong Clone receiver at bb{pc}")
         require(handler == ("unwind continue" if unwind is None else "unwind: @"),
                 f"wrong unwind at bb{pc}")
@@ -366,12 +388,13 @@ def generate_snapshot_clone(mir):
     # fields and the two QCs are pairwise type-compatible but semantically distinct.
     for dest, source in sources.items():
         require(dest == source, f"{dest} cloned from {source}")
-    for pc, field in enumerate(("lock", "timeout", "proposal", "parent_commit_qc", "key"), 12):
+    for pc, field in enumerate(("lock", "timeout", "prepare_signature", "proposal_signature",
+                                "proposal", "parent_commit_qc", "key"), 12):
         cleanup, shape, successors = graph[pc]
         drop = re.fullmatch(r"drop\((_\d+)\) -> \[return: @, unwind terminate\(cleanup\)\];", shape)
         require(cleanup and successors == (pc + 1,) and drop is not None and
                 values.get(drop[1]) == field, f"unsupported cleanup bb{pc}")
-    require(graph[17] == (True, "resume;", ()), "unsupported cleanup return")
+    require(graph[19] == (True, "resume;", ()), "unsupported cleanup return")
     visible = {"prepare": "prepare", "prepare_signature": "signature", "lock": "lock",
                "timeout": "timeout", "high_tc": "highTc"}
     result = ", ".join("r." + visible[sources[field]] for field in visible)
@@ -525,9 +548,9 @@ def compile_record(graph):
     # SafetyRecord alias. The fixed retx index is usize::from(bool), hence < 2.
     linear = {
         2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 18, 19, 20, 22, 23, 24, 25, 27,
-        29, 31, 32, 33, 35, 36, 37, 39, 40, 41, 44, 45, 46, 49, 51, 52, 53,
-        56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 67, 68, 74, 75, 76, 77, 78,
-        80, 81, 82, 83, 84,
+        29, 31, 32, 33, 35, 36, 37, 39, 40, 41, 44, 45, 46, 47, 49, 50, 51,
+        55, 56, 57, 60, 61, 62, 63, 64, 65, 67, 68, 70, 71, 72, 73, 74, 75,
+        77, 78, 79, 89, 90, 91, 92, 93, 95, 96, 97, 98,
     }
     def execute(pc, s, go, shape):
         if pc == 0:
@@ -557,25 +580,25 @@ def compile_record(graph):
             return lean_if(f"(prepareReply {s.certified}).isSome", go(0), go(1))
         if pc == 43:
             return go(0, replace(s, effects="[.signingFault]"))
-        if pc == 47:
-            return lean_if("i.safety.isSome", go(0), go(1))
         if pc == 48:
+            return lean_if("i.safety.isSome", go(0), go(1))
+        if pc == 52:
             sig = f"(prepareReply {s.certified}).getD 0"
             captured = f"(persistImage i.high i.highTc (i.safety.map fun r => {{r with signature := some ({sig})}}))"
             return go(0, replace(s, safety=captured + ".1", effects=captured + ".2"))
-        if pc == 50:
-            return go(0, replace(s, signature=f"(prepareReply {s.certified}).getD 0"))
         if pc == 54:
+            return go(0, replace(s, signature=f"(prepareReply {s.certified}).getD 0"))
+        if pc == 58:
             return lean_if("commitReply.isSome", go(0), go(1))
-        if pc == 55:
+        if pc == 59:
             return go(0, replace(s, signature="commitReply.getD 0"))
-        if pc == 79:
+        if pc == 94:
             return go(0 if s.phase == "prepare" else 1)
-        if pc == 66:
+        if pc == 76:
             if not s.signature:
                 raise Unsupported("returned vote lacks signature")
             return go(0, replace(s, vote=f"some ⟨i.data, i.memberIndex, {s.signature}⟩"))
-        if pc == 69:
+        if pc == 80:
             return f"⟨{s.safety}, {s.effects}, {s.vote}⟩"
         if pc in linear:
             return go(0)
@@ -591,9 +614,9 @@ def compile_cast(graph):
             return go(0, [*state, ".route v"])
         if pc == 3:
             return go(0, [*state, ".pool v"])
-        if pc == 4:
+        if pc == 5:
             return "recorded.effects" + (" ++ [" + ", ".join(state) + "]" if state else "")
-        if pc == 0:
+        if pc in (0, 4):
             return go(0)
         raise Unsupported(f"cast_vote bb{pc}: {shape}")
     return walk_normal("cast_vote", graph, execute, [])
@@ -646,7 +669,7 @@ _4 = &(*_1);
 _3 = Core::signer(move _4) -> [return: bb1, unwind continue];
 bb1:
 _5 = discriminant(_3);
-switchInt(move _5) -> [1: bb2, 0: bb47, otherwise: bb52];
+switchInt(move _5) -> [1: bb2, 0: bb49, otherwise: bb54];
 bb2:
 _2 = copy ((_3 as Some).0: machine::Me);
 _6 = copy ((*_1).21: u64);
@@ -655,17 +678,17 @@ _10 = &_6;
 _9 = closure#0 { view: move _10 };
 _7 = Option::<u64>::is_some_and::<closure#0>(move _8, move _9) -> [return: bb3, unwind continue];
 bb3:
-switchInt(move _7) -> [0: bb4, otherwise: bb47];
+switchInt(move _7) -> [0: bb4, otherwise: bb49];
 bb4:
 _12 = &((*_1).32: Option<safety::SafetyRecord>);
 _11 = Option::<SafetyRecord>::is_none(move _12) -> [return: bb5, unwind continue];
 bb5:
-switchInt(move _11) -> [0: bb6, otherwise: bb47];
+switchInt(move _11) -> [0: bb6, otherwise: bb49];
 bb6:
 _14 = &(((*_1).40: machine::Mine).1: Option<message::Vote>);
 _13 = Option::<Vote>::is_some(move _14) -> [return: bb7, unwind continue];
 bb7:
-switchInt(move _13) -> [0: bb8, otherwise: bb47];
+switchInt(move _13) -> [0: bb8, otherwise: bb49];
 bb8:
 _19 = &((*_1).34: Option<machine::Held>);
 _18 = Option::<Held>::as_ref(move _19) -> [return: bb9, unwind continue];
@@ -677,14 +700,14 @@ bb10:
 _16 = Option::<&Held>::map::<Hash32, closure#2>(move _17, const ZeroSized: closure#2) -> [return: bb11, unwind continue];
 bb11:
 _22 = discriminant(_16);
-switchInt(move _22) -> [1: bb12, 0: bb47, otherwise: bb52];
+switchInt(move _22) -> [1: bb12, 0: bb49, otherwise: bb54];
 bb12:
 _15 = copy ((_16 as Some).0: types::Hash32);
 _24 = &((*_1).60: BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>);
 _25 = &_15;
 _23 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _24, copy _25) -> [return: bb13, unwind continue];
 bb13:
-switchInt(move _23) -> [0: bb47, otherwise: bb14];
+switchInt(move _23) -> [0: bb49, otherwise: bb14];
 bb14:
 _29 = &((*_1).61: BTreeMap<types::Hash32, machine::ExecState>);
 _30 = &_15;
@@ -693,52 +716,52 @@ bb15:
 _27 = Option::<&ExecState>::cloned(move _28) -> [return: bb16, unwind continue];
 bb16:
 _32 = discriminant(_27);
-switchInt(move _32) -> [1: bb17, 0: bb51, otherwise: bb52];
+switchInt(move _32) -> [1: bb17, 0: bb53, otherwise: bb54];
 bb17:
 _31 = discriminant(((_27 as Some).0: machine::ExecState));
-switchInt(move _31) -> [1: bb18, otherwise: bb51];
+switchInt(move _31) -> [1: bb18, otherwise: bb53];
 bb18:
 _26 = move ((((_27 as Some).0: machine::ExecState) as Valid).0: prepare_admission::ExecutionAdmission);
 _76 = discriminant(_27);
-switchInt(move _76) -> [1: bb19, 0: bb19, otherwise: bb52];
+switchInt(move _76) -> [1: bb19, 0: bb19, otherwise: bb54];
 bb19:
 _34 = &_26;
-_33 = ExecutionAdmission::result(move _34) -> [return: bb20, unwind: bb49];
+_33 = ExecutionAdmission::result(move _34) -> [return: bb20, unwind: bb51];
 bb20:
 _38 = &((*_1).32: Option<safety::SafetyRecord>);
-_37 = Option::<SafetyRecord>::as_ref(move _38) -> [return: bb21, unwind: bb49];
+_37 = Option::<SafetyRecord>::as_ref(move _38) -> [return: bb21, unwind: bb51];
 bb21:
-_36 = Option::<&SafetyRecord>::and_then::<RecordedVote, closure#3>(move _37, const ZeroSized: closure#3) -> [return: bb22, unwind: bb49];
+_36 = Option::<&SafetyRecord>::and_then::<RecordedVote, closure#3>(move _37, const ZeroSized: closure#3) -> [return: bb22, unwind: bb51];
 bb22:
 _40 = &_6;
 _41 = &_15;
 _42 = &_33;
 _39 = closure#4 { view: move _40, bh: move _41, result: move _42 };
-_35 = Option::<RecordedVote>::is_some_and::<closure#4>(move _36, move _39) -> [return: bb23, unwind: bb49];
+_35 = Option::<RecordedVote>::is_some_and::<closure#4>(move _36, move _39) -> [return: bb23, unwind: bb51];
 bb23:
-switchInt(move _35) -> [0: bb24, otherwise: bb46];
+switchInt(move _35) -> [0: bb24, otherwise: bb48];
 bb24:
 _49 = &(*_1);
-_48 = proposal::<impl Core>::certified_results(move _49, copy _15) -> [return: bb25, unwind: bb49];
+_48 = proposal::<impl Core>::certified_results(move _49, copy _15) -> [return: bb25, unwind: bb51];
 bb25:
 _47 = &_48;
-_46 = <Vec<Hash32> as Deref>::deref(move _47) -> [return: bb26, unwind: bb48];
+_46 = <Vec<Hash32> as Deref>::deref(move _47) -> [return: bb26, unwind: bb50];
 bb26:
-_45 = core::slice::<impl [Hash32]>::iter(copy _46) -> [return: bb27, unwind: bb48];
+_45 = core::slice::<impl [Hash32]>::iter(copy _46) -> [return: bb27, unwind: bb50];
 bb27:
 _44 = &mut _45;
 _51 = &_33;
 _50 = closure#5 { result: move _51 };
-_43 = <std::slice::Iter<'_, Hash32> as Iterator>::any::<closure#5>(move _44, move _50) -> [return: bb28, unwind: bb48];
+_43 = <std::slice::Iter<'_, Hash32> as Iterator>::any::<closure#5>(move _44, move _50) -> [return: bb28, unwind: bb50];
 bb28:
 switchInt(move _43) -> [0: bb30, otherwise: bb29];
 bb29:
-drop(_48) -> [return: bb46, unwind: bb49];
+drop(_48) -> [return: bb48, unwind: bb51];
 bb30:
-drop(_48) -> [return: bb31, unwind: bb49];
+drop(_48) -> [return: bb31, unwind: bb51];
 bb31:
 _53 = &((*_1).37: Option<u64>);
-_52 = Option::<u64>::is_none(move _53) -> [return: bb32, unwind: bb49];
+_52 = Option::<u64>::is_none(move _53) -> [return: bb32, unwind: bb51];
 bb32:
 switchInt(move _52) -> [0: bb34, otherwise: bb33];
 bb33:
@@ -749,58 +772,63 @@ goto -> bb34;
 bb34:
 _57 = &((*_1).24: topology::Round);
 _58 = copy (_2.1: u32);
-_56 = Round::in_set_a(move _57, move _58) -> [return: bb35, unwind: bb49];
+_56 = Round::in_set_a(move _57, move _58) -> [return: bb35, unwind: bb51];
 bb35:
 switchInt(move _56) -> [0: bb36, otherwise: bb37];
 bb36:
 _60 = copy ((*_1).35: u8);
 _59 = {stageOp}(move _60, const {stageLimit}_u8);
-switchInt(move _59) -> [0: bb37, otherwise: bb46];
+switchInt(move _59) -> [0: bb37, otherwise: bb48];
 bb37:
 _62 = &mut ((*_1).32: Option<safety::SafetyRecord>);
-_61 = Option::<SafetyRecord>::as_mut(move _62) -> [return: bb38, unwind: bb49];
+_61 = Option::<SafetyRecord>::as_mut(move _62) -> [return: bb38, unwind: bb51];
 bb38:
 _63 = discriminant(_61);
-switchInt(move _63) -> [1: bb39, 0: bb43, otherwise: bb52];
+switchInt(move _63) -> [1: bb39, 0: bb45, otherwise: bb54];
 bb39:
 _64 = move ((_61 as Some).0: &mut safety::SafetyRecord);
 _66 = copy ((*_64).7: Option<safety::RecordedVote>);
 _68 = &_6;
 _67 = closure#6 { view: move _68 };
-_65 = Option::<RecordedVote>::is_none_or::<closure#6>(move _66, move _67) -> [return: bb40, unwind: bb49];
+_65 = Option::<RecordedVote>::is_none_or::<closure#6>(move _66, move _67) -> [return: bb40, unwind: bb51];
 bb40:
-switchInt(move _65) -> [0: bb42, otherwise: bb41];
+switchInt(move _65) -> [0: bb44, otherwise: bb41];
 bb41:
-_69 = Option::<Signature>::None;
-((*_64).8: Option<types::Signature>) = move _69;
-goto -> bb42;
+_69 = Option::<IndividualWire>::None;
+drop(((*_64).8: Option<types::signatures::IndividualWire>)) -> [return: bb42, unwind: bb43];
 bb42:
+((*_64).8: Option<types::signatures::IndividualWire>) = move _69;
+goto -> bb44;
+bb43 (cleanup):
+((*_64).8: Option<types::signatures::IndividualWire>) = move _69;
+goto -> bb51;
+bb44:
 _71 = RecordedVote { view: copy _6, block_hash: copy {storedBlock}, result: copy {storedResult} };
 _70 = Option::<RecordedVote>::Some(move _71);
 ((*_64).7: Option<safety::RecordedVote>) = move _70;
-goto -> bb43;
-bb43:
-_72 = Core::persist(copy _1) -> [return: bb44, unwind: bb49];
-bb44:
+goto -> bb45;
+bb45:
+_72 = Core::persist(copy _1) -> [return: bb46, unwind: bb51];
+bb46:
 _74 = VoteKind::Prepare;
 _75 = (copy {castBlock}, copy {castResult});
-_73 = votes::<impl Core>::cast_vote(copy _1, copy _2, move _74, move _75) -> [return: bb45, unwind: bb49];
-bb45:
-drop(_26) -> [return: bb47, unwind continue];
-bb46:
-drop(_26) -> [return: bb47, unwind continue];
+_73 = votes::<impl Core>::cast_vote(copy _1, copy _2, move _74, move _75) -> [return: bb47, unwind: bb51];
 bb47:
+drop(_26) -> [return: bb49, unwind continue];
+bb48:
+drop(_26) -> [return: bb49, unwind continue];
+bb49:
 return;
-bb48 (cleanup):
-drop(_48) -> [return: bb49, unwind terminate(cleanup)];
-bb49 (cleanup):
-drop(_26) -> [return: bb50, unwind terminate(cleanup)];
 bb50 (cleanup):
+drop(_48) -> [return: bb51, unwind terminate(cleanup)];
+bb51 (cleanup):
+drop(_26) -> [return: bb52, unwind terminate(cleanup)];
+bb52 (cleanup):
 resume;
-bb51:
+bb53:
 _77 = discriminant(_27);
-switchInt(move _77) -> [1: bb47, 0: bb47, otherwise: bb52];
-bb52:
+switchInt(move _77) -> [1: bb49, 0: bb49, otherwise: bb54];
+bb54:
 unreachable;""",
     """(_1: closure#0, _2: u64) -> bool
 bb0:
@@ -1294,10 +1322,10 @@ _CT_TILES = {
 2 _9 = &((*_1).3: ty::Hash32); | _27 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _30 = copy (_27.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _37 = copy _30 as *const () (PtrToPtr); | _38 = copy _37 as usize (Transmute); | _39 = Sub(const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _40 = BitAnd(copy _38, copy _39); | _41 = Eq(copy _40, const 0_usize); | assert(copy _41, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _38) -> [success: bb18, unwind unreachable];
 3 _14 = copy (_2.0: usize); | _15 = SigningKind::Timeout; | _16 = copy ((*_1).20: u64); | _18 = &_8; | _17 = <Vec<u8> as Deref>::deref(copy _18) -> [return: bb4, unwind: bb13];
 4 _13 = Core::sign(copy _1, move _14, move _15, move _16, copy _3, copy _17) -> [return: bb5, unwind: bb13];
-5 _12 = <O<Signature> as Try>::branch(move _13) -> [return: bb6, unwind: bb13];
+5 _12 = <O<IndividualWire> as Try>::branch(move _13) -> [return: bb6, unwind: bb13];
 6 _19 = discriminant(_12); | switchInt(move _19) -> [0: bb8, 1: bb9, otherwise: bb7];
 7 unreachable;
-8 _20 = copy ((_12 as Continue).0: ty::Signature); | _22 = copy ((*_1).3: ty::Hash32); | _28 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _31 = copy (_28.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _32 = copy _31 as *const () (PtrToPtr); | _33 = copy _32 as usize (Transmute); | _34 = Sub(const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _35 = BitAnd(copy _33, copy _34); | _36 = Eq(copy _35, const 0_usize); | assert(copy _36, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _33) -> [success: bb17, unwind unreachable];
+8 _20 = move ((_12 as Continue).0: ty::signatures::IndividualWire); | _22 = copy ((*_1).3: ty::Hash32); | _28 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _31 = copy (_28.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _32 = copy _31 as *const () (PtrToPtr); | _33 = copy _32 as usize (Transmute); | _34 = Sub(const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _35 = BitAnd(copy _33, copy _34); | _36 = Eq(copy _35, const 0_usize); | assert(copy _36, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _33) -> [success: bb17, unwind unreachable];
 9 _0 = <O<TimeoutVote> as FromResidual<O<Infallible>>>::from_residual(const O::<Infallible>::None) -> [return: bb10, unwind: bb13];
 10 drop(_8) -> [return: bb11, unwind: bb16];
 11 drop(_4) -> [return: bb12, unwind continue];

@@ -217,21 +217,7 @@ pub(super) fn verify_replayed_world(
     use iroha_data_model::isi::NativePaymentReturnLink;
 
     ensure!(Instant::now() < deadline);
-    let peer = &network.validators()[0];
-    ensure!(!peer.is_running());
-    let (config, sora) = peer
-        .latest_start_config()
-        .ok_or_else(|| eyre!("missing original payment run configuration"))?;
-    ensure!(!sora, "unexpected profile for permissioned payment fixture");
-    let voters = network.validators().iter().map(NetworkPeer::id).collect();
-    let state = retained_state::replay(
-        &config,
-        &peer.kura_store_dir(),
-        &network.genesis(),
-        &network.chain_id(),
-        &voters,
-        3,
-    )?;
+    let state = replay_stopped(network, 3)?;
     ensure!(Instant::now() < deadline);
     let view = state.try_view_once()?;
     let tip = CertifiedChain::new(&view)?.certified(3)?.into_committed();

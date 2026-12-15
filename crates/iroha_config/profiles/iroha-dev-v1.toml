@@ -46,7 +46,8 @@ per_gas_unit_fee = "0.00005"
 [static]
 
 [static.sumeragi.keys]
-allowed_algorithms = ["bls_normal"]
+# Each validator roster still uses a single suite.
+allowed_algorithms = ["bls_normal", "ml-dsa"]
 
 [static.crypto]
 

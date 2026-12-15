@@ -1807,6 +1807,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],
     },
     OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "The committee member's bounded sidecar cache keys a successful APX1 and APZ1 verification by member, network, height, intent, pool configuration and both evidence digests. This key stays in process memory and grants no State or publication authority",
+        literals: &[r"iroha:nexus:priced-private-settlement:verified-apx1-apz1:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "SoraFS, SoraNet, Soracloud and Taikai custody, gateway, token, moderation, repair, order-book, reputation-journal and topology records, identifiers and signing preimages",
         literals: &[

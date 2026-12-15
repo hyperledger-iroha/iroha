@@ -765,6 +765,26 @@ class Routes(Base):
     def row(self, identifier: str, method: str, path: str) -> str:
         return f"{identifier}\t{method}\t{path}\tpublic\ttorii_default\tpublic\tread\thttp\talways\ttrue\ttrue\ttrue\tfalse"
 
+    def test_priced_signing_is_admission_but_neither_query_builds_an_instruction(self) -> None:
+        signing = {"private_swap.availability.share", "private_swap.phase.prepare_vote",
+                   "private_swap.phase.commit_vote"}
+        queries = {"private_swap.bundle", "private_swap.pool"}
+        routes = {row["id"]: row for row in INVENTORY["routes"]["list"]
+                  if row["id"].startswith("private_swap.")}
+        self.assertEqual(set(routes), signing | queries)
+        for identifier, row in routes.items():
+            self.assertTrue(C.route_in_scope(INVENTORY["routes"], row["path"]))
+            self.assertEqual(row["product"], "atomic_settlement")
+            self.assertEqual(row["effect"], "mutation" if identifier in signing else "read")
+            self.assertEqual(row["operations"], [])
+        admission = INVENTORY["admission_routes"]
+        self.assertEqual(set(admission["torii"]["routes"]) & set(routes), signing)
+        for token in ("priced_settlement_leg_proof", "priced_settlement_swap_proof"):
+            sites = {row["path"] for row in admission["entry_point_census"]["occurrences"]
+                     if row["token"] == token and row["route"] == "torii"}
+            self.assertEqual(sites, {"crates/iroha_core/src/private_swap/availability.rs",
+                                     "crates/iroha_core/src/private_swap/committee.rs"})
+
     def test_new_route_in_a_listed_family_fails_from_the_tsv_and_from_the_catalog(self) -> None:
         tsv = source(C.ROUTE_TSV)
         extra = self.row("zk.shield.apply", "POST", "/v1/zk/shield")
@@ -879,12 +899,14 @@ class Sdk(Base):
         text = (
             "namespace X { public class Names {\n"
             "    public static int BuildAxtDescriptor(int a) { return a; }\n"
+            "    public static int BuildPrivateSwapRequest(int a) { return a; }\n"
             "    public static int MaxTxSelection(int a) { return a; }\n"
             "    public static int ResolveIdentifierOneCall(int a) { return a; }\n"
             "} }\n"
         )
         errors = run("check_sdk", self.small, {new: text})
         self.assert_fails(errors, f"sdk.surface: csharp declares `BuildAxtDescriptor` in {new} (axt)")
+        self.assert_fails(errors, f"sdk.surface: csharp declares `BuildPrivateSwapRequest` in {new} (atomic_settlement)")
         self.assert_fails(errors, f"sdk.surface: csharp declares `ResolveIdentifierOneCall` in {new} (ram_lfe)")
         self.assertFalse(any("MaxTxSelection" in error for error in errors), errors)
 

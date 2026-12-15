@@ -44,7 +44,7 @@ daemon = [
 ]
 # Build the standalone external signer only in release lanes that request it.
 dev-tools = ["daemon"]
-accel-metal = ["fastpq-gpu", "ivm/metal", "norito/codec-gpu-metal"]
+accel-metal = ["fastpq-gpu", "iroha_crypto/mldsa-metal", "ivm/metal", "norito/codec-gpu-metal"]
 # Explicit toolkit-coupled helper bundle; these helpers still require separate
 # nvcc/cudart qualification and are not part of driverless daemon defaults.
 accel-cuda = ["fastpq-gpu", "iroha_core/cuda", "ivm/cuda", "norito/codec-gpu-cuda"]

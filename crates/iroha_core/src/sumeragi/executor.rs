@@ -435,7 +435,7 @@ enum Request {
     ),
     AttachBeacon {
         instance: Hash32,
-        local_bls: Option<[u8; 48]>,
+        local_validator: Option<iroha_sumeragi::types::PublicKey>,
         signer: Option<Arc<dyn crate::beacon::GlobalThresholdBeaconPartialSignerV1>>,
         reply: mpsc::SyncSender<
             Result<super::epoch_beacon::producer::NativeBeaconReadiness, PublicationError>,
@@ -676,12 +676,12 @@ impl StateExecutor {
     pub(crate) fn attach_beacon(
         &self,
         instance: Hash32,
-        local_bls: Option<[u8; 48]>,
+        local_validator: Option<iroha_sumeragi::types::PublicKey>,
         signer: Option<Arc<dyn crate::beacon::GlobalThresholdBeaconPartialSignerV1>>,
     ) -> Result<super::epoch_beacon::producer::NativeBeaconReadiness, PublicationError> {
         self.call(|reply| Request::AttachBeacon {
             instance,
-            local_bls,
+            local_validator,
             signer,
             reply,
         })
@@ -1551,11 +1551,11 @@ impl<'s> Worker<'s> {
             }
             Request::AttachBeacon {
                 instance,
-                local_bls,
+                local_validator,
                 signer,
                 reply,
             } => {
-                let _ = reply.send(self.attach_beacon(instance, local_bls, signer));
+                let _ = reply.send(self.attach_beacon(instance, local_validator, signer));
             }
             Request::Reject(height, view, block_hash) => self.reject(height, view, block_hash),
             Request::AttachQueue(queue, reply) => {
@@ -2725,7 +2725,7 @@ impl<'s> Worker<'s> {
         let original = self.finishing.as_mut().unwrap();
         let verified = original
             .overlay
-            .verified_execution_output(original.valid.as_ref())
+            .verified_valid_execution_output(&original.valid)
             .map_err(|error| {
                 let reason = format!("original sealed finality header requires recovery: {error}");
                 self.recovery = Some(reason.clone());

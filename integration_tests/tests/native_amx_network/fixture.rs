@@ -851,32 +851,195 @@ impl Root {
         // Reopen the original relay journal on the first launch of its owner.
         // A second shutdown and replay would consume signed payment lifetime.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        // Startup can expose Kura before replay publishes the applied State. This
-        // locator only schedules proof reads; the independent verifier remains authority.
-        tokio::time::timeout_at(deadline, async {
+        let validators = self.network.validators();
+        restart_until(
+            self.index,
+            height,
+            deadline,
+            validators.len(),
             self.network
-                .restart_with_first_validator_layer(&self.relay_layer)
-                .await?;
-            loop {
-                let mut ready = true;
-                for peer in self.network.validators() {
-                    let status = status_poll::read_until(deadline, || peer.status()).await?;
-                    ready &= status.blocks >= height;
-                }
-                if ready {
-                    return Ok::<(), eyre::Report>(());
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
+                .restart_with_first_validator_layer(&self.relay_layer),
+            |index| validators[index].status(),
+        )
         .await
-        .map_err(|error| {
-            eyre!(
-                "root {} failed to publish original State height {height} after restart: {error}",
-                self.index
-            )
+    }
+}
+
+// Kura can expose the original tip before replay publishes the applied State.
+// Status only schedules proof reads. The independent verifier remains authority.
+async fn restart_until<T, F>(
+    root: usize,
+    height: u64,
+    deadline: tokio::time::Instant,
+    validators: usize,
+    startup: impl std::future::Future<Output = Result<T>>,
+    read: impl Fn(usize) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<iroha_torii_shared::status::Status>>,
+{
+    use eyre::WrapErr as _;
+    use tokio::time::Instant;
+
+    ensure!(
+        validators == 4,
+        "root {root} requires four original validators"
+    );
+    tokio::time::timeout_at(deadline, startup)
+        .await
+        .wrap_err_with(|| {
+            format!("root {root} restart deadline during validator startup before checking State height {height}")
         })??;
-        Ok(())
+    // Each read owns its typed refusal and the same absolute deadline. An
+    // enclosing timeout here could replace a retained StateBusy with Elapsed.
+    let mut heights = Vec::new();
+    while Instant::now() < deadline {
+        let reads = (0..validators).map(|index| {
+            let read = &read;
+            async move {
+                let status = status_poll::read_until(deadline, || read(index))
+                    .await
+                    .wrap_err_with(|| {
+                        format!("root {root} validator {index} failed to report applied State height {height} after startup")
+                    })?;
+                Ok::<_, eyre::Report>(status.blocks)
+            }
+        });
+        heights = futures_util::future::try_join_all(reads).await?;
+        if Instant::now() >= deadline {
+            break;
+        }
+        if heights.iter().all(|observed| *observed >= height) {
+            return Ok(());
+        }
+        tokio::time::sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
+    }
+    Err(eyre!(
+        "root {root} restart deadline waiting for applied State height {height} after startup, last validator heights {heights:?}"
+    ))
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::{cell::Cell, future};
+
+    use iroha_torii_shared::status::Status;
+    use tokio::time::{Instant, sleep};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_checks_all_four_validators_concurrently_until_the_last_catches_up() {
+        let barrier = tokio::sync::Barrier::new(4);
+        let calls = [const { Cell::new(0) }; 4];
+        let start = Instant::now();
+        restart_until(
+            0,
+            5,
+            start + Duration::from_secs(2),
+            4,
+            future::ready(Ok(())),
+            |index| {
+                let barrier = &barrier;
+                let call = &calls[index];
+                async move {
+                    barrier.wait().await;
+                    call.set(call.get() + 1);
+                    Ok(Status {
+                        blocks: if index == 3 && call.get() == 1 { 4 } else { 5 },
+                        ..Status::default()
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.map(Cell::into_inner), [2; 4]);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_distinguishes_startup_timeout_from_incomplete_state_replay() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_until(
+            0,
+            5,
+            deadline,
+            4,
+            future::pending::<Result<()>>(),
+            |_| async { panic!("cannot poll State before startup") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("during validator startup"));
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_until(
+            1,
+            5,
+            deadline,
+            4,
+            async {
+                sleep(Duration::from_millis(900)).await;
+                Ok(())
+            },
+            |index| {
+                future::ready(Ok(Status {
+                    blocks: if index == 2 { 4 } else { 5 },
+                    ..Status::default()
+                }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("applied State height 5 after startup")
+        );
+        assert!(error.to_string().contains("[5, 5, 4, 5]"));
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_retains_typed_status_refusal_at_shared_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let error = restart_until(
+            2,
+            3,
+            deadline,
+            4,
+            async {
+                sleep(Duration::from_secs(1)).await;
+                Ok(())
+            },
+            |index| async move {
+                if index == 1 {
+                    return Err(iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        retry_after: Some(Duration::from_secs(30)),
+                    }
+                    .into());
+                }
+                Ok(Status {
+                    blocks: 3,
+                    ..Status::default()
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("root 2 validator 1"));
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::StatusUnavailable {
+                reason: Some(iroha::StatusFailureReason::StateBusy),
+                ..
+            })
+        ));
+        assert_eq!(Instant::now(), deadline);
     }
 }
 

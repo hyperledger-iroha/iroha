@@ -22,7 +22,7 @@ WALLET_JNI_SOURCES = (
     "kagemusha_wallet_suffix.rs",
 )
 WALLET_PREFIX = "Java_org_hyperledger_iroha_sdk_offline_wallet_"
-EXPECTED_WALLET_SIGNATURE_DIGEST = "bd5467d0aa9ed63bb86369c05c36ad1658f55f1e2cdc52d2277b8ac905bc1509"
+EXPECTED_WALLET_SIGNATURE_DIGEST = "5620b7f672fc3f857a73b63ae430dd637e8a63296bb25ba067bb0e191e1cec9e"
 # JNI descriptor of each Rust parameter type a wallet JNI method takes after `env` and the
 # receiver class. Object arrays on the wallet surface are only byte[][].
 RUST_JNI_DESCRIPTORS = {

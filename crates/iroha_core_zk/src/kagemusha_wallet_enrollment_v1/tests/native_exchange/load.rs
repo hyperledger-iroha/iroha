@@ -166,10 +166,8 @@ fn require_block(row: &norito::json::Value, block: &VerifiedSumeragiBlock) {
     assert_eq!(fixed::<32>(&row["result_hash_hex"]), block.result().0);
     assert_eq!(raw(&row["commit_vote_preimage_hex"]), qc.preimage());
     assert_eq!(raw(&row["qc_bitmap_hex"]), qc.signers.as_bytes());
-    assert_eq!(
-        fixed::<96>(&row["qc_aggregate_signature_hex"]),
-        qc.agg_sig.0
-    );
+    let aggregate: &[u8] = qc.agg_sig.0.as_ref();
+    assert_eq!(fixed::<96>(&row["qc_aggregate_signature_hex"]), aggregate);
     let keys = row["committee_public_keys_hex"].as_array().unwrap();
     let pops = row["committee_proofs_of_possession_hex"]
         .as_array()

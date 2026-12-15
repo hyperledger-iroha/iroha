@@ -5655,6 +5655,7 @@ pub(super) fn persist_da_commitment_schedule_entry(
     );
     Ok(Some(target_path))
 }
+#[cfg(test)]
 /// Persist a verified pin intent in its replay slot, keeping a stored intent of the same
 /// signed identity. Returns the slot's path, or `None` when no spool is configured. The
 /// intent's witnesses are not verified again; a stored intent read back is.
@@ -5681,13 +5682,13 @@ pub(super) fn persist_da_pin_intent(
     )?
     .map(|(path, _)| path))
 }
-/// [`persist_da_pin_intent`], returning the intent the slot holds afterwards: the stored one
+/// [`write_da_pin_intent`], returning the intent the slot holds afterwards: the stored one
 /// when it carries the same signed identity, whose signature bytes may differ, else `intent`.
 ///
 /// # Errors
 ///
 /// `ErrorKind::NotFound` when no spool is configured, and every error of
-/// [`persist_da_pin_intent`].
+/// [`write_da_pin_intent`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn store_da_pin_intent(
     spool_dir: &Path,
@@ -5717,8 +5718,11 @@ pub(super) fn store_da_pin_intent(
         )
     })
 }
+/// Persist the verified pin and return the exact selected witnesses and path.
+/// Returns `None` when the spool is disabled. A mismatched slot or failed write
+/// returns an error without replacing an existing pin.
 #[allow(clippy::too_many_arguments)]
-fn write_da_pin_intent(
+pub(super) fn write_da_pin_intent(
     spool_dir: &Path,
     intent: &VerifiedPinIntent,
     commitment_digest: &BlobDigest,

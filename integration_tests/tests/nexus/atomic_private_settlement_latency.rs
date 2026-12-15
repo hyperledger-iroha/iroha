@@ -333,13 +333,13 @@ fn registration_balance_accepts_only_whole_fees_in_the_pending_window() -> Resul
 
 /// Selected blocks from one validator's already authenticated history. This
 /// value lives only between receipt convergence and the end of one batch.
-struct BatchHistory<T> {
+pub(super) struct BatchHistory<T> {
     peer: PeerId,
     pid: u32,
     blocks: std::collections::BTreeMap<u64, T>,
 }
 
-fn take_batch_block<T>(
+pub(super) fn take_batch_block<T>(
     slot: &mut Option<BatchHistory<T>>,
     peer: PeerId,
     pid: u32,

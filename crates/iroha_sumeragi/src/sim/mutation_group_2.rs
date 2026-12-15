@@ -605,7 +605,7 @@ fn proxy_tail_answers_retransmitted_prepare() {
             .count()
     };
     let mark = r.sent.len();
-    r.deliver(voter, &WireMessage::Vote(vote));
+    r.deliver(voter, &WireMessage::Vote(vote.clone()));
     assert_eq!(answers(&r, mark), 1, "the PrepareQC answers the voter");
     let mark = r.sent.len();
     r.deliver(voter, &WireMessage::Vote(vote));

@@ -96,7 +96,7 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
-// The raw NCB body reserves one extra byte for the optional adaptive tag.
+// Raw NCB blocks reserve one spare byte for a tag. Raw AoS bodies fit exactly.
 fn single_allocation_block(encode: impl Fn() -> Vec<u8>, spare: usize) -> Vec<u8> {
     let mut actual = encode();
     REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
@@ -105,6 +105,65 @@ fn single_allocation_block(encode: impl Fn() -> Vec<u8>, spare: usize) -> Vec<u8
     assert_eq!(calls, 1);
     assert_eq!(requested, actual.len() + spare);
     actual
+}
+
+#[test]
+fn all_aos_shapes_allocate_their_exact_size_once() {
+    use norito::{
+        aos,
+        columnar::EnumBorrow,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let text = "é".repeat(64);
+    let name = text.as_str();
+    let bytes = name.as_bytes();
+    let numbers = [(0, None, true), (u64::MAX, Some(u32::MAX), false)];
+    let names = [
+        (1, Some(name), false),
+        (2, None, true),
+        (3, Some(""), false),
+    ];
+    let variants = [
+        (4, EnumBorrow::Code(0), true),
+        (5, EnumBorrow::Name(name), false),
+    ];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        single_allocation_block(|| aos::encode_rows_u64_u32_bool(&[(1, 2, true); 128]), 0);
+        single_allocation_block(|| aos::encode_rows_u64_optu32_bool(&numbers), 0);
+        single_allocation_block(|| aos::encode_rows_u64_optstr_bool(&names), 0);
+        single_allocation_block(|| aos::encode_rows_u64_enum_bool(&variants), 0);
+        single_allocation_block(|| aos::encode_rows_u64_str_bool(&[(1, name, false)]), 0);
+        single_allocation_block(|| aos::encode_rows_u64_bytes_bool(&[(1, bytes, false)]), 0);
+        single_allocation_block(
+            || aos::encode_rows_u64_str_u32_bool(&[(1, name, 2, true)]),
+            0,
+        );
+        single_allocation_block(
+            || aos::encode_rows_u64_bytes_u32_bool(&[(1, bytes, 2, true)]),
+            0,
+        );
+    }
+}
+
+#[test]
+fn small_ncb_winner_skips_the_aos_allocation() {
+    use norito::{
+        columnar,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let field = [0xff; 128];
+    let rows = [(9, field.as_slice(), true); 64];
+    let expected = columnar::encode_ncb_u64_bytes_bool(&rows);
+    let tagged =
+        single_allocation_block(|| columnar::encode_rows_u64_bytes_bool_adaptive(&rows), 0);
+    assert_eq!(
+        tagged.split_first(),
+        Some((&columnar::ADAPTIVE_TAG_NCB, expected.as_slice()))
+    );
 }
 
 #[test]

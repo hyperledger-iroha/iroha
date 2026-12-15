@@ -1,4 +1,4 @@
-//! Real BLS epoch codec, identity, generation and successor controls.
+//! Native epoch codec, identity, generation and successor controls.
 
 use super::*;
 use iroha_crypto::{Hash, KeyPair};
@@ -50,6 +50,43 @@ pub fn retained(previous: &ValidatorEpochContextV1) -> ValidatorEpochContextV1 {
     });
     next.leader_seed = [0x32; 32];
     next
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_dsa_epoch_requires_a_uniform_suite_and_exact_proofs_even_after_cache_hits() {
+    let mut context = fixture(4);
+    let bls_member = context.committee[0].clone();
+    context.mode = ConsensusMode::Permissioned;
+    for (seed, seat) in (1_u8..).zip(&mut context.committee) {
+        let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap();
+        seat.validator = PeerId::new(pair.public_key().clone());
+        seat.proof_of_possession = iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap();
+    }
+    context
+        .committee
+        .sort_by(|a, b| a.validator.cmp(&b.validator));
+    let generation =
+        ValidatorGenerationV1::from_committee(context.network_id, 0, &context.committee);
+    context.authorization = ValidatorEpochAuthorizationV1::genesis(&generation, 10).unwrap();
+    context.validate().unwrap();
+    let encoded = norito::encode_canonical(&context).unwrap();
+    let decoded: ValidatorEpochContextV1 = norito::decode_canonical(&encoded).unwrap();
+    assert_eq!(decoded, context);
+    decoded.validate().unwrap();
+
+    let mut wrong = context.committee.clone();
+    wrong[1].proof_of_possession = wrong[0].proof_of_possession.clone();
+    assert!(validate_committee(&wrong).is_err());
+
+    let mut mixed = context.committee.clone();
+    mixed[0] = bls_member;
+    mixed.sort_by(|a, b| a.validator.cmp(&b.validator));
+    assert_eq!(
+        validate_committee(&mixed),
+        Err("native committee suite, order or proof shape is invalid".into())
+    );
+    context.validate().unwrap();
 }
 
 #[test]
@@ -463,7 +500,7 @@ fn borrowed_epoch_relation_keeps_original_committee_and_authorization_error_orde
     bad.leader_seed = original.leader_seed;
     assert_eq!(
         bad.validate(),
-        Err("native committee key order or proof shape is invalid".into())
+        Err("native committee suite, order or proof shape is invalid".into())
     );
     bad.committee = original.committee.clone();
     assert_eq!(

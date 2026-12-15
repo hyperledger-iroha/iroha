@@ -30,7 +30,7 @@ use iroha_data_model::{
         PrivateSettlementPoolStateV1, PrivateSettlementRouteV1, PrivateSwapEventV1,
         SwapAssetBindingV1, SwapHeadLockV1, SwapPoolConfigV1, SwapPoolIdV1, SwapPoolRecordV1,
         SwapTransitionCauseV1, SwapTransitionKeyV1, SwapTransitionRecordV1,
-        private_swap_pool_id_v1,
+        private_settlement_anchor_in_window_v1, private_swap_pool_id_v1,
     },
     privacy::{PrivacyRecipientIdV1, PrivateSettlementValidityLimitsV1},
 };
@@ -43,10 +43,11 @@ use super::protocol::{
 };
 use crate::private_settlement::{
     global_state::{
-        PrivateSettlementFinalizationReferenceV1, PrivateSettlementOutputRecordV1,
-        PrivateSettlementPlannedLegV1, PrivateSettlementPoolKeyExtV1 as _,
-        PrivateSettlementRootKeyV1, PrivateSettlementStagedLockKeyV1,
-        PrivateSettlementStagedLockRecordV1,
+        PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1, PrivateSettlementFinalizationReferenceV1,
+        PrivateSettlementOutputRecordV1, PrivateSettlementPlannedLegV1,
+        PrivateSettlementPoolKeyExtV1 as _, PrivateSettlementRootKeyV1,
+        PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1,
+        pool_registration_has_capacity_v1,
     },
     state::PrivateSettlementPoolStateExtV1 as _,
 };
@@ -75,6 +76,13 @@ pub enum PrivateSwapLedgerErrorV1 {
     /// A note-pool binding, route or governed pool is missing or inactive.
     #[error("private-swap note-pool binding is invalid")]
     NotePool,
+    /// A note leg's anchor is not a retained root of its pool, or at
+    /// registration is outside the anchor window of the pool's head.
+    #[error("priced-settlement note anchor is not a retained root inside the anchor window")]
+    Anchor,
+    /// A note pool's registered legs would exceed its cap or its tree's capacity.
+    #[error("priced-settlement note pool has no capacity for another registered leg")]
+    Capacity,
     /// The note pool's governance revision differs from the pinned one.
     #[error("private-swap note-pool governance is invalid")]
     Governance,
@@ -137,6 +145,10 @@ pub trait PrivateSwapLedgerReadV1 {
     fn note_pool(&self, key: &PrivateSettlementPoolKeyV1) -> Option<&PrivateSettlementPoolStateV1>;
     /// Whether a note root was ever installed.
     fn note_root_exists(&self, key: &PrivateSettlementRootKeyV1) -> bool;
+    /// Registered output rows of one note pool, read up to `limit` rows.
+    ///
+    /// Ordinary and priced registrations share these rows; three per leg.
+    fn note_pool_output_rows(&self, key: &PrivateSettlementPoolKeyV1, limit: usize) -> usize;
     /// Whether a nullifier is spent.
     fn nullifier_exists(&self, key: &PrivateSettlementNullifierKeyV1) -> bool;
     /// Whether an output commitment exists.
@@ -463,15 +475,16 @@ pub fn plan_private_swap_pool_update_v1(
 
 /// Derive the exact shared resource-lock rows of one priced barrier.
 ///
-/// For each leg: the note-pool head, two nullifiers, three outputs and three
-/// recipients, eighteen rows in all, each owned by the priced bundle
-/// identifier with the prepared-bundle digest and the leg ordinal. A priced
-/// bundle never has an ordinary `Bundle` row.
+/// For each leg: two nullifiers, three outputs and three recipients, sixteen
+/// rows in all, each owned by the priced bundle identifier with the
+/// prepared-bundle digest and the leg ordinal. A leg never locks its note
+/// pool's head: completion appends its outputs to whatever head is current.
+/// A priced bundle never has an ordinary `Bundle` row.
 ///
 /// # Errors
 ///
 /// Returns [`PrivateSwapLedgerErrorV1::Conflict`] when two rows collide and
-/// [`PrivateSwapLedgerErrorV1::Barrier`] when the row count is not eighteen.
+/// [`PrivateSwapLedgerErrorV1::Barrier`] when the row count is not sixteen.
 pub fn priced_staged_lock_records_v1(
     barrier: &PricedPrepareBarrierV1,
 ) -> Result<
@@ -488,29 +501,28 @@ pub fn priced_staged_lock_records_v1(
             prepared_bundle_digest: barrier.prepared_bundle_digest,
             leg_ordinal,
         };
-        let keys = std::iter::once(PrivateSettlementStagedLockKeyV1::PoolHead {
-            pool,
-            epoch: delta.old_epoch,
-            root: delta.old_root,
-        })
-        .chain(delta.nullifiers.iter().copied().map(|nullifier| {
-            PrivateSettlementStagedLockKeyV1::Nullifier(PrivateSettlementNullifierKeyV1 {
-                pool,
-                nullifier,
+        let keys = delta
+            .nullifiers
+            .iter()
+            .copied()
+            .map(|nullifier| {
+                PrivateSettlementStagedLockKeyV1::Nullifier(PrivateSettlementNullifierKeyV1 {
+                    pool,
+                    nullifier,
+                })
             })
-        }))
-        .chain(delta.output_commitments.iter().copied().map(|commitment| {
-            PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
-                pool,
-                commitment,
-            })
-        }))
-        .chain(
-            delta
-                .encrypted_outputs
-                .iter()
-                .map(|output| PrivateSettlementStagedLockKeyV1::Recipient(output.recipient)),
-        );
+            .chain(delta.output_commitments.iter().copied().map(|commitment| {
+                PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
+                    pool,
+                    commitment,
+                })
+            }))
+            .chain(
+                delta
+                    .encrypted_outputs
+                    .iter()
+                    .map(|output| PrivateSettlementStagedLockKeyV1::Recipient(output.recipient)),
+            );
         for key in keys {
             if records.insert(key, resource.clone()).is_some() {
                 return Err(PrivateSwapLedgerErrorV1::Conflict);
@@ -569,10 +581,12 @@ pub(crate) struct PricedLegKeysSeenV1 {
 
 /// Derive one leg's successor note frontier and every financial write of it.
 ///
-/// The successor is derived independently from the current note pool; the
-/// delta's own `new_root` is never trusted. The parent, every replay key and
-/// every recipient are checked against `ledger` and against the legs already
-/// in `seen`. Returns the planned leg and the note pool's governance digest.
+/// The successor is the leg's outputs appended to the current note pool; the
+/// delta names no successor. The anchor must be a retained root of the pool
+/// no later than its head (retention only: the window is a registration
+/// gate). Every replay key and every recipient are checked against `ledger`
+/// and against the legs already in `seen`. Returns the planned leg and the
+/// note pool's governance digest.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_note_leg_v1(
     ledger: &impl PrivateSwapLedgerReadV1,
@@ -603,7 +617,19 @@ pub(crate) fn plan_note_leg_v1(
             material.expiry_height,
             applied_at_height,
         )
-        .map_err(|_| PrivateSwapLedgerErrorV1::NotePool)?;
+        .map_err(|error| match error {
+            crate::private_settlement::state::PrivateSettlementStateErrorV1::Anchor => {
+                PrivateSwapLedgerErrorV1::Anchor
+            }
+            _ => PrivateSwapLedgerErrorV1::NotePool,
+        })?;
+    if !ledger.note_root_exists(&PrivateSettlementRootKeyV1 {
+        pool: key,
+        epoch: delta.anchor_epoch,
+        root: delta.anchor_root,
+    }) {
+        return Err(PrivateSwapLedgerErrorV1::Anchor);
+    }
     let root_key = PrivateSettlementRootKeyV1 {
         pool: key,
         epoch: next_pool.epoch(),
@@ -702,6 +728,33 @@ fn plan_note_legs_v1(
         legs.push(leg);
     }
     Ok((legs, revisions))
+}
+
+/// Registration-only gates of both note legs, after the dry-run plan.
+///
+/// Each anchor must be inside the anchor window of its pool's current head,
+/// and each pool must have capacity for one more registered leg. Completion
+/// rechecks neither: a registered leg is not refused because the head moved.
+fn check_priced_note_registration_v1(
+    ledger: &impl PrivateSwapLedgerReadV1,
+    barrier: &PricedPrepareBarrierV1,
+) -> Result<(), PrivateSwapLedgerErrorV1> {
+    for delta in &barrier.deltas {
+        let key = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id)
+            .map_err(|_| PrivateSwapLedgerErrorV1::NotePool)?;
+        let pool = ledger
+            .note_pool(&key)
+            .ok_or(PrivateSwapLedgerErrorV1::NotePool)?;
+        if !private_settlement_anchor_in_window_v1(pool.epoch(), delta.anchor_epoch) {
+            return Err(PrivateSwapLedgerErrorV1::Anchor);
+        }
+        let rows =
+            ledger.note_pool_output_rows(&key, PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1);
+        if !pool_registration_has_capacity_v1(rows, pool, 1) {
+            return Err(PrivateSwapLedgerErrorV1::Capacity);
+        }
+    }
+    Ok(())
 }
 
 /// Gates of a priced registration that need no Prepare certificate.
@@ -875,6 +928,7 @@ pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProof
 
     let (_, note_policy_revisions) =
         plan_note_legs_v1(ledger, barrier, height, Hash::prehashed([0; Hash::LENGTH]))?;
+    check_priced_note_registration_v1(ledger, barrier)?;
     let resource_locks = priced_staged_lock_records_v1(barrier)?;
     if resource_locks
         .keys()

@@ -6,7 +6,7 @@ use iroha_allocation::AllocationBudget;
 use iroha_config::{
     base::{env::MockEnv, read::ConfigReader},
     kura::InitMode,
-    parameters::user,
+    parameters::{actual, user},
     snapshot::Mode,
 };
 use iroha_core::{
@@ -26,7 +26,6 @@ use iroha_model_base::{chain::ChainId, peer::PeerId};
 /// Reconstruct a small, snapshot-disabled permissioned fixture using the
 /// actual run configuration and independently retained signed genesis. The
 /// source is locked and read-only; only the temporary Strict copy is executed.
-#[allow(clippy::too_many_lines)]
 pub(super) fn replay(
     config_path: &Path,
     store: &Path,
@@ -39,6 +38,31 @@ pub(super) fn replay(
         (1..=16).contains(&expected_height),
         "unexpected fixture replay height"
     );
+    let config = read_replay_config(config_path, store, chain)?;
+    let inputs = prepare_replay(config, genesis, chain, voters, expected_height)?;
+    let state = Arc::clone(&inputs.state);
+    let report = check_replay(inputs, &mut |height, tip| {
+        assert!(
+            height <= expected_height && tip == expected_height,
+            "replay escaped its exact retained prefix"
+        );
+    })?;
+    require_complete_replay(
+        &report,
+        u64::try_from(state.committed_height())?,
+        expected_height,
+    )?;
+    Ok(state)
+}
+
+// Release the parser and its large temporary configuration values before
+// constructing World on libtest's ordinary worker stack.
+#[inline(never)]
+fn read_replay_config(
+    config_path: &Path,
+    store: &Path,
+    chain: &ChainId,
+) -> Result<Box<actual::Root>> {
     // This fixture uses ordinary permissioned startup, without --sora or
     // environment policy overrides. Read the exact saved source graph, rather
     // than reconstructing defaults or importing a later World snapshot.
@@ -76,6 +100,20 @@ pub(super) fn replay(
         !config.nexus.compliance.enabled,
         "unexpected fixture compliance policy"
     );
+    Ok(Box::new(config))
+}
+
+// As in Core's isolated replay, finish constructing State before running
+// signed genesis. Only the retained inputs cross the phase boundary.
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn prepare_replay(
+    config: Box<actual::Root>,
+    genesis: &GenesisBlock,
+    chain: &ChainId,
+    voters: &BTreeSet<PeerId>,
+    expected_height: u64,
+) -> Result<ReplayCheckInputs> {
     ensure!(
         config.genesis.expected_hash == genesis.0.hash(),
         "peer genesis pin changed"
@@ -192,27 +230,12 @@ pub(super) fn replay(
         &state.world_view(),
     )?;
     state.set_nexus_from_config(nexus)?;
-    let state = Arc::new(state);
-    let report = check_replay(
-        ReplayCheckInputs {
-            state: Arc::clone(&state),
-            source_lanes: copy.store_root().join("lanes"),
-            genesis_account: authority,
-            consensus_mode: epoch.mode,
-        },
-        &mut |height, tip| {
-            assert!(
-                height <= expected_height && tip == expected_height,
-                "replay escaped its exact retained prefix"
-            );
-        },
-    )?;
-    require_complete_replay(
-        &report,
-        u64::try_from(state.committed_height())?,
-        expected_height,
-    )?;
-    Ok(state)
+    Ok(ReplayCheckInputs {
+        state: Arc::new(state),
+        source_lanes: copy.store_root().join("lanes"),
+        genesis_account: authority,
+        consensus_mode: epoch.mode,
+    })
 }
 
 fn require_complete_replay(report: &ReplayCheckReport, applied: u64, expected: u64) -> Result<()> {

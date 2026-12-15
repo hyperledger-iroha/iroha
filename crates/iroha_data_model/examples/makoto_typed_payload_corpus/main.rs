@@ -222,14 +222,15 @@ fn network() -> iroha_data_model::NetworkId {
     )
 }
 
-/// The canonical field template for every candidate.
-fn template_builder() -> iroha_data_model::transaction::signed::TransactionBuilder {
+/// Shared transaction template with the corpus signer's authority.
+fn template_builder(
+    key: &iroha_crypto::KeyPair,
+) -> iroha_data_model::transaction::signed::TransactionBuilder {
     use iroha_data_model::{
         account::AccountId,
         isi::{InstructionBox, Log},
         transaction::{FeePaymentIntent, signed::TransactionBuilder},
     };
-    let key = signer();
     let authority = AccountId::new(key.public_key().clone());
     let mut builder = TransactionBuilder::new(
         network(),
@@ -245,8 +246,9 @@ fn template_builder() -> iroha_data_model::transaction::signed::TransactionBuild
     builder
 }
 
+/// One canonical payload built by the Rust builder: the field template of every candidate.
 fn template(out: &Path) {
-    let payload = template_builder()
+    let payload = template_builder(&signer())
         .into_payload()
         .expect("valid template payload");
     let bytes = norito::codec::encode_adaptive(&payload);
@@ -287,30 +289,28 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 /// 2 decoded with an invalid signature, and 3 a decoder panic.
 fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
     use iroha_crypto::{Hash, HashOf, SignatureOf};
-    use iroha_data_model::{
-        account::AuthorityWitness,
-        transaction::{SignedTransaction, TransactionPayload},
-    };
+    use iroha_data_model::transaction::{SignedTransaction, TransactionPayload};
     use iroha_version::codec::DecodeVersioned as _;
     let key = signer();
     let hash = HashOf::<TransactionPayload>::from_untyped_unchecked(Hash::new(payload));
     let signature = SignatureOf::from_hash(key.private_key(), hash);
-    // TransactionSignature contains one length-prefixed SignatureOf field.
-    let mut signature_bytes = Vec::new();
-    field(
-        &mut signature_bytes,
-        &norito::codec::encode_adaptive(&signature),
-    );
-    let (algorithm, public_key) = key
-        .public_key()
-        .borrowed_parts()
-        .expect("corpus public key");
-    let witness = AuthorityWitness::single(algorithm, public_key.to_vec());
+    // Only use the builder for the typed authorization fields. Candidates can
+    // be malformed, so decoding or re-encoding the supplied payload here would
+    // change what the decoder under test sees.
+    let authorization = template_builder(&key)
+        .try_build_with_signature(signature.into(), key.public_key())
+        .expect("the corpus key controls the template authority");
     let mut bare = Vec::new();
-    field(&mut bare, &signature_bytes);
+    field(
+        &mut bare,
+        &norito::codec::encode_adaptive(authorization.signature()),
+    );
     field(&mut bare, payload);
     field(&mut bare, &[0]);
-    field(&mut bare, &norito::codec::encode_adaptive(&witness));
+    field(
+        &mut bare,
+        &authorization.carried_authority_witness().encode(),
+    );
     let mut wire = vec![1u8];
     wire.extend_from_slice(&bare);
     let outcome = std::panic::catch_unwind(|| SignedTransaction::decode_all_versioned(&wire));
@@ -322,6 +322,26 @@ fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
             Err(error) => (2, format!("{error:?}"), bare),
         },
     }
+}
+
+#[test]
+fn corpus_preserves_candidate_bytes_and_matches_the_canonical_signed_wire() {
+    let key = signer();
+    let signed = template_builder(&key)
+        .try_sign(key.private_key())
+        .expect("sign template");
+    let mut bytes = norito::codec::encode_adaptive(signed.payload());
+    let (status, message, bare) = decide_one(&bytes);
+    assert_eq!(status, 1, "{message}");
+    assert_eq!(
+        bare,
+        signed.encode_wire_v1().expect("canonical signed wire")[1..]
+    );
+
+    bytes.push(0);
+    let (status, _, bare) = decide_one(&bytes);
+    assert_eq!(status, 0, "trailing payload bytes must reach the decoder");
+    assert!(bare.windows(bytes.len()).any(|window| window == bytes));
 }
 
 fn read_u32(data: &[u8], at: &mut usize) -> usize {
@@ -376,9 +396,10 @@ fn main() {
 
 #[test]
 fn raw_candidate_matches_the_signed_v1_template_and_rejects_truncation() {
-    let builder = template_builder();
+    let key = signer();
+    let builder = template_builder(&key);
     let payload = builder.encode_payload();
-    let signed = builder.try_sign(signer().private_key()).unwrap();
+    let signed = builder.try_sign(key.private_key()).unwrap();
     let (status, message, bare) = decide_one(&payload);
     assert_eq!(status, 1, "{message}");
     assert_eq!(bare, signed.encode_wire_v1().unwrap()[1..]);

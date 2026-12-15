@@ -30,6 +30,13 @@ pub enum Write {
     Body(Box<AvailableBody>),
     /// Drop the stored bodies at or below a height after its apply.
     Prune(u64),
+    /// The lock-superseded release (§7.4 body durability) of stored bodies at an unapplied height.
+    Release {
+        /// Their height.
+        height: u64,
+        /// Their block hashes.
+        hashes: Vec<Hash32>,
+    },
 }
 
 /// Retry delays after consecutive failures: `initial`, doubling, at most `max`.
@@ -231,6 +238,7 @@ where
             .and_then(|bytes| records.write(&record.instance, &record.key, &bytes)),
         Write::Body(block) => bodies.put(&block.header().hash(crypto), block),
         Write::Prune(height) => bodies.prune_through(*height),
+        Write::Release { height, hashes } => bodies.release(*height, hashes),
     }))
     .unwrap_or_else(|_| Err(std::io::Error::other("store panicked")));
     match result {
@@ -327,6 +335,31 @@ pub fn install_records<R: RecordStore + ?Sized>(
     assert_fresh: bool,
     fresh_id: &mut dyn FnMut() -> u128,
 ) -> std::io::Result<Vec<(PublicKey, RecordState, bool)>> {
+    install_records_with(
+        store,
+        crypto,
+        instance,
+        genesis_epoch,
+        keys,
+        genesis_height,
+        |_, _, generated| generated || assert_fresh,
+        fresh_id,
+    )
+}
+
+/// Decide initial-record authority inside the same installation as the id check and append.
+/// Lane startup must be able to deny even a generated key after a missing installation.
+#[allow(clippy::too_many_arguments)] // same authenticated inputs as install_records
+pub(in crate::sumeragi) fn install_records_with<R: RecordStore + ?Sized>(
+    store: &R,
+    crypto: &dyn Crypto,
+    instance: &Hash32,
+    genesis_epoch: iroha_sumeragi::types::EpochId,
+    keys: &[(PublicKey, bool)],
+    genesis_height: u64,
+    may_seed: impl Fn(&[LogEntry], &PublicKey, bool) -> bool,
+    fresh_id: &mut dyn FnMut() -> u128,
+) -> std::io::Result<Vec<(PublicKey, RecordState, bool)>> {
     let _installation = store.installation();
     let mut log = store.log()?;
     reconcile_store_id(store, &mut log, fresh_id)?;
@@ -363,7 +396,7 @@ pub fn install_records<R: RecordStore + ?Sized>(
         );
         if !started {
             let absent = store.load(instance, key)? == RecordState::Absent;
-            if absent && (generated || assert_fresh) {
+            if absent && may_seed(&log, key, generated) {
                 let record = SafetyRecord::fresh(
                     *instance,
                     genesis_epoch,
@@ -577,6 +610,81 @@ mod tests {
         assert_eq!(queue.failed(seq, write, 10), None, "nothing newer: retried");
         assert_eq!(queue.queued_records(), 1);
         assert_eq!(queue.next(30).map(|(s, _)| s), Some(2));
+    }
+
+    /// The persistence queue over the production body store: a body whose publication failed
+    /// waits for its retry, the height applies meanwhile, and the `Prune` drops the queued body,
+    /// so it is never written again. The next height's body must still become durable; a pending
+    /// original kept by the store would refuse it with `WouldBlock` on every retry, at the head
+    /// of the queue, so that no later record or body would ever become durable.
+    #[test]
+    fn pruned_failed_body_does_not_wedge_the_persistence_queue() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use crate::sumeragi::{
+            bodies::{BodyLimits, FileBodyStore},
+            body_record::tests::fixture_in,
+            crypto::BlsCrypto,
+            records::{Faults, FsStep},
+        };
+
+        /// Refuses every directory sync while set (the body's publication cannot complete).
+        #[derive(Default)]
+        struct RefuseDirSync(AtomicBool);
+        impl Faults for RefuseDirSync {
+            fn before(&self, step: FsStep, _path: &std::path::Path) -> std::io::Result<()> {
+                if step == FsStep::SyncDir && self.0.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("directory sync refused"));
+                }
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let budget = iroha_allocation::AllocationBudget::new(1 << 25);
+        let (failed, failed_source) = fixture_in(1025, 1, &budget);
+        let (next, next_source) = fixture_in(2048, 2, &budget);
+        let faults = Arc::new(RefuseDirSync::default());
+        let crypto = BlsCrypto::new();
+        let records = FakeRecords::default();
+        let bodies = FileBodyStore::open_with_faults(
+            root.path(),
+            &failed_source.instance(),
+            Arc::new(BlsCrypto::new()),
+            BodyLimits::default(),
+            budget,
+            faults.clone(),
+        )
+        .unwrap();
+        let mut queue = PersistQueue::new(Backoff::default());
+        queue.push(Write::Body(Box::new(failed)));
+        faults.0.store(true, Ordering::SeqCst);
+        let (seq, write) = queue.next(0).unwrap();
+        let back = perform(&records, &bodies, &crypto, write).unwrap_err();
+        assert_eq!(queue.failed(seq, back, 0), None, "waits for its retry");
+        faults.0.store(false, Ordering::SeqCst);
+        // Height 1 applies before the retry is due: the prune drops the queued body.
+        queue.push(Write::Prune(failed_source.height()));
+        assert!(queue.queued_bodies().is_empty());
+        let (seq, write) = queue.next(10).unwrap();
+        assert_eq!(write, Write::Prune(failed_source.height()));
+        perform(&records, &bodies, &crypto, write).unwrap();
+        queue.done(seq);
+        queue.push(Write::Body(Box::new(next.clone())));
+        let (seq, write) = queue.next(10).unwrap();
+        if perform(&records, &bodies, &crypto, write).is_err() {
+            panic!("the next height's body is refused behind the abandoned original");
+        }
+        assert_eq!(queue.done(seq), seq);
+        assert!(queue.is_empty());
+        assert!(
+            bodies
+                .body_path(next_source.height(), &next_source.block_hash())
+                .exists()
+        );
     }
 
     /// A store that panics fails the write, which comes back to be retried.

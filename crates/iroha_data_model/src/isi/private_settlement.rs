@@ -439,9 +439,12 @@ isi! {
     ///
     /// This sponsor-authorized control carrier runs before Commit voting. It
     /// contains only the already-public manifest, opaque fixed-shape deltas,
-    /// compact authority catalog, and Prepare QCs. Execution reserves every
-    /// referenced pool head, nullifier, output commitment, and one-time
-    /// recipient until exact finalization, abort, or expiry reconciliation.
+    /// compact authority catalog, and Prepare QCs. Execution requires each
+    /// leg's anchor to be a retained root of its pool inside the anchor window,
+    /// reserves note-tree capacity for the leg, and locks every referenced
+    /// nullifier, output commitment, and one-time recipient until exact
+    /// finalization, abort, or expiry reconciliation. No lock covers a pool
+    /// head; finalization appends to the head current at that block.
     /// An account-bridge bundle carries the exact ordinary-account plan that its
     /// Finalize will carry, so the reservation for that Finalize covers it.
     #[derive (DeriveJsonSerialize , DeriveJsonDeserialize)]

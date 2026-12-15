@@ -26,6 +26,12 @@ impl<S: StorageReadOnly<PrivateSettlementStagedLockKeyV1, PrivateSettlementStage
         self.reads.set(self.reads.get() + 1);
         self.table.get(key)
     }
+
+    fn pool_output_rows(&self, pool: PrivateSettlementPoolKeyV1, limit: usize) -> usize {
+        let rows = self.table.pool_output_rows(pool, limit);
+        self.reads.set(self.reads.get() + rows);
+        rows
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +43,7 @@ enum Cut {
 }
 
 const LOCK_ROWS: usize = 1 + ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1
-    * (1 + PRIVATE_SETTLEMENT_INPUT_SLOTS_V1 + 2 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1);
+    * (PRIVATE_SETTLEMENT_INPUT_SLOTS_V1 + 2 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1);
 
 fn assert_cut(
     tx: &StateTransaction<'_, '_>,
@@ -99,14 +105,26 @@ fn assert_cut(
         cut == Cut::Aborted
     );
     for delta in &barrier.deltas {
-        assert_eq!(
-            tx.private_settlement_pool_head_v1(delta.route, delta.pool_id),
-            Some(if finalized {
-                (delta.new_epoch, delta.new_root)
-            } else {
-                (delta.old_epoch, delta.old_root)
-            })
-        );
+        let head = tx
+            .private_settlement_pool_head_v1(delta.route, delta.pool_id)
+            .expect("governed pool head");
+        if finalized {
+            // The leg appended one epoch past its anchor, and that root records this leg.
+            assert_eq!(head.0, delta.anchor_epoch + 1);
+            let pool = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id).unwrap();
+            assert!(matches!(
+                world.private_settlement_roots.get(&PrivateSettlementRootKeyV1 {
+                    pool,
+                    epoch: head.0,
+                    root: head.1,
+                }),
+                Some(PrivateSettlementRootProvenanceV1::Settlement(reference))
+                    if reference.bundle_id == barrier.manifest.bundle_id
+                        && reference.leg_ordinal == delta.leg_ordinal
+            ));
+        } else {
+            assert_eq!(head, (delta.anchor_epoch, delta.anchor_root));
+        }
         for output in &delta.encrypted_outputs {
             let reference = world
                 .private_settlement_recipient_index
@@ -238,6 +256,15 @@ fn finalize(
     let mut block = state.block(header(receipt.finalized_height));
     let mut tx = block.transaction();
     assert_cut(&tx, barrier, Cut::Registered);
+    // Each leg's outputs appended to its pool's head as it is before this block.
+    let appended = barrier
+        .deltas
+        .iter()
+        .map(|delta| {
+            let pool = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id).unwrap();
+            super::appended_head_v1(tx.world.private_settlement_pools.get(&pool).unwrap(), delta)
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         tx.apply_private_settlement_receipt_v1(receipt.clone()),
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
@@ -255,7 +282,7 @@ fn finalize(
         for delta in &barrier.deltas {
             assert_eq!(
                 published.private_settlement_pool_head_v1(delta.route, delta.pool_id),
-                Some((delta.old_epoch, delta.old_root))
+                Some((delta.anchor_epoch, delta.anchor_root))
             );
         }
     }
@@ -267,10 +294,10 @@ fn finalize(
         published.private_settlement_receipt_v1(&receipt.manifest.bundle_id),
         Some(receipt)
     );
-    for delta in &barrier.deltas {
+    for (delta, appended) in barrier.deltas.iter().zip(&appended) {
         assert_eq!(
             published.private_settlement_pool_head_v1(delta.route, delta.pool_id),
-            Some((delta.new_epoch, delta.new_root))
+            Some(*appended)
         );
     }
 }
@@ -312,7 +339,7 @@ fn maximum_255_legs_register_commit_finalize_abort_and_expire() {
     );
     let state = fixture_node(pools, &barrier, &keys);
     assert_eq!(barrier.deltas.len(), 255);
-    assert_eq!(LOCK_ROWS, 2_296);
+    assert_eq!(LOCK_ROWS, 2_041);
     let registered = register(&state, &barrier);
     let receipt = certify(&state, &barrier, &keys);
     finalize(&state, &barrier, &receipt);

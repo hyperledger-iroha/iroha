@@ -1,14 +1,17 @@
 //! Validator-derived private-settlement pool transitions and staging evidence.
 //!
-//! No caller-supplied successor root crosses this module.  A verified leg is
-//! minted only after the exact proof, approvals, durable sidecar evidence,
-//! authoritative pool head, and replay sets all agree.  The token retains the
-//! compact successor frontier needed for deterministic crash recovery and
-//! atomic global application.
+//! No successor root crosses this module from a caller: a leg names only the
+//! retained root it proves membership under (its anchor), and validators append
+//! its outputs to the frontier current when the bundle finalizes. A verified
+//! leg is minted only after the exact proof, approvals, durable sidecar
+//! evidence, retained anchor inside the anchor window, and replay sets all
+//! agree.
 
 use super::sidecar_store::{
     PrivateSettlementAuditorSidecarViewV1, PrivateSettlementAuthenticatedAuditorViewV1,
-    PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreErrorV1,
+    PrivateSettlementAuthenticatedRetainedAuditorViewV1, PrivateSettlementFileSidecarStoreV1,
+    PrivateSettlementRetainedCommitteeViewV1, PrivateSettlementRetainedReaderV1,
+    PrivateSettlementSidecarStoreErrorV1,
 };
 use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
 use crate::{
@@ -35,8 +38,10 @@ use iroha_data_model::{
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
         PRIVATE_SETTLEMENT_INPUT_SLOTS_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
-        PrivateSettlementAuditApprovalV1, PrivateSettlementAuditPolicyV1, PrivateSettlementDeltaV1,
-        PrivateSettlementLegPayloadV1, PrivateSettlementRouteV1,
+        PrivateSettlementAuditApprovalV1, PrivateSettlementAuditCapsuleV1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementDeltaV1, PrivateSettlementLegPayloadV1, PrivateSettlementProofStatementV1,
+        PrivateSettlementRouteV1, PrivateSettlementSidecarAvailabilityV1,
         validate_private_settlement_audit_approvals_v1,
     },
     privacy::{
@@ -80,7 +85,7 @@ pub(super) fn private_settlement_approvals_digest_v1(
         .map_err(|_| PrivateSettlementStateErrorV1::CanonicalEncoding)
 }
 
-fn settlement_namespace_v1(
+pub(super) fn settlement_namespace_v1(
     pool_id: PrivacyPoolIdV1,
 ) -> Result<PrivacyRuntimeNamespaceV1, PrivateSettlementStateErrorV1> {
     let program_id = atomic_private_settlement_program_id_v1()
@@ -287,28 +292,73 @@ pub(super) fn authorize_private_settlement_auditor_view_against_governance_v1(
     authoritative_height: u64,
     view: PrivateSettlementAuditorSidecarViewV1,
 ) -> Result<PrivateSettlementAuthenticatedAuditorViewV1, PrivateSettlementSidecarStoreErrorV1> {
+    let auditor_id = authorize_private_settlement_auditor_v1(
+        governance,
+        network_id,
+        access_policy,
+        signing_key,
+        authoritative_height,
+        PrivateSettlementAuditedLegV1 {
+            manifest: &view.manifest,
+            policy: &view.policy,
+            authority: &view.authority,
+            statement: &view.statement,
+            audit_capsule: &view.audit_capsule,
+        },
+    )?;
+    Ok(PrivateSettlementAuthenticatedAuditorViewV1 {
+        auditor_id,
+        access_policy: access_policy.clone(),
+        view,
+    })
+}
+
+/// The parts of a validated durable leg that auditor authorization reads.
+struct PrivateSettlementAuditedLegV1<'a> {
+    manifest: &'a AtomicPrivateSettlementV1,
+    policy: &'a PrivateSettlementAuditPolicyV1,
+    authority: &'a PrivateSettlementCommitteeAuthorityV1,
+    statement: &'a PrivateSettlementProofStatementV1,
+    audit_capsule: &'a PrivateSettlementAuditCapsuleV1,
+}
+
+/// The governed auditor `signing_key` authenticates for one validated durable leg.
+///
+/// The leg's stored policy must belong to the pool's governance lineage at the
+/// original authority height, and the access policy at `authoritative_height`
+/// must be that revision or a successor of it. The key must name an auditor of
+/// the access policy who is no committee validator, who was an auditor of the
+/// stored policy and whose key the capsule wraps a DEK for.
+fn authorize_private_settlement_auditor_v1(
+    governance: &PrivateSettlementPoolGovernanceProjectionV1,
+    network_id: &iroha_data_model::NetworkId,
+    access_policy: &PrivateSettlementAuditPolicyV1,
+    signing_key: &PublicKey,
+    authoritative_height: u64,
+    leg: PrivateSettlementAuditedLegV1<'_>,
+) -> Result<iroha_data_model::account::AccountId, PrivateSettlementSidecarStoreErrorV1> {
     let unavailable = || PrivateSettlementSidecarStoreErrorV1::Unavailable;
-    if &view.manifest.network_id != network_id
-        || view.statement.network_id != *network_id
-        || governance.route != view.statement.route
-        || governance.pool_id != view.statement.pool_id
+    if &leg.manifest.network_id != network_id
+        || leg.statement.network_id != *network_id
+        || governance.route != leg.statement.route
+        || governance.pool_id != leg.statement.pool_id
     {
         return Err(unavailable());
     }
     let historical_revision = governance
-        .policy_revision_at(&view.policy, view.manifest.authority_context_height)
+        .policy_revision_at(leg.policy, leg.manifest.authority_context_height)
         .map_err(|_| unavailable())?;
     let access_revision = governance
         .policy_revision_at(access_policy, authoritative_height)
         .map_err(|_| unavailable())?;
     let same_revision = access_revision.lifecycle.governance_revision
         == historical_revision.lifecycle.governance_revision
-        && access_policy == &view.policy;
+        && access_policy == leg.policy;
     let successor_revision = access_revision.lifecycle.governance_revision
         > historical_revision.lifecycle.governance_revision
-        && access_policy.body.policy_id == view.policy.body.policy_id
-        && access_policy.body.revision > view.policy.body.revision
-        && access_policy.body.key_epoch > view.policy.body.key_epoch;
+        && access_policy.body.policy_id == leg.policy.body.policy_id
+        && access_policy.body.revision > leg.policy.body.revision
+        && access_policy.body.key_epoch > leg.policy.body.key_epoch;
     if !same_revision && !successor_revision {
         return Err(unavailable());
     }
@@ -318,18 +368,18 @@ pub(super) fn authorize_private_settlement_auditor_view_against_governance_v1(
         .iter()
         .find(|auditor| &auditor.signing_key == signing_key)
         .ok_or_else(unavailable)?;
-    if view
+    if leg
         .authority
         .validators
         .iter()
         .any(|validator| validator.public_key() == signing_key)
-        || !view
+        || !leg
             .policy
             .body
             .auditors
             .iter()
             .any(|historical| historical.auditor_id == auditor.auditor_id)
-        || !view
+        || !leg
             .audit_capsule
             .wrapped_deks
             .iter()
@@ -337,11 +387,7 @@ pub(super) fn authorize_private_settlement_auditor_view_against_governance_v1(
     {
         return Err(unavailable());
     }
-    Ok(PrivateSettlementAuthenticatedAuditorViewV1 {
-        auditor_id: auditor.auditor_id.clone(),
-        access_policy: access_policy.clone(),
-        view,
-    })
+    Ok(auditor.auditor_id.clone())
 }
 
 /// Fetch one encrypted auditor capsule using only state-bound authorization.
@@ -400,6 +446,126 @@ pub fn fetch_private_settlement_auditor_view_v1(
     )
 }
 
+/// The committed height a retained-leg read of `manifest` runs at.
+///
+/// A committed receipt resolves a bundle for good, so a leg whose bundle was
+/// finalized under another manifest is unavailable: its material can never be
+/// used. Reconciliation marks such a record set aside only in memory, so this
+/// read-time check also covers the window after a restart.
+pub(super) fn retained_read_height_v1(
+    state: &StateView<'_>,
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<u64, PrivateSettlementSidecarStoreErrorV1> {
+    if state
+        .world
+        .private_settlement_receipts
+        .get(&manifest.bundle_id)
+        .is_some_and(|receipt| &receipt.manifest != manifest)
+    {
+        return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+    }
+    u64::try_from(state.block_hashes.len())
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Unavailable)
+}
+
+/// Fetch the retained proof view of one leg for one committee validator.
+///
+/// The leg may be certified or still provisional: the store serves what
+/// `responder`'s availability share covers, keyed by the final `manifest` and
+/// the `availability` certificate that manifest names, to a `validator` of the
+/// leg committee only, and this read refuses a leg whose committed receipt
+/// finalized another manifest. The capsule bytes are never returned. Every
+/// refusal is unavailable.
+///
+/// # Errors
+///
+/// Returns unavailable for every refusal, or a redacted local sidecar
+/// corruption/backend error.
+pub fn fetch_private_settlement_retained_committee_view_v1(
+    state: &StateView<'_>,
+    store: &PrivateSettlementFileSidecarStoreV1,
+    digest: Hash,
+    responder: &iroha_model_base::peer::PeerId,
+    validator: &iroha_model_base::peer::PeerId,
+    manifest: &AtomicPrivateSettlementV1,
+    availability: &PrivateSettlementSidecarAvailabilityV1,
+) -> Result<PrivateSettlementRetainedCommitteeViewV1, PrivateSettlementSidecarStoreErrorV1> {
+    let authoritative_height = retained_read_height_v1(state, manifest)?;
+    store.fetch_retained_for_committee(
+        digest,
+        responder,
+        validator,
+        manifest,
+        availability,
+        authoritative_height,
+    )
+}
+
+/// Fetch the retained capsule of one leg for one governed auditor.
+///
+/// The leg may be certified or still provisional: the store serves what
+/// `responder`'s availability share covers, keyed by the final `manifest` and
+/// the `availability` certificate that manifest names, and refuses a leg whose
+/// committed receipt finalized another manifest. The auditor is then
+/// authorized exactly as [`fetch_private_settlement_auditor_view_v1`] does,
+/// against the committed governance of one [`StateView`]. Every refusal is
+/// unavailable.
+///
+/// # Errors
+///
+/// Returns unavailable for every authorization denial, or a redacted local
+/// sidecar corruption/backend error.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_private_settlement_retained_auditor_view_v1(
+    state: &StateView<'_>,
+    store: &PrivateSettlementFileSidecarStoreV1,
+    digest: Hash,
+    responder: &iroha_model_base::peer::PeerId,
+    manifest: &AtomicPrivateSettlementV1,
+    availability: &PrivateSettlementSidecarAvailabilityV1,
+    access_policy: &PrivateSettlementAuditPolicyV1,
+    signing_key: &PublicKey,
+) -> Result<PrivateSettlementAuthenticatedRetainedAuditorViewV1, PrivateSettlementSidecarStoreErrorV1>
+{
+    let unavailable = || PrivateSettlementSidecarStoreErrorV1::Unavailable;
+    let authoritative_height = retained_read_height_v1(state, manifest)?;
+    let material = store.retained_material_v1(
+        digest,
+        responder,
+        PrivateSettlementRetainedReaderV1::Auditor,
+        manifest,
+        availability,
+        authoritative_height,
+    )?;
+    let key = PrivateSettlementPoolKeyV1::new(material.statement.route, material.statement.pool_id)
+        .map_err(|_| unavailable())?;
+    let governance = state
+        .world
+        .private_settlement_governance
+        .get(&key)
+        .ok_or_else(unavailable)?;
+    let auditor_id = authorize_private_settlement_auditor_v1(
+        governance,
+        &state.network_id,
+        access_policy,
+        signing_key,
+        authoritative_height,
+        PrivateSettlementAuditedLegV1 {
+            manifest: &material.manifest,
+            policy: &material.audit_policy,
+            authority: &material.committee_authority,
+            statement: &material.statement,
+            audit_capsule: &material.audit_capsule,
+        },
+    )?;
+    Ok(PrivateSettlementAuthenticatedRetainedAuditorViewV1 {
+        authoritative_height,
+        auditor_id,
+        access_policy: access_policy.clone(),
+        material,
+    })
+}
+
 /// Native state validation/mutation for the single Model-owned canonical record.
 pub trait PrivateSettlementPoolStateExtV1: Sized {
     fn bootstrap(
@@ -418,6 +584,14 @@ pub trait PrivateSettlementPoolStateExtV1: Sized {
         &self,
         output_commitments: &[PrivacyCommitmentV1],
     ) -> Result<PrivateSettlementSuccessorFrontierV1, PrivateSettlementStateErrorV1>;
+    fn validate_certified_delta(
+        &self,
+        delta: &PrivateSettlementDeltaV1,
+        governance: &PrivateSettlementPoolGovernanceProjectionV1,
+        authority_context_height: u64,
+        expiry_height: u64,
+        at_height: u64,
+    ) -> Result<(), PrivateSettlementStateErrorV1>;
     fn apply_certified_delta(
         &self,
         delta: &PrivateSettlementDeltaV1,
@@ -536,24 +710,26 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
         })
     }
 
-    /// Apply a globally certified delta after every participant QC is verified.
+    /// Check a globally certified delta against this pool and its governance.
     ///
     /// The global carrier deliberately omits proofs and audit plaintext. This
-    /// method therefore rechecks every public state binding and independently
-    /// derives the successor frontier instead of trusting the certificate's
-    /// caller-supplied `new_root`.
-    fn apply_certified_delta(
+    /// method therefore rechecks every public binding. The anchor must name an
+    /// epoch no later than this head, and the head itself when it names the
+    /// head's epoch; whether an earlier anchor is a retained root, and whether
+    /// it is inside the anchor window, is the caller's lookup in the retained-
+    /// root table. Nothing here depends on the delta's successor: there is none.
+    fn validate_certified_delta(
         &self,
         delta: &PrivateSettlementDeltaV1,
         governance: &PrivateSettlementPoolGovernanceProjectionV1,
         authority_context_height: u64,
         expiry_height: u64,
-        finalized_height: u64,
-    ) -> Result<Self, PrivateSettlementStateErrorV1> {
+        at_height: u64,
+    ) -> Result<(), PrivateSettlementStateErrorV1> {
         self.validate()?;
         governance.validate()?;
         if !governance.lifecycle.is_active_at(authority_context_height)
-            || !governance.lifecycle.is_active_at(finalized_height)
+            || !governance.lifecycle.is_active_at(at_height)
             || governance
                 .lifecycle
                 .retirement_height
@@ -573,9 +749,6 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
             || delta.asset_binding_commitment != governance.asset_binding_commitment
             || delta.audit_policy_digest != governance.audit_policy_digest
             || delta.audit_key_epoch != governance.audit_key_epoch
-            || delta.old_root != self.root
-            || delta.old_epoch != self.epoch
-            || delta.old_epoch.checked_add(1) != Some(delta.new_epoch)
             || delta.nullifiers.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1
             || delta.output_commitments.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
             || delta.encrypted_outputs.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
@@ -599,7 +772,7 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
                 .len()
                 != delta.output_commitments.len()
         {
-            return Err(PrivateSettlementStateErrorV1::ParentHeadMismatch);
+            return Err(PrivateSettlementStateErrorV1::PoolBinding);
         }
         for (index, encrypted) in delta.encrypted_outputs.iter().enumerate() {
             if encrypted.recipient.is_zero()
@@ -609,13 +782,41 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
                 || encrypted.ciphertext.get(..4) != Some(b"IPNE".as_slice())
                 || encrypted.ciphertext[4..].iter().all(|byte| *byte == 0)
             {
-                return Err(PrivateSettlementStateErrorV1::ParentHeadMismatch);
+                return Err(PrivateSettlementStateErrorV1::PoolBinding);
             }
         }
-        let successor = self.successor(&delta.output_commitments)?;
-        if delta.new_root != successor.root || delta.new_epoch != successor.epoch {
-            return Err(PrivateSettlementStateErrorV1::CallerSelectedSuccessor);
+        if delta.anchor_epoch == 0
+            || delta.anchor_root.is_zero()
+            || delta.anchor_epoch > self.epoch
+            || (delta.anchor_epoch == self.epoch && delta.anchor_root != self.root)
+        {
+            return Err(PrivateSettlementStateErrorV1::Anchor);
         }
+        Ok(())
+    }
+
+    /// Append a globally certified delta's outputs to this head.
+    ///
+    /// Runs [`Self::validate_certified_delta`] at `finalized_height` and then
+    /// derives the only successor: the three outputs appended in statement
+    /// order to this frontier, at the next epoch. Two legs anchored at the same
+    /// root apply one after the other in block order.
+    fn apply_certified_delta(
+        &self,
+        delta: &PrivateSettlementDeltaV1,
+        governance: &PrivateSettlementPoolGovernanceProjectionV1,
+        authority_context_height: u64,
+        expiry_height: u64,
+        finalized_height: u64,
+    ) -> Result<Self, PrivateSettlementStateErrorV1> {
+        self.validate_certified_delta(
+            delta,
+            governance,
+            authority_context_height,
+            expiry_height,
+            finalized_height,
+        )?;
+        let successor = self.successor(&delta.output_commitments)?;
         let next = Self {
             version: self.version,
             route: self.route,
@@ -631,7 +832,7 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
         Ok(next)
     }
 
-    /// Apply one previously verified token to this exact parent head.
+    /// Append one previously verified token's outputs to this head.
     #[cfg(test)]
     fn apply_verified(
         &self,
@@ -642,23 +843,27 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
         if verified.route != self.route
             || verified.pool_id != self.pool_id
             || verified.restricted_pool_policy_digest != self.restricted_pool_policy_digest
-            || verified.delta.old_root != self.root
-            || verified.delta.old_epoch != self.epoch
-            || verified.delta.new_root != verified.successor.root
-            || verified.delta.new_epoch != verified.successor.epoch
         {
-            return Err(PrivateSettlementStateErrorV1::ParentHeadMismatch);
+            return Err(PrivateSettlementStateErrorV1::PoolBinding);
         }
+        let (anchor_epoch, anchor_root) = verified.anchor();
+        if anchor_epoch == 0
+            || anchor_epoch > self.epoch
+            || (anchor_epoch == self.epoch && anchor_root != self.root)
+        {
+            return Err(PrivateSettlementStateErrorV1::Anchor);
+        }
+        let successor = self.successor(verified.output_commitments())?;
         let next = Self {
             version: self.version,
             route: self.route,
             pool_id: self.pool_id,
             restricted_pool_policy_digest: self.restricted_pool_policy_digest,
-            epoch: verified.successor.epoch,
-            root: verified.successor.root,
-            tree_size: verified.successor.tree_size,
-            leaf: verified.successor.leaf,
-            ommers: verified.successor.ommers.clone(),
+            epoch: successor.epoch,
+            root: successor.root,
+            tree_size: successor.tree_size,
+            leaf: successor.leaf,
+            ommers: successor.ommers,
         };
         next.validate()?;
         Ok(next)
@@ -749,11 +954,8 @@ impl PrivateSettlementDurableAvailabilityV1 {
     }
 }
 
-#[derive(norito::NoritoSchema)]
-#[norito_schema(
-    name = "iroha_core::private_settlement::state::PrivateSettlementSuccessorFrontierV1"
-)]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+/// The frontier one append derives from a pool head; never persisted or signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementSuccessorFrontierV1 {
     pub(crate) epoch: u64,
     pub(crate) root: PrivacyRootV1,
@@ -783,14 +985,14 @@ struct PrivateSettlementVerifiedLegDigestMaterialV1 {
     restricted_pool_policy_digest: Hash,
     verified_at_height: u64,
     delta: PrivateSettlementDeltaV1,
-    successor: PrivateSettlementSuccessorFrontierV1,
 }
 
 /// Unforgeable-in-API token proving that one leg passed every Prepare gate.
 ///
 /// The fields remain private and the token is revalidated after decode.  It is
 /// deliberately persisted with staged locks so a restart can reconstruct and
-/// reject conflicting pool/nullifier/output reservations.
+/// reject conflicting nullifier/output reservations. It carries no successor:
+/// finalization derives that from the head current at its block.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::private_settlement::state::ValidatedPrivateSettlementLegV1")]
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
@@ -804,7 +1006,6 @@ pub struct ValidatedPrivateSettlementLegV1 {
     durable_availability_digest: Hash,
     verified_at_height: u64,
     delta: PrivateSettlementDeltaV1,
-    successor: PrivateSettlementSuccessorFrontierV1,
     verification_digest: Hash,
 }
 
@@ -818,7 +1019,6 @@ impl ValidatedPrivateSettlementLegV1 {
             restricted_pool_policy_digest: self.restricted_pool_policy_digest,
             verified_at_height: self.verified_at_height,
             delta: self.delta.clone(),
-            successor: self.successor.clone(),
         }
     }
 
@@ -891,16 +1091,17 @@ impl ValidatedPrivateSettlementLegV1 {
         self.verification_digest
     }
 
-    /// Opaque pool locked by this verified leg.
+    /// Pool whose nullifiers and outputs this leg reserves.
     #[must_use]
     pub(super) const fn pool_id(&self) -> PrivacyPoolIdV1 {
         self.pool_id
     }
 
-    /// Exact parent head reserved by this verified leg.
+    /// Retained root this verified leg proves membership under, with its epoch.
+    #[cfg(test)]
     #[must_use]
-    pub(super) const fn parent_head(&self) -> (u64, PrivacyRootV1) {
-        (self.delta.old_epoch, self.delta.old_root)
+    pub(super) const fn anchor(&self) -> (u64, PrivacyRootV1) {
+        (self.delta.anchor_epoch, self.delta.anchor_root)
     }
 
     /// Fixed nullifiers reserved until global commit or terminal release.
@@ -940,13 +1141,14 @@ impl ValidatedPrivateSettlementLegV1 {
             && self.statement_digest == other.statement_digest
             && self.approvals_digest == other.approvals_digest
             && self.durable_availability_digest == other.durable_availability_digest
-            && self.delta == other.delta
-            && self.successor == other.successor)
+            && self.delta == other.delta)
     }
 }
 
-/// Verify one complete leg and derive its sole admissible successor token.
+/// Verify one complete leg anchored at a retained root and mint its token.
 ///
+/// `anchor_retained` is the caller's lookup of the statement's exact
+/// `(pool, anchor_epoch, anchor_root)` row in the committed retained-root table.
 /// The sidecar store may supply an exact prior verification of the ordinary
 /// proof. No committed-state or final artifact check is cached.
 #[allow(clippy::too_many_arguments)]
@@ -959,6 +1161,7 @@ pub fn validate_private_settlement_leg_v1(
     availability: &PrivateSettlementDurableAvailabilityV1,
     pool_state: &PrivateSettlementPoolStateV1,
     pool_governance: &PrivateSettlementPoolGovernanceProjectionV1,
+    anchor_retained: bool,
     existing_nullifiers: &BTreeSet<PrivacyNullifierV1>,
     existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
     canonical_genesis_hash: [u8; 32],
@@ -972,6 +1175,7 @@ pub fn validate_private_settlement_leg_v1(
         availability,
         pool_state,
         pool_governance,
+        anchor_retained,
         existing_nullifiers,
         existing_commitments,
         current_height,
@@ -1022,33 +1226,60 @@ fn private_settlement_proof_error_v1(
     }
 }
 
-/// Check an account leg's funding root against the pool's committed frontier.
+/// Verify the temporary funding append at the leg's retained anchor.
 ///
-/// The funded commitment must be new to the pool, and extending the current frontier by
-/// exactly that commitment must give `funding.root`, the root that input membership is
-/// proved against. The funded note never becomes a leaf: the successor root is still
-/// derived from the outputs alone.
-fn validate_private_settlement_funding_root_v1(
+/// Each intervening settlement has appended exactly the fixed output slots.
+/// The proof authenticates both the first empty leaf there and its replacement
+/// by the funded commitment. Neither becomes a leaf of the committed tree.
+pub(super) fn validate_private_settlement_funding_root_v1(
     pool_state: &PrivateSettlementPoolStateV1,
+    anchor_epoch: u64,
+    anchor_root: PrivacyRootV1,
     funding: &iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1,
-    existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
+    already_finalized: bool,
 ) -> Result<(), PrivateSettlementStateErrorV1> {
-    use iroha_core_privacy::privacy_engines::proof_managed_accumulator::append_proof_managed_commitments_v1;
-    if existing_commitments.contains(&funding.commitment) {
+    use iroha_core_privacy::privacy_engines::proof_managed_accumulator::verify_private_settlement_funding_path_v1;
+    if already_finalized {
         return Err(PrivateSettlementStateErrorV1::ReplayConflict);
     }
-    let derived = append_proof_managed_commitments_v1(
-        settlement_namespace_v1(pool_state.pool_id)?,
-        pool_state.tree_size,
-        pool_state.leaf,
-        &pool_state.ommers,
-        pool_state.root,
-        &[funding.commitment],
-    )
-    .map_err(|_| PrivateSettlementStateErrorV1::PoolInvariant)?;
-    if derived.root != funding.root {
+    let advanced = pool_state
+        .epoch
+        .checked_sub(anchor_epoch)
+        .and_then(|legs| legs.checked_mul(PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1 as u64));
+    if advanced.and_then(|n| pool_state.tree_size.checked_sub(n))
+        != Some(u64::from(funding.position))
+    {
         return Err(PrivateSettlementStateErrorV1::PoolInvariant);
     }
+    verify_private_settlement_funding_path_v1(
+        settlement_namespace_v1(pool_state.pool_id)?,
+        anchor_root,
+        funding,
+    )
+    .map_err(|_| PrivateSettlementStateErrorV1::PoolInvariant)
+}
+
+/// Check a participant's spend and output keys against the selected pool's replay sets.
+///
+/// # Errors
+/// Returns [`PrivateSettlementStateErrorV1::ReplayConflict`] if any key was already used.
+pub fn check_private_settlement_replay_v1(
+    statement: &PrivateSettlementProofStatementV1,
+    existing_nullifiers: &BTreeSet<PrivacyNullifierV1>,
+    existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
+) -> Result<(), PrivateSettlementStateErrorV1> {
+    if statement
+        .nullifiers
+        .iter()
+        .any(|nullifier| existing_nullifiers.contains(nullifier))
+        || statement
+            .output_commitments
+            .iter()
+            .any(|commitment| existing_commitments.contains(commitment))
+    {
+        return Err(PrivateSettlementStateErrorV1::ReplayConflict);
+    }
+
     Ok(())
 }
 
@@ -1061,6 +1292,7 @@ fn validate_private_settlement_leg_with_proof_verifier_v1<F>(
     availability: &PrivateSettlementDurableAvailabilityV1,
     pool_state: &PrivateSettlementPoolStateV1,
     pool_governance: &PrivateSettlementPoolGovernanceProjectionV1,
+    anchor_retained: bool,
     existing_nullifiers: &BTreeSet<PrivacyNullifierV1>,
     existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
     current_height: u64,
@@ -1089,35 +1321,33 @@ where
             .is_some_and(|retirement| manifest.expiry_height >= retirement)
         || payload.statement.route != pool_state.route
         || payload.statement.pool_id != pool_state.pool_id
-        || payload.statement.old_epoch != pool_state.epoch
-        || payload.statement.old_root != pool_state.root
     {
-        return Err(PrivateSettlementStateErrorV1::ParentHeadMismatch);
+        return Err(PrivateSettlementStateErrorV1::PoolBinding);
     }
-    if payload
-        .statement
-        .nullifiers
-        .iter()
-        .any(|nullifier| existing_nullifiers.contains(nullifier))
-        || payload
-            .statement
-            .output_commitments
-            .iter()
-            .any(|commitment| existing_commitments.contains(commitment))
+    let anchor_epoch = payload.statement.anchor_epoch;
+    if !anchor_retained
+        || !iroha_data_model::nexus::private_settlement_anchor_in_window_v1(
+            pool_state.epoch,
+            anchor_epoch,
+        )
+        || (anchor_epoch == pool_state.epoch && payload.statement.anchor_root != pool_state.root)
     {
-        return Err(PrivateSettlementStateErrorV1::ReplayConflict);
+        return Err(PrivateSettlementStateErrorV1::Anchor);
     }
+    check_private_settlement_replay_v1(
+        &payload.statement,
+        existing_nullifiers,
+        existing_commitments,
+    )?;
 
     if let Some(funding) = &payload.statement.account_funding {
-        validate_private_settlement_funding_root_v1(pool_state, funding, existing_commitments)?;
-    }
-    let successor = pool_state.successor(&payload.statement.output_commitments)?;
-    if payload.statement.new_root != successor.root
-        || payload.statement.new_epoch != successor.epoch
-        || payload.delta.new_root != successor.root
-        || payload.delta.new_epoch != successor.epoch
-    {
-        return Err(PrivateSettlementStateErrorV1::CallerSelectedSuccessor);
+        validate_private_settlement_funding_root_v1(
+            pool_state,
+            anchor_epoch,
+            payload.statement.anchor_root,
+            funding,
+            existing_commitments.contains(&funding.commitment),
+        )?;
     }
     // Every gate above reads only public state and the leg's own bytes. Even
     // an exact admission verdict is consulted only after these gates pass.
@@ -1140,7 +1370,6 @@ where
         durable_availability_digest: availability.evidence_digest,
         verified_at_height: current_height,
         delta: payload.delta.clone(),
-        successor,
         verification_digest: zero_hash_v1(),
     };
     verified.verification_digest =
@@ -1165,6 +1394,7 @@ pub fn validate_private_settlement_leg_with_proof_probe_for_test_v1<F>(
     availability: &PrivateSettlementDurableAvailabilityV1,
     pool_state: &PrivateSettlementPoolStateV1,
     pool_governance: &PrivateSettlementPoolGovernanceProjectionV1,
+    anchor_retained: bool,
     existing_nullifiers: &BTreeSet<PrivacyNullifierV1>,
     existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
     current_height: u64,
@@ -1181,6 +1411,7 @@ where
         availability,
         pool_state,
         pool_governance,
+        anchor_retained,
         existing_nullifiers,
         existing_commitments,
         current_height,
@@ -1203,6 +1434,7 @@ pub fn validate_private_settlement_leg_without_proof_for_test_v1(
     availability: &PrivateSettlementDurableAvailabilityV1,
     pool_state: &PrivateSettlementPoolStateV1,
     pool_governance: &PrivateSettlementPoolGovernanceProjectionV1,
+    anchor_retained: bool,
     existing_nullifiers: &BTreeSet<PrivacyNullifierV1>,
     existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
     current_height: u64,
@@ -1215,6 +1447,7 @@ pub fn validate_private_settlement_leg_without_proof_for_test_v1(
         availability,
         pool_state,
         pool_governance,
+        anchor_retained,
         existing_nullifiers,
         existing_commitments,
         current_height,
@@ -1242,13 +1475,6 @@ pub fn validated_private_settlement_leg_for_sidecar_test_v1(
         durable_availability_digest,
         verified_at_height,
         delta: payload.delta.clone(),
-        successor: PrivateSettlementSuccessorFrontierV1 {
-            epoch: payload.delta.new_epoch,
-            root: payload.delta.new_root,
-            tree_size: 1,
-            leaf: Some([0xA7; 32]),
-            ommers: Vec::new(),
-        },
         verification_digest: zero_hash_v1(),
     };
     verified.verification_digest =
@@ -1287,16 +1513,16 @@ pub enum PrivateSettlementStateErrorV1 {
     /// before it judged the proof.
     #[error("private-settlement proof verification stopped on a local fault")]
     ProofFault,
-    /// The supplied parent root or route differs from authoritative pool state.
-    #[error("private-settlement parent pool head is stale")]
-    ParentHeadMismatch,
+    /// The leg's route, pool, governance or fixed public shape differs from authoritative state.
+    #[error("private-settlement leg does not bind its governed pool")]
+    PoolBinding,
+    /// The leg's anchor is not a retained root of its pool inside the anchor window.
+    #[error("private-settlement anchor is not a retained root inside the anchor window")]
+    Anchor,
     /// A nullifier or output commitment is already visible or reserved.
     #[error("private-settlement state item conflicts with an existing reservation")]
     ReplayConflict,
-    /// The delta contains a root other than the validator-derived successor.
-    #[error("private-settlement caller-selected successor is rejected")]
-    CallerSelectedSuccessor,
-    /// The compact successor frontier could not be derived.
+    /// The compact successor frontier could not be derived, including a full tree.
     #[error("private-settlement successor frontier derivation failed")]
     SuccessorDerivation,
     /// Persisted verified-leg evidence was malformed or substituted.
@@ -1312,6 +1538,32 @@ mod tests {
     use super::*;
     use crate::private_settlement::sidecar_store::tests::sidecar_fixture;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[test]
+    fn replay_check_distinguishes_fresh_legs_from_used_inputs_and_outputs() {
+        let statement = sidecar_fixture().sidecar.payload.statement;
+        let unused = BTreeSet::new();
+        assert_eq!(
+            check_private_settlement_replay_v1(&statement, &unused, &BTreeSet::new()),
+            Ok(())
+        );
+        for n in &statement.nullifiers {
+            assert_eq!(
+                check_private_settlement_replay_v1(
+                    &statement,
+                    &BTreeSet::from([*n]),
+                    &BTreeSet::new()
+                ),
+                Err(PrivateSettlementStateErrorV1::ReplayConflict)
+            );
+        }
+        for cm in &statement.output_commitments {
+            assert_eq!(
+                check_private_settlement_replay_v1(&statement, &unused, &BTreeSet::from([*cm])),
+                Err(PrivateSettlementStateErrorV1::ReplayConflict)
+            );
+        }
+    }
 
     #[test]
     fn successor_epoch_and_root_for_tests_are_the_frontier_fields() {
@@ -1335,7 +1587,7 @@ mod tests {
 
     #[test]
     fn account_funding_root_extends_the_committed_frontier_by_one_new_commitment() {
-        use iroha_core_privacy::privacy_engines::proof_managed_accumulator::append_proof_managed_commitments_v1;
+        use iroha_core_privacy::privacy_engines::proof_managed_accumulator::private_settlement_funding_path_v1;
         use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
         let fixture = sidecar_fixture();
         let projection =
@@ -1349,27 +1601,48 @@ mod tests {
         )
         .expect("governed pool");
         let funded = commitment(0x31);
-        let root = append_proof_managed_commitments_v1(
+        let path = private_settlement_funding_path_v1(
             settlement_namespace_v1(pool.pool_id).unwrap(),
             pool.tree_size,
             pool.leaf,
             &pool.ommers,
             pool.root,
-            &[funded],
+            funded,
         )
-        .expect("extended frontier")
-        .root;
+        .expect("extended frontier");
+        let root = path.root;
         let funding = PrivateSettlementFundingRootV1 {
             batch_digest: iroha_crypto::Hash::new([0x41]),
             commitment: funded,
             retirement_nonce: [0x42; 32],
             root,
+            position: path.position,
+            path: path.path,
         };
-        let existing: BTreeSet<_> = [commitment(0x21), commitment(0x22)].into_iter().collect();
-        assert_eq!(
-            validate_private_settlement_funding_root_v1(&pool, &funding, &existing),
-            Ok(())
+        let check = |head: &PrivateSettlementPoolStateV1,
+                     evidence: &PrivateSettlementFundingRootV1,
+                     used| {
+            validate_private_settlement_funding_root_v1(head, pool.epoch, pool.root, evidence, used)
+        };
+        let other = verified_for(
+            &pool,
+            vec![commitment(0x44), commitment(0x45), commitment(0x46)],
         );
+        let advanced = pool.apply_verified(&other).expect("disjoint append");
+        assert_ne!(pool.root, advanced.root);
+        assert_eq!(check(&advanced, &funding, false), Ok(()));
+        assert_eq!(
+            validate_private_settlement_funding_root_v1(
+                &advanced,
+                advanced.epoch,
+                advanced.root,
+                &funding,
+                false,
+            ),
+            Err(PrivateSettlementStateErrorV1::PoolInvariant),
+            "the same witness cannot be moved to the new head"
+        );
+        assert_eq!(check(&pool, &funding, false), Ok(()));
         assert_ne!(
             root, pool.root,
             "the funding root is not the committed root"
@@ -1391,15 +1664,13 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate_private_settlement_funding_root_v1(&pool, &substituted, &existing),
+                check(&pool, &substituted, false),
                 Err(PrivateSettlementStateErrorV1::PoolInvariant),
                 "{case}"
             );
         }
-        let mut spent = existing.clone();
-        spent.insert(funded);
         assert_eq!(
-            validate_private_settlement_funding_root_v1(&pool, &funding, &spent),
+            check(&advanced, &funding, true),
             Err(PrivateSettlementStateErrorV1::ReplayConflict),
             "a funded commitment already in the pool cannot fund a second bundle"
         );
@@ -1537,7 +1808,6 @@ mod tests {
         state: &PrivateSettlementPoolStateV1,
         outputs: Vec<PrivacyCommitmentV1>,
     ) -> ValidatedPrivateSettlementLegV1 {
-        let successor = state.successor(&outputs).expect("successor frontier");
         let mut verified = ValidatedPrivateSettlementLegV1 {
             route: state.route,
             pool_id: state.pool_id,
@@ -1555,10 +1825,8 @@ mod tests {
                 route: state.route,
                 pool_id: state.pool_id,
                 asset_binding_commitment: Hash::new(b"asset binding"),
-                old_root: state.root,
-                new_root: successor.root,
-                old_epoch: state.epoch,
-                new_epoch: successor.epoch,
+                anchor_root: state.root,
+                anchor_epoch: state.epoch,
                 nullifiers: vec![nullifier(0x31), nullifier(0x32)],
                 output_commitments: outputs,
                 encrypted_outputs: Vec::new(),
@@ -1568,7 +1836,6 @@ mod tests {
                 audit_policy_digest: Hash::new(b"audit policy"),
                 audit_key_epoch: 1,
             },
-            successor,
             verification_digest: zero_hash_v1(),
         };
         verified.verification_digest =
@@ -1587,25 +1854,35 @@ mod tests {
             &[commitment(0x21)],
         )
         .expect("pool bootstrap");
-        let verified = verified_for(
-            &origin,
-            vec![commitment(0x41), commitment(0x42), commitment(0x43)],
-        );
+        let outputs = vec![commitment(0x41), commitment(0x42), commitment(0x43)];
+        let verified = verified_for(&origin, outputs.clone());
 
         let successor = origin.apply_verified(&verified).expect("atomic apply");
         assert_eq!(successor.epoch(), origin.epoch() + 1);
-        assert_eq!(successor.root(), verified.delta().new_root);
+        assert_eq!(
+            (successor.epoch(), successor.root()),
+            origin
+                .successor(&outputs)
+                .expect("append")
+                .epoch_and_root_for_tests_v1()
+        );
         assert_ne!(successor.root(), origin.root());
         assert_eq!(successor.tree_size, origin.tree_size + 3);
-        assert_eq!(
-            successor.apply_verified(&verified),
-            Err(PrivateSettlementStateErrorV1::ParentHeadMismatch),
-            "a finalized leg cannot advance the pool twice"
+        // The anchor stays a valid membership root after the pool moves on: a second
+        // leg anchored at the origin appends to the new head.
+        let second = verified_for(
+            &origin,
+            vec![commitment(0x44), commitment(0x45), commitment(0x46)],
         );
+        let after_both = successor
+            .apply_verified(&second)
+            .expect("anchored behind the head");
+        assert_eq!(after_both.epoch(), origin.epoch() + 2);
+        assert_eq!(after_both.tree_size, origin.tree_size + 6);
     }
 
     #[test]
-    fn application_rejects_a_digest_valid_token_with_a_substituted_successor() {
+    fn application_rejects_an_anchor_the_pool_has_not_reached_or_a_substituted_head_root() {
         let origin = PrivateSettlementPoolStateV1::bootstrap(
             route(2),
             PrivacyPoolIdV1::new([0x12; 32]),
@@ -1613,21 +1890,32 @@ mod tests {
             &[commitment(0x22)],
         )
         .expect("pool bootstrap");
-        let mut verified = verified_for(
+        let resign = |mut verified: ValidatedPrivateSettlementLegV1| {
+            verified.verification_digest =
+                canonical_digest_v1(VERIFIED_LEG_DIGEST_DOMAIN_V1, &verified.digest_material())
+                    .expect("substituted token digest");
+            verified
+                .validate_digest()
+                .expect("digest is internally consistent");
+            verified
+        };
+        let mut future = verified_for(
             &origin,
             vec![commitment(0x51), commitment(0x52), commitment(0x53)],
         );
-        verified.delta.new_root = PrivacyRootV1::new([0x99; 32]);
-        verified.verification_digest =
-            canonical_digest_v1(VERIFIED_LEG_DIGEST_DOMAIN_V1, &verified.digest_material())
-                .expect("substituted token digest");
-        verified
-            .validate_digest()
-            .expect("digest is internally consistent");
-
+        future.delta.anchor_epoch = origin.epoch() + 1;
         assert_eq!(
-            origin.apply_verified(&verified),
-            Err(PrivateSettlementStateErrorV1::ParentHeadMismatch)
+            origin.apply_verified(&resign(future)),
+            Err(PrivateSettlementStateErrorV1::Anchor)
+        );
+        let mut substituted = verified_for(
+            &origin,
+            vec![commitment(0x54), commitment(0x55), commitment(0x56)],
+        );
+        substituted.delta.anchor_root = PrivacyRootV1::new([0x99; 32]);
+        assert_eq!(
+            origin.apply_verified(&resign(substituted)),
+            Err(PrivateSettlementStateErrorV1::Anchor)
         );
     }
 

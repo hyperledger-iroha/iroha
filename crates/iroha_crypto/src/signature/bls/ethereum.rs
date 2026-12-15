@@ -3,8 +3,9 @@
 //! Ethereum uses the IETF BLS min-pk proof-of-possession ciphersuite directly. This is deliberately
 //! separate from Iroha's contextual BLS signatures: the message is hashed to G2 with Ethereum's
 //! standard ciphersuite DST and is not wrapped in an Iroha message context.
+use super::pairing::StackPairing;
 use crate::Error;
-use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective, pairing};
+use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
 use group::{Curve as _, Group as _, prime::PrimeCurveAffine as _};
 /// IETF BLS min-pk proof-of-possession signature ciphersuite DST used by Ethereum consensus.
 pub const ETHEREUM_BLS_POP_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
@@ -54,8 +55,12 @@ pub fn ethereum_bls_pop_fast_aggregate_verify(
     let signature = parse_signature(signature)?;
     let message_point = G2Projective::hash_to_curve(message, ETHEREUM_BLS_POP_DST, &[]).to_affine();
     let aggregate_public_key = aggregate_public_key.to_affine();
-    let generator = G1Affine::generator();
-    if pairing(&aggregate_public_key, &message_point) == pairing(&generator, &signature) {
+    if StackPairing::verify_normal(
+        ETHEREUM_BLS_POP_DST,
+        &aggregate_public_key,
+        &message_point,
+        &signature,
+    ) {
         Ok(())
     } else {
         Err(Error::BadSignature)

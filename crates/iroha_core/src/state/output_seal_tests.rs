@@ -191,10 +191,73 @@ fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposa
     block.verified_execution_output(&source).unwrap();
 }
 
+fn commitment_context() -> (
+    iroha_data_model::block::consensus::ExecWitness,
+    crate::sumeragi::commitment::WorldStateTransition,
+) {
+    use crate::sumeragi::commitment::WorldStateTransition;
+    let witness = iroha_data_model::block::consensus::ExecWitness {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        fastpq_transcripts: Vec::new(),
+        fastpq_batches: Vec::new(),
+    };
+    let transition = WorldStateTransition {
+        parent_world_state_root: Hash::new(b"parent").into(),
+        world_state_root: Hash::new(b"post").into(),
+        event_commitment: None,
+    };
+    (witness, transition)
+}
+
+#[test]
+fn standalone_execution_commitment_preserves_metered_input_work() {
+    use crate::execution_output_test_support::{
+        structural_network_outputs, structural_output_limits,
+    };
+    use crate::sumeragi::commitment::execution_commitment;
+
+    let state = state(16_384);
+    let (witness, transition) = commitment_context();
+    for count in [0_u32, 1, 3, 4] {
+        let mut source = sealed_input_block(&state, count);
+        let inputs: Vec<_> = source.network_input_hashes().collect();
+        let outputs =
+            structural_network_outputs(&source, &inputs, vec![Ok(Vec::new()); inputs.len()]);
+        source
+            .set_execution_outputs(
+                outputs,
+                0,
+                std::collections::BTreeMap::new(),
+                Vec::new(),
+                iroha_data_model::nexus::AxtPolicySnapshot::default(),
+                std::collections::BTreeSet::new(),
+                &structural_output_limits(),
+            )
+            .unwrap();
+        let read = || {
+            execution_commitment(&witness, &source, &transition)
+                .unwrap()
+                .transaction_input_commitment
+        };
+        let rebuilt = source.network_input_merkle_tree().commitment();
+        assert_eq!(read(), rebuilt);
+        // Empty witnesses do no codec work. These three traversals account
+        // for every byte and operation charged before the optimization.
+        let original = measured_encode_work(|| {
+            source.validate_output_merkle_cache().unwrap();
+            source.canonical_wire_identity().unwrap();
+            source.network_input_merkle_commitment()
+        });
+        assert_eq!(original.0, rebuilt);
+        assert_eq!(measured_encode_work(read), original);
+    }
+}
+
 #[test]
 fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
     use crate::sumeragi::commitment::{
-        CommitmentError, WorldStateTransition, execution_commitment, sealed_execution_commitment,
+        CommitmentError, execution_commitment, sealed_execution_commitment,
     };
     use norito::core::{
         EncodeWorkBudget, EncodeWorkLimits, with_cumulative_encode_work,
@@ -212,18 +275,11 @@ fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
         verified.reusable_wire_identity(),
         Some(source.canonical_wire_identity().unwrap())
     );
-    let witness = iroha_data_model::block::consensus::ExecWitness {
-        reads: Vec::new(),
-        writes: Vec::new(),
-        fastpq_transcripts: Vec::new(),
-        fastpq_batches: Vec::new(),
-    };
-    let transition = WorldStateTransition {
-        parent_world_state_root: Hash::new(b"parent").into(),
-        world_state_root: Hash::new(b"post").into(),
-        event_commitment: None,
-    };
+    let (witness, transition) = commitment_context();
     let expected = execution_commitment(&witness, &source, &transition).unwrap();
+    let rebuilt = source.network_input_merkle_tree().commitment();
+    assert!(rebuilt.is_some());
+    assert_eq!(expected.transaction_input_commitment, rebuilt);
     assert_eq!(
         sealed_execution_commitment(&witness, &verified, &transition).unwrap(),
         expected
@@ -293,6 +349,7 @@ fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
 
 #[test]
 fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
+    use crate::sumeragi::commitment::{CommitmentError, execution_commitment};
     use norito::codec::{DecodeAll, Encode};
 
     let (state, mut source) = seal_fixture();
@@ -301,6 +358,32 @@ fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
         .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
         .unwrap();
     let mut fields = AlteredProposal::decode_all(&mut source.encode().as_slice()).unwrap();
+    let original = std::mem::replace(
+        &mut fields.payload.external_entrypoints[0],
+        input(
+            &state,
+            vec![InstructionBox::from(Log::new(
+                Level::INFO,
+                "changed".into(),
+            ))],
+            FeePaymentIntent::authority(vec![], None),
+            false,
+        ),
+    );
+    let stale = SignedBlock::decode_all(&mut fields.encode().as_slice()).unwrap();
+    assert_eq!(stale.header(), source.header());
+    assert_ne!(
+        stale.network_input_merkle_commitment(),
+        source.network_input_merkle_commitment()
+    );
+    assert!(block.verified_execution_output(&stale).is_err());
+    let (witness, transition) = commitment_context();
+    assert!(matches!(
+        execution_commitment(&witness, &stale, &transition),
+        Err(CommitmentError::InvalidOutputs(_))
+    ));
+
+    fields.payload.external_entrypoints[0] = original;
     fields.payload.execution_context = Some(
         iroha_data_model::block::BlockExecutionContextBundle::new(Vec::new()),
     );
@@ -476,6 +559,11 @@ fn combined_driver_owns_actual_phases_and_finalizer_once() {
         .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(source.execution_outputs().len(), 3);
+    let expected = iroha_data_model::nexus::axt_ordered_transaction_set_digest_v1(
+        source.external_entrypoints_slice(),
+    )
+    .unwrap();
+    assert_eq!(block.fastpq_tx_set_hash, Some(expected.into()));
     block.verified_execution_output(&source).unwrap();
     let fragments = block.committed_fragment_count();
     assert!(

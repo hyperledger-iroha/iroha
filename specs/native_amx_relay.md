@@ -93,8 +93,10 @@ invalid payload or execution proof fails closed.
 A pruned status can also precede the first proof read or interrupt a partial walk.
 On canonical absence the relay reads the destination's applied height and inspects
 the unexamined suffix through that tip, within the same proof budget. This caps a
-previously inflated target on an idle root. An unavailable locator can still leave
-an unfinished saved target to inspect. Neither a lower hint nor an interrupted
+previously inflated target on an idle root. When an unusable locator leaves no
+unfinished target, the relay can inspect through the applied tip for a positive
+result. A missing or stale locator cannot turn an unsuccessful search into
+canonical absence. Neither a lower hint nor an interrupted
 read discards the verified prefix. An exact miss permits only retransmission of
 the retained bytes, and only after canonical absence. A transport failure alone
 cannot authorize that retry. Read-only recovery uses the same evidence rules.
@@ -206,8 +208,11 @@ settlement or release of an existing Yes escrow.
 Before a fresh signature and again after the SDK's asynchronous transport preflight,
 the service verifies the exact grant in a complete authenticated private World cut.
 The prepared request remains unsent through this check and the durable publication
-of dispatch intent. The account-authenticated
-bounded proof route and async SDK reader bind the requested relay, terms, schema and
+of dispatch intent. A transport preflight, grant or proof refusal before publication
+consumes no dispatch ordinal. Earlier ambiguous submissions remain unresolved, and retry
+still requires fresh exact absence, the same signed bytes and current consent.
+The account-authenticated bounded proof route and async SDK reader bind the
+requested relay, terms, schema and
 independently verified block. The selected height cannot move below the route's separately
 retained live approval prefix. An earlier pending carrier's replay cannot lower that
 floor. A historical proof, including one fetched after restart,

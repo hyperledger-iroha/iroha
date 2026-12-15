@@ -1134,6 +1134,7 @@ impl CompilerSession {
         if options.bytecode {
             let output = self.build_typed_program_inner(program.clone(), source_name)?;
             crate::verify::validate_bytecode(&program, &output.artifact, options, &mut report);
+            report.compared_artifact = Some(output.artifact);
         }
         Ok(report)
     }

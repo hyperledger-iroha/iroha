@@ -7,7 +7,6 @@ use iroha_data_model::{
     account::AccountId,
     runtime::lifecycle::{
         ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-        committee_digest,
     },
 };
 
@@ -94,7 +93,6 @@ fn world() -> World {
 
 /// Record `change` as scheduled and attested by every validator, so it activates at its height.
 fn schedule(world: &World, change: &ChangeSetV1) {
-    let committee = committee();
     let attestations = validators()
         .iter()
         .map(|pair| {
@@ -104,7 +102,6 @@ fn schedule(world: &World, change: &ChangeSetV1) {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 0,
                 valid_until: u64::MAX,
@@ -116,6 +113,7 @@ fn schedule(world: &World, change: &ChangeSetV1) {
         })
         .collect::<Vec<_>>();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,

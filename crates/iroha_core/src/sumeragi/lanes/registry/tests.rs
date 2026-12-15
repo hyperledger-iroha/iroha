@@ -2026,8 +2026,9 @@ fn retired_publication_continuation_control(step: crate::sumeragi::records::FsSt
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
     };
 
-    // Keep deferred refunds from genesis out of the exact pool balance
-    // measured across refusal, retry and release of the publication job.
+    // Genesis retires State generations on the same pool as this publication.
+    // Pin before creating them so an unrelated epoch collection cannot refund
+    // those bytes between the baseline, full-pool retry and final accounting.
     let _state_retirement = crossbeam_epoch::pin();
     let chain = CertifiedTestChain::start(TestChainConfig::new(World::default(), 1)).unwrap();
     let state = chain.state();

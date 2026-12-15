@@ -71,13 +71,13 @@ def require(test, detail):
 
 
 FREE_PROGRAMS = {
-    "formTc": ("form_tc", "_1: &dyn Crypto, _2: usize, _3: &[&TimeoutVote]"),
+    "formTc": ("form_tc", "_1: &dyn crypto::Crypto, _2: usize, _3: &[&TimeoutVote]"),
     "highFirst": ("form_tc::{closure#0}", None),
     "highOf": ("form_tc::{closure#1}", None),
     "signerKey": ("form_tc::{closure#2}", None),
     "sigOf": ("form_tc::{closure#3}", None),
     "entryOf": ("form_tc::{closure#4}", None),
-    "aggregateCertificate": ("aggregate_certificate", "_1: &dyn Crypto, _2: &[Signature]"),
+    "aggregateCertificate": ("aggregate_certificate", "_1: &dyn crypto::Crypto, _2: &[IndividualWire]"),
 }
 IMPL_PROGRAMS = {
     "tryFormTc": (TIMEOUT, "try_form_tc", "_1: &mut Core, _2: u64"),
@@ -145,6 +145,7 @@ def _layouts(mir):
 
 def programs(mir):
     _layouts(mir)
+    reader.check_signature_clones(mir)
     out = {}
     for alias, (name, params) in FREE_PROGRAMS.items():
         out[alias] = _free(mir, name, params)
@@ -199,7 +200,7 @@ bb24: _40 = FormError::Mismatch; _27 = reject_if::<FormError>(move _28, move _40
 bb25: _26 = <std::result::Result<(), FormError> as Try>::branch(move _27) => bb26;
 bb26: _41 = discriminant(_26); switchInt(move _41) -> [0: bb27, 1: bb28, otherwise: bb4];
 bb27: _47 = &_19; _101 = no_retag copy (*_25); _48 = copy TimeoutVote.signer; _46 = types::Bitmap::get(move _47, move _48) => bb29;
-bb28: _42 = copy ((_26 as Break).0: std::result::Result<std::convert::Infallible, crypto::FormError>); _0 = <std::result::Result<TimeoutCert, FormError> as FromResidual<std::result::Result<Infallible, FormError>>>::from_residual(copy _42) => bb76;
+bb28: _42 = copy ((_26 as Break).0: std::result::Result<std::convert::Infallible, crypto::FormError>); _0 = <std::result::Result<TimeoutCert, FormError> as FromResidual<std::result::Result<Infallible, FormError>>>::from_residual(copy _42) => bb77;
 bb29: switchInt(move _46) -> [0: bb30, otherwise: bb33];
 bb30: _50 = &mut _19; _102 = no_retag copy (*_25); _51 = copy TimeoutVote.signer; _49 = types::Bitmap::set(move _50, move _51) => bb31;
 bb31: switchInt(move _49) -> [0: bb33, otherwise: bb32];
@@ -209,7 +210,7 @@ bb34: _45 = Not(move _52); goto -> bb35;
 bb35: _54 = FormError::BadSigner; _44 = reject_if::<FormError>(move _45, move _54) => bb36;
 bb36: _43 = <std::result::Result<(), FormError> as Try>::branch(move _44) => bb37;
 bb37: _55 = discriminant(_43); switchInt(move _55) -> [0: bb14, 1: bb38, otherwise: bb4];
-bb38: _56 = copy ((_43 as Break).0: std::result::Result<std::convert::Infallible, crypto::FormError>); _0 = <std::result::Result<TimeoutCert, FormError> as FromResidual<std::result::Result<Infallible, FormError>>>::from_residual(copy _56) => bb77;
+bb38: _56 = copy ((_43 as Break).0: std::result::Result<std::convert::Infallible, crypto::FormError>); _0 = <std::result::Result<TimeoutCert, FormError> as FromResidual<std::result::Result<Infallible, FormError>>>::from_residual(copy _56) => bb78;
 bb39: _60 = &mut _57; _59 = <@Vec<&TimeoutVote> as DerefMut>::deref_mut(move _60) => bb40;
 bb40: _58 = std::slice::<impl [&TimeoutVote]>::sort_by::<{closure form_tc::{closure#0}}>(copy _59, const ZeroSized: {closure form_tc::{closure#0}}) => bb41;
 bb41: _62 = &mut _57; _61 = @Vec::<&TimeoutVote>::truncate(move _62, copy _11) => bb42;
@@ -220,17 +221,17 @@ bb45: _107 = const true; _69 = &mut _57; _68 = <@Vec<&TimeoutVote> as DerefMut>:
 bb46: _67 = std::slice::<impl [&TimeoutVote]>::sort_by_key::<u32, {closure form_tc::{closure#2}}>(copy _68, const ZeroSized: {closure form_tc::{closure#2}}) => bb47;
 bb47: _74 = &_57; _73 = <@Vec<&TimeoutVote> as Deref>::deref(move _74) => bb48;
 bb48: _72 = core::slice::<impl [&TimeoutVote]>::iter(copy _73) => bb49;
-bb49: _71 = <std::slice::Iter<'_, &TimeoutVote> as Iterator>::map::<Signature, {closure form_tc::{closure#3}}>(move _72, const ZeroSized: {closure form_tc::{closure#3}}) => bb50;
-bb50: _70 = <std::iter::Map<std::slice::Iter<'_, &TimeoutVote>, {closure form_tc::{closure#3}}> as Iterator>::collect::<@Vec<Signature>>(move _71) => bb51;
+bb49: _71 = <std::slice::Iter<'_, &TimeoutVote> as Iterator>::map::<IndividualWire, {closure form_tc::{closure#3}}>(move _72, const ZeroSized: {closure form_tc::{closure#3}}) => bb50;
+bb50: _70 = <std::iter::Map<std::slice::Iter<'_, &TimeoutVote>, {closure form_tc::{closure#3}}> as Iterator>::collect::<@Vec<IndividualWire>>(move _71) => bb51;
 bb51: _103 = no_retag copy (*_10); _76 = copy TimeoutVote.instance; _104 = no_retag copy (*_10); _77 = copy TimeoutVote.epoch; _105 = no_retag copy (*_10); _78 = copy TimeoutVote.height; _106 = no_retag copy (*_10); _79 = copy TimeoutVote.view; _84 = &_57; _83 = <@Vec<&TimeoutVote> as Deref>::deref(move _84) => bb52;
 bb52: _82 = core::slice::<impl [&TimeoutVote]>::iter(copy _83) => bb53;
 bb53: _81 = <std::slice::Iter<'_, &TimeoutVote> as Iterator>::map::<TcEntry, {closure form_tc::{closure#4}}>(move _82, const ZeroSized: {closure form_tc::{closure#4}}) => bb54;
 bb54: _80 = <std::iter::Map<std::slice::Iter<'_, &TimeoutVote>, {closure form_tc::{closure#4}}> as Iterator>::collect::<@Vec<TcEntry>>(move _81) => bb55;
-bb55: _88 = &_70; _87 = <@Vec<Signature> as Deref>::deref(copy _88) => bb56;
+bb55: _88 = &_70; _87 = <@Vec<IndividualWire> as Deref>::deref(copy _88) => bb56;
 bb56: _86 = aggregate_certificate(copy _1, copy _87) => bb57;
-bb57: _85 = <std::result::Result<AggregateSignature, FormError> as Try>::branch(move _86) => bb58;
+bb57: _85 = <std::result::Result<AggregateWire, FormError> as Try>::branch(move _86) => bb58;
 bb58: _89 = discriminant(_85); switchInt(move _89) -> [0: bb59, 1: bb60, otherwise: bb4];
-bb59: _91 = copy ((_85 as Continue).0: types::AggregateSignature); _107 = const false; _92 = move _63; _75 = TimeoutCert { instance: move _76, epoch: move _77, height: move _78, view: move _79, entries: move _80, agg_sig: copy _91, high_pqc: move _92 }; _0 = std::result::Result::<TimeoutCert, FormError>::Ok(move _75); drop(_70) => bb62;
+bb59: _91 = move ((_85 as Continue).0: types::signatures::AggregateWire); _107 = const false; _92 = move _63; _75 = TimeoutCert { instance: move _76, epoch: move _77, height: move _78, view: move _79, entries: move _80, agg_sig: copy _91, high_pqc: move _92 }; _0 = std::result::Result::<TimeoutCert, FormError>::Ok(move _75); drop(_70) => bb62;
 bb60: _90 = copy ((_85 as Break).0: std::result::Result<std::convert::Infallible, crypto::FormError>); _0 = <std::result::Result<TimeoutCert, FormError> as FromResidual<std::result::Result<Infallible, FormError>>>::from_residual(copy _90) => bb61;
 bb61: drop(_80) => bb64;
 bb62: _107 = const false; drop(_57) => bb63;
@@ -240,13 +241,13 @@ bb65: drop(_63) => bb66;
 bb66: _107 = const false; drop(_57) => bb67;
 bb67: drop(_19) => bb68;
 bb68: return;
-bb76: goto -> bb67;
-bb77: goto -> bb67;""",
+bb77: goto -> bb67;
+bb78: goto -> bb67;""",
     'highFirst': """std::cmp::Ordering
 bb0: _12 = no_retag copy (*_3); _6 = TimeoutVote::hq(copy _12) => bb1;
 bb1: _5 = &_6; _13 = no_retag copy (*_2); _8 = TimeoutVote::hq(copy _13) => bb2;
-bb2: _7 = &_8; _4 = <@Option<u64> as Ord>::cmp(move _5, copy _7) => bb3;
-bb3: _14 = no_retag copy (*_2); _10 = &TimeoutVote.signer; _15 = no_retag copy (*_3); _11 = &TimeoutVote.signer; _9 = <u32 as Ord>::cmp(move _10, copy _11) => bb4;
+bb2: _7 = &_8; _4 = <@Option<u64> as std::cmp::Ord>::cmp(move _5, copy _7) => bb3;
+bb3: _14 = no_retag copy (*_2); _10 = &TimeoutVote.signer; _15 = no_retag copy (*_3); _11 = &TimeoutVote.signer; _9 = <u32 as std::cmp::Ord>::cmp(move _10, copy _11) => bb4;
 bb4: _0 = std::cmp::Ordering::then(move _4, move _9) => bb5;
 bb5: return;""",
     'highOf': """@Option<Qc>
@@ -254,17 +255,18 @@ bb0: _4 = no_retag copy (*_2); _3 = &TimeoutVote.high_pqc; _0 = <@Option<Qc> as 
 bb1: return;""",
     'signerKey': """u32
 bb0: _3 = no_retag copy (*_2); _0 = copy TimeoutVote.signer; return;""",
-    'sigOf': """Signature
-bb0: _3 = no_retag copy (*_2); _0 = copy TimeoutVote.sig; return;""",
+    'sigOf': """IndividualWire
+bb0: _4 = no_retag copy (*_2); _3 = &TimeoutVote.sig; _0 = <IndividualWire as Clone>::clone(move _3) => bb1;
+bb1: return;""",
     'entryOf': """TcEntry
 bb0: _5 = no_retag copy (*_2); _3 = copy TimeoutVote.signer; _6 = no_retag copy (*_2); _4 = TimeoutVote::hq(copy _6) => bb1;
 bb1: _0 = TcEntry { signer: move _3, hq: move _4 }; return;""",
-    'aggregateCertificate': """std::result::Result<AggregateSignature, FormError>
-bb0: _3 = <dyn Crypto as Crypto>::aggregate(copy _1, copy _2) => bb1;
+    'aggregateCertificate': """std::result::Result<AggregateWire, FormError>
+bb0: _3 = <dyn crypto::Crypto as crypto::Crypto>::aggregate(copy _1, copy _2) => bb1;
 bb1: _4 = discriminant(_3); switchInt(move _4) -> [0: bb4, 1: bb3, otherwise: bb2];
 bb2: unreachable;
-bb3: _6 = copy ((_3 as Err).0: crypto::AggregationError); _7 = FormError::AggregationFailed(copy _6); _0 = std::result::Result::<AggregateSignature, FormError>::Err(move _7); goto -> bb5;
-bb4: _5 = copy ((_3 as Ok).0: types::AggregateSignature); _0 = std::result::Result::<AggregateSignature, FormError>::Ok(copy _5); goto -> bb5;
+bb3: _6 = copy ((_3 as Err).0: crypto::AggregationError); _7 = FormError::AggregationFailed(copy _6); _0 = std::result::Result::<AggregateWire, FormError>::Err(move _7); goto -> bb5;
+bb4: _5 = move ((_3 as Ok).0: types::signatures::AggregateWire); _0 = std::result::Result::<AggregateWire, FormError>::Ok(copy _5); goto -> bb5;
 bb5: return;""",
     'tryFormTc': """()
 bb0: _44 = const false; _5 = &Core.high_tc; _4 = @Option::<TimeoutCert>::as_ref(move _5) => bb1;
@@ -273,8 +275,8 @@ bb2: switchInt(move _3) -> [0: bb23, otherwise: bb3];
 bb3: _13 = &Core.timeouts; _12 = <@Vec<@Option<TimeoutVote>> as Deref>::deref(move _13) => bb4;
 bb4: _11 = core::slice::<impl [@Option<TimeoutVote>]>::iter(copy _12) => bb5;
 bb5: _10 = <std::slice::Iter<'_, @Option<TimeoutVote>> as Iterator>::flatten(move _11) => bb6;
-bb6: _15 = &_2; _14 = {closure try_form_tc::{closure#1}} { view: move _15 }; _9 = <Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>> as Iterator>::filter::<{closure try_form_tc::{closure#1}}>(move _10, move _14) => bb7;
-bb7: _8 = <Filter<Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>>, {closure try_form_tc::{closure#1}}> as Iterator>::collect::<@Vec<&TimeoutVote>>(move _9) => bb8;
+bb6: _15 = &_2; _14 = {closure try_form_tc::{closure#1}} { view: move _15 }; _9 = <std::iter::Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>> as Iterator>::filter::<{closure try_form_tc::{closure#1}}>(move _10, move _14) => bb7;
+bb7: _8 = <Filter<std::iter::Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>>, {closure try_form_tc::{closure#1}}> as Iterator>::collect::<@Vec<&TimeoutVote>>(move _9) => bb8;
 bb8: _18 = &_8; _17 = @Vec::<&TimeoutVote>::len(move _18) => bb9;
 bb9: _20 = &(Core.cfg.1: types::Committee); _19 = Committee::q(move _20) => bb10;
 bb10: _16 = @enough(move _17, move _19); switchInt(move _16) -> [0: bb22, otherwise: bb11];
@@ -311,7 +313,7 @@ bb1: _0 = tmo_preimage(copy _2, copy _3, move _4, move _5, move _6) => bb2;
 bb2: return;""",
     'verifyTimeoutSignature': """std::result::Result<(), CertError>
 bb0: _5 = &TimeoutVote.instance; _6 = &TimeoutVote.epoch; _7 = copy TimeoutVote.signer; _4 = Verifier::<'_>::key(copy _1, copy _5, copy _6, move _7) => bb1;
-bb1: _3 = <std::result::Result<&PublicKey, CertError> as Try>::branch(move _4) => bb2;
+bb1: _3 = <std::result::Result<&types::PublicKey, CertError> as Try>::branch(move _4) => bb2;
 bb2: _8 = discriminant(_3); switchInt(move _8) -> [0: bb4, 1: bb5, otherwise: bb3];
 bb3: unreachable;
 bb4: _10 = copy ((_3 as Continue).0: &types::PublicKey); _11 = &TimeoutVote.high_pqc; _12 = discriminant((*_11)); switchInt(move _12) -> [1: bb6, 0: bb22, otherwise: bb3];
@@ -334,7 +336,7 @@ bb20: _37 = discriminant(_31); switchInt(move _37) -> [0: bb22, 1: bb21, otherwi
 bb21: _38 = copy ((_31 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _38) => bb28;
 bb22: _46 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _43 = TimeoutVote::preimage(copy _2) => bb23;
 bb23: _42 = &_43; _41 = <@Vec<u8> as Deref>::deref(copy _42) => bb24;
-bb24: _44 = &TimeoutVote.sig; _40 = <dyn Crypto as Crypto>::verify(copy _46, copy _10, copy _41, copy _44) => bb25;
+bb24: _44 = &TimeoutVote.sig; _40 = <dyn crypto::Crypto as crypto::Crypto>::verify(copy _46, copy _10, copy _41, copy _44) => bb25;
 bb25: _39 = core::bool::<impl bool>::then_some::<()>(move _40, const ()) => bb26;
 bb26: _45 = CertError::BadSignature; _0 = @Option::<()>::ok_or::<CertError>(move _39, move _45) => bb27;
 bb27: drop(_43) => bb28;

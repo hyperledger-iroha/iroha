@@ -2,8 +2,11 @@
 
 use std::num::NonZeroU32;
 
-use iroha_data_model::parameter::system::resource_coherence::{
-    SuccessorResourceCoherenceError, validate_successor_resource_limits,
+use iroha_data_model::parameter::{
+    execution_output::ExecutedWireCoherenceError,
+    system::resource_coherence::{
+        SuccessorResourceCoherenceError, validate_successor_resource_limits,
+    },
 };
 
 use crate::{execution_attempt::ExecutionAttemptError, state::WorldReadOnly};
@@ -36,6 +39,33 @@ pub enum PolicyCoherenceError {
     /// A complete privacy/chain candidate is incoherent at an effective height.
     #[error(transparent)]
     Effective(#[from] SuccessorResourceCoherenceError),
+    /// A successor block cap leaves full outputs and the executed reserve outside the
+    /// agreed executed-wire limit (`specs/sumeragi_lanes.md` §4.2).
+    #[error("at height {height}: {error}")]
+    ExecutedWire {
+        /// Height at which the block cap applies.
+        height: u64,
+        /// The exact incoherent sum.
+        error: ExecutedWireCoherenceError,
+    },
+}
+
+/// Both successor block caps leave room for full outputs and the executed reserve.
+fn validate_executed_wire(
+    world: &impl WorldReadOnly,
+    committed_height: u64,
+    caps: [NonZeroU32; 2],
+) -> Result<(), PolicyCoherenceError> {
+    let output = world.parameters().block().execution_output();
+    for (offset, cap) in (1..).zip(caps) {
+        output.validate_block_bytes(cap.get()).map_err(|error| {
+            PolicyCoherenceError::ExecutedWire {
+                height: committed_height.saturating_add(offset),
+                error,
+            }
+        })?;
+    }
+    Ok(())
 }
 
 impl PolicyCoherenceError {
@@ -151,5 +181,6 @@ fn validate_policy_with_caps(
             .is_some(),
     )
     .map_err(PolicyCoherenceError::from)?;
+    validate_executed_wire(world, committed_height, [next, after_next])?;
     Ok(())
 }

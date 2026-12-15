@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
-"""Sumeragi multilane scaling gate: one-lane versus four-lane pairs on a four-validator localnet.
+"""Sumeragi multilane scaling gate: lane sweep against the global execution ceiling.
 
-Release requirement F13 (``specs/first_release_completion_goals.md``, "Scaling"): five
-fixed-workload one-lane/four-lane pairs, at least 3/2 the committed throughput and at most 5/4
-the p95 commit latency with four lanes, with complete resource maxima through drain. Lanes are
-those of ``specs/sumeragi_lanes.md``: the ``one_lane`` run is a chain with lane 0 only; the
+Release requirement F13 (``specs/first_release_completion_goals.md``, "Scaling"). Lanes add
+admission and certification capacity, not execution capacity: every merged transaction executes
+serially on the global chain, whose ceiling is its block input slots per block cadence whatever
+the lane count (``specs/sumeragi_lanes.md`` §0). The gate runs five pairs at one fixed offered
+load above that ceiling: each variant's median committed throughput within 1/10 of the ceiling,
+the four-lane median at least 9/10 of the one-lane median and its pooled p95 commit latency at
+most 5/4 of it, with complete resource maxima through drain. Lanes are those of
+``specs/sumeragi_lanes.md``: the ``one_lane`` run is a chain with lane 0 only; the
 ``four_lane`` run sets a governed ``sumeragi_lane_policy`` with fixed lanes 1, 2 and 3 (every
-validator in each pinned committee, dataspace 0) and routes load account ``i`` to lane
+validator in each pinned committee, data space 0) and routes load account ``i`` to lane
 ``i mod 4``, so each lane carries a quarter of the same workload.
+
+The ceiling of a run is ``input_slots * 1000 / block_cadence_ms`` transactions per second:
+``sumeragi_global_work_input_slots`` from every validator's preflight ``/metrics`` capture (all
+validators must agree) and ``block_cadence_ms`` from the committed chain parameters.
+Run a separate diagnostic with ``--load-profile proportional`` and a fresh output directory.
+Its ten-run ledger uses a per-lane rate, offering four times as many transactions per second
+on four lanes. It reports throughput and p95 ratios without applying the fixed-load thresholds.
+Exit 0 requires complete measurements and a common ceiling. Only the fixed profile can qualify
+F13. Real-peer measurements of both profiles remain open (roadmap N12).
 
 Every run is a fresh ``kagami localnet`` of four validators (the network launcher of
 ``scripts/sumeragi_soak.py``). The gate registers and funds the load accounts, applies the lane
@@ -30,28 +43,33 @@ Measurements (all exact rationals):
 * commit latency of a request: global StateApplied observation minus its offer, both on the
   collector's monotonic clock (resolution: the status poll interval);
 * per variant: the median run throughput and the pooled nearest-rank p95 latency;
-* the verdict: four-lane median / one-lane median >= 3/2 and four-lane p95 / one-lane p95 <=
-  5/4; every run complete (at least 100 measurement requests, all applied, every resource
-  sample complete through drain); every four-lane run's lanes carried the load (merged lane
-  frontiers advanced and lane instances applied blocks); nodes' own counters are reported
-  (``txs_approved`` of ``/status`` between the captures at the start and end of the window).
+* the fixed-load verdict: every run reports the same global ceiling and the offered rate is at least that
+  ceiling; each variant's median within 1/10 of the ceiling; four-lane median / one-lane
+  median >= 9/10 and four-lane p95 / one-lane p95 <= 5/4; every run complete (at least 100
+  measurement requests, all applied, every resource sample complete through drain); every
+  four-lane run's lanes carried the load (merged lane frontiers advanced and lane instances
+  applied blocks); nodes' own counters are reported (``txs_approved`` of ``/status`` between
+  the captures at the start and end of the window).
 
 The verdict is written as ``verdict.json``; the exit status is 0 when every criterion holds, 1
 when a criterion fails or a run fails, 2 on a harness error. A run with fewer than five pairs
 is a partial verdict that can never qualify the release (``release_qualifying``). The
-offered rate must exceed the one-lane capacity for the throughput criterion to be meaningful,
-and the drain window must let the one-lane backlog settle (``iroha tx load`` fails
-the run otherwise).
+drain window must let the backlog above the ceiling settle (``iroha tx load`` fails the run
+otherwise).
 
-Typical runs::
+Typical runs (the bootstrap localnet ceiling is 11 input slots per 1 s block, 11 tx/s; the
+offered rate must exceed it and the drain must clear the backlog above it)::
 
     cargo build --release -p irohad --bin iroha3d -p iroha_kagami --bin kagami -p iroha_cli --bin iroha
     python3 scripts/sumeragi_scaling_gate.py --bin-dir target/release \\
-        --accounts 16 --offered-load-tps 200 --out artifacts/sumeragi-scaling/gate
+        --offered-load-tps 15 --warmup 8 --out artifacts/sumeragi-scaling/gate
     # A short partial run (one pair) on a development machine.
     python3 scripts/sumeragi_scaling_gate.py --bin-dir target/debug --pairs 1 \\
-        --offered-load-tps 20 --warmup 8 --measurement 40 --drain 40 \\
+        --offered-load-tps 15 --warmup 8 --measurement 40 --drain 40 \\
         --out artifacts/sumeragi-scaling/smoke
+    # A separate diagnostic at 4 and 16 TPS.
+    python3 scripts/sumeragi_scaling_gate.py --bin-dir target/release --load-profile proportional \\
+        --out artifacts/sumeragi-scaling/proportional
     # Recompute the verdict of a finished run from its files.
     python3 scripts/sumeragi_scaling_gate.py --analyze artifacts/sumeragi-scaling/gate
 
@@ -114,8 +132,13 @@ VALIDATORS = 4
 PAIRS = budget.PAIR_COUNT
 VARIANTS = ("one_lane", "four_lane")
 LANES = {"one_lane": 1, "four_lane": 4}
-MIN_THROUGHPUT_RATIO = Fraction(3, 2)
+# Lanes may cost at most a tenth of the one-lane committed throughput (they add no execution).
+MIN_THROUGHPUT_RATIO = Fraction(9, 10)
 MAX_P95_LATENCY_RATIO = Fraction(5, 4)
+# Each variant's median committed throughput lies within this fraction of the global ceiling.
+CEILING_TOLERANCE = Fraction(1, 10)
+# The committed block input slots (`specs/telemetry.md`, Global work).
+INPUT_SLOTS_METRIC = "sumeragi_global_work_input_slots"
 MIN_LATENCY_SAMPLES = 100
 MAX_ACCOUNTS = 64
 MAX_EFFECTS_PER_ACCOUNT = 1024
@@ -255,11 +278,20 @@ class Options:
     max_status_requests: int
     poll_interval_ms: int
     journal_capacity: int
+    load_profile: str
     keep_state: bool = False
 
     @property
     def rate(self) -> Fraction:
         return exact_decimal(self.offered_load_tps, "--offered-load-tps")
+
+    def rate_for(self, variant: str) -> Fraction:
+        """Aggregate rate for this variant of the recorded experiment."""
+        if self.load_profile == "fixed":
+            return self.rate
+        if self.load_profile == "proportional":
+            return self.rate * LANES[variant]
+        raise ValueError("--load-profile must be fixed or proportional")
 
     @property
     def warmup_ns(self) -> int:
@@ -303,7 +335,25 @@ def validate_options(options: Options) -> None:
         raise ValueError(f"--pairs must be in 1..={PAIRS}")
     if options.accounts % 4 or not 4 <= options.accounts <= MAX_ACCOUNTS:
         raise ValueError("--accounts must be a multiple of four in 4..=64 (one route per lane)")
-    rate = options.rate
+    for variant in VARIANTS:
+        validate_workload(options, options.rate_for(variant))
+    interval = options.resource_interval_ms
+    if not (
+        2 <= interval <= 60_000
+        and 1 <= options.resource_timeout_ms <= interval // 2
+        and 0 <= options.resource_max_start_lag_ms <= interval // 4
+    ):
+        raise ValueError("resource timing needs 2 <= interval <= 60000 ms, timeout <= interval/2, lag <= interval/4")
+    try:
+        options.geometry  # noqa: B018 - constructor validation
+    except budget.BudgetError as error:
+        raise ValueError(f"resource sampling geometry rejected: {error}") from None
+    if not re.fullmatch(r"\d+(\.\d+)?", options.fund):
+        raise ValueError("--fund must be a non-negative decimal quantity")
+
+
+def validate_workload(options: Options, rate: Fraction) -> None:
+    """Check the collector's exact timing and per-account bounds at one aggregate rate."""
     if rate <= 0 or rate > NS:
         raise ValueError("--offered-load-tps must be positive and at most one per nanosecond")
     warmup, measurement, drain = options.warmup_ns, options.measurement_ns, options.drain_ns
@@ -328,19 +378,6 @@ def validate_options(options: Options) -> None:
             f"the measurement cohort ({counts[1]} requests) is below the "
             f"{options.min_latency_samples}-sample latency minimum"
         )
-    interval = options.resource_interval_ms
-    if not (
-        2 <= interval <= 60_000
-        and 1 <= options.resource_timeout_ms <= interval // 2
-        and 0 <= options.resource_max_start_lag_ms <= interval // 4
-    ):
-        raise ValueError("resource timing needs 2 <= interval <= 60000 ms, timeout <= interval/2, lag <= interval/4")
-    try:
-        options.geometry  # noqa: B018 - constructor validation
-    except budget.BudgetError as error:
-        raise ValueError(f"resource sampling geometry rejected: {error}") from None
-    if not re.fullmatch(r"\d+(\.\d+)?", options.fund):
-        raise ValueError("--fund must be a non-negative decimal quantity")
 
 
 def worker_static_files() -> tuple[budget.StaticFile, ...]:
@@ -453,7 +490,7 @@ def measure_trace(
     rows = trace.get("transactions")
     if not isinstance(rows, list):
         raise TraceError("trace has no transaction list")
-    rate, measurement_ns, drain_ns = schedule.rate, schedule.measurement_ns, schedule.drain_ns
+    rate, measurement_ns, drain_ns = schedule.rate_for(variant), schedule.measurement_ns, schedule.drain_ns
     warmup_start = -schedule.warmup_ns - drain_ns
     max_lag = ns_of_seconds(schedule.max_submission_lag_ms, "--max-submission-lag-ms", 1_000_000)
     expected_warmup = cohort_count(schedule.warmup_ns, rate)
@@ -478,9 +515,11 @@ def measure_trace(
         hashes.add(transaction_hash)
         offer = _int(row.get("offer_offset_ns"), "offer_offset_ns", -(1 << 62))
         scheduled = _int(row.get("scheduled_offset_ns"), "scheduled_offset_ns", -(1 << 62))
+        # Match Schedule::plan in iroha_cli/src/transaction_load.rs. Round each absolute
+        # offset down, since repeated addition of a rounded period would drift.
         offset = (sequence - 1) * NS * rate.denominator // rate.numerator
         if scheduled != offset + (warmup_start if cohort == "warmup" else 0):
-            raise TraceError("trace changes the fixed offer schedule")
+            raise TraceError(f"scheduled offset differs from the plan at {cohort} {sequence}")
         if not 0 <= offer - scheduled <= max_lag or row.get("submission_lag_ns") != offer - scheduled:
             raise TraceError("trace exceeds or misstates its submission lag")
         acknowledgment = row.get("acknowledgment")
@@ -616,7 +655,9 @@ def verified_captures(
             "event": "plan", "schema": JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
             "seed": seed, "workload": "self_owned_account_metadata_insert_v1",
             "warmup_ns": options.warmup_ns, "measurement_ns": options.measurement_ns, "drain_ns": options.drain_ns,
-            "scheduled_requests": sum(cohort_count(ns, options.rate) for ns in (options.warmup_ns, options.measurement_ns)),
+            "scheduled_requests": sum(
+                cohort_count(ns, options.rate_for(variant)) for ns in (options.warmup_ns, options.measurement_ns)
+            ),
         }
         if (not isinstance(plan, dict) or plan.get("local_applied_required") is not True
                 or any(plan.get(key) != value for key, value in expected.items())):
@@ -765,6 +806,52 @@ def node_counter_window(
     return {"window_samples": list(window_samples), "peers": peers}
 
 
+def metric_value(body: str, name: str) -> Optional[int]:
+    """The integer value of the unlabeled Prometheus sample ``name`` in a ``/metrics`` body."""
+    values = []
+    for line in body.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == name:
+            try:
+                value = Fraction(fields[1])
+            except (ValueError, ZeroDivisionError):
+                return None
+            if value.denominator != 1 or value < 0:
+                return None
+            values.append(int(value))
+    return values[0] if len(values) == 1 else None
+
+
+def preflight_input_slots(capture_dir: Path, manifests: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    """The block input slots every validator's preflight ``/metrics`` capture reports.
+
+    ``None`` unless the preflight capture exists and every validator reports the same value.
+    """
+    preflight = [value for value in manifests if value.get("kind") == "preflight"]
+    if len(preflight) != 1:
+        return None
+    values = set()
+    peers = preflight[0].get("peers") or []
+    for peer in peers:
+        body = ((peer.get("metrics") or {}).get("body") or {}).get("name")
+        if not body or not (capture_dir / body).is_file():
+            return None
+        values.add(metric_value((capture_dir / body).read_text(errors="replace"), INPUT_SLOTS_METRIC))
+    if len(values) != 1 or not peers:
+        return None
+    (value,) = values
+    return value
+
+
+def global_ceiling(input_slots: Any, block_cadence_ms: Any) -> Optional[Fraction]:
+    """The global chain's ceiling in transactions per second (``specs/sumeragi_lanes.md`` §0)."""
+    if type(input_slots) is not int or type(block_cadence_ms) is not int:
+        return None
+    if input_slots <= 0 or block_cadence_ms <= 0:
+        return None
+    return Fraction(input_slots * 1000, block_cadence_ms)
+
+
 def committed_blocks(before: Mapping[str, Any], after: Mapping[str, Any]) -> Optional[int]:
     """Global blocks every validator committed between two ``/v1/sumeragi/status`` snapshots."""
     def lowest(statuses: Mapping[str, Any]) -> Optional[int]:
@@ -888,18 +975,42 @@ def evaluate(
     measurements: Mapping[tuple[int, str], RunMeasurement],
     pairs: int,
     min_latency_samples: int,
+    offered_load_tps: Optional[Fraction] = None,
+    *,
+    load_profile: str = "fixed",
 ) -> dict[str, Any]:
     """The verdict of the finished runs (pure: records in, verdict out).
 
-    The ratios need a measurement of every run of both variants; the verdict holds when the
-    runs are complete and both ratios meet their F13 thresholds.
+    The ratios need a measurement of every run of both variants. The ceiling criterion needs
+    one global ceiling reported by every run (``global_ceiling``), an offered rate of at least
+    that ceiling, and each variant's median within ``CEILING_TOLERANCE`` of it. The verdict
+    holds for fixed load when the runs are complete and every F13 criterion holds.
+    Proportional runs report measurements and require a common ceiling. They never qualify F13.
     """
+    if load_profile not in ("fixed", "proportional"):
+        raise ValueError("invalid load profile")
+    fixed = load_profile == "fixed"
     failures = run_failures(runs, measurements, pairs, min_latency_samples)
     complete = not failures
+    ceilings = {
+        global_ceiling(*((run.get("global_ceiling") or {}).get(key) for key in ("input_slots", "block_cadence_ms")))
+        for run in runs
+    }
+    ceiling = next(iter(ceilings)) if len(ceilings) == 1 else None
+    if ceiling is None:
+        disagree = len(ceilings) > 1 and None not in ceilings
+        failures.append("runs report different global ceilings" if disagree else "global ceiling not observed in every run")
+    elif offered_load_tps is None or (fixed and offered_load_tps < ceiling):
+        failures.append(
+            f"offered load {offered_load_tps} tx/s does not reach the global ceiling {float(ceiling):.3f} tx/s"
+        )
     per_variant: dict[str, dict[str, Any]] = {}
     for variant in VARIANTS:
         rows = [measurements[(pair, variant)] for pair in range(1, pairs + 1) if (pair, variant) in measurements]
-        summary: dict[str, Any] = {"runs": len(rows)}
+        variant_rate = offered_load_tps
+        if not fixed and variant_rate is not None:
+            variant_rate *= LANES[variant]
+        summary: dict[str, Any] = {"runs": len(rows), "offered_load_tps": fraction_json(variant_rate)}
         if len(rows) == pairs:
             summary["median_throughput_tps"] = median([row.throughput_tps for row in rows])
             summary["pooled_p95_latency_ns"] = p95_nearest_rank([value for row in rows for value in row.latencies_ns])
@@ -915,20 +1026,33 @@ def evaluate(
         latency_ratio = Fraction(four["pooled_p95_latency_ns"], one["pooled_p95_latency_ns"])
     throughput_ok = throughput_ratio is not None and throughput_ratio >= MIN_THROUGHPUT_RATIO
     latency_ok = latency_ratio is not None and latency_ratio <= MAX_P95_LATENCY_RATIO
-    if throughput_ratio is not None and not throughput_ok:
+    ceiling_ok = ceiling is not None and offered_load_tps is not None and (not fixed or offered_load_tps >= ceiling)
+    if fixed:
+        for variant in VARIANTS:
+            median_tps = per_variant[variant].get("median_throughput_tps")
+            if ceiling is None or median_tps is None:
+                ceiling_ok = False
+                continue
+            if abs(median_tps - ceiling) > ceiling * CEILING_TOLERANCE:
+                ceiling_ok = False
+                failures.append(
+                    f"{variant} median throughput {float(median_tps):.3f} tx/s is not within "
+                    f"{CEILING_TOLERANCE} of the global ceiling {float(ceiling):.3f} tx/s"
+                )
+    if fixed and throughput_ratio is not None and not throughput_ok:
         failures.append(
             f"throughput ratio {float(throughput_ratio):.3f} is below {MIN_THROUGHPUT_RATIO} "
             "(four-lane median / one-lane median)"
         )
-    if latency_ratio is not None and not latency_ok:
+    if fixed and latency_ratio is not None and not latency_ok:
         failures.append(
             f"p95 latency ratio {float(latency_ratio):.3f} is above {MAX_P95_LATENCY_RATIO} "
             "(four-lane pooled p95 / one-lane pooled p95)"
         )
-    ok = complete and throughput_ok and latency_ok
+    ok = complete and ceiling_ok and (not fixed or (throughput_ok and latency_ok))
 
     def variant_json(values: Mapping[str, Any]) -> dict[str, Any]:
-        result: dict[str, Any] = {"runs": values["runs"]}
+        result: dict[str, Any] = {"runs": values["runs"], "offered_load_tps": values["offered_load_tps"]}
         if "median_throughput_tps" in values:
             result["median_throughput_tps"] = fraction_json(values["median_throughput_tps"])
             result["pooled_p95_latency_ms"] = round(values["pooled_p95_latency_ns"] / 1e6, 3)
@@ -945,6 +1069,7 @@ def evaluate(
             "measurement": measurements[key].to_json() if key in measurements else None,
             "node_counters": run.get("node_counters"),
             "global_blocks_committed": run.get("global_blocks_committed"),
+            "global_ceiling": run.get("global_ceiling"),
             "lanes": run.get("lanes"),
             "resources": run.get("resources"),
         }
@@ -952,16 +1077,19 @@ def evaluate(
     return {
         "schema": VERDICT_SCHEMA,
         "ok": ok,
-        "release_qualifying": ok and pairs == PAIRS and min_latency_samples >= MIN_LATENCY_SAMPLES,
+        "load_profile": load_profile,
+        "release_qualifying": fixed and ok and pairs == PAIRS and min_latency_samples >= MIN_LATENCY_SAMPLES,
         "pairs": pairs,
-        "thresholds": {
-            "min_throughput_ratio": str(MIN_THROUGHPUT_RATIO),
-            "max_p95_latency_ratio": str(MAX_P95_LATENCY_RATIO),
-            "min_latency_samples": min_latency_samples,
-        },
+        "thresholds": thresholds(load_profile, min_latency_samples),
+        "global_ceiling_tps": fraction_json(ceiling),
+        "offered_load_tps": fraction_json(offered_load_tps) if fixed else None,
         "throughput_ratio": fraction_json(throughput_ratio),
         "p95_latency_ratio": fraction_json(latency_ratio),
-        "criteria": {"runs_complete": complete, "throughput": throughput_ok, "latency": latency_ok},
+        "criteria": {
+            "runs_complete": complete,
+            "ceiling": ceiling_ok,
+            **({"throughput": throughput_ok, "latency": latency_ok} if fixed else {}),
+        },
         "one_lane": variant_json(one),
         "four_lane": variant_json(four),
         "runs": [run_json(run) for run in sorted(runs, key=lambda item: (item.get("pair_index", 0), item.get("variant", "")))],
@@ -1449,7 +1577,7 @@ def load_command(
         "--seed",
         seed,
         "--offered-load-tps",
-        options.offered_load_tps,
+        decimal_text(options.rate_for(variant)),
         "--warmup-seconds",
         options.warmup_s,
         "--measurement-seconds",
@@ -1543,6 +1671,8 @@ def run_one(
         "pair_index": pair,
         "variant": variant,
         "lanes_configured": lanes,
+        "load_profile": options.load_profile,
+        "offered_load_tps": decimal_text(options.rate_for(variant)),
         "seed": seed,
         "status": "failed",
         "failure": None,
@@ -1570,11 +1700,12 @@ def run_one(
             {"index": item["index"], "account_id": item["account_id"], "lane": lane_of_account(item["index"], lanes)}
             for item in accounts
         ]
+        parameters = net.chain_parameters()
+        lane_params = parameters.get("sumeragi") if isinstance(parameters, dict) else None
+        if not isinstance(lane_params, dict):
+            raise GateError("the chain's parameters have no sumeragi section")
+        record["block_cadence_ms"] = lane_params.get("block_cadence_ms")
         if lanes > 1:
-            parameters = net.chain_parameters()
-            lane_params = parameters.get("sumeragi") if isinstance(parameters, dict) else None
-            if not isinstance(lane_params, dict):
-                raise GateError("the chain's parameters have no sumeragi section")
             policy = lane_policy(
                 lane_params, net.da_layout(), net.validator_members(), [item["account_id"] for item in accounts], lanes
             )
@@ -1667,6 +1798,10 @@ def finish_record(
     window_end = geometry.measurement_ns // geometry.interval_ns + 1
     record["node_counters"] = node_counter_window(captures, manifests, (1, window_end)) if manifests else None
     record["global_blocks_committed"] = committed_blocks(record.get("status_before") or {}, record.get("status_after") or {})
+    record["global_ceiling"] = {
+        "input_slots": preflight_input_slots(captures, manifests) if manifests else None,
+        "block_cadence_ms": record.get("block_cadence_ms"),
+    }
     variant = record["variant"]
     applied = (
         applied_lane_blocks(log_root, record.get("lanes_after") or {}, *load_window)
@@ -1688,15 +1823,30 @@ def finish_record(
 # ---------------------------------------------------------------------------------------------
 
 
+def thresholds(profile: str, min_latency_samples: int) -> dict[str, Any]:
+    """Only equal offered loads can be compared for F13 qualification."""
+    result: dict[str, Any] = {"min_latency_samples": min_latency_samples}
+    if profile == "fixed":
+        result.update(min_throughput_ratio=str(MIN_THROUGHPUT_RATIO),
+                      max_p95_latency_ratio=str(MAX_P95_LATENCY_RATIO),
+                      ceiling_tolerance=str(CEILING_TOLERANCE))
+    return result
+
+
 def plan_record(options: Options, bins: Mapping[str, Path], digests: Mapping[str, str], ledger: budget.EvidenceBudget) -> dict[str, Any]:
     """The experiment manifest: options, pinned binaries and sources, and the admitted ledger."""
-    rate = options.rate
     return {
         "schema": PLAN_SCHEMA,
         "options": dataclasses.asdict(options),
         "schedule": {
-            "warmup_requests": cohort_count(options.warmup_ns, rate),
-            "measurement_requests": cohort_count(options.measurement_ns, rate),
+            "variants": {
+                variant: {
+                    "offered_load_tps": decimal_text(options.rate_for(variant)),
+                    "warmup_requests": cohort_count(options.warmup_ns, options.rate_for(variant)),
+                    "measurement_requests": cohort_count(options.measurement_ns, options.rate_for(variant)),
+                }
+                for variant in VARIANTS
+            },
             "resource_samples": options.geometry.sample_count,
         },
         "run_order": [{"pair_index": pair, "variant": variant} for pair, variant in run_order(options.pairs)],
@@ -1708,11 +1858,7 @@ def plan_record(options: Options, bins: Mapping[str, Path], digests: Mapping[str
             "resource_bytes_per_run": ledger.resource_bytes_per_run,
             "captures_per_run": ledger.geometry.captures_per_run,
         },
-        "thresholds": {
-            "min_throughput_ratio": str(MIN_THROUGHPUT_RATIO),
-            "max_p95_latency_ratio": str(MAX_P95_LATENCY_RATIO),
-            "min_latency_samples": options.min_latency_samples,
-        },
+        "thresholds": thresholds(options.load_profile, options.min_latency_samples),
         "platform": sys.platform,
     }
 
@@ -1721,14 +1867,18 @@ def options_from_plan(plan: Mapping[str, Any]) -> Options:
     """The options a finished run recorded in its plan."""
     if plan.get("schema") != PLAN_SCHEMA:
         raise GateError("not a scaling gate plan")
-    return Options(**plan["options"])
+    try:
+        options = Options(**plan["options"])
+    except (KeyError, TypeError) as error:
+        raise GateError("missing or malformed scaling plan options") from error
+    validate_options(options)
+    return options
 
 
 def judge(out: Path) -> int:
     """Compute the verdict of a finished run directory; write ``verdict.json``."""
     plan = json.loads((out / "plan.json").read_text())
     options = options_from_plan(plan)
-    validate_options(options)
     runs: list[dict[str, Any]] = []
     measurements: dict[tuple[int, str], RunMeasurement] = {}
     authorities_by_pair: dict[int, tuple[str, ...]] = {}
@@ -1737,7 +1887,13 @@ def judge(out: Path) -> int:
         path = directory / "run.json"
         if not path.exists():
             continue
+        rate = options.rate_for(variant)
         run = json.loads(path.read_text())
+        if (run.get("pair_index"), run.get("variant"), run.get("load_profile"), run.get("offered_load_tps")) != (
+            pair, variant, options.load_profile, decimal_text(rate)
+        ):
+            run = {"pair_index": pair, "variant": variant, "status": "failed",
+                   "failure": "run identity, load profile or offered rate differs from plan"}
         runs.append(run)
         trace_path = directory / "trace.json"
         if run.get("status") != "complete" or not trace_path.exists():
@@ -1778,14 +1934,17 @@ def judge(out: Path) -> int:
         except (TraceError, ValueError, OSError) as error:
             run["status"] = "failed"
             run["failure"] = f"trace rejected: {error}"
-    verdict = evaluate(runs, measurements, options.pairs, options.min_latency_samples)
+    verdict = evaluate(runs, measurements, options.pairs, options.min_latency_samples, options.rate,
+                       load_profile=options.load_profile)
     verdict["plan"] = {"offered_load_tps": options.offered_load_tps, "accounts": options.accounts,
                        "warmup_s": options.warmup_s, "measurement_s": options.measurement_s,
                        "drain_s": options.drain_s, "seed_namespace": options.seed_namespace}
     write_bounded_json(out / "verdict.json", verdict, options.report_bytes)
     summary = {
+        "load_profile": options.load_profile,
         "ok": verdict["ok"],
         "release_qualifying": verdict["release_qualifying"],
+        "global_ceiling_tps": (verdict["global_ceiling_tps"] or {}).get("decimal"),
         "throughput_ratio": (verdict["throughput_ratio"] or {}).get("decimal"),
         "p95_latency_ratio": (verdict["p95_latency_ratio"] or {}).get("decimal"),
         "failures": verdict["failures"],
@@ -1805,7 +1964,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bin-dir", type=Path, help="directory with iroha3d, kagami and iroha")
     parser.add_argument("--pairs", type=int, default=PAIRS, help="one-lane/four-lane pairs (release: 5)")
     parser.add_argument("--accounts", type=int, default=8, help="load accounts, a multiple of four (default 8)")
-    parser.add_argument("--offered-load-tps", default="20", help="fixed offered rate, exact decimal (default 20)")
+    parser.add_argument("--load-profile", choices=("fixed", "proportional"), default="fixed",
+                        help="fixed total rate for F13 or a separate diagnostic at a fixed rate per lane")
+    parser.add_argument("--offered-load-tps", help="exact decimal, default 20 total or 4 per lane for proportional")
     parser.add_argument("--warmup", default="10", help="warmup seconds (default 10)")
     parser.add_argument("--measurement", default="40", help="measurement seconds (default 40)")
     parser.add_argument("--drain", default="40", help="drain seconds after warmup and measurement (default 40)")
@@ -1813,10 +1974,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resource-interval-ms", type=int, default=2000, help="resource sampling period (default 2000)")
     parser.add_argument("--resource-timeout-ms", type=int, default=1000, help="resource response deadline (default 1000)")
     parser.add_argument("--resource-max-start-lag-ms", type=int, default=500, help="resource start lag bound (default 500)")
+    # The 2 GiB ledger charges every cap for all ten runs, including 42 captures per run.
     parser.add_argument("--status-body-bytes", type=int, default=64 * 1024, help="per-peer /status capture cap")
-    parser.add_argument("--metrics-body-bytes", type=int, default=512 * 1024, help="per-peer /metrics capture cap (default 512 KiB)")
-    parser.add_argument("--journal-bytes", type=int, default=48 * MIB, help="collector journal allocation per run (default 48 MiB)")
-    parser.add_argument("--trace-bytes", type=int, default=16 * MIB, help="transaction trace allocation per run")
+    parser.add_argument("--metrics-body-bytes", type=int, default=512 * 1024, help="per-peer /metrics capture cap")
+    parser.add_argument("--journal-bytes", type=int, default=48 * MIB, help="collector journal allocation per run")
+    parser.add_argument("--trace-bytes", type=int, default=8 * MIB, help="transaction trace allocation per run")
     parser.add_argument("--receipt-bytes", type=int, default=MIB, help="run receipt allocation per run")
     parser.add_argument("--min-latency-samples", type=int, default=MIN_LATENCY_SAMPLES)
     parser.add_argument("--seed-namespace", help="workload seed namespace (default: random, recorded)")
@@ -1838,7 +2000,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def resolve_options(args: argparse.Namespace) -> Options:
     """Options from the command line, with derived defaults, validated."""
-    rate = exact_decimal(args.offered_load_tps, "--offered-load-tps")
+    offered = args.offered_load_tps
+    if offered is None:
+        offered = "4" if args.load_profile == "proportional" else "20"
+    rate = exact_decimal(offered, "--offered-load-tps")
+    if args.load_profile == "proportional":
+        rate *= max(LANES.values())
     if rate <= 0:
         raise ValueError("--offered-load-tps must be positive")
     lag = args.max_submission_lag_ms
@@ -1847,7 +2014,8 @@ def resolve_options(args: argparse.Namespace) -> Options:
     options = Options(
         pairs=args.pairs,
         accounts=args.accounts,
-        offered_load_tps=args.offered_load_tps,
+        load_profile=args.load_profile,
+        offered_load_tps=offered,
         warmup_s=args.warmup,
         measurement_s=args.measurement,
         drain_s=args.drain,
@@ -1910,7 +2078,8 @@ def run_gate(args: argparse.Namespace) -> int:
     pinned["iroha3d"] = executable
     write_bounded_json(out / "plan.json", plan_record(options, pinned, digests, ledger), options.manifest_bytes)
     print(
-        f"sumeragi scaling gate: {options.pairs} pair(s), {options.offered_load_tps} tps offered, "
+        f"sumeragi scaling gate: {options.pairs} pair(s), {options.load_profile} load, "
+        f"{decimal_text(options.rate_for('one_lane'))}/{decimal_text(options.rate_for('four_lane'))} tps, "
         f"{options.accounts} accounts, seed namespace {options.seed_namespace}, out {out}"
     )
     pair_secrets = {pair: secrets.token_hex(32) for pair in range(1, options.pairs + 1)}

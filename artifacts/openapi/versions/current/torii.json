@@ -13903,6 +13903,38 @@
       "GameCapabilitiesV1": {
         "additionalProperties": false,
         "properties": {
+          "connect_transport": {
+            "additionalProperties": false,
+            "description": "Public Connect transport capacity at this endpoint. These limits convey no ledger or proof authentication.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "policy": {
+                "additionalProperties": false,
+                "properties": {
+                  "frame_max_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "session_buffer_max_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "frame_max_bytes",
+                  "session_buffer_max_bytes"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "enabled",
+              "policy"
+            ],
+            "type": "object"
+          },
           "current_height": {
             "description": "Canonical decimal block height emitted from the native unsigned height.",
             "maxLength": 20,
@@ -14003,6 +14035,7 @@
         },
         "required": [
           "version",
+          "connect_transport",
           "current_height",
           "network_id",
           "fee_asset_id",
@@ -37556,6 +37589,180 @@
         ],
         "type": "object",
         "x-iroha-norito-schema": "iroha_data_model::privacy::PrivateSettlementProtocolClosureDrainV1"
+      },
+      "PrivateSettlementRetainedCapsuleRequestV1": {
+        "additionalProperties": false,
+        "description": "Strict identity-bound governed-auditor request for one retained capsule.",
+        "properties": {
+          "audit_policy": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact current governed policy under which the request is authorized."
+          },
+          "availability": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Complete availability certificate the manifest binds for this leg."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact final public AtomicPrivateSettlementV1 manifest."
+          }
+        },
+        "required": [
+          "manifest",
+          "availability",
+          "audit_policy"
+        ],
+        "type": "object",
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden"
+        }
+      },
+      "PrivateSettlementRetainedCapsuleResponseV1": {
+        "additionalProperties": false,
+        "description": "Auditor-only retained encrypted capsule bound by the requested manifest and certificate; plaintext, proof bytes and spending secrets are absent.",
+        "properties": {
+          "access_audit_policy": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact current governed policy used to authorize this restricted read."
+          },
+          "audit_capsule": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Padded hybrid-encrypted capsule."
+          },
+          "audit_policy": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact historical governed policy bound by the encrypted sidecar."
+          },
+          "authoritative_height": {
+            "description": "Committed height the responder used for retention and access.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "availability": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "The requested availability certificate."
+          },
+          "committee_authority": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact four-validator authority."
+          },
+          "delta": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Opaque fixed-shape delta."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact final public AtomicPrivateSettlementV1 manifest."
+          },
+          "statement": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Restricted proof statement; proof bytes omitted."
+          }
+        },
+        "required": [
+          "authoritative_height",
+          "manifest",
+          "audit_policy",
+          "access_audit_policy",
+          "committee_authority",
+          "statement",
+          "delta",
+          "audit_capsule",
+          "availability"
+        ],
+        "type": "object",
+        "x-iroha-redaction-v1": {
+          "decrypted_capsule_plaintext": "forbidden",
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "proof_bytes": "omitted"
+        }
+      },
+      "PrivateSettlementRetainedProofRequestV1": {
+        "additionalProperties": false,
+        "description": "Strict identity-bound committee-validator request for the material one availability share covers.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Complete availability certificate the manifest binds for this leg."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact final public AtomicPrivateSettlementV1 manifest."
+          }
+        },
+        "required": [
+          "manifest",
+          "availability"
+        ],
+        "type": "object",
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden"
+        }
+      },
+      "PrivateSettlementRetainedProofResponseV1": {
+        "additionalProperties": false,
+        "description": "Validator-only retained proof view bound by the requested manifest and certificate; capsule bytes, approvals and lifecycle are absent.",
+        "properties": {
+          "audit_capsule_digest": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "audit_policy": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Governed audit policy the leg was uploaded under."
+          },
+          "authoritative_height": {
+            "description": "Committed height the responder used for retention and access.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "availability": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "The requested availability certificate."
+          },
+          "committee_authority": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact four-validator authority."
+          },
+          "delta": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Opaque fixed-shape delta."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Exact final public AtomicPrivateSettlementV1 manifest."
+          },
+          "proof": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Native fixed-profile proof bytes."
+          },
+          "statement": {
+            "$ref": "#/components/schemas/JsonValue",
+            "description": "Restricted proof statement."
+          }
+        },
+        "required": [
+          "authoritative_height",
+          "manifest",
+          "audit_policy",
+          "committee_authority",
+          "statement",
+          "proof",
+          "delta",
+          "audit_capsule_digest",
+          "availability"
+        ],
+        "type": "object",
+        "x-iroha-redaction-v1": {
+          "encrypted_audit_capsule": "omitted",
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_audit_openings": "omitted",
+          "plaintext_transaction_contents": "forbidden"
+        }
       },
       "PrivateSettlementValidityLimitsV1": {
         "additionalProperties": false,
@@ -99872,6 +100079,239 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule": {
+      "post": {
+        "description": "Identity-bound read-only POST; the signed body names the final manifest, the availability certificate it binds for the leg and the exact current governed audit policy. The responder serves the encrypted capsule its own share covers, promoted or not, through signed retention; plaintext and proof bytes remain absent.",
+        "operationId": "privateSettlementRetainedCapsule",
+        "parameters": [
+          {
+            "description": "Canonical payload digest hash.",
+            "in": "path",
+            "name": "payload_digest",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Hash"
+            }
+          },
+          {
+            "description": "Multihash public key checked against the exact validator roster or audit policy.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Public-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp in milliseconds.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Timestamp-Ms",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh nonce in the isolated identity-bound replay domain.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Nonce",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signature over method, path, query, body hash, timestamp, and nonce.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrivateSettlementRetainedCapsuleRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateSettlementRetainedCapsuleResponseV1"
+                }
+              }
+            },
+            "description": "Successful redacted V1 response.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Fetch one retained encrypted audit capsule.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-identity-bound-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "principal": "governed_local_auditor",
+          "replay_domain": "private_settlement_identity_bound_v1",
+          "required_headers": [
+            "X-Iroha-Operator-Public-Key",
+            "X-Iroha-Operator-Timestamp-Ms",
+            "X-Iroha-Operator-Nonce",
+            "X-Iroha-Operator-Signature"
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "decrypted_capsule_plaintext": "forbidden",
+          "encrypted_audit_capsule": "permitted_only_in_authenticated_response",
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "proof_bytes": "omitted",
+          "request_body_must_not_be_logged": true,
+          "scope": "auditor_restricted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "governed_auditor",
+          "authentication": "identity_bound_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_settlement.auditor.retained_capsule"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof": {
+      "post": {
+        "description": "Identity-bound read-only POST; the verified key must be in the leg's exact four-validator authority. The signed body names the final manifest and the availability certificate it binds for the leg; the responder serves the bytes its own share covers, promoted or not, through signed retention. Capsule bytes and plaintext openings are omitted.",
+        "operationId": "privateSettlementRetainedProof",
+        "parameters": [
+          {
+            "description": "Canonical payload digest hash.",
+            "in": "path",
+            "name": "payload_digest",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Hash"
+            }
+          },
+          {
+            "description": "Multihash public key checked against the exact validator roster or audit policy.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Public-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp in milliseconds.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Timestamp-Ms",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh nonce in the isolated identity-bound replay domain.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Nonce",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signature over method, path, query, body hash, timestamp, and nonce.",
+            "in": "header",
+            "name": "X-Iroha-Operator-Signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrivateSettlementRetainedProofRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateSettlementRetainedProofResponseV1"
+                }
+              }
+            },
+            "description": "Successful redacted V1 response.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Fetch share-covered proof material as a committee validator.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-identity-bound-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "principal": "participant_validator_roster_member",
+          "replay_domain": "private_settlement_identity_bound_v1",
+          "required_headers": [
+            "X-Iroha-Operator-Public-Key",
+            "X-Iroha-Operator-Timestamp-Ms",
+            "X-Iroha-Operator-Nonce",
+            "X-Iroha-Operator-Signature"
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "encrypted_audit_capsule": "omitted",
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "proof_bytes": "permitted_only_in_authenticated_response",
+          "request_body_must_not_be_logged": true,
+          "scope": "validator_restricted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "validator_roster_member",
+          "authentication": "identity_bound_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_settlement.committee.retained_proof"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/nexus/private-settlements/legs/{payload_digest}/status": {
       "get": {
         "description": "Account-authenticated allowlisted identifiers, route, heights, and lifecycle only.",
@@ -100502,6 +100942,1821 @@
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "private_settlement.phase.prepare_vote"
+        },
+        "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/nexus/private-swaps/availability-shares": {
+      "post": {
+        "description": "The sponsor submits only this committee’s APZ1 payment and the shared APX1 pricing evidence. The receiving validator checks both proofs and persists both objects before signing.",
+        "operationId": "privateSwapAvailabilityShare",
+        "parameters": [
+          {
+            "description": "Canonical account; required for single-signature mode and optional with a subject-identifying witness.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical request signature; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh signed nonce; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical Norito multisig witness; alternative to the single-signature header set.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                "format": "binary",
+                "maxLength": 25165824,
+                "minLength": 1,
+                "type": "string",
+                "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedUploadV1",
+                "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedUploadV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                  "format": "binary",
+                  "maxLength": 4195328,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_core::private_swap::PricedAvailabilityShareV1",
+                  "x-iroha-norito-schema": "iroha_core::private_swap::PricedAvailabilityShareV1"
+                }
+              }
+            },
+            "description": "Canonical signed share or vote.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed frame, invalid target, rejected evidence or incompatible phase.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account authentication is absent or invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Account is not authorized for this operation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The node does not expose the requested service.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested response format excludes canonical Norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The complete request exceeds its route limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request must use application/x-norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated account exceeded its concurrent request allowance.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No available record, inactive definition, unavailable signer or temporary resource refusal.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Obtain one priced availability share.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "request_body_must_not_be_logged": true,
+          "response_allowlisted_public_fields_only": true,
+          "scope": "authenticated_restricted_request_redacted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_swap.availability.share"
+        },
+        "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/nexus/private-swaps/bundle": {
+      "post": {
+        "description": "Only the exact sponsor may observe its committed registration, receipt or release. Unknown and unauthorized selectors receive the same refusal. Check finality independently.",
+        "operationId": "privateSwapBundle",
+        "parameters": [
+          {
+            "description": "Canonical account; required for single-signature mode and optional with a subject-identifying witness.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical request signature; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh signed nonce; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical Norito multisig witness; alternative to the single-signature header set.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                "format": "binary",
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string",
+                "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedBundleQueryV1",
+                "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedBundleQueryV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                  "format": "binary",
+                  "maxLength": 4195328,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedBundleViewV1",
+                  "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedBundleViewV1"
+                }
+              }
+            },
+            "description": "Committed node observation at the stated height.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed frame, invalid target, rejected evidence or incompatible phase.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account authentication is absent or invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Account is not authorized for this operation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The node does not expose the requested service.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested response format excludes canonical Norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The complete request exceeds its route limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request must use application/x-norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated account exceeded its concurrent request allowance.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No available record, inactive definition, unavailable signer or temporary resource refusal.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read a sponsored priced bundle.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "request_body_must_not_be_logged": true,
+          "response_allowlisted_public_fields_only": true,
+          "scope": "authenticated_restricted_request_redacted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_swap.bundle"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/nexus/private-swaps/commit-votes": {
+      "post": {
+        "description": "The sponsor selects one outstanding leg. The node derives the barrier, authorities and locks from its current committed registration and rechecks its staged result and custody.",
+        "operationId": "privateSwapCommitVote",
+        "parameters": [
+          {
+            "description": "Canonical account; required for single-signature mode and optional with a subject-identifying witness.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical request signature; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh signed nonce; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical Norito multisig witness; alternative to the single-signature header set.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                "format": "binary",
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string",
+                "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedCommitV1",
+                "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedCommitV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                  "format": "binary",
+                  "maxLength": 4195328,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1",
+                  "x-iroha-norito-schema": "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1"
+                }
+              }
+            },
+            "description": "Canonical signed share or vote.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed frame, invalid target, rejected evidence or incompatible phase.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account authentication is absent or invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Account is not authorized for this operation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The node does not expose the requested service.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested response format excludes canonical Norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The complete request exceeds its route limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request must use application/x-norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated account exceeded its concurrent request allowance.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No available record, inactive definition, unavailable signer or temporary resource refusal.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Obtain one priced Commit vote.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "request_body_must_not_be_logged": true,
+          "response_allowlisted_public_fields_only": true,
+          "scope": "authenticated_restricted_request_redacted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_swap.phase.commit_vote"
+        },
+        "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/nexus/private-swaps/pool": {
+      "post": {
+        "description": "A signed request selects one pool on this network. The node returns its local committed record and observation height. Check finality independently.",
+        "operationId": "privateSwapPool",
+        "parameters": [
+          {
+            "description": "Canonical account; required for single-signature mode and optional with a subject-identifying witness.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical request signature; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh signed nonce; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical Norito multisig witness; alternative to the single-signature header set.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                "format": "binary",
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string",
+                "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedPoolQueryV1",
+                "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedPoolQueryV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                  "format": "binary",
+                  "maxLength": 4195328,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedPoolViewV1",
+                  "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedPoolViewV1"
+                }
+              }
+            },
+            "description": "Committed node observation at the stated height.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed frame, invalid target, rejected evidence or incompatible phase.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account authentication is absent or invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Account is not authorized for this operation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The node does not expose the requested service.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested response format excludes canonical Norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The complete request exceeds its route limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request must use application/x-norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated account exceeded its concurrent request allowance.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No available record, inactive definition, unavailable signer or temporary resource refusal.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read a committed pool and price book head.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "request_body_must_not_be_logged": true,
+          "response_allowlisted_public_fields_only": true,
+          "scope": "authenticated_restricted_request_redacted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_swap.pool"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/nexus/private-swaps/prepare-votes": {
+      "post": {
+        "description": "The sponsor submits the priced manifest, certificate, original approvals and local evidence. The validator checks its exact custody and durably stages the verified leg before signing.",
+        "operationId": "privateSwapPrepareVote",
+        "parameters": [
+          {
+            "description": "Canonical account; required for single-signature mode and optional with a subject-identifying witness.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical request signature; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Signed Unix timestamp; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh signed nonce; mutually exclusive with a witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical Norito multisig witness; alternative to the single-signature header set.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                "format": "binary",
+                "maxLength": 25165824,
+                "minLength": 1,
+                "type": "string",
+                "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedPrepareV1",
+                "x-iroha-norito-schema": "iroha_core::private_swap::transport::PricedPrepareV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
+                  "format": "binary",
+                  "maxLength": 4195328,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1",
+                  "x-iroha-norito-schema": "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1"
+                }
+              }
+            },
+            "description": "Canonical signed share or vote.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed frame, invalid target, rejected evidence or incompatible phase.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account authentication is absent or invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Account is not authorized for this operation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The node does not expose the requested service.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested response format excludes canonical Norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The complete request exceeds its route limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request must use application/x-norito.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated account exceeded its concurrent request allowance.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No available record, inactive definition, unavailable signer or temporary resource refusal.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "When present, delay before retrying in seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Obtain one priced Prepare vote.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-redaction-v1": {
+          "logs_errors_events_must_use_public_allowlist": true,
+          "plaintext_transaction_contents": "forbidden",
+          "request_body_must_not_be_logged": true,
+          "response_allowlisted_public_fields_only": true,
+          "scope": "authenticated_restricted_request_redacted_response"
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "private_swap.phase.prepare_vote"
         },
         "x-iroha-tool-effect": "write"
       }
@@ -103506,10 +105761,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -103524,7 +105779,11 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:SCCP_EVIDENCE_REJECTED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -103545,16 +105804,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -103634,6 +105893,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -117951,10 +120238,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -117969,7 +120256,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -117990,16 +120279,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -118079,6 +120368,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -118258,10 +120575,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -118276,7 +120593,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -118297,16 +120616,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -118386,6 +120705,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -118565,10 +120912,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -118583,7 +120930,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -118604,16 +120953,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -118693,6 +121042,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -118989,10 +121366,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -119007,7 +121384,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -119028,16 +121407,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -119117,6 +121496,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -119296,10 +121703,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -119314,7 +121721,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -119335,16 +121744,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -119424,6 +121833,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -119603,10 +122040,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -119621,7 +122058,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -119642,16 +122081,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -119731,6 +122170,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -119910,10 +122377,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -119928,7 +122395,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -119949,16 +122418,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -120038,6 +122507,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -124080,10 +126577,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -124098,7 +126595,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -124119,16 +126618,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -124208,6 +126707,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -124387,10 +126914,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -124405,7 +126932,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -124426,16 +126955,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -124515,6 +127044,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -124694,10 +127251,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -124712,7 +127269,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -124733,16 +127292,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -124822,6 +127381,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -125001,10 +127588,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -125019,7 +127606,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -125040,16 +127629,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -125129,6 +127718,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -125308,10 +127925,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -125326,7 +127943,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -125347,16 +127966,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -125436,6 +128055,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -125615,10 +128262,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -125633,7 +128280,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -125654,16 +128303,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -125743,6 +128392,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -125922,10 +128599,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -125940,7 +128617,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -125961,16 +128640,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -126050,6 +128729,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -126285,10 +128992,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -126303,7 +129010,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -126324,16 +129033,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -126413,6 +129122,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -126592,10 +129329,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -126610,7 +129347,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -126631,16 +129370,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -126720,6 +129459,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -126899,10 +129666,10 @@
                 }
               }
             },
-            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid.",
+            "description": "The transaction payload, signature, lifetime, chain binding, limits, or route is invalid, or queue admission refuses the transaction.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact signed-transaction decode, cryptographic admission, expiry, or route-resolution code. Generic parser failures sharing HTTP 400 may omit this header.",
+                "description": "Exact signed-transaction decode, cryptographic admission, expiry, route-resolution, or queue-admission code. Generic parser failures sharing HTTP 400 may omit this header.",
                 "schema": {
                   "enum": [
                     "invalid_transaction_payload",
@@ -126917,7 +129684,9 @@
                     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
                     "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
                     "ED07",
-                    "PRTRY:ROUTE_UNRESOLVED"
+                    "PRTRY:ROUTE_UNRESOLVED",
+                    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+                    "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
                   "type": "string"
@@ -126938,16 +129707,16 @@
                 }
               }
             },
-            "description": "A transaction-queue governance, lane, fee, or confidentiality policy rejected the transaction before insertion.",
+            "description": "The transaction authority is unregistered or a governance, lane compliance or lane privacy policy rejected the transaction before insertion.",
             "headers": {
               "x-iroha-reject-code": {
-                "description": "Exact transaction-queue policy rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
+                "description": "Exact transaction-queue rejection code. Transport admission gates sharing HTTP 403 may omit this header.",
                 "schema": {
                   "enum": [
+                    "PRTRY:UNREGISTERED_AUTHORITY",
                     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                    "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED"
                   ],
                   "example": "PRTRY:QUEUE_GOVERNANCE_REJECTED",
                   "type": "string"
@@ -127027,6 +129796,34 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Nexus fee admission rejected the transaction before queue insertion.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "Exact Nexus fee admission rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"
+                  ],
+                  "example": "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {

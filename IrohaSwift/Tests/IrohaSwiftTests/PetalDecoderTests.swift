@@ -52,9 +52,9 @@ final class PetalDecoderTests: XCTestCase {
         XCTAssertEqual(decoded.laneLetters, "D0123")
         XCTAssertEqual(decoded.lanesOK, 5)
         XCTAssertEqual(decoded.pose.distortion.bitPattern, 0.0.bitPattern)
-        XCTAssertNil(decoded.beacon, "frame 5 carries an atom in lane D")
-        XCTAssertEqual(decoded.atomPackets.map(\.atoms.count), [5, 5, 5, 5, 1])
-        XCTAssertEqual(decoded.atomPackets.map(\.firstID), [103, 108, 113, 118, 123])
+        XCTAssertEqual(decoded.beacon?.meta, encoder.meta, "frame 5 carries its beacon in sector 3")
+        XCTAssertEqual(decoded.atomPackets.map(\.atoms.count), [5, 5, 5, 4, 1])
+        XCTAssertEqual(decoded.atomPackets.map(\.firstID), [98, 103, 108, 113, 117])
     }
 
     func testRotatedAndMirroredRendersDecodeWithTheRightOrientation() throws {
@@ -106,6 +106,14 @@ final class PetalDecoderTests: XCTestCase {
         let decoded = try PetalDecoder.decode(rotated)
         XCTAssertNil(decoded.d)
         XCTAssertEqual(decoded.rotation, 1)
+        let mirrored = try Support.transform(rotated) { x, y in (n - 1 - x, y) }
+        let reflected = try PetalDecoder.decode(mirrored)
+        XCTAssertTrue(reflected.mirrored)
+        XCTAssertNil(reflected.d)
+        XCTAssertEqual(reflected.beacon?.meta, encoder.meta)
+        var receiver = PetalStreamAssembler(limits: PetalAssemblerLimits(maximumPendingAtoms: 0))
+        reflected.feed(&receiver)
+        XCTAssertEqual(receiver.progress.atomsReceived, 19)
         let truth = encoder.laneData(frame: 9)
         for sector in 0..<PetalLayout.sectors {
             XCTAssertEqual(decoded.fields[sector]?.data, truth.fields[sector], "sector \(sector)")
@@ -811,10 +819,10 @@ final class PetalDecoderTests: XCTestCase {
         XCTAssertEqual(PetalDecoder.mergeFields([]), [nil, nil, nil, nil])
     }
 
-    // MARK: - Golden captures (`fixtures/petal/petal_captures_v5.json`)
+    // MARK: - Golden captures (`fixtures/petal/petal_captures_v6.json`)
 
     private func captures() throws -> [String: Any] {
-        try XCTUnwrap(Support.capturesFixture, "fixtures/petal/petal_captures_v5.json is missing")
+        try XCTUnwrap(Support.capturesFixture, "fixtures/petal/petal_captures_v6.json is missing")
     }
 
     /// The recorded data of every lane: lane `D`, the four field lanes, the

@@ -69,7 +69,8 @@ fn node_key(out_dir: &Path, index: usize, file: NodeSecretFile) -> KeyPair {
         }
     }
     // The same private-file custody the node configuration parser and `iroha3d` apply.
-    let bytes = iroha_fs::read_private(&path, 4 * 1024).expect("private key file custody");
+    let bytes = iroha_fs::read_private(&path, iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES)
+        .expect("private key file custody");
     let text = std::str::from_utf8(&bytes).expect("UTF-8 key record");
     let literal = text.strip_suffix('\n').expect("newline-terminated record");
     let exposed = ExposedPrivateKey::from_str(literal).expect("private key literal");
@@ -213,7 +214,12 @@ fn assert_loads_from_data_dir(out_dir: &Path, index: usize, parsed: &actual::Roo
     assert_eq!(
         parsed.sumeragi.records_dir,
         data_dir.root().join(config::records_dir_in_data_dir()),
-        "start.sh asserts fresh keys while exactly this directory is absent"
+        "start.sh checks exactly this directory before it consumes a first-boot token"
+    );
+    assert_eq!(
+        parsed.sumeragi.installation_log,
+        data_dir.root().join(config::installation_log_in_data_dir()),
+        "start.sh checks exactly this log before it consumes a first-boot token"
     );
     assert!(
         parsed.sumeragi.installation_log.starts_with(&state),
@@ -303,6 +309,7 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
     )))
     .expect("UTF-8 summary");
     assert!(summary.contains("consensus_mode: permissioned"));
+    assert!(summary.contains("validator_algorithm: bls_normal"));
     assert!(summary.contains("next_start: cd "));
     assert!(
         summary.contains(&format!(
@@ -384,12 +391,27 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         !start.contains("python"),
         "the launcher needs only a POSIX shell"
     );
-    assert!(start.contains("--sumeragi-assert-fresh-key"));
     assert!(start.contains(r#"NODE_DIR="$DIR/nodes/peer${i}""#));
+    assert!(start.contains(&crate::first_boot::start_decision_function()));
     assert!(
-        start.contains(r#"if [ ! -d "$NODE_DIR/state/kura-sumeragi-records" ]; then"#),
-        "a fresh key is asserted only before the node's safety records exist: {start}"
+        start.contains(
+            r#"sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/state/kura-sumeragi-records" "$NODE_DIR/state/kura-sumeragi-installation.log" || exit 1"#
+        ),
+        "a fresh key is asserted only by consuming the node's first-boot token: {start}"
     );
+    assert!(
+        !start.contains("if [ ! -d"),
+        "missing history never asserts freshness: {start}"
+    );
+    for index in 0..4 {
+        let token = config::peer_data_dir(&out_dir, index)
+            .state_dir()
+            .join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN);
+        assert_eq!(
+            fs::read(&token).expect("every validator is armed for its first boot"),
+            b""
+        );
+    }
     assert!(
         start.contains(r#"(cd "$NODE_DIR" && exec nohup "$@""#),
         "each validator runs from its own data directory"
@@ -438,6 +460,103 @@ fn npos_localnet_registers_one_staked_validator_per_peer() {
         })
         .count();
     assert_eq!(registrations, 4);
+}
+
+#[test]
+fn ml_dsa_bundle_authenticates_the_same_fixed_committee_on_every_node() {
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("network");
+    let opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
+    let mut output = BufWriter::new(Vec::new());
+    generate_localnet_with_validators(&opts, &mut output, None, None, Algorithm::MlDsa)
+        .expect("generate a permissioned ML-DSA committee");
+    let summary = String::from_utf8(output.into_inner().unwrap()).unwrap();
+    assert!(
+        summary
+            .lines()
+            .any(|line| line == "validator_algorithm: ml-dsa")
+    );
+    let guide = fs::read_to_string(out_dir.join("README.md")).unwrap();
+    assert!(guide.contains("Sumeragi validator algorithm: `ml-dsa`"));
+    assert!(!guide.contains("kagami docker"));
+    assert_genesis_applies(&out_dir);
+    let signed = read_signed_genesis(&out_dir.join("genesis.signed.nrt")).unwrap();
+    let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
+    let policy = manifest.effective_parameters().unwrap().sumeragi;
+    let validators = iroha_genesis::signed_genesis_validator_pops(&signed).unwrap();
+    assert_eq!(validators.len(), 4);
+    let client = iroha::config::Config::load(iroha::config::LoadPath::Explicit(
+        out_dir.join("client.toml"),
+    ))
+    .expect("load the funded ML-DSA signer");
+    assert_eq!(
+        client.key_pair.public_key().try_algorithm().unwrap(),
+        Algorithm::MlDsa
+    );
+    assert!(!validators.contains_key(client.key_pair.public_key()));
+    let expected = build_peers(
+        Algorithm::MlDsa,
+        4,
+        opts.seed.as_deref().map(str::as_bytes),
+        opts.base_api_port,
+        opts.base_p2p_port,
+    )
+    .unwrap();
+    for (index, peer) in expected.iter().enumerate() {
+        let path = out_dir.join(format!("peer{index}.toml"));
+        let config = config::parse_peer_config(&fs::read_to_string(&path).unwrap(), &path).unwrap();
+        assert_loads_from_data_dir(&out_dir, index, &config);
+        assert_data_dir_form(&out_dir, &out_dir, index);
+        assert_eq!(config.genesis.expected_hash, signed.hash());
+        assert_eq!(
+            config.genesis.public_key.try_algorithm().unwrap(),
+            Algorithm::MlDsa
+        );
+        assert_ne!(&config.genesis.public_key, client.key_pair.public_key());
+        assert!(!validators.contains_key(&config.genesis.public_key));
+        assert_eq!(
+            config.sumeragi.keys.allowed_algorithms,
+            policy
+                .key_allowed_algorithms
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(config.common.key_pair.public_key(), &peer.public_key);
+        assert_eq!(peer.public_key.try_algorithm().unwrap(), Algorithm::MlDsa);
+        assert_eq!(validators.get(&peer.public_key), Some(&peer.pop));
+        assert_eq!(config.common.trusted_peers.value().pops, validators);
+        // A local override is never a substitute for changing the committed key policy.
+        let mut drifted = config.sumeragi;
+        drifted
+            .keys
+            .allowed_algorithms
+            .remove(&Algorithm::BlsNormal);
+        assert!(crate::sora_network::ensure_generated_key_policy(&manifest, &drifted).is_err());
+    }
+}
+
+#[test]
+fn ml_dsa_requires_fixed_consensus_before_creating_a_developer_bundle() {
+    let (_temporary, parent) = private_parent();
+    for (mode, algorithm) in [
+        (SumeragiConsensusMode::Npos, Algorithm::MlDsa),
+        (SumeragiConsensusMode::Permissioned, Algorithm::Ed25519),
+    ] {
+        let opts = options(parent.join("invalid"), mode);
+        let error = generate_localnet_with_validators(
+            &opts,
+            &mut BufWriter::new(Vec::new()),
+            None,
+            None,
+            algorithm,
+        )
+        .unwrap_err();
+        if mode == SumeragiConsensusMode::Npos {
+            assert!(error.to_string().contains("threshold beacon"));
+        }
+        assert!(!opts.out_dir.exists());
+    }
 }
 
 #[test]
@@ -923,6 +1042,91 @@ fn custom_chain_prefix_configs_leave_default_governance_accounts_implicit() {
     );
 }
 
+/// The generated `start.sh` asserts a fresh key exactly once, by consuming the first-boot token,
+/// and a start that finds neither history nor a token refuses with both choices.
+#[cfg(unix)]
+#[test]
+fn start_script_asserts_a_fresh_key_only_by_consuming_the_first_boot_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("network");
+    generate_into(&options(
+        out_dir.clone(),
+        SumeragiConsensusMode::Permissioned,
+    ));
+    // A daemon that records its arguments and exits before it writes any history.
+    let daemon = parent.join("fake-iroha3d");
+    let argv = parent.join("argv");
+    fs::write(
+        &daemon,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+            crate::shell::quote_path(&argv).expect("quote argv path")
+        ),
+    )
+    .expect("write fake daemon");
+    fs::set_permissions(&daemon, fs::Permissions::from_mode(0o700)).expect("daemon mode");
+    let start = |index: &str| {
+        let output = std::process::Command::new("bash")
+            .arg(out_dir.join("start.sh"))
+            .args(["--peer-index", index])
+            .env("IROHAD_BIN", &daemon)
+            .output()
+            .expect("run start.sh");
+        // The background daemon appends its line; wait for it.
+        for _ in 0..200 {
+            if !output.status.success()
+                || fs::read_to_string(&argv).is_ok_and(|argv| argv.lines().count() > 0)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        output
+    };
+    let state = config::peer_data_dir(&out_dir, 0).state_dir();
+    let token = state.join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN);
+    assert!(token.is_file(), "generation arms the first boot");
+    let first = start("0");
+    assert!(first.status.success(), "{first:?}");
+    let launched = fs::read_to_string(&argv).expect("daemon arguments");
+    assert_eq!(launched.lines().count(), 1, "{launched}");
+    assert!(
+        launched.ends_with("--sumeragi-assert-fresh-key\n"),
+        "the first boot asserts freshness: {launched}"
+    );
+    assert!(!token.exists(), "the token is consumed");
+    fs::remove_file(&argv).expect("reset argv");
+    // The daemon wrote no history: the next start must not assert freshness again.
+    let second = start("0");
+    assert!(!second.status.success(), "{second:?}");
+    let diagnostic = String::from_utf8_lossy(&second.stderr);
+    for expected in [
+        "missing history never asserts freshness",
+        "quarantine",
+        "rotate",
+    ] {
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    assert!(!argv.exists(), "no daemon was started");
+    // With history the validator restarts without the assertion.
+    fs::write(state.join("kura-sumeragi-installation.log"), b"log").expect("history");
+    assert!(start("0").status.success());
+    let launched = fs::read_to_string(&argv).expect("daemon arguments");
+    assert!(
+        !launched.contains("--sumeragi-assert-fresh-key"),
+        "{launched}"
+    );
+    // Another validator's token is untouched by peer0's starts.
+    assert!(
+        config::peer_data_dir(&out_dir, 1)
+            .state_dir()
+            .join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN)
+            .is_file()
+    );
+}
+
 #[test]
 fn node_layout_paths_follow_the_data_dir_layout() {
     let root = Path::new("/bundle");
@@ -935,6 +1139,11 @@ fn node_layout_paths_follow_the_data_dir_layout() {
     assert_eq!(
         config::records_dir_in_data_dir(),
         Path::new("state/kura-sumeragi-records"),
+        "a sibling of the derived Kura store, outside it"
+    );
+    assert_eq!(
+        config::installation_log_in_data_dir(),
+        Path::new("state/kura-sumeragi-installation.log"),
         "a sibling of the derived Kura store, outside it"
     );
 }

@@ -8,6 +8,10 @@
 //! carry signed provenance only; single-signature account headers use canonical
 //! lowercase hex while signed bodies and paths retain I105. Protected GETs
 //! require the exact `NetworkId` and local key.
+//!
+//! For `iroha soracloud service config-set`, use `--api-token-file PATH`
+//! to keep the Torii token out of process arguments. Supply a private
+//! single-link file with one visible ASCII token and an optional final LF.
 use crate::{Run, RunContext};
 use eyre::{Report, Result, WrapErr, eyre};
 #[cfg(test)]
@@ -5090,8 +5094,45 @@ define_live_mutation_args! {
         /// Path to a JSON document used as the config value.
         #[arg(long, value_name = "PATH")]
         value_file: Option<PathBuf>,
+        /// Read x-api-token from a private file of at most 65536 bytes.
+        /// Supply visible ASCII without spaces and at most one final LF.
+        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+        api_token_file: Option<PathBuf>,
     }
 }
+
+/// Total file size, including the optional line terminator.
+const MAX_CONFIG_API_TOKEN_FILE_BYTES: usize = 65_536;
+
+/// Borrow exactly one header value from the zeroizing file buffer.
+fn config_api_token(bytes: &[u8]) -> Result<&str> {
+    let token = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
+        return Err(eyre!("invalid --api-token-file contents"));
+    }
+    std::str::from_utf8(token).map_err(|_| eyre!("invalid --api-token-file contents"))
+}
+
+/// Submit only after the selected credential has been read and validated.
+/// A Torii error body can echo request headers. Discard the entire error
+/// chain for file credentials and drop the zeroizing buffer after the POST.
+fn with_config_api_token<T>(
+    inline: Option<&str>,
+    path: Option<&Path>,
+    post: impl FnOnce(Option<&str>) -> Result<T>,
+) -> Result<T> {
+    match (inline, path) {
+        (Some(_), Some(_)) => Err(eyre!("--api-token and --api-token-file conflict")),
+        (None, Some(path)) => {
+            let bytes = iroha_fs::read_private(path, MAX_CONFIG_API_TOKEN_FILE_BYTES)
+                .map_err(|_| eyre!("failed to read private --api-token-file"))?;
+            let token = config_api_token(&bytes)?;
+            post(Some(token)).map_err(|_| eyre!("Soracloud service config-set submission failed"))
+        }
+        (token, None) => post(token),
+    }
+}
+
 impl ConfigSetArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
@@ -5112,8 +5153,19 @@ impl ConfigSetArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/service/config/set", &request)?;
+        let (_, payload) = with_config_api_token(
+            self.api_token.as_deref(),
+            self.api_token_file.as_deref(),
+            |token| {
+                post_torii_soracloud_mutation(
+                    torii_url,
+                    "v1/soracloud/service/config/set",
+                    &request,
+                    token,
+                    self.timeout_secs,
+                )
+            },
+        )?;
         let mut payload = payload;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)

@@ -3292,21 +3292,6 @@ impl StateTelemetry {
     [observe_tx_amount(value: f64) => .tx_amounts.observe(value);]
     }
     #[cfg(test)]
-    /// Set DAG vertices/edges for the latest validated block.
-    pub fn set_pipeline_dag(&self, vertices: u64, edges: u64) {
-        if self.is_enabled() {
-            self.metrics.pipeline_dag_vertices.set(vertices);
-            self.metrics.pipeline_dag_edges.set(edges);
-        }
-    }
-    #[cfg(test)]
-    /// Set DAG conflict rate in basis points for the latest validated block.
-    pub fn set_pipeline_conflict_rate_bps(&self, bps: u64) {
-        if self.is_enabled() {
-            self.metrics.pipeline_conflict_rate_bps.set(bps);
-        }
-    }
-    #[cfg(test)]
     /// Increment the access-set source counter by `count`.
     #[cfg(feature = "telemetry")]
     pub(crate) fn inc_pipeline_access_set_source(&self, source: AccessSetSource, count: u64) {
@@ -5488,6 +5473,7 @@ impl Actor {
             // Release this exact view before any actor await or history read.
             let view = status_state_view(&self.state)?;
             refresh_sumeragi_mode(&self.metrics, &view);
+            refresh_global_input_slots(&self.metrics, view.world());
             refresh_ivm_execution_budget_metrics(&self.metrics, &self.state.ivm_execution_budget());
             !view
                 .world()
@@ -6132,6 +6118,34 @@ fn status_state_view(state: &State) -> Result<crate::state::StateView<'_>, Statu
     {
         state.try_view_once().map_err(StatusSnapshotError::from)
     }
+}
+
+/// Sample the committed global block capacity even when no new block has been classified.
+pub(crate) fn refresh_global_input_slots(metrics: &Metrics, world: &impl WorldReadOnly) {
+    metrics
+        .sumeragi_global_work_input_slots
+        .set(u64::try_from(crate::sumeragi::lanes::work::input_slots(world)).unwrap_or(u64::MAX));
+}
+
+/// Publish per-lane counts for a verified Kura chunk and the input count of its last block.
+pub(crate) fn record_global_work(
+    metrics: &Metrics,
+    work: &crate::sumeragi::lanes::work::GlobalBlockWork,
+    latest_inputs: u64,
+) {
+    for (lane, inputs) in &work.inputs {
+        metrics
+            .sumeragi_global_work_inputs_total
+            .with_label_values(&[&lane.as_u32().to_string()])
+            .inc_by(*inputs);
+    }
+    for (lane, frames) in &work.merged_frames {
+        metrics
+            .sumeragi_global_work_merged_frames_total
+            .with_label_values(&[&lane.as_u32().to_string()])
+            .inc_by(*frames);
+    }
+    metrics.sumeragi_global_work_block_inputs.set(latest_inputs);
 }
 
 /// Project the next height's authenticated mode from the status sample's admitted view.
@@ -8152,20 +8166,11 @@ mod tests {
         );
     }
     #[test]
-    fn state_telemetry_pipeline_dag_emits() {
-        let metrics = Arc::new(Metrics::default());
-        let st = StateTelemetry::new(metrics.clone(), true);
-        st.set_pipeline_dag(7, 3);
-        assert_eq!(metrics.pipeline_dag_vertices.get(), 7);
-        assert_eq!(metrics.pipeline_dag_edges.get(), 3);
-    }
-    #[test]
-    fn state_telemetry_pipeline_access_sources_and_conflict_rate_set() {
+    fn state_telemetry_pipeline_access_sources_set() {
         let metrics = Arc::new(Metrics::default());
         let st = StateTelemetry::new(metrics.clone(), true);
         st.inc_pipeline_access_set_source(AccessSetSource::ManifestHints, 2);
         st.inc_pipeline_access_set_source(AccessSetSource::PrepassMerge, 1);
-        st.set_pipeline_conflict_rate_bps(250);
         assert_eq!(
             metrics
                 .pipeline_access_set_source_total
@@ -8180,7 +8185,6 @@ mod tests {
                 .get(),
             1
         );
-        assert_eq!(metrics.pipeline_conflict_rate_bps.get(), 250);
     }
     #[test]
     fn pipeline_sig_bls_result_totals_are_selected_by_exact_lane() {

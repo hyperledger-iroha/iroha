@@ -96,12 +96,11 @@ structure Cursor where
   tip : Nat
   deriving DecidableEq, Repr
 
-/-- The local checkpoint is inspected first. A missing index entry with a readable
-applied tip supplies a finite search bound. Other failures may still leave a saved
-target. Neither kind of observation certifies a transaction outcome. -/
+/-- The local checkpoint is inspected first. The status index and the applied tip
+are independent observations. Neither certifies a transaction outcome. -/
 inductive Locator where
   | located (height : Nat)
-  | absent (appliedTip : Nat)
+  | absent
   | unavailable
   deriving DecidableEq, Repr
 
@@ -111,22 +110,36 @@ inductive Search where
   | wait
   deriving DecidableEq, Repr
 
-def search (c : Cursor) (locator : Locator) : Search :=
+def search (c : Cursor) (locator : Locator) (applied : Option Nat) : Search :=
   let resume := if c.tip < c.target then Search.walk c.target false else .wait
+  let discover := if c.tip < c.target then resume else
+    match applied with
+    | some h => if c.tip < h ∧ 2 ≤ h then Search.walk h false else .wait
+    | none => .wait
   match locator with
-  | .located h => if c.tip < h then .walk h false else resume
-  | .absent h => if c.tip < h ∧ 2 ≤ h then .walk h true else .identicalRetry
-  | .unavailable => resume
+  | .located h => if c.tip < h ∧ 2 ≤ h then .walk h false else discover
+  | .absent => match applied with
+    | some h => if c.tip < h ∧ 2 ≤ h then .walk h true else .identicalRetry
+    | none => resume
+  | .unavailable => discover
 
 /-- Every new read advances the same identity. A missing status cannot spend a
 retry before the uninspected suffix has been checked, even on the last read. -/
-theorem search_advances {c locator h retry} (walk : search c locator = .walk h retry) :
-    c.tip < h ∧ (retry = true → locator = .absent h ∧ 2 ≤ h) := by
-  cases locator <;> simp only [search] at walk <;> grind
+theorem search_advances {c locator applied h retry}
+    (walk : search c locator applied = .walk h retry) :
+    c.tip < h ∧ (retry = true → locator = .absent ∧ applied = some h ∧ 2 ≤ h) := by
+  cases locator <;> cases applied <;> simp only [search] at walk <;> grind
 
 theorem pruned_locator_requires_walk {c : Cursor} {h : Nat} (live : c.tip < h) (nonGenesis : 2 ≤ h) :
-    search c (.absent h) = .walk h true := by
+    search c .absent (some h) = .walk h true := by
   simp [search, live, nonGenesis]
+
+/-- A failed or nonfinal lookup cannot strand the carrier after a completed walk.
+Discovery through the independent tip gives no permission to retransmit. -/
+theorem unavailable_locator_discovers_tip {c : Cursor} {h : Nat} (done : c.target ≤ c.tip)
+    (live : c.tip < h) (nonGenesis : 2 ≤ h) :
+    search c .unavailable (some h) = .walk h false := by
+  simp [search, Nat.not_lt.mpr done, live, nonGenesis]
 
 /-- The general service model also allows a new walk from genesis for a lower hint.
 The ordinary carrier search above only uses the strictly advancing branch. -/
@@ -532,11 +545,13 @@ theorem recovery_controls :
     recover {route with instruction := 31} blocks s = .refuse := by decide
 
 theorem interrupted_search_controls :
-    search ⟨11,4⟩ (.absent 5) = .walk 5 true ∧
-    search ⟨5,4⟩ .unavailable = .walk 5 false ∧
-    search ⟨5,4⟩ (.located 3) = .walk 5 false ∧
-    search ⟨11,5⟩ (.absent 5) = .identicalRetry ∧
-    search ⟨5,5⟩ .unavailable = .wait := by decide
+    search ⟨11,4⟩ .absent (some 5) = .walk 5 true ∧
+    search ⟨5,4⟩ .unavailable none = .walk 5 false ∧
+    search ⟨5,4⟩ (.located 3) (some 7) = .walk 5 false ∧
+    search ⟨11,5⟩ .absent (some 5) = .identicalRetry ∧
+    search ⟨5,5⟩ .unavailable none = .wait ∧
+    search ⟨5,5⟩ (.located 5) (some 6) = .walk 6 false ∧
+    search ⟨0,0⟩ .unavailable (some 2) = .walk 2 false := by decide
 
 /-- Mutating either identity word, the authenticated source payload or its execution
 evidence cannot authorize a replacement or delivery. -/

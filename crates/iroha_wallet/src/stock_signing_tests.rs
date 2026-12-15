@@ -200,7 +200,7 @@ fn fixture() -> (
     CertifiedRow,
 ) {
     let (temporary, store, relayer, mut chain, before) =
-        initial(NativeFinalityFixture::start(CHAIN));
+        initial(NativeFinalityFixture::start_pq(CHAIN));
     let paid = partially_paid(&before.row);
     let after = CertifiedRow::certify(&mut chain, paid, Some(&before));
     (temporary, store, relayer, before, after)
@@ -445,7 +445,7 @@ fn evidence_for(
 #[test]
 fn stock_external_evidence_requires_exact_position_policy_and_both_quorums() {
     let (_temporary, _store, _relayer, mut chain, before) =
-        initial(NativeFinalityFixture::start(CHAIN));
+        initial(NativeFinalityFixture::start_pq(CHAIN));
     let after = CertifiedRow::certify(&mut chain, partially_paid(&before.row), Some(&before));
     let (pins, evidence) = evidence_for(&chain, &[&before, &after]);
     let check = |anchors: &StockFinalityPolicyV1, cut: &StockEvidenceV1, position| {
@@ -523,7 +523,7 @@ fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_height
     )
     .unwrap();
     let (_temporary, store, relayer, mut chain, before) =
-        initial(NativeFinalityFixture::start_at(CHAIN, now));
+        initial(NativeFinalityFixture::start_pq_at(CHAIN, now));
     // Export only public test artifacts for the JS wallet parity runner.
     // No local wallet files, paths, keys used for signing or credentials leave custody.
     let public: PublicKey = relayer.public_key.parse().unwrap();

@@ -148,7 +148,7 @@ class PetalCodecTest {
         assertEquals(30, PetalLanes.D_WORD)
         assertEquals(listOf(19, 83), listOf(PetalLanes.D_DATA, PetalLanes.FIELD_DATA))
         assertEquals(4, PetalLanes.SPARE_SECTOR_CELLS)
-        assertEquals(21, PetalLanes.ATOMS_PER_FRAME)
+        assertEquals(20, PetalLanes.ATOMS_PER_FRAME)
         assertEquals(listOf(19, 83, 83, 83, 83), PetalLane.ALL.map { it.dataLength })
         assertEquals(listOf(PetalLane.D, PetalLane.F0, PetalLane.F1, PetalLane.F2, PetalLane.F3), PetalLane.ALL)
         assertEquals("D0123", PetalLane.ALL.joinToString("") { it.letter.toString() })

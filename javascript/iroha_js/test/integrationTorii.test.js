@@ -646,7 +646,6 @@ test(
     // The change-set snapshot is an operator route.
     const runtimeUpgrades = await OPERATOR_CLIENT.listRuntimeUpgrades();
     assertHexString(runtimeUpgrades.selectionIdHex, "runtime selectionIdHex");
-    assertHexString(runtimeUpgrades.committeeDigestHex, "runtime committeeDigestHex");
     assert.ok(
       runtimeUpgrades.committee.length > 0,
       "runtime upgrades snapshot must name the attesting committee",

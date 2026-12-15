@@ -40,7 +40,7 @@ RAISE = "::on_qc::{closure#3}(_1:"
 ON_TIMEOUT = "::on_timeout(_1: &mut Core, _2: TimeoutVote)"
 ON_TC = "::on_tc(_1: &mut Core, _2: TimeoutCert)"
 ON_VERIFIED_TC = "::on_verified_tc(_1: &mut Core, _2: TimeoutCert, _3: bool)"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 
 
 def test_regenerates(gate, reducer_mir):

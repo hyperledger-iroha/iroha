@@ -92,6 +92,14 @@ fn stale_skipped_duplicate_and_reordered_receipts_preserve_the_last_good_scan() 
         first_only,
     );
     let second = cut::advance(first, 0, &received.proof.pool, None);
+    assert_eq!(
+        second.legs[0].delta.anchor_root,
+        first.legs[0].delta.anchor_root
+    );
+    assert_eq!(
+        second.legs[0].delta.anchor_epoch,
+        first.legs[0].delta.anchor_epoch
+    );
     leaves.extend_from_slice(&second.legs[0].delta.output_commitments);
     let history = [first.clone(), second.clone()];
     let latest = cut::certify(
@@ -375,7 +383,7 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
     // The inactive input commitment binds the exact bundle. Recreating the
     // audit policy here could change the funding tree under the receipt.
     let mut fixture = test_fixture::complete_materials(&mut chain, originals, manifest);
-    assert!(fixture.receipt.receipt().legs[0].delta.old_root == activation.proof.pool.root);
+    assert!(fixture.receipt.receipt().legs[0].delta.anchor_root == activation.proof.pool.root);
     stage_complete(&wallet, &mut fixture);
     wallet
         .watch_outputs(&fixture.intent, 0, &[RECIPIENT])
@@ -414,7 +422,31 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
         .pool_cursor(cut.network(), cut.key())
         .unwrap()
         .unwrap();
-    assert_eq!((cursor.height, cursor.spendable), (3, 1));
-    let cursor = wallet.scan_pool(&cut, &head.block, &[], &[], &[]).unwrap();
+    assert_eq!((cursor.height, cursor.spendable), (2, 0));
+    // A different receipt for the same intent must not consume a watched key.
+    let mut substituted = receipt.clone();
+    substituted.legs[1].commit.aggregate_signature[0] ^= 1;
+    let changed = cut::certify(
+        &mut chain,
+        governance,
+        head.proof.pool.clone(),
+        std::slice::from_ref(&substituted),
+    );
+    changed.verified().verify_receipt(&substituted).unwrap();
+    let before = std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap();
+    assert!(matches!(
+        wallet.scan_pool(
+            &changed.verified(),
+            &changed.block,
+            &[],
+            &[substituted],
+            &[]
+        ),
+        Err(Error::IncompleteHistory)
+    ));
+    assert_unchanged(&root, &activation, &before);
+    let cursor = wallet
+        .scan_pool(&cut, &head.block, &[], updates, &[])
+        .unwrap();
     assert_eq!((cursor.height, cursor.spendable), (4, 1));
 }

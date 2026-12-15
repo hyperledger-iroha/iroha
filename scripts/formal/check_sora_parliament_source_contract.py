@@ -14,12 +14,11 @@ Policy-to-Confirmation capacity handoff. The model and implementation must also
 share one proposal-wide fresh-randomness redraw ceiling across successor
 attempts, sortition/Confirmation generations, and timed-OVN ballot retries;
 committed transport replay must remain state-idempotent.
-The first-release `Executable::IvmProved` transaction shape remains typed and
-fee-checked through native signed-assessment admission and actual User payment
-recording. Opaque signed committee/staking authority is checked independently
-before optional policy lookup. Private execution admission stays closed until the complete
-native STARK relation exists. The retired binding-only Torii producer must not
-re-enter the proof-carrying governance corridor.
+Native signed-assessment admission and User payment recording remain fee-checked.
+Opaque signed committee/staking authority is checked independently before
+optional policy lookup. The queue and executor refuse `Executable::IvmProved`
+until the complete native STARK relation exists. The retired replay path and
+binding-only Torii producer must stay out of proof-carrying governance.
 Governance availability is isolated from consensus: pulse demand is the NPoS
 pre-boundary height alone, the Parliament slot index is read under
 `crates/iroha_core/src/sumeragi` only by the HC224 mutation hook, a sortition slot
@@ -1587,10 +1586,11 @@ def require_block_start_construction(state: str) -> None:
     # intact handoff text hidden inside a conditional. The macro pin includes the
     # matching acquired-field declaration/init cfg and original release order;
     # its invocation binds exactly the original four State Cell sources.
-    # Each new block starts with an empty, owned FASTPQ transfer digest cache.
+    # Each block starts with an empty FASTPQ transfer digest cache, no signed
+    # genesis foundation and no retained Network signature receipts.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "b3715d6c8305190fc50508a785d1c5210006301dee10577a977b8b4041478172"),
+         "original writers and armed continuation", "3d7ec0a4d4c5b8e33d7ff3945e0e065abd11a8d0b5bcd5b51ca9735750d33400"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
@@ -1612,7 +1612,7 @@ def require_block_start_construction(state: str) -> None:
         (state_path, "pub struct StateBlock<'state>", None, (),
          "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
         (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
-         "original armed State owner fields and paired cfg", "51cae6d356ca2cf2c497f9ef6becd6aa2c57611c237c4e1683c907b4e1e70a30"),
+         "original armed State owner fields and paired cfg", "fb52f3a2868e6371c40b601a2ee38cea97794aa36371f0edd056aaeec729cfae"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
          "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
@@ -1621,7 +1621,7 @@ def require_block_start_construction(state: str) -> None:
          "original armed State owner refund and notice order", "777282508d62d77ce46bdcf1b6bd52824be655d44dab69a9b92940e3e89866ba"),
         (state_path, "fn block_and_revert_with_pristine_carrier_stage_inner<E: std::fmt::Debug>(",
          "impl State", (replacement_lint, gate),
-         "conditional replacement acquisition and handoff", "1dd9b60856d1a6696871eb26ebf421ec7f2c48eb86ce99957278649ce63abf2c"),
+         "conditional replacement acquisition and handoff", "5a0236b8bf7dee43546ec3fe4d7295bfd3944c94feb44c6c02d221e564f9b4d9"),
     )
     for location, declaration, owner, attributes, obligation, expected in owners:
         item = construction_rust_item(sources[location], declaration, location, owner, attributes)
@@ -1635,12 +1635,13 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "5544d658e69282d4507c3b7ebcbf72eaa2a689f830761456dccd20c54470d23f"),
+        (path, "77c38e5e45b4a17783f6e386714b247f524befe1ae8395ec7b55e32c7fe9aa56"),
         (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
-        # Proposal readiness uses try_read(); hydration clones the original bundle slice in wire order.
-        (hydration_path, "481bedf128822f19d4e790b4a912da95e4cbea1b116cfc3f0e0af593dbe52783"),
+        # Proposal readiness uses try_read(). Before projecting intents in wire
+        # order, hydration checks both DA bundles against the certified header.
+        (hydration_path, "ed1ec13215249427c171c355af4c9a9a5f978a24e1cd5c63f2969bab0a9eaf0b"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
@@ -1923,8 +1924,10 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
+    # ML-DSA nodes omit the BLS-only sidecar signers. Neither branch installs
+    # a Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
-            or rust_token_digest(builder) != "facce9d46ab161dd696b14a9cc5d61e9c488bcaa2689c2d90cbf1ec649380e51"
+            or rust_token_digest(builder) != "4e97c821e9369a81ff6644b8d7764eaa28d18363f5ec9da2cee6ccff21e83ff6"
             or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
@@ -2050,10 +2053,9 @@ def require_block_start_phase_call_order(state: str) -> None:
         raise RuntimeError(f"{state_path}: start phases changed their reviewed complete entry bodies")
 
 
-# Complete reviewed start constructor after its world-transition callee began
-# returning the start error itself (N14 migration refusals); see the explicit
-# post-Parliament checks in `require_block_start_world_transition_refusals`.
-BLOCK_START_CONSTRUCTOR_DIGEST = "4aee46509bbc3ca8cd7fea904f4591f83544f16e29d038b332114e7eb76219b5"
+# The ordinary carrier uses the original pre-block World. Its admission failure
+# remains a local deferral, as in the replacement path before DA rewind.
+BLOCK_START_CONSTRUCTOR_DIGEST = "77686d9024bb5c4fd837c0dba49dad91894167867bb910db92f693139b1dcb8f"
 
 
 def require_block_start_world_transition_refusals(located: str, constructor: str) -> None:
@@ -3305,6 +3307,21 @@ def require_parliament_commit_publication(state: str) -> None:
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
     require_publication_kura_cleanup(publication)
+    # The attempt pins the certified tip and the separate configured adoption
+    # checkpoint. Its helper must still allow learned boundaries only for a keyed
+    # root, whose successor can authenticate the snapshot required for restart.
+    boundary = unconditional_rust_item(publication, "fn learned_history_boundary(", path)
+    if rust_token_digest(boundary) != rust_token_digest("""
+        fn learned_history_boundary(
+            world: &impl WorldReadOnly,
+            now_ms: u64,
+        ) -> Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1> {
+            crate::runtime::keyed_state::selected(world.runtime_selection())
+                .then(|| crate::runtime::checkpoint::history_boundary(world, now_ms))
+                .flatten()
+        }
+    """):
+        raise RuntimeError(f"{path}: only keyed State may supply a learned history boundary")
     policy_owner = compact_rust(mask_rust(unconditional_rust_item(
         publication, "fn new(", path, "impl<'state> StatePublication<'state>",
     )))
@@ -3569,8 +3586,12 @@ impl<'state> StateBlock<'state> {
 # certified queue fee release; its new suspension, progress and retry invariants
 # are explicit in `require_publication_barrier_suspension`, and the fee admission
 # fence and release in the ordered publication above, before this whole-owner pin.
-# The exact height/hash match now also gates the Unix release clock diagnostics.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "379cdf7a40d3b0b945b0f05ac90643b05f0e5648324ebfe55571e9f41c4b5d7b"
+# Kura learns a committed history boundary only from a keyed root
+# (`learned_history_boundary`, specs/sumeragi.md §16.5). The certified tip
+# also selects the debug-only clock sample bracketing State writer release.
+# The sample never controls publication, persistence or Parliament telemetry.
+# The original block also retains its authenticated genesis runtime foundation.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "a74dc773a03bff0e4f1f3e734778e025e1e85bb46010df143976f2abaf3c2427"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"
@@ -5258,19 +5279,6 @@ def require_signed_deferred_authority_and_native_fees(
     require(fee_path, direct, (
         "{let _ = active_policy(state_transaction)?;crate::retail_fee::admit(tx, state_transaction)?;Ok(())}",
     ))
-    proved = item(fee, "pub(crate) fn enforce_ivm_proved_completed_axt_admission(", fee_path)
-    require(fee_path, proved, (
-        "if completed_envelopes == 0 {return Ok(());}",
-        "let policy = active_policy(state_transaction).map_err(",
-        "ExecutionAttemptError::Deferred(reason) => state_transaction.world.defer_execution(reason)",
-        "if policy.is_none() {return Ok(());}",
-        "reject_ivm_proved_completed_axt_effects(completed_envelopes)",
-    ))
-    reject_proved = item(fee, "fn reject_ivm_proved_completed_axt_effects(", fee_path)
-    require(fee_path, reject_proved, (
-        "if completed_envelopes == 0 {return Ok(());}",
-        "Err(ValidationFeeAdmissionError::OpaqueIvmProvedAxtEffects {completed_envelopes,})",
-    ))
     admit = item(retail, "pub(crate) fn admit(", retail_path)
     require(retail_path, admit, (
         "tx.instructions().explicit_instructions().any(",
@@ -5400,6 +5408,26 @@ def require_signed_deferred_authority_and_native_fees(
     positions = [execute.index(re.sub(r"\s+", "", x)) for x in sequence]
     if positions != sorted(positions) or execute.count(re.sub(r"\s+", "", sequence[3])) != 1:
         raise RuntimeError(f"{tx_path}: native fee must finish once in the original transaction overlay")
+
+
+def require_proved_execution_refusal(overlay: str, executor: str) -> None:
+    """Bind the unavailable relation to an unconditional rejection before dispatch."""
+    overlay_path = "crates/iroha_core/src/pipeline/overlay.rs"
+    declaration = "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError"
+    refusal = rust_item(overlay, declaration, overlay_path)
+    if rust_token_digest(refusal) != rust_token_digest(
+        declaration + '{ OverlayBuildError::ZkProof('
+        '"IvmProved requires the complete native STARK execution relation".to_owned(),) }'
+    ):
+        raise RuntimeError(f"{overlay_path}: changed proved execution refusal")
+    path = "crates/iroha_core/src/executor.rs"
+    body = rust_item(executor, "fn execute_transaction_body(", path)
+    branch = rust_item(body, "if let Executable::IvmProved(proved) = transaction.instructions()", path)
+    if not compact_rust(mask_rust(branch)).endswith(
+        "returnErr(overlay_build_error_to_attempt_validation_fail("
+        "state_transaction,crate::pipeline::overlay::ivm_proved_execution_unavailable(),));}"
+    ):
+        raise RuntimeError(f"{path}: proved execution must return the fixed refusal")
 
 
 def require_proved_trigger_rejection(source: str) -> None:
@@ -5927,7 +5955,8 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     # alone cannot prove rejection: Err can be shadowed or recovered with
     # or_else. Pin the complete reviewed prefix instead of interpreting it.
     quote = re.search(r"\blet\s+zk_gas\s*=", admission)
-    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "fa9b3d69ccbdec58af9c70cfd757d7b5a6a55583417d6c387cf11ea88db71c87":
+    # The queue refuses IvmProved before the first State read and gas quote.
+    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "afa8dff1428e968900cc911c04c90bd72fd7c21c68c191bd537203d5249865f1":
         raise RuntimeError(f"{queue_path}: signed proposal gas admission prefix changed")
     literal_admission = re.sub(r"\s+", "", strip_rust_comments(original_admission))
     if not literal_admission.endswith(re.sub(r"\s+", "", tail)):
@@ -5988,15 +6017,9 @@ def main() -> int:
         ),
     )
     ivm_overlay_path = "crates/iroha_core/src/pipeline/overlay.rs"
-    require_all(
-        ivm_overlay_path,
-        read(ivm_overlay_path),
-        (
-            "fn tx_overlay_from_ivm_proved_replay",
-            "Executable::IvmProved(proved)",
-            "enforce_ivm_proved_completed_axt_admission",
-        ),
-    )
+    ivm_overlay = read(ivm_overlay_path)
+    require_all(ivm_overlay_path, ivm_overlay, ("Executable::IvmProved(proved)",))
+    require_proved_execution_refusal(ivm_overlay, read("crates/iroha_core/src/executor.rs"))
     for ivm_path, bindings in (
         (
             "crates/iroha_core/src/block.rs",
@@ -6004,7 +6027,7 @@ def main() -> int:
         ),
         (
             "crates/iroha_core/src/validation_fee.rs",
-            ("enforce_validation_fee_admission", "enforce_ivm_proved_completed_axt_admission"),
+            ("enforce_validation_fee_admission",),
         ),
     ):
         require_all(ivm_path, read(ivm_path), bindings)

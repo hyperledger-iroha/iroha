@@ -317,7 +317,7 @@ impl QueueLaneTransactions {
             .map_err(crate::sumeragi::driver::traits::PublicationError::from)?;
         // A retiring worker may still be draining when a replacement with this
         // numeric lane ID activates. It has no claim on the replacement's inputs.
-        if !cfg!(all(test, sumeragi_core_mutation = "HC818"))
+        if !cfg!(all(test, sumeragi_core_mutation = "HC887"))
             && !view
                 .world()
                 .sumeragi_lanes()
@@ -347,19 +347,25 @@ impl QueueLaneTransactions {
         let inputs = routing.inputs(view.world());
         let mut selected = Vec::new();
         let mut bytes = 0usize;
-        // A certified fresh lane frame is merged whole, so it must fit one global block.
-        let max_inputs = super::merge::block_capacity(view.world());
+        // Each fresh frame merges whole. Reserve its input and executed-byte
+        // slots against the next global block (§4.2), even on later FIFO pages.
+        let next_height = u64::try_from(view.height())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
+            return Ok((Vec::new(), None));
+        };
         let wall_time = self.time_source.now();
         let mut future = scan.saw_future;
         for transaction in pending {
-            if selected.len() == max_inputs {
+            if selected.len() == merge_budget.capacity {
                 break;
             }
             if skip.contains(&transaction.hash_as_entrypoint()) {
                 continue;
             }
             let routed_here = inputs.route(transaction.as_accepted(), height)? == Some(self.lane);
-            if (routed_here || cfg!(all(test, sumeragi_core_mutation = "HC819")))
+            if (routed_here || cfg!(all(test, sumeragi_core_mutation = "HC888")))
                 && !cfg!(all(test, sumeragi_core_mutation = "HC259"))
                 && transaction
                     .entrypoint()
@@ -380,12 +386,20 @@ impl QueueLaneTransactions {
             if next > max_bytes {
                 continue;
             }
+            let count = selected.len().saturating_add(1);
+            // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
+            if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
+                && merge_budget.frame_cost(count, lane_payload_bound(next, count))
+                    > merge_budget.capacity
+            {
+                continue;
+            }
             bytes = next;
             selected.push(transaction);
         }
         if selected.is_empty() {
             if let Some(next) = next {
-                if !cfg!(all(test, sumeragi_core_mutation = "HC817")) {
+                if !cfg!(all(test, sumeragi_core_mutation = "HC886")) {
                     *self.scan.lock() = LaneScan {
                         next,
                         first_generation: scan.first_generation.or(Some(generation)),
@@ -446,6 +460,21 @@ impl QueueLaneTransactions {
             }),
         ))
     }
+}
+
+/// Lane-batch bytes framing one entrypoint at most: its length prefix, with margin.
+const LANE_BATCH_ELEMENT_FRAMING_BYTES: u64 = 16;
+/// Lane-batch bytes outside its entrypoints at most: the anchor and sequence framing.
+const LANE_BATCH_HEADER_BYTES: u64 = 256;
+
+/// An upper bound on the certified payload length of a lane batch of `inputs` entrypoints
+/// whose canonical bytes total `entrypoint_bytes`.
+fn lane_payload_bound(entrypoint_bytes: usize, inputs: usize) -> u64 {
+    u64::try_from(inputs)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(LANE_BATCH_ELEMENT_FRAMING_BYTES)
+        .saturating_add(LANE_BATCH_HEADER_BYTES)
+        .saturating_add(u64::try_from(entrypoint_bytes).unwrap_or(u64::MAX))
 }
 
 impl LaneTransactions for QueueLaneTransactions {

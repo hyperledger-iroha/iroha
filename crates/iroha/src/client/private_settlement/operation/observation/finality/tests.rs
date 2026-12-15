@@ -99,6 +99,9 @@ impl Fixture {
         Self::with_prepare_quorum(success_height, false)
     }
     fn with_prepare_quorum(success_height: u64, alternate: bool) -> Self {
+        Self::with_capacity_refusals(success_height, alternate, 0)
+    }
+    fn with_capacity_refusals(success_height: u64, alternate: bool, refusals: usize) -> Self {
         let mut native = NativeFinalityFixture::start("private-settlement-cold-phase-custody");
         let selected = native.verifier().into_genesis_verifier();
         let mut client = client_with_base_url(base_url());
@@ -173,8 +176,25 @@ impl Fixture {
         let observed = reads.clone();
         let transport = with_mock_http(
             move |http| {
+                assert_eq!(http.method, http::Method::GET);
                 let height = http.url.path().rsplit('/').next().unwrap().parse::<u64>()?;
-                observed.lock().unwrap().push(height);
+                let mut sequence = observed.lock().unwrap();
+                sequence.push(height);
+                if height == 2 && sequence.iter().filter(|&&h| h == 2).count() <= refusals {
+                    let code = "query_capacity_exceeded";
+                    let envelope = iroha_torii_shared::ErrorEnvelope::new(code, "busy")
+                        .with_details(iroha_torii_shared::ErrorDetails {
+                            retry_after_seconds: Some(1),
+                            ..Default::default()
+                        });
+                    return Ok(Response::builder()
+                        .status(429)
+                        .header("x-iroha-reject-code", code)
+                        .header("retry-after", "1")
+                        .header("content-type", "application/x-norito")
+                        .body(norito::encode_canonical(&envelope)?)?);
+                }
+                drop(sequence);
                 Ok(Response::builder()
                     .status(200)
                     .header("content-type", "application/x-norito")
@@ -238,6 +258,92 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn three_capacity_waits_repeat_only_the_refused_proof_then_publish_in_order() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let fixture = Fixture::with_capacity_refusals(3, false, 3);
+    let ledger = fixture.reopen();
+    ledger.begin_call(6).unwrap();
+    let started = std::time::Instant::now();
+    let (block, evidence) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
+    assert!(started.elapsed() >= Duration::from_secs(7));
+    assert!(evidence.result().is_ok());
+    assert_eq!(block.height(), 3);
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 2, 3]);
+    drop(ledger);
+    let ledger = fixture.reopen();
+    ledger.begin_call(0).unwrap();
+    let (block, _) = found(&ledger, FinalityPhase::Finalize, fixture.success, 3).await;
+    assert_eq!(block.height(), 3);
+    assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2, 2, 2, 3]);
+}
+
+#[tokio::test]
+async fn proof_capacity_refusal_never_borrows_reads_or_extends_the_deadline() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    for short_deadline in [false, true] {
+        let mut fixture = Fixture::with_capacity_refusals(3, false, 1);
+        let mut builder = fixture.client.to_builder();
+        let budget = if short_deadline { 9 } else { 2 };
+        // The first proof must complete even on a loaded test host. Bound
+        // the next wait independently by the Torii per-read timeout.
+        if short_deadline {
+            builder.torii_request_timeout = Duration::from_millis(900);
+        }
+        fixture.client = builder.build().unwrap();
+        crate::client::evidence_http_tests::mark_data_model_compatible(&fixture.client);
+        let ledger = fixture.reopen();
+        ledger.begin_call(budget).unwrap();
+        assert!(matches!(
+            ledger
+                .finality_located(FinalityPhase::Register, Some(fixture.register), Some(2))
+                .await,
+            Err(PrivateSettlementError::Protocol(_))
+        ));
+        assert_eq!(*fixture.reads.lock().unwrap(), [1, 2]);
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), budget - 2);
+        assert_eq!(
+            lock(&ledger.verifier).unwrap().authenticated_height(),
+            Some(1)
+        );
+        assert_eq!(
+            ledger
+                .finality
+                .load()
+                .unwrap()
+                .record
+                .prefix
+                .unwrap()
+                .checkpoint
+                .height(),
+            1
+        );
+        drop(ledger);
+        let ledger = fixture.reopen();
+        ledger.begin_call(1).unwrap();
+        found(&ledger, FinalityPhase::Register, fixture.register, 2).await;
+        assert_eq!(*fixture.reads.lock().unwrap(), [1, 2, 2]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_capacity_wait_never_dispatches_a_background_retry() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let fixture = Fixture::with_capacity_refusals(3, false, 1);
+    let ledger = fixture.reopen();
+    ledger.begin_call(3).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), ledger.proof_response(2))
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*fixture.reads.lock().unwrap(), [2]);
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 2);
+    assert!(ledger.finality.load().unwrap().record.prefix.is_none());
+}
+
 async fn found(
     ledger: &SettlementLedger,
     phase: FinalityPhase,
@@ -250,6 +356,77 @@ async fn found(
         .unwrap()
         .found()
         .unwrap()
+}
+
+#[test]
+fn checkpoint_witness_preserves_exact_prefix_bytes_and_same_height_checks() {
+    let mut native = NativeFinalityFixture::start("settlement-checkpoint-witness");
+    let mut cursor = native.verifier().into_genesis_verifier();
+    for height in 1_u64..=6 {
+        let proof = if height == 1 {
+            native.genesis_proof().clone()
+        } else {
+            let block = native.block_with_submitted_work(native.next_header());
+            native.certify(block)
+        };
+        let expected = native.checkpoint().encode_canonical().unwrap();
+        let (tip, checkpoint) = verify_and_checkpoint(&mut cursor, proof.clone()).unwrap();
+        assert_eq!(tip.height(), height);
+        assert_eq!(checkpoint.encode_canonical().unwrap(), expected);
+        cursor.retain_recent_decisions(3);
+        assert_eq!(
+            cursor.oldest_authenticated_height(),
+            Some(height.saturating_sub(2).max(1))
+        );
+
+        let (again, retained) = verify_and_checkpoint(&mut cursor, proof.clone()).unwrap();
+        assert_eq!(again.context_id(), tip.context_id());
+        assert_eq!(retained.encode_canonical().unwrap(), expected);
+        let mut changed = proof;
+        changed.committee[0].proof_of_possession[0] ^= 1;
+        assert!(verify_and_checkpoint(&mut cursor, changed).is_err());
+        assert_eq!(cursor.authenticated_height(), Some(height));
+    }
+}
+
+#[test]
+fn checkpoint_witness_respects_enclosing_decoder_charges_and_refusal() {
+    use norito::core::DecodeBudgetContext;
+
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut native = NativeFinalityFixture::start("settlement-checkpoint-limits");
+    let owner = native.verifier();
+    let block = native.block_with_submitted_work(native.next_header());
+    let proof = native.certify(block);
+    let run = |budget, independent| {
+        let limits =
+            DecodeBudgetContext::new(norito::DecodeLimits::new(LIMIT, LIMIT, LIMIT, budget, 64));
+        let mut cursor = owner.clone();
+        let result = limits.with(|| -> Result<_, PrivateSettlementError> {
+            if independent {
+                let block = cursor.verify(&proof)?;
+                let checkpoint = cursor.export_checkpoint(&proof)?;
+                Ok((block, checkpoint))
+            } else {
+                verify_and_checkpoint(&mut cursor, proof.clone())
+            }
+        });
+        (
+            result
+                .map(|(_, checkpoint)| checkpoint)
+                .map_err(|error| error.to_string()),
+            limits.consumed_allocated_bytes(),
+        )
+    };
+    let (baseline, bytes) = run(LIMIT, true);
+    assert!(baseline.is_ok());
+    let charge = usize::try_from(bytes).unwrap();
+    assert!(charge > 1);
+    for budget in [charge, charge - 1] {
+        let expected = run(budget, true);
+        assert_eq!(expected.0.is_ok(), budget == charge);
+        assert_eq!(run(budget, false), expected);
+    }
 }
 
 #[tokio::test]

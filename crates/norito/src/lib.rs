@@ -243,6 +243,23 @@ pub mod codec {
         let payload_len = counting.bytes_written();
         Ok(payload_len)
     }
+    /// Try a single in-place encoding of an immutable value in the fixed V1 bare layout.
+    ///
+    /// Only `Ok(Some(n))` makes the first `n` bytes usable. `Ok(None)` means the
+    /// destination filled or a decode, count or work scope requires the ordinary
+    /// path. Discard the scratch on any miss. The caller must be able to repeat
+    /// the original encoding unchanged, including after a partial traversal.
+    /// The codec allocates no output storage here. A custom serializer may allocate.
+    ///
+    /// # Errors
+    /// Returns serialization failures encountered while the destination still fits.
+    #[doc(hidden)]
+    pub fn encode_adaptive_into_scratch<T: SerializePayload>(
+        value: &T,
+        scratch: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        Ok(core::Encoder::try_scratch(value, scratch)?.map(|(len, _)| len))
+    }
     /// Verify that a value emits exactly the supplied fixed V1 bare payload.
     ///
     /// The comparison borrows the original bytes and streams serialization over

@@ -10,7 +10,8 @@ whose centre lies inside the ``天`` is drawn in the light colour, the others in
 sakura pink, over a faint backdrop of the ``天`` itself, so the character shows
 through the storm of petals. Above and below the square, the card's two bands
 show rows of katakana tiles (see :mod:`iroha_petal.kana`): a light tile filled
-light with its glyph in ink, a dark tile black with its glyph in pink.
+light with its glyph in ink, a dark tile black with its glyph shaded from pink
+at the square to ice at the outer edge. The rings follow the same gradient.
 
 :func:`render_frame` reproduces the Rust reference renderer pixel for pixel:
 every supersample is shaded by the same predicates in the same IEEE double
@@ -59,6 +60,8 @@ from .layout import (
     FINDER_NOTCH_RADIUS,
     FINDER_OUTER,
     FINDER_PETAL_RADIUS,
+    FINDER_STAMEN_DISTANCE,
+    FINDER_STAMEN_RADIUS,
     KANA_BAND_HEIGHT,
     KANA_BANDS,
     KANA_COLUMNS,
@@ -89,6 +92,7 @@ from .layout import (
     finder_lit,
     finder_notch_centers,
     finder_petal_centers,
+    finder_stamen_centers,
     in_mask,
     kana_inside,
     kana_tiles,
@@ -105,6 +109,7 @@ __all__ = [
     "render_frame",
     "render_square",
     "Circle",
+    "DotShape",
     "FinderShape",
     "BackdropCell",
     "PetalShape",
@@ -123,15 +128,23 @@ class Palette:
 
     #: Background.
     background: Color = (0, 0, 0)
-    #: Finders, the petals inside the ``天`` and the light katakana tiles.
-    light: Color = (250, 235, 244)
-    #: Sakura pink of the ring dots, of the petals outside the ``天`` and of the glyphs on dark
-    #: tiles.
-    pink: Color = (245, 175, 208)
-    #: The faint ``天`` drawn under the petals (a tenth of the light colour).
-    backdrop: Color = (25, 24, 24)
+    #: Finder petals, the petals inside the ``天`` and the light katakana tiles.
+    light: Color = (255, 238, 255)
+    #: Finder cores and stamens, petals outside the ``天`` and the inner gradient stop.
+    pink: Color = (255, 168, 216)
+    #: The faint ``天`` drawn under the petals.
+    backdrop: Color = (38, 10, 78)
     #: Glyphs on light katakana tiles.
-    ink: Color = (20, 4, 14)
+    ink: Color = (17, 3, 32)
+    #: Outer ring and the outermost rows of dark-tile glyphs.
+    ice: Color = (136, 222, 255)
+
+    def _gradient(self, step: int, last: int) -> Color:
+        """Interpolate from pink to ice in sRGB, rounding halves up."""
+        return tuple(
+            (self.pink[k] * (last - step) + self.ice[k] * step + last // 2) // last
+            for k in range(3)
+        )
 
 
 @dataclass(frozen=True)
@@ -148,6 +161,14 @@ class RenderOptions:
 
 # Sample colour codes painted before the colour lookup.
 _BACKGROUND, _LIGHT, _PINK, _BACKDROP, _INK = 0, 1, 2, 3, 4
+_RING_BASE = 5
+_KANA_BASE = _RING_BASE + RING_COUNT
+
+
+def _kana_step(band: int, row: int) -> int:
+    """Row distance from the square, mirrored between the bands."""
+    return KANA_ROWS - 1 - row if band == 0 else row
+
 
 #: The axis of every field cell's petal at every turn position (the outward direction plus
 #: the turn), ``[cell * 4 + turn]``.
@@ -212,7 +233,7 @@ def _petal_code(cells: FrameCells, x: float, y: float) -> Optional[int]:
     return None
 
 
-def _ring_is_pink(dx: float, dy: float, dots: Sequence[bool]) -> bool:
+def _ring_lit(dx: float, dy: float, dots: Sequence[bool]) -> bool:
     """The reference's ring-dot test for a sample at ``(dx, dy)`` from the centre."""
     radius = math.sqrt(dx * dx + dy * dy)
     for ring in range(RING_COUNT):
@@ -404,10 +425,11 @@ def _paint_square(
                     distance = math.sqrt(ex * ex + ey2)
                     if distance > DOT_RADIUS:
                         continue
-                    if distance <= inner or _ring_is_pink(dx, dy, dots):
-                        codes[base + i] = _PINK
+                    if distance <= inner or _ring_lit(dx, dy, dots):
+                        codes[base + i] = _RING_BASE + ring
     # finders: the disc of radius FINDER_OUTER belongs to the blossom
     outer = FINDER_OUTER
+    stamens = finder_stamen_centers()
     for fx, fy in FINDER_CENTERS:
         cols = range(bisect_left(xs, fx - outer - 1.0), bisect_right(xs, fx + outer + 1.0))
         for j in range(bisect_left(ys, fy - outer - 1.0), bisect_right(ys, fy + outer + 1.0)):
@@ -416,8 +438,18 @@ def _paint_square(
             base = j * span
             for i in cols:
                 dx = xs[i] - fx
-                if math.sqrt(dx * dx + dy2) <= outer:
-                    codes[base + i] = _LIGHT if finder_lit(dx, dy) else _BACKGROUND
+                distance = math.sqrt(dx * dx + dy2)
+                if distance > outer or not finder_lit(dx, dy):
+                    continue
+                accent = distance <= FINDER_CORE or (
+                    abs(distance - FINDER_STAMEN_DISTANCE) <= FINDER_STAMEN_RADIUS
+                    and any(
+                        (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy)
+                        <= FINDER_STAMEN_RADIUS * FINDER_STAMEN_RADIUS
+                        for cx, cy in stamens
+                    )
+                )
+                codes[base + i] = _PINK if accent else _LIGHT
 
 
 #: Left edge of the tile lattice and the top of each band's lattice (square coordinates).
@@ -491,20 +523,18 @@ def _paint_kana(
             continue
         rows.setdefault((band, row), []).append((j, v))
     symbols = cells.kana
-    tables = {
-        light: bytes.maketrans(
-            b"\x00\x01", bytes((_LIGHT, _INK) if light else (_BACKGROUND, _PINK))
-        )
-        for light in (True, False)
-    }
+    light_table = bytes.maketrans(b"\x00\x01", bytes((_LIGHT, _INK)))
     for (band, row), samples in rows.items():
+        dark_table = bytes.maketrans(
+            b"\x00\x01", bytes((_BACKGROUND, _KANA_BASE + _kana_step(band, row)))
+        )
         base_index = (band * KANA_ROWS + row) * KANA_COLUMNS
         for column, first, us, design, corners in columns:
             tile = _TILE_AT[base_index + column]
             if tile is None:
                 continue
             glyph, light = symbols[tile]
-            table = tables[light]
+            table = light_table if light else dark_table
             count = len(us)
             for j, v in samples:
                 pattern = inked_flags(glyph, (v - _GLYPH_INSET) * _GLYPH_SCALE, design)
@@ -534,6 +564,8 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
         _paint_kana(cells, xs, ys, codes)
     palette = options.palette
     colours = (palette.background, palette.light, palette.pink, palette.backdrop, palette.ink)
+    colours += tuple(palette._gradient(ring, RING_COUNT - 1) for ring in range(RING_COUNT))
+    colours += tuple(palette._gradient(step, KANA_ROWS - 1) for step in range(KANA_ROWS))
     tables = [bytes(c[k] for c in colours) + bytes(256 - len(colours)) for k in range(3)]
     n = s * s
     half = n // 2
@@ -596,8 +628,15 @@ class Circle:
 
 
 @dataclass(frozen=True)
+class DotShape(Circle):
+    """A lit ring dot with its interpolated fill colour."""
+
+    color: Color
+
+
+@dataclass(frozen=True)
 class FinderShape:
-    """A blossom finder: fill ``core`` and ``petals`` light, then ``notches`` background."""
+    """Fill ``petals`` light and ``notches`` background, then ``core`` and ``stamens`` pink."""
 
     #: Finder centre.
     center: Tuple[float, float]
@@ -607,6 +646,8 @@ class FinderShape:
     petals: Tuple[Circle, ...]
     #: Five notch circles cut into the petal tips.
     notches: Tuple[Circle, ...]
+    #: Five pink discs on the petal axes.
+    stamens: Tuple[Circle, ...]
 
 
 @dataclass(frozen=True)
@@ -658,9 +699,9 @@ class KanaTileShape:
     y: float
     #: The glyph it shows (``0..16``, see :mod:`iroha_petal.glyphs`).
     glyph: int
-    #: Whether the tile is light (filled, glyph in ink) rather than dark (glyph in pink).
+    #: Whether the tile is light (filled, glyph in ink) or dark (gradient glyph).
     light: bool
-    #: Colour of the glyph's strokes: ink on a light tile, pink on a dark one.
+    #: Colour of the glyph's strokes.
     glyph_color: Color
 
 
@@ -733,8 +774,8 @@ class DrawList:
     petal_notch_radius: float
     #: Distance from a petal centre to its notch centre, along its axis.
     petal_notch_distance: float
-    #: Every lit ring dot (gates included), filled pink.
-    dots: Tuple[Circle, ...]
+    #: Every lit ring dot (gates included), with its fill colour.
+    dots: Tuple[DotShape, ...]
     #: The four corner finders, clockwise from the top-left one.
     finders: Tuple[FinderShape, ...]
     #: Every katakana tile of both bands, in tile order.
@@ -796,8 +837,9 @@ class DrawList:
 
         num = _svg_number
 
-        def circle(c: Circle) -> str:
-            return f'<circle cx="{num(c.x)}" cy="{num(c.y)}" r="{num(c.radius)}"/>'
+        def circle(c: Circle, color: Optional[Color] = None) -> str:
+            fill = "" if color is None else f' fill="{rgb(color)}"'
+            return f'<circle cx="{num(c.x)}" cy="{num(c.y)}" r="{num(c.radius)}"{fill}/>'
 
         clip = self.backdrop_clip
         top = -self.square_top
@@ -834,15 +876,17 @@ class DrawList:
                         f'rotate({num(math.degrees(petal.angle))})"/>'
                     )
             parts.append("</g>")
-        parts.append(f'<g fill="{rgb(p.pink)}">')
-        parts.extend(circle(c) for c in self.dots)
-        parts.append(f'</g><g fill="{rgb(p.light)}">')
+        parts.extend(circle(c, c.color) for c in self.dots)
+        parts.append(f'<g fill="{rgb(p.light)}">')
         for finder in self.finders:
-            parts.append(circle(finder.core))
             parts.extend(circle(c) for c in finder.petals)
         parts.append(f'</g><g fill="{rgb(p.background)}">')
         for finder in self.finders:
             parts.extend(circle(c) for c in finder.notches)
+        parts.append(f'</g><g fill="{rgb(p.pink)}">')
+        for finder in self.finders:
+            parts.append(circle(finder.core))
+            parts.extend(circle(c) for c in finder.stamens)
         parts.append(f'</g><g fill="{rgb(p.light)}">')
         tile = num(self.kana_tile)
         corner = num(self.kana_corner)
@@ -897,6 +941,10 @@ def draw_list(cells: FrameCells, palette: Optional[Palette] = None) -> DrawList:
                     Circle(fx + nx, fy + ny, FINDER_NOTCH_RADIUS)
                     for nx, ny in finder_notch_centers()
                 ),
+                stamens=tuple(
+                    Circle(fx + sx, fy + sy, FINDER_STAMEN_RADIUS)
+                    for sx, sy in finder_stamen_centers()
+                ),
             )
         )
     petals = []
@@ -918,14 +966,16 @@ def draw_list(cells: FrameCells, palette: Optional[Palette] = None) -> DrawList:
     for ring in range(RING_COUNT):
         slots = RING_SLOTS[ring]
         offset = ring_offset(ring)
+        color = palette._gradient(ring, RING_COUNT - 1)
         for slot in range(slots):
             if cells.dots[offset + slot]:
                 angle = math.tau * slot / slots
                 dots.append(
-                    Circle(
+                    DotShape(
                         CENTER + RING_RADII[ring] * math.cos(angle),
                         CENTER + RING_RADII[ring] * math.sin(angle),
                         DOT_RADIUS,
+                        color,
                     )
                 )
     tiles = tuple(
@@ -935,7 +985,11 @@ def draw_list(cells: FrameCells, palette: Optional[Palette] = None) -> DrawList:
             y=tile.y,
             glyph=symbol.glyph,
             light=symbol.light,
-            glyph_color=palette.ink if symbol.light else palette.pink,
+            glyph_color=(
+                palette.ink
+                if symbol.light
+                else palette._gradient(_kana_step(tile.band, tile.row), KANA_ROWS - 1)
+            ),
         )
         for index, (tile, symbol) in enumerate(zip(kana_tiles(), cells.kana))
     )

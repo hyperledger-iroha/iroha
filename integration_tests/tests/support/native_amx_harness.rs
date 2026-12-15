@@ -8,7 +8,7 @@
 
 use eyre::{Result, ensure, eyre};
 use iroha::client::AccountTransactionDraft;
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountId},
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId},
@@ -217,6 +217,32 @@ pub enum GlobalProgress<'a> {
     FirstYes,
     Refusal(&'a [u8]),
     Expiry,
+}
+
+// Each observer authenticates a separate bank. Invalidate its old balance proof
+// before trying a newer cut, even when the new proof read subsequently stalls.
+fn retain_settlement_at(proved: &mut Option<Hash>, context: Hash) -> bool {
+    if *proved != Some(context) {
+        *proved = None;
+    }
+    proved.is_some()
+}
+
+#[test]
+fn settlement_proof_is_reusable_only_for_the_same_authenticated_bank_cut() {
+    let first = Hash::new(b"bank A settlement");
+    let second = Hash::new(b"bank B settlement");
+    let next = Hash::new(b"bank A successor");
+    let mut proved = [Some(first), Some(second)];
+    assert!(retain_settlement_at(&mut proved[0], first));
+    assert!(!retain_settlement_at(&mut proved[0], next));
+    // A retryable refusal or a pending balance at the successor cannot leave
+    // bank A marked complete when bank B's proof arrives.
+    assert_eq!(proved, [None, Some(second)]);
+    assert!(!retain_settlement_at(&mut proved[0], next));
+    assert!(retain_settlement_at(&mut proved[1], second));
+    proved[0] = Some(next);
+    assert!(retain_settlement_at(&mut proved[0], next));
 }
 
 pub struct Exchange {
@@ -454,7 +480,7 @@ impl Exchange {
         let result = self.runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
             tokio::time::timeout_at(deadline, async {
-                let mut heights = [0; 2];
+                let mut settled = [None; 2];
                 loop {
                     let mut retry_delay = Duration::from_millis(200);
                     for bank in 0..2 {
@@ -472,6 +498,16 @@ impl Exchange {
                                 observers[bank].preparation.is_some(),
                                 "Commit requires a successful original Prepare on this bank"
                             );
+                        }
+                        // Keep reading finality on both roots. Only an unchanged
+                        // certified header and result can reuse the World proof.
+                        let context = observers[bank]
+                            .tip
+                            .as_ref()
+                            .ok_or_else(|| eyre!("missing certified bank settlement tip"))?
+                            .context_id();
+                        if retain_settlement_at(&mut settled[bank], context) {
+                            continue;
                         }
                         let proof = match observers[bank]
                             .world(&self.roots[bank + 1], &approvals[bank], deadline)
@@ -509,7 +545,6 @@ impl Exchange {
                             [PRINCIPAL - moved, moved, 0],
                             &[[PRINCIPAL - escrowed, 0, escrowed]],
                         )? {
-                            heights[bank] = observers[bank].tip.as_ref().unwrap().height();
                             std::fs::write(
                                 self.custody
                                     .as_path()
@@ -522,14 +557,15 @@ impl Exchange {
                                     .join(format!("bank-{bank}-finality.nrt")),
                                 norito::encode_canonical(observers[bank].proof.as_ref().unwrap())?,
                             )?;
+                            settled[bank] = Some(context);
                         } else {
                             unavailable[bank] = "authenticated pre-settlement escrow cut".into();
                         }
                     }
-                    if heights
+                    if settled
                         .iter()
                         .enumerate()
-                        .all(|(bank, height)| !required_banks[bank] || *height > 0)
+                        .all(|(bank, context)| !required_banks[bank] || context.is_some())
                     {
                         return Ok(ExchangeReceipt {
                             preparations: std::array::from_fn(|bank| observers[bank].preparation),

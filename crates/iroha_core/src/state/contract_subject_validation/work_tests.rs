@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::test_allocations::allocations_during;
-use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+use iroha_data_model::account::{AccountIdBytes, MultisigMember, MultisigPolicy};
 use iroha_data_model::smart_contract::ContractEmergencyHoldV1;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
@@ -105,11 +105,10 @@ fn every_actual_advance_mask_and_lookup_tail_is_funded_before_next() {
 }
 
 #[test]
-fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() {
-    // Independently sum the retained predicate inputs, not Norito frame sizes.
-    const SINGLE_ACCOUNT_WORK: u64 = 1 + 1 + 32; // controller, algorithm, Ed25519 payload
-    const TWO_MEMBER_MULTISIG_WORK: u64 = 1 + (1 + 2 + 8) + 2 + 2 * (1 + 2 + 32);
-    // Controller, version/threshold/count, two advances, algorithm/weight/key per member.
+fn fixed_account_and_lifecycle_geometry_are_complete_without_new_validity() {
+    // Every class commits to a header, a curve byte and a 48-byte digest.
+    // Equality does not inspect a key, member list or controller record.
+    const ACCOUNT_WORK: u64 = 1 + 1 + 48;
     const LIFECYCLE_FIELDS: u64 = 2 // u16 version
         + 8 // u64 revision
         + 1 // active-code-hash option
@@ -118,19 +117,27 @@ fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() 
         + 1 // Parliament delegation
         + 1 // origin discriminant
         + 1; // emergency-hold option
-    const DIRECT_WORK: u64 = LIFECYCLE_FIELDS + 1 + SINGLE_ACCOUNT_WORK;
-    const PENDING_WORK: u64 = DIRECT_WORK + 1 + TWO_MEMBER_MULTISIG_WORK;
+    const DIRECT_WORK: u64 = LIFECYCLE_FIELDS + 1 + ACCOUNT_WORK;
+    const PENDING_WORK: u64 = DIRECT_WORK + 1 + ACCOUNT_WORK;
     const HOLD_FIELDS: u64 = 3 * 32 + 2 * 8; // three digests and two u64 heights
     const HOLD_REASON: u64 = 4096 + 8; // original whitespace and "incident" bytes
     const HELD_WORK: u64 = DIRECT_WORK + HOLD_FIELDS + HOLD_REASON;
     const PARLIAMENT_WORK: u64 = LIFECYCLE_FIELDS + 1 + 2 * 32;
-    // The owner tags above are separate from AccountId controller tags. Direct
-    // deployer and Parliament proposer are historical, uninspected origin fields.
+    // Historical deployer and proposer fields are not inspected.
     let owner = multi();
-    for (left, right, exact) in [
-        (ALICE_ID.clone(), BOB_ID.clone(), 68),
-        (ALICE_ID.clone(), owner.clone(), 118),
-        (owner.clone(), owner.clone(), 168),
+    let protocol = test_support::other_address().subject_id();
+    // An unassigned curve still has a valid ID shape. Comparison must not
+    // invoke controller admission or try to reconstruct a key.
+    let mut bytes = ALICE_ID.id_bytes().to_array();
+    bytes[1] = 0xff;
+    let unassigned = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
+    let exact = 2 * ACCOUNT_WORK;
+    for (left, right) in [
+        (ALICE_ID.clone(), BOB_ID.clone()),
+        (ALICE_ID.clone(), owner.clone()),
+        (owner.clone(), owner.clone()),
+        (protocol.clone(), protocol),
+        (unassigned, ALICE_ID.clone()),
     ] {
         assert_eq!(
             without_allocations(|| kind(equal(&left, &right, &mut Work::bounded(exact - 1)))),
@@ -141,17 +148,6 @@ fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() 
             left == right
         );
     }
-    let mut discarded = ALICE_KEYPAIR.public_key().clone();
-    discarded.zeroize_for_confidential_discard();
-    let malformed = AccountId::new(discarded);
-    assert_eq!(
-        without_allocations(|| kind(equal(&malformed, &ALICE_ID, &mut Work::bounded(35)))),
-        Err(ErrorKind::WorkLimit)
-    );
-    assert!(
-        !without_allocations(|| kind(equal(&malformed, &ALICE_ID, &mut Work::bounded(36))))
-            .unwrap()
-    );
     let direct = test_support::binding().lifecycle;
     let mut pending = direct.clone();
     pending.pending_owner = Some(ContractLifecycleOwnerV1::Account(owner));

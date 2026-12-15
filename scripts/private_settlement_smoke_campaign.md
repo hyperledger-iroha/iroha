@@ -133,8 +133,16 @@ roots, six nullifiers, nine commitments/encrypted outputs, one replay marker and
 one receipt). It rejects intermediate partial application and rollback,
 including a mismatch between retained responses and continuous observer
 summaries. The replicated Prepare map must remain empty through `prepared`.
+The fresh workload spends each pool's activation notes at anchor epoch 1.
+Both public carriers must agree on the nonzero anchor, the single-key sponsor's
+explicit null `sponsor_policy` and a null `account_batch_digest` on every leg.
+Validation checks the leg's pool, asset and audit policy against the manifest
+and the order of encrypted outputs against their commitments. Rust verifies
+the proofs and the authenticated funding state.
 At `registered` and `commit-certified` every validator must report exactly
-28 rows and the sponsor's registration commitment. Three local Prepare
+25 rows (one bundle and eight resources per leg) and the sponsor's
+registration commitment. Each staged local leg holds two nullifiers and
+three output commitments. Three local Prepare
 voters per participant committee suffice. Response versions, peer indices,
 heights and counts must be integers in the raw evidence and its projection.
 The observer starts from the exact baseline response, includes a live preflight

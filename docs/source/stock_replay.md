@@ -1,8 +1,8 @@
 # Stock public replay and wallet verification
 
 This first-release candidate adds a state-dependent Stock adapter to the
-native game catalog. Its funding flag is false. A registered profile permits
-zero-stake development sessions. An independent relayer with a single-key
+native game catalog. It supports free play and equal fungible stakes in
+the ledger's fee asset. An independent relayer with a single-key
 ML-DSA-65 account can advance a dispute, publish evidence or pay the fee to
 settle. No validator secret, roster seat or special settlement permission is
 needed to build the proposal. Normal transaction admission still applies.
@@ -14,7 +14,31 @@ pins the inputs to the native replay rules. The model and JavaScript SDK use
 the first 32 bytes of SHA3-384 of that file with Iroha's low marker bit set
 in the final byte. Run `python3 scripts/check_stock_replay_profile.py` to
 detect drift. Only use `--write` when deliberately reviewing a new release.
-Changing the pins never enables funding.
+A profile identifier is a commitment to code. It cannot establish that a
+particular session or payout is valid.
+
+### Entry and exit
+
+For a positive stake, [Open and Join](../../crates/iroha_core/src/smartcontracts/isi/game.rs)
+require the globally scoped asset from the original committed root fee
+policy and the equal-winners-or-refund payout rule. Each driver signs the
+session terms. Before a debit, Join validates the prospective roster, the
+separate ML-DSA-65 controllers and gameplay keys, the manifest, the custody
+address and the outstanding pool. Stock excludes resources and item wagers.
+
+The exact compiled Stock adapter checks execution against the selected
+ledger record. Its generic standalone proof flag stays false. Other
+profiles still require qualification before accepting funds. Settlement,
+expiry and claims use the original session asset and liability. They do
+not repeat the fee-asset entry check. Transaction fees still follow the
+active network policy.
+
+A successful transfer during settlement empties the corresponding claim.
+A deferred award remains backed in custody. Check the remaining liability
+before requesting a separate claim. The wallet approves the full remaining
+amount for the original slot owner only.
+
+### Replay rules
 
 The application ID uses the same derivation over the UTF-8 bytes of
 `sora-cars/iroha/stock/v1`. The manifest selects one canonical track, two to
@@ -63,7 +87,7 @@ See the [wallet SDK](../../javascript/iroha_js/README.md#stock-settlement)
 and the [native wallet](../../crates/iroha_wallet/src/stock.rs).
 
 1. Initialize `SumeragiPqVerifierV1` with the independently authenticated
-   signed genesis, NetworkId, chain label, ordered BLS validators with
+   signed genesis, NetworkId, chain label, ordered ML-DSA-65 validators with
    proofs of possession and an independent ML-DSA-65 key per validator.
    Authenticate the original genesis result and every successor. A native
    checkpoint cannot initialize this verifier. Each successor needs a
@@ -111,6 +135,67 @@ and the [native wallet](../../crates/iroha_wallet/src/stock.rs).
    session, slot, amount and destination. Its source revision is a local
    freshness check. Other owners may receive payments in the same block.
 
+## Paid browser entry
+
+The current profile is
+`e1a2d6fc425af6453a9f8c0e99b7e9375d71b13ee64ebce2f4c8743f01122f2b`.
+Every registered gameplay key must differ from every spending key in the
+room, including those belonging to other players. The browser checks
+`/v1/games/capabilities` for the Connect frame and session buffer limits
+before Open or Join. An eight-player checkpoint with all 8,100 ticks
+measured 118,826 bytes in its encrypted sign request. The default frame
+cap is 192 KiB. These local limits advertise capacity only.
+
+Each Connect prompt binds exactly one direct operation, the ML-DSA-65
+authority, the network, an authority-paid Nexus fee cap, a short lifetime
+and empty metadata. Opening a public race pays the fee and registers the
+terms. Join deposits the exact approved stake. Before signing Join, the
+wallet verifies the witnessed lobby, separate gameplay key fingerprint,
+car, admission window, manifest and XOR definition. Start is available
+when the room is full or its join deadline has passed with enough
+entrants. A cooperative checkpoint must replay the entire history with
+every ordered gameplay signature. The wallet independently checks the
+successor state at execution. See the [entry verifier](../../crates/iroha_wallet/src/stock_entry.rs)
+and [four-peer exchange](../../integration_tests/tests/native_game_sessions/stock/entry.rs).
+
+## Native validator keys
+
+Use an ML-DSA-65 genesis authority and a separate, entirely ML-DSA-65
+Global validator roster. See the [Kagami network commands](../../crates/iroha_kagami/README.md).
+For a disposable network select `kagami localnet generate --validator-algorithm ml-dsa`.
+For independent operators select `kagami node init --validator-algorithm ml-dsa`
+at each host and collect the public enrollment files for `kagami network create`.
+Make sure the genesis authority key remains separate from the validators
+and the funded client. These commands configure native voting. The
+execution signers, witness keys and wallet pins still need independent
+provisioning.
+
+For direct integration, build the initial Global roster from ML-DSA-65 keys. Generate each proof with `iroha_crypto::consensus_pop_prove`
+and pin the canonical sorted keys and their proofs in genesis and the
+local validator configuration. Keep separate validator, online transport,
+execution-certificate and State-witness keys. The signer uses deterministic
+ML-DSA for replay-stable consensus statements, with separate signing
+contexts for votes and proofs of possession. Only the allowed consensus
+and availability preimages can be signed through this API.
+
+A native certificate contains one 3,309-byte signature per selected signer
+in ascending committee order. The verifier checks the signer bitmap,
+quorum, suite and exact message for each signature, including each
+signer's own high-QC view in a timeout certificate. The hard committee
+limit is 31. These wire and resource limits require a coordinated network
+start. The wallet rejects a BLS-native prefix even if it has additional
+ML-DSA execution votes. The permissioned Global profile used here does
+not use an NPoS threshold beacon. Networks using threshold BLS for
+randomness require separate work before making the same claim.
+
+The Sumeragi key policy permits `bls_normal` and `ml-dsa` across deployments.
+Each running committee selects a single suite. A Stock node uses ML-DSA-65
+for both the node identity and the authenticated roster. Build the node and
+wallet from the same reviewed sources. The external SCCP V1 certificate
+format and the separate atomic private settlement protocol require BLS.
+An ML-DSA node withholds the private sidecar store and both sidecar signers.
+Neither protocol participates in Stock entry, public replay or payout.
+
 ## Sumeragi execution certificates
 
 The [PQ verifier](../../crates/iroha_data_model/src/sumeragi_finality/pq.rs)
@@ -124,7 +209,7 @@ keys. The next height uses the new keys.
 
 The [validator signer](../../crates/iroha_core/src/sumeragi/finality/pq.rs)
 selects the immediate successor from the validator's own durable executed
-chain. It matches the local BLS identity, ML-DSA key and slot and durably
+chain. It matches the local validator identity, independent ML-DSA key and slot and durably
 reserves the exact height and digest before releasing a vote. Use
 `PqFinalitySignerV1::create` only with a new key and a fresh private
 directory. Resume with `open` on the same directory. If a signer loses
@@ -167,9 +252,8 @@ signed entrypoint and the transaction-specific state transition.
 
 ## Release limits
 
-These checks protect Stock consumers that require both certificates.
-Sumeragi's internal voting and liveness still depend on BLS. Nodes have
-to run the dedicated signer against their own State and publish votes and
+Stock consumers require the native ML-DSA decision and execution
+certificate. Nodes have to run the dedicated signer against their own State and publish votes and
 State witnesses. The verifier does not register validator keys, change
 live genesis or start a publication service. Network reset, key rotation,
 custody and independent publication need deployment review.
@@ -187,9 +271,9 @@ signatures for settlement, even though the envelope payload is small.
 A checkpoint pays for its actual replay, signatures and encoded bytes.
 Gas fit and execution time need qualification together on target validators.
 The [formal coverage notes](stock_replay_formal.md) describe the limits
-of model-level checks. Release gates include a funded four-validator run
-covering custody and withdrawal, an independent wallet build, signed native
-artifacts and a matching application release.
+of model-level checks. Deployment checks include funded custody, direct
+awards and deferred withdrawal on four validators, an independent wallet
+build, signed native artifacts and a matching application release.
 
 ## Local checks
 
@@ -228,13 +312,30 @@ restarts a validator and derives the settlement from its retained session.
 All four peers must agree on the signed transaction, successful execution,
 relayer fee, exact game record and receipt. Startup skips fail this gate.
 
+Each driver deposits 3 test XOR. In the direct case, the [balance check](../../integration_tests/tests/native_game_sessions/stock/custody.rs)
+uses the same certified World as the session read at heights 6 and 7.
+It subtracts the five driver fees and one relayer fee from the respective
+genesis balances using committed Nexus receipts. It requires 6 XOR in
+custody before settlement, the full 6 XOR credited to slot zero afterwards,
+zero remaining liability and no remaining reserve asset row. The relayer
+pays only the fee. The wallet must report no amount left to claim.
+
+The deferred case starts with incoming transfers to the winner disabled.
+Only a fourth account has a narrowly scoped grant to restore receiving.
+The award must settle at height 7 with all 6 XOR in custody. Restoring
+receiving at height 8 cannot change the award or spend the reserve. A
+new fee quote and wallet approval authorize the [relayed claim](../../integration_tests/tests/native_game_sessions/stock/claim.rs)
+for all 6 XOR at height 9. The verifier checks the second receipt and
+rejects another claim against the empty balance. Each of the four accounts
+must reconcile against actual fees.
+
 ```sh
 VERGEN_GIT_SHA=local-fast-build cargo build --locked -p integration_tests --example stock_pq_validator
-TEST_NETWORK_BIN_IROHAD="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/stock_pq_validator" \
-IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 IROHA_TEST_SKIP_BUILD=1 \
-  cargo test --locked -p integration_tests --test core_api \
-  native_game_sessions::stock_gate::ml_dsa_stock_relayer_settles_after_restart_four_validators \
-  -- --exact --ignored --nocapture --test-threads=1
+export TEST_NETWORK_BIN_IROHAD="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/stock_pq_validator"
+export IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 IROHA_TEST_SKIP_BUILD=1
+cargo test --locked -p integration_tests --test core_api \
+  native_game_sessions::stock_gate::ml_dsa_stock_relayer_ \
+  -- --ignored --nocapture --test-threads=1
 ```
 
 Use a development build without any sealed release marker and an absolute
@@ -269,14 +370,83 @@ consent the wallet authenticates its own fresh request. It compares the
 transaction rebuilt with the returned intent against the original reviewed
 bytes. Both readers check execution of the signed transaction.
 
-The native committee is permissioned and still votes with BLS. Settlement
+For a deferred award the desktop repeats the flow with a separate pairing,
+fresh quotes and another approval. Only the original owner's full amount is
+eligible. The harness checks the wallet's persisted position through both
+operations. Challenge reads run concurrently across witnesses. Stale
+approval evidence still fails the wallet's 60-second check. A previously
+submitted transaction can be checked against archival execution evidence.
+
+The native committee is permissioned. Settlement
 submission is open to a nonparticipant who can pay fees. Drivers and the
 wallet have no permission to query certified originals. All processes
-share one local OS user. Only the disposable test fee balances are funded.
-The race has zero stake. This gate does not qualify production custody,
-public mirror availability or funded payouts.
+share one local OS user. The harness uses disposable balances and scripted
+consent. Production custody and public mirror availability need separate
+checks.
 
-### Local result on 14 December 2026
+### Funded native ML-DSA-65 checks on 14 December 2026
+
+Each of two local networks used a separate ML-DSA-65 genesis authority
+and four native ML-DSA-65 validators. Each validator had its own
+execution archive and a separate Stock witness key. The gate restarted
+a peer after the terminal checkpoint at height 6. Recovery reads the
+original signed availability table, including its 3,309-byte signatures,
+and verifies the original scheduled author.
+All four validators agreed at the same authenticated height.
+
+| Rust wallet test | Result | Signed transaction |
+| --- | --- | --- |
+| Direct settlement, height 7 | Slot zero received the full 6 test XOR and custody cleared | `e36c1b21975ca27919a7aa8e10e4209f7828eaa5ad97bdf6e1b5e7b36b274a43` |
+| Deferred settlement, height 7 | Slot zero could not receive funds. All 6 test XOR remained in custody | `ebcff8c3570de3ad801486fc1483642c6dc50b695181022c6fed5e684ee23959` |
+| Separate claim, height 9 | The original owner received all 6 test XOR and outstanding liability cleared | `a017ac750f4f051af48af27e3a7983f041af136ba91d5bc4dca0dba94e83fc35` |
+
+The two tests took 97.15 and 116.03 seconds in an unoptimized local
+build. These timings include network startup and shutdown. They cannot
+establish a block execution price or a production throughput guarantee.
+
+Three separate desktop wallet runs used the same four-peer configuration
+and a dedicated ML-DSA-65 genesis signer. The game discovered the open
+session through Torii. With `STOCK_WALLET_CARS=1` the desktop test sets
+`STOCK_TEST_BROWSER_POST=1` for the Rust observer. Chromium and the wallet
+used the local Torii Connect relay. Only Chromium posted the four approved
+transactions. Rust compared each signed transaction byte for byte and
+waited for its local application before checking the finality proof.
+An independent relayer settled the pool. Two more runs checked direct
+and deferred delivery through wallet receipts after restart. All three
+runs used scripted consent and a local evidence exchange.
+
+### Earlier funded results on 14 December 2026 (BLS-native test networks)
+
+All four independent networks used replay profile
+`a171df9ab8d15a753041f16f5cdb0865176eb4065718c69b15b0e824bb92b5a9`.
+Each passed the mandatory restart and the reader checks above. Slot zero
+received the full 6 test XOR at height 7 for direct delivery and at
+height 9 for deferred delivery. In both deferred runs the authenticated
+balance in custody stayed at 6 through heights 7 and 8. All four runs
+ended with zero outstanding liability.
+
+| Wallet | Delivery | Seconds | Settlement transaction at height 7 | Claim transaction at height 9 |
+| --- | --- | ---: | --- | --- |
+| Rust | Direct | 89.66 | `0da06b2b5a8014b20671d9cad6215591ec67a55471e0da2d3cd4c5a9c653d54b` | None needed |
+| Rust | Deferred | 137.25 | `e7575ee518d90161fcac84ea85ae4f9632cac9cf56ab06439ac73a3a90b9ea35` | `0a687e76347830d6cc7f75410197e1f419088330e09fc0acd91341f906a14747` |
+| Desktop | Direct | 158.71 | `edf824eb6081e725b95469c843ce4104ce96f65d030cbdee6762b861dc1fb239` | None needed |
+| Desktop | Deferred | 134.30 | `19d47a667bc02e239a25685f82e5fcf6d37601bfac1293e254b32a9cada1c05f` | `f8e9b33ec6c4c05caa2ba7bb4abeb694ec0d220d7d9742327b9dcf95f7aff66b` |
+
+| Authenticated evidence | Value |
+| --- | --- |
+| Rust direct replay receipt | `ffe00b1338cd8b6f979dfdb97fcc20e4b1f6902efeedff5ed3f9c09486a2854b` |
+| Rust deferred replay receipt | `5e8b90d2cd94d22fc5c9ac0572bbd409f57fcc84dfdaa9b6ee207fb138081e05` |
+| Rust claim lineage at height 9 | `dd22763158093197002e6e6785afc306d53143e41406031cb55b760c36f069db2be2c5f11e8b9e336e90df1513a00ce4` |
+| Desktop direct lineage at height 7 | `9153051bba6ae97b7963642ce84b3180c07abc4fd87fd70e661646ead405285ad6c218095f3fceac38b63c2da0f70bd5` |
+| Desktop deferred lineage at height 7 | `e6b5dfad2ffcca4b205b1fa58fffc2e9c6ef7fc0a1abab0ec742f82f1463c8ae86beeafed8f47f3687c90527d0093f66` |
+| Desktop claim lineage at height 9 | `0797890877ae315ed8a8196d7b05acf43e16a3a93e1ba592bb10713e84e3ff0cee248ff17749bacbad54b16875665282` |
+
+Earlier runs under heavy host load timed out during state acquisition or
+rejected stale evidence before signing. The final runs overlapped the
+independent challenge reads and retained the wallet's freshness checks.
+These elapsed times include setup and shutdown on shared hardware.
+
+### Earlier zero-stake runs on 14 December 2026
 
 The Rust wallet run finished in 113.90 seconds. Four daemon processes
 independently published ML-DSA-65 quorums at each height from 2 through 7.

@@ -7,6 +7,8 @@
 
 #[path = "stock_pq_validator/keys.rs"]
 mod keys;
+#[path = "stock_pq_validator/genesis.rs"]
+mod stock_genesis;
 #[path = "stock_pq_validator/witness.rs"]
 mod witness;
 
@@ -25,6 +27,7 @@ use iroha_core::sumeragi::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     NetworkId,
+    account::AccountId,
     block::decode_framed_signed_block,
     sumeragi_finality::{
         MAX_FINALITY_BLOCK_BYTES, SumeragiFinalityProof, authenticated_genesis,
@@ -32,7 +35,6 @@ use iroha_data_model::{
     },
 };
 use iroha_fs::{OwnerDirectory, PrivateDirectory};
-use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_ID;
 use iroha_wallet::stock::StockFinalityPolicyV1;
 
 const SEATS: usize = 4;
@@ -93,15 +95,18 @@ fn commission(
     let (epoch, _) = authenticated_genesis(&genesis)
         .map_err(|_| refused("invalid Stock test genesis signature or epoch"))?
         .into_parts();
+    let expected = AccountId::new(stock_genesis::authority().public_key().clone());
     if !epoch.mode.is_permissioned()
         || epoch.network_id != network
         || epoch.committee.len() != SEATS
         || !genesis
             .external_transactions()
             .next()
-            .is_some_and(|transaction| transaction.authority() == &*SAMPLE_GENESIS_ACCOUNT_ID)
+            .is_some_and(|transaction| transaction.authority() == &expected)
     {
-        return Err(refused("expected the four-validator sample genesis"));
+        return Err(refused(
+            "expected the pinned four-validator ML-DSA test genesis",
+        ));
     }
     let slot = epoch
         .committee

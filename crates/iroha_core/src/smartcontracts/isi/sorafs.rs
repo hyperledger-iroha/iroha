@@ -669,6 +669,9 @@ pub(crate) enum PinExpiryMaintenanceError {
     /// A local World owner or finite pool refused the original transaction.
     #[error(transparent)]
     Storage(#[from] StateStorageAdmissionError),
+    /// A retirement could not complete under this node's available resources.
+    #[error(transparent)]
+    Deferred(#[from] crate::execution_attempt::ExecutionDeferred),
     /// Authenticated pin accounting or retirement was invalid.
     #[error(transparent)]
     Instruction(#[from] InstructionExecutionError),
@@ -730,11 +733,13 @@ pub(crate) fn expire_pin_manifests_at_consensus_time(
             .into());
         }
         let authority = record.submitted_by.clone();
-        iroha_data_model::isi::sorafs::RetirePinManifest {
+        let result = iroha_data_model::isi::sorafs::RetirePinManifest {
             digest: *digest,
             reason: Some("consensus retention expired".to_owned()),
         }
-        .execute(&authority, &mut state_transaction)?;
+        .execute(&authority, &mut state_transaction);
+        state_transaction.ensure_execution_ready()?;
+        result?;
     }
     let expired = due.len();
     if expired != 0 || recycled {
@@ -1479,12 +1484,10 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             ensure_automatic_replication_order_slot_vacant(state_transaction, &record.digest)?;
             let auto_providers =
                 select_auto_replication_providers(state_transaction, &record, submitted_epoch)?;
-            Some(build_auto_replication_order(
-                &record,
-                authority,
-                submitted_epoch,
-                &auto_providers,
-            )?)
+            Some(
+                build_auto_replication_order(&record, authority, submitted_epoch, &auto_providers)
+                    .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?,
+            )
         };
         let order_change = reliability::update(
             state_transaction.world(),
@@ -1655,12 +1658,10 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
             ensure_automatic_replication_order_slot_vacant(state_transaction, &record.digest)?;
             let auto_providers =
                 select_auto_replication_providers(state_transaction, &record, approved_epoch)?;
-            Some(build_auto_replication_order(
-                &record,
-                authority,
-                approved_epoch,
-                &auto_providers,
-            )?)
+            Some(
+                build_auto_replication_order(&record, authority, approved_epoch, &auto_providers)
+                    .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?,
+            )
         } else {
             None
         };
@@ -2415,11 +2416,10 @@ fn select_auto_replication_providers(
     let slice_gib = automatic_replication_slice_gib(pin.content_length)?;
     let active_allocations = active_automatic_allocations(state_transaction)?;
     let mut providers = Vec::new();
-    providers.try_reserve_exact(required_replicas).map_err(|_| {
-        invalid_parameter(format!(
-            "failed to reserve automatic replication provider set of {required_replicas} entries"
-        ))
-    })?;
+    // `min_replicas` is a `u16`, so this request is bounded on every node.
+    state_transaction
+        .world
+        .reserve_for_execution(&mut providers, required_replicas)?;
     for (provider_id, declaration_record) in state_transaction.world.capacity_declarations.iter() {
         if providers.len() == required_replicas {
             break;
@@ -2633,22 +2633,21 @@ fn build_auto_replication_order(
     issued_by: &AccountId,
     issued_epoch: u64,
     assignments: &[ProviderId],
-) -> Result<ReplicationOrderRecord, InstructionExecutionError> {
+) -> Result<
+    ReplicationOrderRecord,
+    crate::execution_attempt::ExecutionAttemptError<InstructionExecutionError>,
+> {
     let assignment_count = usize::from(record.policy.min_replicas);
     if assignments.len() != assignment_count {
         return Err(invalid_parameter(format!(
             "automatic replication requires exactly {assignment_count} assignments but received {}",
             assignments.len()
-        )));
+        ))
+        .into());
     }
     let mut canonical_assignments = Vec::new();
-    canonical_assignments
-        .try_reserve_exact(assignment_count)
-        .map_err(|_| {
-            invalid_parameter(format!(
-                "failed to reserve automatic replication assignment set of {assignment_count} entries"
-            ))
-        })?;
+    // The count equals the `u16` `min_replicas` checked above.
+    crate::execution_attempt::reserve_for_execution(&mut canonical_assignments, assignment_count)?;
     let slice_gib = automatic_replication_slice_gib(record.content_length)?;
     canonical_assignments.extend(assignments.iter().take(assignment_count).map(|provider| {
         ReplicationAssignmentV1 {
@@ -2666,7 +2665,8 @@ fn build_auto_replication_order(
         return Err(invalid_parameter(format!(
             "automatic replication deadline epoch {deadline_epoch} must be earlier than manifest retention epoch {}",
             record.policy.retention_epoch
-        )));
+        ))
+        .into());
     }
     let issued_at = issued_epoch;
     let deadline_at = deadline_epoch;
@@ -2727,7 +2727,8 @@ pub(crate) fn completed_auto_replication_order_for_test(
         PinStatus::Approved(epoch) => epoch,
         PinStatus::Pending | PinStatus::Retired(_) => pin.submitted_epoch,
     };
-    let mut order = build_auto_replication_order(pin, issued_by, issued_epoch, &[provider_id])?;
+    let mut order = build_auto_replication_order(pin, issued_by, issued_epoch, &[provider_id])
+        .map_err(crate::execution_attempt::expect_completed_rejection)?;
     let completion_authority = ProviderIngestCompletionAuthorityV1::new(
         issued_by.clone(),
         issued_by.clone(),
@@ -3164,14 +3165,9 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 })
                 .count();
             let mut pending_order_ids = Vec::new();
-            pending_order_ids
-            .try_reserve_exact(pending_order_count)
-            .map_err(|_| {
-                invalid_parameter(format!(
-                    "failed to reserve {pending_order_count} replication-order retirements for manifest {}",
-                    manifest_hex(&self.digest),
-                ))
-            })?;
+            state_transaction
+                .world
+                .reserve_for_execution(&mut pending_order_ids, pending_order_count)?;
             pending_order_ids.extend(
                 state_transaction
                     .world
@@ -4949,17 +4945,10 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
                 self.completion_epoch
             )));
         }
-        record
-            .provider_completions
-            .try_reserve(1)
-            .map_err(|_| {
-                InstructionExecutionError::InvariantViolation(
-                    format!(
-                        "replication order {order_label} could not reserve bounded provider completion state"
-                    )
-                    .into(),
-                )
-            })?;
+        // One more completion; the committed order bounds the total by its target replicas.
+        state_transaction
+            .world
+            .reserve_for_execution(&mut record.provider_completions, 1)?;
         record.provider_completions.push(retained_completion);
         reliability::validate_completion(
             state_transaction.world(),
@@ -9763,6 +9752,45 @@ mod sorafs_tests {
         );
     }
     #[test]
+    fn automatic_replication_allocator_refusal_defers_instead_of_rejecting() {
+        let state = make_state();
+        let mut block = state.block(block_header());
+        let stx = block.transaction_for_fastpq_testing(Hash::prehashed([0x52; Hash::LENGTH]));
+        let mut pin = PinManifestRecord::new(
+            default_digest(),
+            default_root_cid(),
+            default_chunker(),
+            default_chunk_digest(),
+            por_root_for_manifest(default_digest()),
+            default_content_length(),
+            PinPolicy {
+                min_replicas: 1,
+                ..default_policy()
+            },
+            alice(),
+            5,
+            None,
+            None,
+            Metadata::default(),
+        );
+        pin.approve(5, None);
+        let selection = crate::execution_attempt::with_refused_execution_reservations(|| {
+            select_auto_replication_providers(&stx, &pin, 5)
+        });
+        assert!(selection.is_err());
+        assert!(
+            stx.is_execution_deferred(),
+            "allocator refusal is this node's capacity, not a rejected pin"
+        );
+        let order = crate::execution_attempt::with_refused_execution_reservations(|| {
+            build_auto_replication_order(&pin, &alice(), 5, &[ProviderId::new([0x46; 32])])
+        });
+        assert!(matches!(
+            order,
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+        ));
+    }
+    #[test]
     fn automatic_replication_requires_full_deadline_and_exact_profile_capacity() {
         let state = make_state();
         let mut block = state.block(block_header());
@@ -9921,6 +9949,7 @@ mod sorafs_tests {
         record.approve(5, None);
         let error =
             build_auto_replication_order(&record, &alice(), 5, &[ProviderId::new([0xA5; 32])])
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("automatic replication must fit inside manifest retention");
         assert!(matches!(
             error,
@@ -10038,6 +10067,7 @@ mod sorafs_tests {
             issued_epoch,
             &[ProviderId::new([0x65; 32])],
         )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
         .expect_err("automatic replication deadline overflow must fail closed");
         assert!(matches!(
             error,

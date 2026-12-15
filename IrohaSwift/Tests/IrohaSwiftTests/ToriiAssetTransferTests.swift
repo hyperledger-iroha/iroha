@@ -872,23 +872,26 @@ final class ToriiAssetTransferTests: XCTestCase {
         signed.writeField(signatureSet.data)
         signed.writeField(transactionPayload)
         signed.writeField(Data([0]))
+        XCTAssertThrowsError(
+            try ToriiCanonicalTransactionDraft.transactionPayload(
+                fromVersionedSignedTransaction: Data([1]) + signed.data,
+                context: "missing asset transfer authority witness"
+            )
+        )
+
+        // Build the compact single-key witness independently of the finalizer.
         var witness = CompactNoritoWriter()
         witness.writeUInt32LE(0)
         witness.writeField(CompactNorito.encodeUInt32(0))
         witness.writeField(CompactNorito.encodeBytesVec(Self.authorityKey.publicKey))
         XCTAssertEqual(witness.data.count, 50)
-        var expected = Data([1])
-        expected.append(signed.data)
-        XCTAssertThrowsError(try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(
-            expected, context: "missing witness"
-        ))
         signed.writeField(witness.data)
-        expected = Data([1])
-        expected.append(signed.data)
+        let expected = Data([1]) + signed.data
 
         XCTAssertEqual(finalized.signedTransaction, expected)
         XCTAssertNotNil(NoritoNativeBridge.shared.decodeSignedTransaction(expected))
-        for offset in [1, 46, 50] {
+        // Corrupt the key, algorithm, algorithm field length, and variant in turn.
+        for offset in [1, 45, 46, 50] {
             var altered = expected
             altered[altered.count - offset] ^= 1
             XCTAssertThrowsError(try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(

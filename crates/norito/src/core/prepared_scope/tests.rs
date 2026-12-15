@@ -278,6 +278,97 @@ fn archive_cause(
 }
 
 #[test]
+fn prepared_checksum_matches_only_the_complete_original_slice_and_still_checks_fields() {
+    let frame = archive_frame();
+    let copy = frame.clone();
+    let pool = AllocationBudget::new(demand());
+    let mut work = prepared(&pool);
+    for root in [
+        PreparedRecordRoot::CanonicalField,
+        PreparedRecordRoot::ArchiveView,
+    ] {
+        let changed = ArchiveRecord {
+            first: 18,
+            fixed: [2, 3, 5, 7],
+        };
+        let result = work.decode_canonical_with_root::<ArchiveRecord, _, std::convert::Infallible>(
+            &frame,
+            limit(4096),
+            root,
+            None,
+            |payload| {
+                let bytes = payload.bytes;
+                assert_eq!(payload.checksum_for(bytes), Some(crc64(bytes)));
+                assert_eq!(payload.checksum_for(&bytes[..bytes.len() - 1]), None);
+                assert_eq!(
+                    payload.checksum_for(&copy[copy.len() - bytes.len()..]),
+                    None
+                );
+                compare_prepared_frame::<ArchiveRecord, _>(&frame, &changed, payload)
+                    .map_err(DecodeIntoError::Codec)
+            },
+        );
+        assert!(matches!(
+            archive_cause(result).error,
+            Error::NonCanonicalEncoding
+        ));
+    }
+    assert_eq!(pool.reserved_bytes(), demand());
+}
+
+#[test]
+fn prepared_payload_comparison_preserves_bounded_work_and_visits() {
+    let frame = archive_frame();
+    let pool = AllocationBudget::new(demand());
+    let mut work = prepared(&pool);
+    let value = ArchiveRecord {
+        first: 17,
+        fixed: [2, 3, 5, 7],
+    };
+    work.decode_canonical_with_root::<ArchiveRecord, _, std::convert::Infallible>(
+        &frame,
+        limit(4096),
+        PreparedRecordRoot::ArchiveView,
+        None,
+        |payload| {
+            let measure = |checked| {
+                let mut budget = EncodeWorkBudget::new(4096, 4096);
+                let limits = EncodeWorkLimits {
+                    max_frame_bytes: 4096,
+                    max_byte_visits: 4096,
+                    max_operations: 4096,
+                    max_depth: 64,
+                };
+                with_cumulative_encode_work(&mut budget, || {
+                    with_bounded_encode_work(limits, || {
+                        let (result, exact) = encode_frames::compare_typed_frame_with_payload::<
+                            ArchiveRecord,
+                            _,
+                        >(
+                            &value, &frame, default_encode_flags(), checked
+                        );
+                        result?;
+                        assert!(exact.is_complete());
+                        Ok(())
+                    })
+                })
+                .unwrap()
+                .unwrap();
+                (
+                    budget.remaining_byte_visits(),
+                    budget.remaining_operations(),
+                )
+            };
+            let ordinary = measure(None);
+            assert!(ordinary.0 < 4096 && ordinary.1 < 4096);
+            assert_eq!(measure(Some(payload)), ordinary);
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn prepared_archive_root_retains_first_field_refusal_instead_of_whole_record() {
     let frame = archive_frame();
     let source = frame.as_ptr();

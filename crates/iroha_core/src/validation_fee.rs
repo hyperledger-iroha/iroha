@@ -51,8 +51,6 @@ pub(crate) enum ValidationFeeAdmissionError {
     TreasuryPayoutEffectPlanMismatch { reason: &'static str },
     #[error("conversion arithmetic is outside exact asset units")]
     TreasuryPayoutArithmeticFailure,
-    #[error("unrepresented proof-carrying AXT effects ({completed_envelopes}) cannot bypass fees")]
-    OpaqueIvmProvedAxtEffects { completed_envelopes: usize },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidationFeePayoutTerms {
@@ -531,43 +529,6 @@ pub(crate) fn enforce_validation_fee_admission(
     Ok(())
 }
 
-pub(crate) fn enforce_ivm_proved_completed_axt_admission(
-    completed_envelopes: usize,
-    state_transaction: &StateTransaction<'_, '_>,
-) -> Result<(), ValidationFail> {
-    if completed_envelopes == 0 {
-        return Ok(());
-    }
-    let policy = active_policy(state_transaction).map_err(|error| match error {
-        ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(fail)) => fail,
-        ExecutionAttemptError::Rejected(other) => ValidationFail::NotPermitted(format!(
-            "validation-fee policy resolution failed during IvmProved AXT admission: {other:?}"
-        )),
-        ExecutionAttemptError::Deferred(reason) => state_transaction.world.defer_execution(reason),
-    })?;
-    if policy.is_none() {
-        return Ok(());
-    }
-    let error = reject_ivm_proved_completed_axt_effects(completed_envelopes)
-        .expect_err("non-zero completed AXT count must fail closed under active policy");
-    let rejection = admission_rejection(&(error));
-    match rejection {
-        TransactionRejectionReason::Validation(fail) => Err(fail),
-        _ => unreachable!("validation-fee admission rejection must be a validation failure"),
-    }
-}
-
-fn reject_ivm_proved_completed_axt_effects(
-    completed_envelopes: usize,
-) -> Result<(), ValidationFeeAdmissionError> {
-    if completed_envelopes == 0 {
-        return Ok(());
-    }
-    Err(ValidationFeeAdmissionError::OpaqueIvmProvedAxtEffects {
-        completed_envelopes,
-    })
-}
-
 pub(crate) fn enforce_deferred_instruction_list(
     _authority: &AccountId,
     instructions: &[InstructionBox],
@@ -704,15 +665,21 @@ fn validated_policy_registry(
         .map_err(|error| error.map_rejection(|error| admission_rejection(&error)))
 }
 
+/// Only the fixed identifier is shared. Admission, payment and evidence readers
+/// must each inspect the current overlay and charge their own registry decode.
+pub(crate) static POLICY_REGISTRY_ID: std::sync::LazyLock<
+    iroha_data_model::parameter::CustomParameterId,
+> = std::sync::LazyLock::new(ValidationFeePolicyRegistryV1::parameter_id);
+
 fn validated_policy_registry_in_world<W: WorldReadOnly + ?Sized>(
     world: &W,
 ) -> Result<Option<ValidationFeePolicyRegistryV1>, ExecutionAttemptError<ValidationFeeAdmissionError>>
 {
-    let parameter_id = ValidationFeePolicyRegistryV1::parameter_id();
-    let Some(custom) = world.parameters().custom().get(&parameter_id) else {
+    let parameter_id = &*POLICY_REGISTRY_ID;
+    let Some(custom) = world.parameters().custom().get(parameter_id) else {
         return Ok(None);
     };
-    if custom.id() != &parameter_id {
+    if custom.id() != parameter_id {
         return Err(ValidationFeeAdmissionError::MalformedPolicyRegistryParameter.into());
     }
     let registry: ValidationFeePolicyRegistryV1 = norito::core::classify_decode_attempt(|| {

@@ -66,7 +66,7 @@ pub(super) fn keyed_fixture() -> (CertifiedTestChain, NativeReplaySeed, AssetId)
     (chain, seeds.pop().unwrap(), asset)
 }
 
-fn fixture_with_world(
+pub(super) fn fixture_with_world(
     world: World,
     seed_count: usize,
 ) -> (CertifiedTestChain, Vec<NativeReplaySeed>, AssetId) {

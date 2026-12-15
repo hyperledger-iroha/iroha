@@ -108,6 +108,30 @@ fn bench_single_verify(c: &mut Criterion) {
         })
     });
 }
+/// Exercise the full individual equation on both sides of the per-thread table limit.
+/// Evidence verification bypasses the signature success cache even on repeated tuples.
+fn bench_equation_evidence(c: &mut Criterion) {
+    let cases: Vec<_> = (1..=256_u16)
+        .map(|seed| {
+            let pair = seeded_keypair(seed);
+            let key = ed25519_parse_public_key(checked_ed25519_public_key_payload(&pair)).unwrap();
+            let mut message = [0; 32];
+            message[..2].copy_from_slice(&seed.to_le_bytes());
+            let signature = checked_signature(pair.private_key(), &message);
+            (key, message, signature)
+        })
+        .collect();
+    for count in [1, 2, 64, 256] {
+        let mut inputs = cases[..count].iter().cycle();
+        c.bench_function(&format!("ed25519/equation_evidence/keys/{count}"), |b| {
+            b.iter(|| {
+                let (key, message, signature) = inputs.next().unwrap();
+                key.verify_equation_for_evidence(black_box(message), black_box(signature.payload()))
+                    .unwrap()
+            })
+        });
+    }
+}
 fn bench_batch_verify(c: &mut Criterion) {
     for &count in &[16usize, 64, 256] {
         let keypairs = (0..count)
@@ -340,6 +364,7 @@ fn main() {
     let mut c = Criterion::default().configure_from_args();
     bench_public_key_parse(&mut c);
     bench_single_verify(&mut c);
+    bench_equation_evidence(&mut c);
     bench_batch_verify(&mut c);
     bench_batch_cache_misses(&mut c);
     bench_uncached_verify(&mut c);

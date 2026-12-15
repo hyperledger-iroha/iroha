@@ -4,7 +4,6 @@
 //! openings, paths, input secrets or dummy. The prover reopens the encrypted store.
 use super::*;
 use iroha_data_model::{
-    block::consensus::SumeragiRootScope,
     nexus::{
         PrivateSettlementContextRequestV1, PrivateSettlementPoolKeyV1, PrivateSettlementReceiptV1,
     },
@@ -120,6 +119,7 @@ enum Action {
     Receive,
     Sponsor,
     Pay(Payment),
+    Reconcile(Payment),
     RejectRollback,
     Reopen,
 }
@@ -167,7 +167,8 @@ fn step_deadline(start: Instant, remaining: Duration) -> Result<Instant> {
     Ok(start + remaining.min(FINALITY_TIMEOUT))
 }
 
-fn execute(input: &Input) -> Result<()> {
+fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
+    *phase = "initialization";
     let deadline = step_deadline(
         Instant::now(),
         Duration::from_millis(input.deadline_unix_ms.saturating_sub(child::unix_ms()?)),
@@ -183,10 +184,11 @@ fn execute(input: &Input) -> Result<()> {
     )?
     .with_request_deadline(deadline)
     .account_client()?;
-    ensure!(
-        (2..=u64::from(PrivateSettlementRunOptions::default().max_finality_proof_reads))
-            .contains(&height)
-    );
+    let limit = PrivateSettlementRunOptions::default().max_finality_proof_reads;
+    ensure!((2..=u64::from(limit)).contains(&height));
+    // One allowance for the entire chain, including any typed capacity refusals.
+    // The SDK alone decides if a dispatch can be repeated under the same deadline.
+    let remaining = std::sync::atomic::AtomicUsize::new(usize::from(limit));
     let selectors = PrivateSettlementContextRequestV1 {
         pools: intent
             .legs
@@ -220,15 +222,24 @@ fn execute(input: &Input) -> Result<()> {
     let (tip, contexts) = runtime.block_on(async {
         let mut tip = None;
         for h in 1..=height {
-            let proof = account
-                .get_sumeragi_finality_proof_async(
+            *phase = "finality_read";
+            let Some(response) = account
+                .read_private_settlement_finality_proof_response_async(
                     NonZeroU64::new(h).unwrap(),
-                    SumeragiRootScope::Global,
+                    &remaining,
                 )
-                .await?;
+                .await?
+            else {
+                *phase = "read_limit";
+                return Err(eyre!("wallet finality read allowance exhausted"));
+            };
+            *phase = "finality_decode";
+            let proof = response.decode_checked()?;
             ensure!(proof.height() == h);
+            *phase = "finality_verify";
             tip = Some(verifier.verify(&proof)?);
         }
+        *phase = "context_read";
         let contexts = account
             .get_private_settlement_context_async(
                 NonZeroU64::new(height).unwrap(),
@@ -237,6 +248,7 @@ fn execute(input: &Input) -> Result<()> {
             .await?;
         Ok::<_, eyre::Report>((tip.ok_or_else(|| eyre!("certified tip missing"))?, contexts))
     })?;
+    *phase = "context_verify";
     let schemas = native_world_schema_family_v1();
     contexts.verify(intent.network_id, schemas.as_slice(), &selectors, &tip)?;
     let selected = contexts
@@ -254,6 +266,7 @@ fn execute(input: &Input) -> Result<()> {
             Ok::<_, eyre::Report>(selected)
         })
         .collect::<Result<Vec<_>>>()?;
+    *phase = "wallet";
     let wallet = FilePrivateSettlementWallet::open(
         &input.custody_path,
         &input.wallet_key,
@@ -263,8 +276,7 @@ fn execute(input: &Input) -> Result<()> {
         let ordinal = u8::try_from(i)?;
         let cut = selected.pool_cut();
         if let Some(receipt) = input.history.last() {
-            let last = cut.verify_receipt(receipt)?;
-            ensure!(last.new_root == cut.pool().root && last.new_epoch == cut.pool().epoch);
+            cut.verify_receipt(receipt)?;
         }
         let previous = wallet.pool_cursor(intent.network_id, cut.key())?;
         let start = match &previous {
@@ -304,17 +316,24 @@ fn execute(input: &Input) -> Result<()> {
                 Err(PrivateSettlementWalletStorageError::IncompleteHistory)
             ));
         }
-        let cursor = if let Some(position) = previous.filter(|position| position.height == height) {
+        // A reopened cursor at this height must still match the full certified
+        // frontier and context. Only the first scan supplies activation leaves.
+        if previous
+            .as_ref()
+            .is_some_and(|position| position.height == height)
+        {
             ensure!(start == input.history.len());
-            position
+        }
+        let funding: &[PrivacyCommitmentV1] = if previous.is_none() {
+            &input.funding[i]
         } else {
-            let funding: &[PrivacyCommitmentV1] = if start == 0 { &input.funding[i] } else { &[] };
-            let scan_keys = match input.action {
-                Action::Receive | Action::Sponsor => vec![input.keys[i].borrow()],
-                _ => Vec::new(),
-            };
-            wallet.scan_pool(cut, &tip, funding, &input.history[start..], &scan_keys)?
+            &[]
         };
+        let scan_keys = match input.action {
+            Action::Receive | Action::Sponsor => vec![input.keys[i].borrow()],
+            _ => Vec::new(),
+        };
+        let cursor = wallet.scan_pool(cut, &tip, funding, &input.history[start..], &scan_keys)?;
         ensure!(
             cursor.height == height
                 && cursor.epoch == cut.pool().epoch
@@ -323,6 +342,9 @@ fn execute(input: &Input) -> Result<()> {
         );
         match input.action {
             Action::Receive | Action::Reopen => ensure!(cursor.spendable == 1),
+            Action::Reconcile(payment) => {
+                ensure!(cursor.spendable == usize::from(payment != Payment::Advance));
+            }
             Action::Sponsor => {
                 ensure!(cursor.spendable == usize::from(i == 0));
                 if i != 0 {
@@ -417,9 +439,75 @@ fn execute(input: &Input) -> Result<()> {
     Ok(())
 }
 
+fn wallet_error_category(error: &eyre::Report) -> &'static str {
+    use std::io::ErrorKind;
+    if error.is::<iroha::client::PrivateSettlementAdmissionError>() {
+        return "admission";
+    }
+    let mut category = "other";
+    for cause in error.chain() {
+        if let Some(http) = cause.downcast_ref::<reqwest::Error>() {
+            if http.is_timeout() {
+                return "timeout";
+            }
+            if http.is_connect() {
+                category = "connection";
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::TimedOut => return "timeout",
+                ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof => category = "connection",
+                _ => {}
+            }
+        }
+    }
+    category
+}
+
+#[test]
+fn wallet_child_classifies_only_typed_errors() {
+    use std::io::{Error, ErrorKind};
+    for (kind, expected) in [
+        (ErrorKind::TimedOut, "timeout"),
+        (ErrorKind::ConnectionReset, "connection"),
+        (ErrorKind::InvalidData, "other"),
+    ] {
+        let err = eyre::Report::new(Error::new(kind, "private")).wrap_err("private");
+        assert_eq!(wallet_error_category(&err), expected);
+    }
+    let refusal = iroha::client::PrivateSettlementAdmissionError::SponsorQuotaExceeded;
+    assert_eq!(wallet_error_category(&eyre!(refusal)), "admission");
+    assert_eq!(wallet_error_category(&eyre!("connection reset")), "other");
+}
+
 #[test]
 #[ignore = "bounded stdin wallet child of the N=3 pool reuse test"]
 fn pool_reuse_child() -> Result<()> {
+    // The test runner must never render an SDK report containing private data.
+    thread::Builder::new()
+        .name("pool-reuse-wallet".into())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| {
+            let mut phase = "input";
+            read_and_execute(&mut phase).map_err(|error| {
+                eprintln!(
+                    "APS_N16_FAILURE_V1 phase={phase} category={}",
+                    wallet_error_category(&error)
+                );
+                eyre!("wallet child failed")
+            })
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn read_and_execute(phase: &mut &'static str) -> Result<()> {
     let mut bytes = Zeroizing::new(Vec::new());
     std::io::stdin()
         .take(child::CHILD_INPUT_MAX + 1)
@@ -428,12 +516,36 @@ fn pool_reuse_child() -> Result<()> {
     let input: Input =
         norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))?;
     drop(bytes);
-    thread::Builder::new()
-        .name("pool-reuse-wallet".into())
-        .stack_size(TEST_STACK_BYTES)
-        .spawn(move || execute(&input))?
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    execute(&input, phase)
+}
+
+fn wallet_child_filter() -> Result<String> {
+    let module = module_path!()
+        .split_once("::")
+        .ok_or_else(|| eyre!("nested test module required"))?
+        .1;
+    Ok(format!("{module}::pool_reuse_child"))
+}
+
+#[test]
+fn wallet_child_invalid_input_fails_with_only_the_closed_diagnostic() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = child::run_child(
+        &runtime,
+        &wallet_child_filter()?,
+        b"invalid-input-canary",
+        Instant::now() + FINALITY_TIMEOUT,
+    );
+    let Err(error) = result else {
+        return Err(eyre!("invalid input accepted"));
+    };
+    let message = format!("{error:#}");
+    ensure!(message.contains("fresh cold SDK child failed"));
+    ensure!(message.ends_with("APS_N16_FAILURE_V1 phase=input category=other"));
+    ensure!(!message.contains("canary"));
+    Ok(())
 }
 
 struct Store {
@@ -514,7 +626,7 @@ impl Journey<'_> {
                 .ok_or_else(|| eyre!("durable pool cursor absent"))?;
             let expected = match action {
                 Action::Sponsor => usize::from(i == 0),
-                Action::Pay(Payment::Advance) | Action::RejectRollback => 0,
+                Action::Reconcile(Payment::Advance) | Action::RejectRollback => 0,
                 _ => 1,
             };
             ensure!(
@@ -529,11 +641,12 @@ impl Journey<'_> {
         let (height, epoch, tree_size) =
             verified_position.ok_or_else(|| eyre!("no pool cursor"))?;
         let step = match action {
-            Action::Pay(Payment::Fund) => "original",
-            Action::Pay(Payment::Advance) => "change",
-            Action::Pay(Payment::Reuse) => "received",
-            Action::Pay(Payment::AdvanceAgain) => "change_again",
-            Action::Pay(Payment::Restored) => "restored",
+            Action::Pay(_) => return Err(eyre!("a payment must be scanned after execution")),
+            Action::Reconcile(Payment::Fund) => "original",
+            Action::Reconcile(Payment::Advance) => "change",
+            Action::Reconcile(Payment::Reuse) => "received",
+            Action::Reconcile(Payment::AdvanceAgain) => "change_again",
+            Action::Reconcile(Payment::Restored) => "restored",
             Action::Sponsor => "reimbursement_and_cover",
             Action::Receive => "received_scan",
             Action::Reopen => "reopened",
@@ -587,13 +700,9 @@ impl Journey<'_> {
         };
         let bytes = Zeroizing::new(norito::encode_canonical(&input)?);
         drop(input);
-        let module = module_path!()
-            .split_once("::")
-            .ok_or_else(|| eyre!("nested test module required"))?
-            .1;
         let (pid, _, _) = child::run_child(
             self.runtime,
-            &format!("{module}::pool_reuse_child"),
+            &wallet_child_filter()?,
             &bytes,
             self.deadline.min(Instant::now() + FINALITY_TIMEOUT),
         )?;
@@ -640,10 +749,24 @@ impl Journey<'_> {
         let before = wait_for_converged_fault_state_snapshot(self.network, "reuse-before")?;
         ensure!(before.validators.len() == 16);
         let started = Instant::now();
-        let client = self.sponsor.with_request_deadline(step_deadline(
-            started,
-            self.deadline.saturating_duration_since(started),
-        )?)?;
+        let deadline = step_deadline(started, self.deadline.saturating_duration_since(started))?;
+        // Each proof owner runs on a new runtime. Don't inherit idle committee
+        // connections from a dropped runtime or share the peer's status pool.
+        // Keep the endpoint, signer, peer policy and original deadline fixed.
+        let client = self
+            .network
+            .peers()
+            .first()
+            .ok_or_else(|| eyre!("sponsor peer absent"))?
+            .client_for(
+                self.sponsor.account_client().authority(),
+                self.sponsor.client().key_pair().private_key().clone(),
+            )
+            .with_request_deadline(deadline)?;
+        ensure!(
+            client.client().endpoint() == self.sponsor.client().endpoint()
+                && client.account_client().authority() == self.sponsor.account_client().authority()
+        );
         let proof_owner = benchmark_one_call::Case::from_staged_wallet(
             self.network,
             &client,
@@ -654,7 +777,7 @@ impl Journey<'_> {
             terms,
             tempfile::tempdir_in(self.network.env_dir())?,
         )?
-        .require_all_promotions();
+        .require_same_promotion_height();
         let applied = proof_owner.measure(
             self.network,
             &client,
@@ -681,13 +804,8 @@ impl Journey<'_> {
             "reuse Finalize",
         )?;
         for (i, leg) in applied.receipt.legs.iter().enumerate() {
-            if let Some(last) = self.history.last() {
-                let previous = &last.legs[i].delta;
-                ensure!(
-                    previous.new_root == leg.delta.old_root
-                        && previous.new_epoch == leg.delta.old_epoch
-                );
-            }
+            // This serial journey always prepares against the latest cut.
+            ensure!(leg.delta.anchor_epoch == 1 + u64::try_from(self.history.len())?);
             ensure!(!self.history.iter().any(|r| {
                 r.legs[i]
                     .delta
@@ -698,7 +816,10 @@ impl Journey<'_> {
         }
         let height = applied.receipt.finalized_height;
         self.history.push(applied.receipt);
-        self.confirm_cursor(store, height, action)?;
+        // Reopen in a fresh process and authenticate where the outputs
+        // entered the tree after the original Finalize.
+        let scanned = self.invoke(store, Action::Reconcile(payment), vec![], vec![])?;
+        ensure!(scanned.authority_context_height == height);
         println!(
             "APS_N16_FINALIZED_V1 height={height} validators={} proof_bytes={} exactly_once=true",
             after.validators.len(),
@@ -799,7 +920,7 @@ pub(in super::super) fn run() -> Result<()> {
         // the complete history, including the restored wallet's final transaction.
         let destination = Store::new(directory.path().join("destination"));
         journey.invoke(&destination, Action::Receive, received, vec![])?;
-        ensure!(journey.history.len() == 5 && journey.pids.len() == 11);
+        ensure!(journey.history.len() == 5 && journey.pids.len() == 16);
         ensure!(Instant::now() < journey.deadline);
         Ok(())
     })();

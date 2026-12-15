@@ -33,7 +33,6 @@ use iroha_data_model::{
         lifecycle::{
             ChangeSetEndorsementV1, ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1,
             RestrictionKindV1, RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
-            committee_digest,
         },
     },
     sns::{NameControllerV1, NameRecordV1},
@@ -248,11 +247,8 @@ fn retirement_change(
 }
 
 fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
-    let committee: Vec<_> = fixture_keys()
-        .into_iter()
-        .map(|key| key.public_key().clone())
-        .collect();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -274,7 +270,6 @@ fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 0,
                 valid_until: u64::MAX,
@@ -343,6 +338,28 @@ fn activate_child(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
         chain.state().world_view().runtime_selection().id().unwrap(),
         change.successor
     );
+}
+
+/// Use the actual kernel adoption and profile cutover. In particular the
+/// child's signed genesis must start on its prescribed foundation.
+fn activate_keyed(
+    chain: &mut CertifiedTestChain,
+    activate: fn(&mut CertifiedTestChain, ChangeSetV1),
+) {
+    for marker in [0x68, 0x69] {
+        let change = crate::runtime::draft_addition(
+            chain.state().view().world(),
+            chain.network_id(),
+            iroha_data_model::runtime::keyed_state::PROFILE_NAME,
+            chain.height() + 4,
+            [marker; 32],
+        )
+        .unwrap();
+        activate(chain, change);
+    }
+    assert!(crate::runtime::keyed_state::selected(
+        chain.state().world_view().runtime_selection()
+    ));
 }
 
 fn retire(
@@ -580,6 +597,8 @@ fn verify_certified_join() {
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
+    activate_keyed(&mut parent, activate_parent);
+    activate_keyed(&mut child, activate_child);
     let mut parent_change = retirement_change(&parent, &aliases);
     let mut child_change = retirement_change(&child, &aliases);
     let compiled_id = *aliases.keys().next().unwrap();

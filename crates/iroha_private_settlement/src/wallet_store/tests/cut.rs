@@ -161,7 +161,7 @@ pub(super) fn certify(
 
 // A second public transition for replay-order and spent-marker controls. Its unowned
 // ciphertexts, phase signatures and execution are synthetic. Only World authentication,
-// predecessor/successor arithmetic and wallet handling are exercised by this fixture.
+// retained-anchor semantics and wallet handling are exercised by this fixture.
 pub(super) fn advance(
     first: &PrivateSettlementReceiptV1,
     ordinal: usize,
@@ -198,27 +198,14 @@ pub(super) fn advance(
             output.commitment = *commitment;
             output.recipient = PrivacyRecipientIdV1::new(fresh(b"recipient", slot));
         }
-        delta.old_epoch = delta.new_epoch;
-        delta.new_epoch += 1;
-        delta.old_root = delta.new_root;
-        if index == ordinal {
-            assert_eq!(delta.old_root, pool.root);
-            assert_eq!(delta.old_epoch, pool.epoch);
-            if let Some(spent) = spent {
-                delta.nullifiers[0] = spent;
-            }
-            delta.new_root = append_proof_managed_commitments_v1(
-                namespace(pool.pool_id),
-                pool.tree_size,
-                pool.leaf,
-                &pool.ommers,
-                pool.root,
-                &delta.output_commitments,
-            )
-            .unwrap()
-            .root;
-        } else {
-            delta.new_root = iroha_data_model::privacy::PrivacyRootV1::new(fresh(b"unrelated", 0));
+        // A disjoint payment can share the original anchor. A spend of a
+        // received note needs the advanced root.
+        if index == ordinal
+            && let Some(spent) = spent
+        {
+            delta.anchor_root = pool.root;
+            delta.anchor_epoch = pool.epoch;
+            delta.nullifiers[0] = spent;
         }
         manifest.legs[index].delta_digest = delta.digest().unwrap();
     }
@@ -245,9 +232,20 @@ fn certified_pool_advances_with_ordered_frontier_and_exact_spent_keys() {
     for (index, leg) in first.legs.iter().enumerate() {
         let governance = &fixture.openings[index].governance;
         let mut leaves = test_fixture::initial_commitments(&fixture.authorized[index]).to_vec();
-        assert_eq!(pool(governance, &leaves, 1).root, leg.delta.old_root);
+        let initial = pool(governance, &leaves, 1);
+        assert_eq!(initial.root, leg.delta.anchor_root);
+        assert_eq!(initial.epoch, leg.delta.anchor_epoch);
+        let appended = append_proof_managed_commitments_v1(
+            namespace(initial.pool_id),
+            initial.tree_size,
+            initial.leaf,
+            &initial.ommers,
+            initial.root,
+            &leg.delta.output_commitments,
+        )
+        .unwrap();
         leaves.extend_from_slice(&leg.delta.output_commitments);
-        assert_eq!(pool(governance, &leaves, 2).root, leg.delta.new_root);
+        assert_eq!(pool(governance, &leaves, 2).root, appended.root);
     }
     let governance = &fixture.openings[0].governance;
     let mut leaves = test_fixture::initial_commitments(&fixture.authorized[0]).to_vec();
@@ -261,7 +259,8 @@ fn certified_pool_advances_with_ordered_frontier_and_exact_spent_keys() {
     );
     let spent = PrivacyNullifierV1::new([0x62; 32]);
     let cut = certified.verified();
-    assert_eq!(cut.verify_receipt(first).unwrap().new_root, initial.root);
+    assert_eq!(cut.verify_receipt(first).unwrap(), &first.legs[0].delta);
+    assert_eq!(cut.pool(), &initial);
     cut.verify_nullifier_absent(spent).unwrap();
     let next = advance(first, 0, &initial, Some(spent));
     leaves.extend_from_slice(&next.legs[0].delta.output_commitments);
@@ -273,6 +272,7 @@ fn certified_pool_advances_with_ordered_frontier_and_exact_spent_keys() {
         &[first.clone(), next.clone()],
     );
     let cut = certified.verified();
-    assert_eq!(cut.verify_receipt(&next).unwrap().new_root, after.root);
+    assert_eq!(cut.verify_receipt(&next).unwrap().anchor_root, initial.root);
+    assert_eq!(cut.pool(), &after);
     assert!(cut.verify_nullifier_absent(spent).is_err());
 }

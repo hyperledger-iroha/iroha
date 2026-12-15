@@ -123,6 +123,11 @@ pub fn enrollment_with_owner(
     definition: &AssetDefinitionId,
     owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<Option<AssetUidEnrollmentV1>, Error> {
+    // No canonical enrollment can exist outside this prefix. Any candidate
+    // still requires the exact key, original decode owner and field checks.
+    if !super::canonical_text_digest::has_prefix(world.smart_contract_state(), ENROLLMENT_ROOT) {
+        return Ok(None);
+    }
     let value: Option<AssetUidEnrollmentV1> = read_with_owner(
         world,
         &super::asset_context_keys::uid_definition_text(ENROLLMENT_ROOT, definition),
@@ -137,6 +142,47 @@ pub fn enrollment_with_owner(
         ));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn enrollment_observes_live_rows_and_retains_the_decode_owner() {
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header};
+
+    let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let path = enrollment_key(&definition);
+    let read =
+        |world: &WorldTransaction<'_, '_>| enrollment_with_owner(world, &definition, Some(world));
+    assert_eq!(read(&tx.world).unwrap(), None);
+    tx.world.smart_contract_state.insert(
+        format!("{ENROLLMENT_ROOT}neighbour").parse().unwrap(),
+        vec![1],
+    );
+    assert_eq!(read(&tx.world).unwrap(), None);
+    tx.world.smart_contract_state.insert(path.clone(), vec![1]);
+    assert!(read(&tx.world).is_err());
+    assert!(!tx.is_execution_deferred());
+
+    let row = AssetUidEnrollmentV1 {
+        asset_definition_id: definition.clone(),
+        activated_at_height: 2,
+    };
+    tx.world
+        .smart_contract_state
+        .insert(path.clone(), norito::to_bytes(&row).unwrap());
+    assert_eq!(read(&tx.world).unwrap(), Some(row));
+    let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);
+    assert!(norito::with_decode_limits_scope(limits, || read(&tx.world)).is_err());
+    assert!(tx.is_execution_deferred());
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
 }
 
 pub fn system(

@@ -234,6 +234,7 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
         } else {
             Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap()
         };
+        memory.attach_access_logs();
         for _ in 0..4 {
             memory.load_u8(Memory::OUTPUT_START).unwrap();
         }
@@ -242,7 +243,7 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
         memory
             .install_diagnostic_access_recorder(recorder.shared())
             .unwrap();
-        let pointer = memory.read_log.lock().as_ptr();
+        let pointer = memory.access_logs.as_ref().unwrap().reads.lock().as_ptr();
         let occupied = budget.reserved_bytes();
         let mut output = [0xa5; 2];
         assert!(matches!(
@@ -253,16 +254,22 @@ fn diagnostic_refusal_preserves_rows_capacity_and_caller_output() {
         ));
         assert_eq!(output, [0xa5; 2]);
         assert!(recorder.is_empty());
-        assert_eq!(memory.read_log.lock().as_ptr(), pointer);
-        assert_eq!(memory.read_log.lock().len(), 4);
-        assert_eq!(memory.read_log.lock().capacity(), 4);
+        assert_eq!(
+            memory.access_logs.as_ref().unwrap().reads.lock().as_ptr(),
+            pointer
+        );
+        assert_eq!(memory.access_logs.as_ref().unwrap().reads.lock().len(), 4);
+        assert_eq!(
+            memory.access_logs.as_ref().unwrap().reads.lock().capacity(),
+            4
+        );
         assert_eq!(budget.reserved_bytes(), occupied);
         memory.clear_diagnostic_access_recorder();
         memory
             .load_bytes(Memory::OUTPUT_START, &mut output)
             .unwrap();
         assert_eq!(output, [0; 2]);
-        assert_eq!(memory.read_log.lock().len(), 5);
+        assert_eq!(memory.access_logs.as_ref().unwrap().reads.lock().len(), 5);
     }
 }
 
@@ -286,8 +293,16 @@ fn refunds_notify_after_memory_unlocks_on_publication_refusal_and_unwind() {
     impl Wake for Probe {
         fn wake(self: Arc<Self>) {
             if let Some(memory) = self.memory.upgrade() {
-                self.held
-                    .store(memory.read_log.try_lock().is_none(), Ordering::SeqCst);
+                self.held.store(
+                    memory
+                        .access_logs
+                        .as_ref()
+                        .unwrap()
+                        .reads
+                        .try_lock()
+                        .is_none(),
+                    Ordering::SeqCst,
+                );
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -296,6 +311,7 @@ fn refunds_notify_after_memory_unlocks_on_publication_refusal_and_unwind() {
         let budget = AllocationBudget::new(64 * 1024 * 1024);
         let mut memory =
             Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+        memory.attach_access_logs();
         for _ in 0..4 {
             memory.load_u8(Memory::OUTPUT_START).unwrap();
         }
@@ -340,7 +356,7 @@ fn refunds_notify_after_memory_unlocks_on_publication_refusal_and_unwind() {
             }
             _ => {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    memory.with_read_log(|log| {
+                    memory.with_locked_log(&memory.access_logs.as_ref().unwrap().reads, |log| {
                         let _replacement = log.prepare_growth().unwrap();
                         panic!("abandon replacement while holding read mutex");
                     });
@@ -351,7 +367,7 @@ fn refunds_notify_after_memory_unlocks_on_publication_refusal_and_unwind() {
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
         assert!(!probe.held.load(Ordering::SeqCst));
         assert_eq!(
-            memory.read_log.lock().len(),
+            memory.access_logs.as_ref().unwrap().reads.lock().len(),
             if outcome == 0 { 5 } else { 4 }
         );
         drop(memory);
@@ -368,12 +384,16 @@ fn memory_template_partitions_its_nonempty_read_plan_into_the_actual_copied_owne
     let row = std::mem::size_of::<AccessRange>();
     let budget = AllocationBudget::new(64 * 1024 * 1024);
     let mut source = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+    source.attach_access_logs();
     source.load_u8(Memory::OUTPUT_START).unwrap();
     source.ensure_merkle_storage().unwrap();
-    let source_rows = source.read_log.lock().as_ptr();
+    let source_rows = source.access_logs.as_ref().unwrap().reads.lock().as_ptr();
     let occupied = budget.reserved_bytes();
     let plan = source.runtime_template_memory_plan().unwrap();
-    let expected_rows = source.with_read_log(|log| log.memory_plan().unwrap().requested_bytes());
+    let expected_rows = source
+        .with_locked_log(&source.access_logs.as_ref().unwrap().reads, |log| {
+            log.memory_plan().unwrap().requested_bytes()
+        });
     assert_eq!(expected_rows, row);
     budget.set_limit_bytes(occupied + plan.requested_bytes());
     let mut parent = ExecutionMemoryLease::reserve(&budget, plan).unwrap();
@@ -387,9 +407,18 @@ fn memory_template_partitions_its_nonempty_read_plan_into_the_actual_copied_owne
         "read credit is held by its actual copied backing"
     );
     assert_eq!(budget.reserved_bytes(), occupied + plan.requested_bytes());
-    assert_eq!(copy.read_log.lock().capacity(), 1);
-    assert_ne!(copy.read_log.lock().as_ptr(), source_rows);
-    assert_eq!(&**copy.read_log.lock(), &**source.read_log.lock());
+    assert_eq!(
+        copy.access_logs.as_ref().unwrap().reads.lock().capacity(),
+        1
+    );
+    assert_ne!(
+        copy.access_logs.as_ref().unwrap().reads.lock().as_ptr(),
+        source_rows
+    );
+    assert_eq!(
+        &**copy.access_logs.as_ref().unwrap().reads.lock(),
+        &**source.access_logs.as_ref().unwrap().reads.lock()
+    );
     assert_eq!(copy.root().unwrap(), source.root().unwrap());
     drop(parent);
     let owner = Arc::new(copy);
@@ -399,7 +428,7 @@ fn memory_template_partitions_its_nonempty_read_plan_into_the_actual_copied_owne
     drop(owner);
     assert_eq!(budget.reserved_bytes(), plan.requested_bytes());
     assert_eq!(
-        borrower.read_log.lock()[0],
+        borrower.access_logs.as_ref().unwrap().reads.lock()[0],
         AccessRange {
             addr: Memory::OUTPUT_START,
             len: 1

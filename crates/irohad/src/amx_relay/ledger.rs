@@ -37,6 +37,7 @@ use super::pending_custody::{
 use iroha_version::codec::DecodeVersioned as _;
 
 // Status selects a locator only. Its success/rejection/expiry text is never an outcome.
+#[derive(Clone, Copy)]
 enum Location {
     Absent,
     Observed(Option<u64>),
@@ -1239,38 +1240,52 @@ impl RelayLedger {
         };
         let hash =
             HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash));
-        let (height, absent) = match self.source.locate(hash).await {
-            Ok(Location::Observed(Some(height))) if height > inspected => (height, false),
+        let location = self.source.locate(hash).await;
+        let pending = matches!(location, Ok(Location::Observed(None)));
+        let absent = matches!(location, Ok(Location::Absent));
+        let (height, retry_on_miss) = match location {
+            Ok(Location::Observed(Some(height))) if height >= 2 && height > inspected => {
+                (height, false)
+            }
             Ok(Location::Absent) if cfg!(all(test, sumeragi_daemon_mutation = "HC880")) => {
                 return Ok(CommittedOutcome::ExactAbsence);
             }
+            // Finish an existing walk despite a stale, pending or failed locator.
+            _ if !absent && target > inspected => (target, false),
             // A status index can be pruned before even the first checkpoint. Search
-            // the uninspected prefix before permitting an identical retransmission.
-            // A bogus old target above the real tip must not require a successor.
-            Ok(Location::Absent) => match self.source.applied_height().await {
-                Ok(tip) if tip > inspected && tip >= 2 => (tip, true),
-                Ok(_) => return Ok(CommittedOutcome::ExactAbsence),
+            // up to the applied tip even if the locator never becomes usable. Only
+            // canonical absence can permit an identical retransmission on a miss.
+            other => match self.source.applied_height().await {
+                Ok(tip)
+                    if tip > inspected
+                        && tip >= 2
+                        && (absent || !cfg!(all(test, sumeragi_daemon_mutation = "HC897"))) =>
+                {
+                    (tip, absent)
+                }
+                Ok(_) if absent => return Ok(CommittedOutcome::ExactAbsence),
                 Err(_) if target > inspected => (target, false),
+                _ if pending => return Ok(CommittedOutcome::ObservedNotFinal),
                 Err(error) => return Err(error),
+                Ok(_) => {
+                    other?;
+                    return Err(eyre!("AMX locator supplies no uninspected carrier height"));
+                }
             },
-            // A missing, stale or failed locator cannot rewind an unfinished walk.
-            // Without canonical absence a miss cannot authorize retransmission.
-            _ if target > inspected => (target, false),
-            Ok(Location::Observed(None)) => return Ok(CommittedOutcome::ObservedNotFinal),
-            Ok(Location::Observed(Some(_))) => {
-                return Err(eyre!(
-                    "AMX locator points into the inspected prefix without this carrier"
-                ));
-            }
-            Err(error) => return Err(error),
         };
         // Box the verified block so the native closure, and every future awaiting it,
         // carries a pointer instead of the complete block.
         let verified = Box::new(self.carrier_block(identity, height).await?);
         let identity = *identity;
         self.native(move |ledger| {
-            if absent && Self::carrier_index(verified.block(), &identity)?.is_none() {
-                return Ok(CommittedOutcome::ExactAbsence);
+            if (retry_on_miss || pending)
+                && Self::carrier_index(verified.block(), &identity)?.is_none()
+            {
+                return Ok(if retry_on_miss {
+                    CommittedOutcome::ExactAbsence
+                } else {
+                    CommittedOutcome::ObservedNotFinal
+                });
             }
             ledger.verified_outcome(&verified, &identity)
         })
@@ -1384,22 +1399,21 @@ impl WorkflowLedger for RelayLedger {
             if cfg!(all(test, sumeragi_daemon_mutation = "HC881")) {
                 self.authorize_debit(transaction.payload()).await?;
             }
+            // An SDK refusal produced no request. Preserve its category and leave
+            // the signed reservation untouched, including the last retry ordinal.
             let prepared = self.dispatch.prepare_dispatch(bytes, identity).await;
+            #[cfg(all(test, sumeragi_daemon_mutation = "HC996"))]
+            if let Err(StepFailure { detail, .. }) = prepared {
+                let unsent: WorkflowFuture<'a, DispatchOutcome> =
+                    Box::pin(async move { DispatchOutcome::Ambiguous { detail } });
+                return Ok(unsent);
+            }
+            let request = prepared?;
             if !cfg!(all(test, sumeragi_daemon_mutation = "HC881")) {
                 self.authorize_debit(transaction.payload()).await?;
             }
-            let send: WorkflowFuture<'a, DispatchOutcome> = match prepared {
-                Ok(request) => Box::pin(async move { conservative_dispatch(request.await) }),
-                Err(failure) if failure.code == WorkflowErrorCode::LocalResourceUnavailable => {
-                    return Err(failure);
-                }
-                // A completed transport refusal still cannot close the carrier.
-                Err(failure) => Box::pin(async move {
-                    DispatchOutcome::Ambiguous {
-                        detail: failure.detail,
-                    }
-                }),
-            };
+            let send: WorkflowFuture<'a, DispatchOutcome> =
+                Box::pin(async move { conservative_dispatch(request.await) });
             Ok(send)
         })
     }

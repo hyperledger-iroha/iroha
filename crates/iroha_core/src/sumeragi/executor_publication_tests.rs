@@ -3947,6 +3947,10 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
 
 #[test]
 fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_retry() {
+    // Pin before the worker constructs its private State pool. Genesis
+    // retires charged generations that can otherwise be reclaimed between
+    // the two budget observations, independently of proposal construction.
+    let _state_retirement = crossbeam_epoch::pin();
     // Queue admission and proposal construction observe the same original local clock.
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_001));
     with_worker_from_clock(
@@ -4010,6 +4014,7 @@ fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_r
                 .to_owned();
             let budget = worker.state.ivm_execution_budget();
             let charged = budget.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let returned =
                 norito::with_decode_limits_scope(limits, || worker.build(2, 0, 1 << 20, 100));
             let Err(PublicationError::Deferred(returned)) = returned else {

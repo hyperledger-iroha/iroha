@@ -279,8 +279,9 @@ fn private_pool_cut_authenticates_whole_receipt_across_policy_rotation() {
     governance.lifecycle.governance_revision += 1;
     proof.pool.route = key.route;
     proof.pool.pool_id = key.pool_id;
-    proof.pool.epoch = delta.new_epoch;
-    proof.pool.root = delta.new_root;
+    // Another append preceded this receipt. The certified pool supplies the
+    // current root independently of the spend anchor carried by the delta.
+    proof.pool.epoch = delta.anchor_epoch + 2;
     proof.pool.restricted_pool_policy_digest = governance.governance_digest;
     proof.world.entries = vec![
         row("world.private_settlement_governance", &key, governance),
@@ -295,7 +296,19 @@ fn private_pool_cut_authenticates_whole_receipt_across_policy_rotation() {
     let cut = proof
         .verify(native.network_id(), proof.world.schema_hash, key, &block)
         .unwrap();
-    assert_eq!(cut.verify_receipt(&receipt).unwrap(), delta);
+    let authenticated = cut.verify_receipt(&receipt).unwrap();
+    assert_eq!(authenticated, delta);
+    assert!(authenticated.anchor_epoch < cut.pool().epoch());
+    assert_ne!(authenticated.anchor_root, cut.pool().root());
+
+    let mut backdated = proof.clone();
+    backdated.pool.epoch = authenticated.anchor_epoch;
+    backdated.pool.root = authenticated.anchor_root;
+    assert!(
+        backdated
+            .verify(native.network_id(), proof.world.schema_hash, key, &block)
+            .is_err()
+    );
 
     // A shape-valid signature substitution on a different leg cannot authenticate.
     let mut substituted = receipt.clone();

@@ -1222,6 +1222,14 @@ pub(crate) fn precheck_register_account(
         .into());
     }
     ensure_registration_controller(state_transaction, account_id, controller)?;
+    precheck_account_bindings(state_transaction, account)
+}
+/// Apply the same identity exclusions to public registrations and native contract subjects.
+fn precheck_account_bindings(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &Account,
+) -> Result<(), Error> {
+    let account_id = account.id();
     crate::retail_fee::ensure_not_rekeyed(&state_transaction.world, account_id)?;
     crate::smartcontracts::isi::kaigi::ensure_account_id_is_not_retired_rekey_predecessor(
         state_transaction,
@@ -1257,6 +1265,28 @@ pub(crate) fn precheck_register_account(
             "Opaque identifiers require a UAID".to_owned().into(),
         ));
     }
+    Ok(())
+}
+/// Materialize the controllerless subject of a validated deployment. Only the
+/// address determines the account. Public registration remains genesis-only for
+/// protocol IDs, and a deployment supplies no metadata, aliases or controller.
+pub(in crate::smartcontracts::isi) fn create_contract_subject(
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+    address: &iroha_data_model::smart_contract::ContractAddress,
+) -> Result<(), Error> {
+    let subject = address.subject_id();
+    if state_transaction.world.accounts.get(&subject).is_some() {
+        return Ok(());
+    }
+    let account = Account::new(subject.clone()).build(authority);
+    precheck_account_bindings(state_transaction, &account)?;
+    let (id, value) = account.clone().into_key_value();
+    state_transaction.world.accounts.insert(id, value);
+    crate::retail_fee::reopen_account(state_transaction, &subject)?;
+    state_transaction
+        .world
+        .emit_events(Some(AccountEvent::Created(AccountCreated::new(account))));
     Ok(())
 }
 impl Execute for Register<Account> {

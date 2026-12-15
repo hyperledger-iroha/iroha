@@ -5075,7 +5075,7 @@
    "crates/iroha_core/src/executor/attachment_custody/x509.rs": ["iroha-hash"],
    "crates/iroha_core/src/executor/attachment_custody/x509/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/executor_fastpq_rejection_tail.rs": ["poseidon"],
-   "crates/iroha_core/src/executor_fastpq_rejection_tail/tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/executor_fastpq_rejection_tail/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/executor_tests.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_core/src/fastpq/digest_backend_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/fastpq/finalized_source/physical_transfer/tests.rs": ["iroha-hash"],
@@ -7526,7 +7526,7 @@
    }
   },
   "test_only_counts": {
-   "crates/iroha_core_privacy/src/privacy_state/public_reserve_digest_tests.rs": 1,
+   "crates/iroha_core_privacy/src/privacy_state/public_reserve_digest_tests.rs": 2,
    "crates/iroha_data_model/src/kaigi/authorization.rs": 2,
    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs": 1,
    "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs": 3,

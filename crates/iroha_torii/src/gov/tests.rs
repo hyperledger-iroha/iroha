@@ -2663,6 +2663,7 @@ async fn governed_contract_read_serializes_exact_missing_shape() {
     .expect("inactive contract address");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2719,6 +2720,7 @@ async fn governed_contract_read_retains_inactive_lifecycle_projection() {
 
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2781,6 +2783,7 @@ async fn governed_contract_read_verifies_real_artifact_and_exact_active_shape() 
     let (contract_address, expected_code_hash) = install_governed_contract_for_test(&harness);
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2832,6 +2835,55 @@ async fn governed_contract_read_verifies_real_artifact_and_exact_active_shape() 
     );
 }
 #[tokio::test]
+async fn governed_contract_read_does_not_need_state_execution_credit() {
+    let harness = mk_governance_harness(true);
+    let (address, _) = install_governed_contract_for_test(&harness);
+    let owner = crate::history_producer::HistoryProducerOwner::for_test();
+    let state_pool = harness.state.ivm_execution_budget();
+    let limit = state_pool.limit_bytes();
+    state_pool.set_limit_bytes(0);
+    let endpoint = crate::EndpointExecution::for_test();
+    let read = handle_gov_contract_get(
+        &endpoint,
+        harness.state.clone(),
+        axum::extract::Path(address.to_string()),
+        owner.allocation_context(),
+    )
+    .await;
+    state_pool.set_limit_bytes(limit);
+    assert!(
+        read.expect("manifest verification must use Torii credit")
+            .0
+            .found
+    );
+    assert_eq!(endpoint.budget().reserved_bytes(), 0);
+
+    let held = endpoint
+        .budget()
+        .try_reserve_bytes(endpoint.budget().limit_bytes())
+        .unwrap();
+    let request = || {
+        handle_gov_contract_get(
+            &endpoint,
+            harness.state.clone(),
+            axum::extract::Path(address.to_string()),
+            owner.allocation_context(),
+        )
+    };
+    assert!(matches!(
+        request().await,
+        Err(crate::Error::Query(
+            iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded
+            )
+        ))
+    ));
+    assert!(state_pool.try_reserve_bytes(1).is_ok());
+    drop(held);
+    assert!(request().await.unwrap().0.found);
+}
+
+#[tokio::test]
 async fn governed_contract_read_preserves_manifest_frame_allocation_refusal() {
     let harness = mk_governance_harness(true);
     let (contract_address, _) = install_governed_contract_for_test(&harness);
@@ -2845,6 +2897,7 @@ async fn governed_contract_read_preserves_manifest_frame_allocation_refusal() {
     )
     .expect("fund refusal test counter");
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         &context,
@@ -2885,6 +2938,7 @@ async fn governed_contract_read_obeys_committed_manifest_frame_bound() {
         .expect("commit smaller fixture frame bound");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2926,6 +2980,7 @@ async fn governed_contract_read_rejects_incomplete_active_state() {
         .expect("commit incomplete fixture");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2972,6 +3027,7 @@ async fn governed_contract_read_rejects_removed_manifest_provenance() {
         .expect("commit corrupted manifest fixture");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),

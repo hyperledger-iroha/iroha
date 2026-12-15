@@ -6,7 +6,8 @@ use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
 fn funded() -> (IVM, AllocationBudget) {
     let budget = AllocationBudget::new(64 * 1024 * 1024);
-    let vm = IVM::try_new_with_memory_budget(1_000_000, &budget).unwrap();
+    let mut vm = IVM::try_new_with_memory_budget(1_000_000, &budget).unwrap();
+    vm.attach_access_logs();
     (vm, budget)
 }
 
@@ -337,6 +338,7 @@ fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() 
     assert_eq!(budget.reserved_bytes(), 0);
     let load_cold = || -> Result<IVM, VMError> {
         let mut vm = IVM::try_new_with_memory_budget(1_000_000, &budget)?;
+        vm.attach_access_logs();
         vm.memory.preload_input(0, &empty_blob_tlv())?;
         vm.load_prepared(&contract)?;
         Ok(vm)

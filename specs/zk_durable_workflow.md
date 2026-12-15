@@ -160,7 +160,11 @@ resumable. Terminal evidence is stored before the next step starts.
 - **The same bytes.** Off by default. A call may authorize it
   (`retransmit_identical_bytes`). Then, after a fresh exact-absence read, the
   exact persisted bytes are dispatched once in that call, within the bound of 8
-  counted dispatches per identity. A proven non-admission releases its count
+  counted dispatches per identity. A preflight failure produces no send
+  future and spends no ordinal. This includes authorization and proof
+  refusals during an otherwise eligible retransmission. Any earlier
+  uncertain submission remains unresolved. Once the workflow records
+  dispatch intent, a proven non-admission releases its count
   only when no earlier dispatch may have admitted the bytes. Such an identity
   stays dispatchable after any number of backpressure or preflight failures;
   uncertain submissions and their retransmissions keep consuming the bound.

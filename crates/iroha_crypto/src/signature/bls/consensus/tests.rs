@@ -1172,10 +1172,8 @@ fn grouped_verdict(
 
 #[test]
 fn grouped_relation_crosses_the_eight_term_pairing_flush_like_the_reference() {
-    // blst buffers N_MAX = 8 Miller-loop terms per context and folds a full buffer into
-    // its accumulator, so a ninth term starts a second batch that commit folds in. A
-    // timeout certificate has one term per distinct high-QC view: n >= 13 (q >= 9) can
-    // need nine and n = 31 up to q = 21 (two full batches and a partial one).
+    // blst flushes after eight terms. Each high-QC view contributes a message term
+    // and the signature is last, so seven and fifteen views fill a buffer exactly.
     let voters: Vec<PrivateKey> = (0..21_u8)
         .map(|seed| {
             KeyPair::from_seed(vec![0xb0 + seed; 32], Algorithm::BlsNormal)
@@ -1191,7 +1189,7 @@ fn grouped_relation_crosses_the_eight_term_pairing_flush_like_the_reference() {
         .map(|view| (usize::try_from(view).unwrap(), view))
         .chain([(10, 3)])
         .collect();
-    for view_count in [1_u64, 8, 9, 10] {
+    for view_count in [1_u64, 7, 8, 9, 10] {
         let prefix: Vec<_> = view_votes
             .iter()
             .copied()
@@ -1232,7 +1230,7 @@ fn grouped_relation_crosses_the_eight_term_pairing_flush_like_the_reference() {
     let distinct: Vec<(usize, u64)> = (0..21_u64)
         .map(|view| (usize::try_from(view).unwrap(), 100 + view))
         .collect();
-    for views in [16_usize, 17, 21] {
+    for views in [15_usize, 16, 17, 21] {
         let (groups, signature) = timeout_certificate(&voters, &keys, &distinct[..views]);
         assert_eq!(groups.len(), views);
         assert!(

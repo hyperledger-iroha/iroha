@@ -121,6 +121,8 @@ def test_the_capacity_table_agrees_with_the_reader_block_tables():
         count_bits = 8 if version <= 9 else 16
         capacity = (data * 8 - 4 - count_bits) // 8
         assert check.reference.QR_M_BYTES[version - 1] == capacity
+        # Account text includes 12 ECI bits in addition to the raw byte header.
+        capacity = (data * 8 - 12 - 4 - count_bits) // 8
         assert check.capacity_version(capacity) == version
         if version < 40:
             assert check.capacity_version(capacity + 1) == version + 1
@@ -223,6 +225,12 @@ def test_the_controller_check_recomputes_the_commitment():
 
 
 def test_malformed_responses_are_reported():
+    repeated = b'{"literal":"a","literal":"b"}'
+    assert "duplicate" in check.check_responses([repeated], FIXTURE)[2][0]
+    assert check.check_responses([b"null"], FIXTURE)[2] == ["response 0 is not an object"]
+    # A string prefix alone cannot distinguish n6 from n65535.
+    raw = _raw(_body("V3", "n65535", network_prefix=6))
+    assert check.check_responses([raw], FIXTURE)[2] == ["invalid I105 commitment for sentinel 'n6'"]
     assert check.check_responses([], FIXTURE)[2] == ["no response was given"]
     assert check.check_responses([b"\xff"], FIXTURE)[2][0].startswith("response 0 is not JSON")
     body = _body("V1", "sora")

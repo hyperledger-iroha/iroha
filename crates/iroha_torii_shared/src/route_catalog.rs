@@ -5075,6 +5075,7 @@ const CATALOGED_ROUTE_FAMILIES: &[&[RouteDescriptor]] = &[
     data_availability::ROUTES,
     musubi::ROUTES,
     private_settlement::ROUTES,
+    private_settlement::PRICED_ROUTES,
     streaming::APP_ROUTES,
     mcp_transport::ROUTES,
     connect::ROUTES,

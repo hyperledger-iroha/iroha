@@ -244,3 +244,58 @@ fn changed_original_directory_custody_is_terminal_without_native_retry() {
     );
     assert!(retained);
 }
+
+#[test]
+fn only_a_later_activation_with_continuous_global_installation_may_seed() {
+    use crate::sumeragi::records::{FreshKeyAssertion, install, register_generated_key};
+    use iroha_sumeragi::testing::{FakeCrypto, TEST_EPOCH};
+    let directory = tempfile::tempdir().unwrap();
+    let crypto = FakeCrypto::new();
+    let key = PublicKey::new(vec![1; 32]).unwrap();
+    let keys = [(key.clone(), false)];
+    let global = Hash32([1; 32]);
+    let epoch = TEST_EPOCH.id;
+    let store = FileRecordStore::open(
+        directory.path().join("records"),
+        directory.path().join("installation.log"),
+    )
+    .unwrap();
+    let start = |instance, boot, active_from| {
+        let found = install_records_with(
+            &store,
+            &crypto,
+            &instance,
+            epoch,
+            &keys,
+            0,
+            |log, key, _| may_seed_lane(log, key, global, boot, active_from),
+            &mut fresh_store_id,
+        )
+        .unwrap();
+        found.into_iter().next().unwrap().1
+    };
+    // Neither a generated key nor a different global instance proves custody.
+    register_generated_key(&store, &key).unwrap();
+    assert_eq!(start(Hash32([2; 32]), Some(1), 3), RecordState::Absent);
+    let asserted = FreshKeyAssertion::from_operator_flag(true);
+    install(&store, &crypto, &global, epoch, &keys, 1, asserted.as_ref()).unwrap();
+    assert_eq!(start(Hash32([3; 32]), None, 3), RecordState::Absent);
+    assert_eq!(start(Hash32([4; 32]), Some(3), 3), RecordState::Absent);
+    // A lane created by genesis cannot sign before G3. A later incarnation has
+    // independent authority, even when an earlier lane was already installed.
+    let lane = Hash32([5; 32]);
+    let fresh = start(lane, Some(1), 3);
+    assert!(matches!(fresh, RecordState::Present(_)));
+    assert_eq!(start(lane, Some(6), 3), fresh);
+    assert!(matches!(
+        start(Hash32([6; 32]), Some(6), 9),
+        RecordState::Present(_)
+    ));
+    // Installation reconciles the mismatch before inspecting authority. A
+    // second installation must see the durable demotion even with a repaired id.
+    let id = store.store_id().unwrap().unwrap();
+    store.set_store_id(id ^ 1).unwrap();
+    assert_eq!(start(Hash32([7; 32]), Some(6), 9), RecordState::Absent);
+    assert_eq!(start(Hash32([8; 32]), Some(6), 9), RecordState::Absent);
+    assert_eq!(start(lane, Some(6), 3), fresh);
+}

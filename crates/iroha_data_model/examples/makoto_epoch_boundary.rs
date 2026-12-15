@@ -136,6 +136,7 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
         message::{
             BlockHeader, PayloadChunk, PayloadManifest, Qc, SyncEntry, SyncResponse, WireMessage,
         },
+        types::AggregateSignature,
     };
     let genesis = decode_framed_signed_block(&chain[0].block_wire).unwrap();
     let (epoch, _) = authenticated_genesis(&genesis).unwrap().into_parts();
@@ -259,8 +260,8 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
                     .unwrap()
                 })
                 .collect::<Vec<_>>();
-            obsolete.commit_qc.agg_sig.0 =
-                iroha_crypto::bls::consensus::aggregate(&shares).unwrap();
+            obsolete.commit_qc.agg_sig =
+                AggregateSignature(iroha_crypto::bls::consensus::aggregate(&shares).unwrap());
             fs::write(
                 directory.join("old-roster-response.nrt"),
                 response(obsolete),

@@ -1245,6 +1245,28 @@ def test_cli_executable_keeps_only_real_target_and_option_features() -> None:
     assert set(document["features"]["default"]) == {"cli", "bridge", "offline-visual-codecs"}
 
 
+def test_peer_transport_selects_the_native_cipher_only_for_its_consumer() -> None:
+    """Peer records use the TLS provider without changing standalone crypto defaults."""
+    crypto = _guarded_document("iroha_crypto")
+    peers = _guarded_document("iroha_p2p")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert "p2p-accel" in FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES["iroha_crypto"]
+    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs"]
+    assert crypto["dependencies"]["aws-lc-rs"]["optional"] is True
+    assert "p2p-accel" in peers["features"]["default"]
+    assert peers["features"]["p2p-accel"] == ["iroha_crypto/p2p-accel"]
+
+
+def test_crypto_dispatch_is_optional_and_macos_only() -> None:
+    """Only parallel crypto needs the macOS synchronous work queue."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch"]
+    assert "dispatch" not in crypto["dependencies"]
+    macos = crypto["target"]['cfg(target_os = "macos")']["dependencies"]
+    assert macos["dispatch"]["optional"] is True
+
+
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:
     """BLS must activate the bounded threshold transcript's optional dependency."""
 

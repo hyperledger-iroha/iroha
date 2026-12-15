@@ -30,11 +30,30 @@ the `G` block executes those transactions against the world state in one canonic
 the only place state changes, so transactions on different lanes need no cross-lane protocol:
 their atomicity and ordering are those of the `G` block that merges them.
 
+**Scaling contract.** The global chain is a bounded-committee shared ledger with one serial
+global order and a committed per-block ceiling. Every
+global validator executes every merged transaction, serially in the canonical order of §4.3,
+against the one World. Public lanes therefore distribute admission, dissemination and
+certification; they add no execution capacity. The global chain's ceiling is its committed
+per-block work budget per block cadence: `capacity` input slots per `G` block (the transaction
+cap bounded by the FASTPQ network-input capacity; a merged frame costs
+`max(transactions, ⌈bytes / slot_bytes⌉)` slots so the executed block stays within
+`max_executed_wire_bytes`, §4.2), the block gas limit, and one block per `block_cadence_ms`.
+Adding lanes never raises this ceiling, and lane count is not a capacity measure: the global
+chain's load is the work its committed blocks execute (`sumeragi_global_work_*`, §8). Execution
+scales horizontally only through independently signed data space roots (`sumeragi.md` §11): a
+root executes its own State with local finality; root-local transactions cost `G` nothing, and
+each cross-root AMX transaction costs `G` a `Begin`, one proof verification per participant and
+a `Decision`. A catalog entry, or a lane that references a data space, does not create such a
+root. Open for independent roots: managed lifecycle qualification, complete outbound proof
+custody, durable validator relaying and whole-network qualification.
+
 **Autoscale** is a deterministic rule in `G`'s execution. From committed load samples it opens a
 new elastic lane (a fresh incarnation with a pinned committee, active two `G` heights later) or
 closes the highest one. Closing is one committed height `c`; the **freshness bound** `A` makes
 every lane block anchored before `c` unmergeable after `G` height `c + A`, so the lane's final
-frontier is fixed at `c + A` with no drain vote, and the lane retires at `c + A + 1`.
+frontier is fixed at `c + A` with no drain vote. The lane is due for retirement at `c + A + 1`.
+A registered private-settlement bundle can hold its incarnation beyond that height (§6.3).
 
 Why this shape:
 
@@ -138,7 +157,8 @@ its input on failure and does not return a partially built State.
 
 The row uses global creation and retirement heights; native lane heights are not global
 occurrence heights. Live incarnations retain their original registration and pending-unbond
-custody. Retirement at `r = c + A + 1` admits reports through `r + evidence_horizon`
+custody. The actual removal height `r ≥ c + A + 1` accounts for registered settlement
+holds (§6.3). Retirement admits reports through `r + evidence_horizon`
 inclusively, and releases custody only after the mandatory penalty phase at
 `r + evidence_horizon + slashing_delay`. The installed evidence horizon and slashing delay are immutable, as specified in
 `sumeragi_evidence_api.md`; obligation finalization defensively keeps maximum stored fences
@@ -229,7 +249,8 @@ component path and its focused checks do not establish the complete H3 or whole-
   that no longer lists a fixed lane or lists it with another committee or data space, or a chain
   without a policy). A fixed lane the policy still lists is recreated, as a new incarnation, once
   its closing incarnation retires.
-- **Retired** at `G` height `c + A + 1` (§6.3): the record is removed and the frontier is final.
+- **Retired** at `G` height `c + A + 1` (§6.3), or later while a registered private-settlement
+  bundle references the incarnation: the record is removed and the frontier is final.
 
 ### 2.3 The lane instance's configuration
 
@@ -331,6 +352,19 @@ data space policy admits; `G` merges only lanes its validators follow (public la
 release). A node starts a lane instance when it applies `G` height `active_from` and stops it after
 applying the retirement height.
 
+For installation history (`sumeragi.md` §7.4 rule 2), the first possible signing height is
+the incarnation's committed `active_from = created_at + 2`. A lane created after the node
+started qualifies on that test. So does one created but still ineligible at the startup
+bound, including a fixed genesis lane at global height 1. Using creation alone there
+would leave every founding member unanchored at height 3. Neither a reused lane number nor
+a zero merge frontier proves freshness. Closing retains the same incarnation and its history.
+
+The check can withhold authority even before activation if a global signing record is
+ahead of the applied tip. An import mark after global installation also bars automatic
+initialization of future lanes for that key, even after id repair. Such members need R2
+for each missing record. More than `f` members in that condition can stall a new committee
+and require key replacement. This can accumulate across separate quarantines.
+
 ### 4.2 The `G` payload
 
 A `G` block payload carries, besides its ordinary transactions (lane 0):
@@ -342,10 +376,34 @@ LaneMerge { lane: LaneId, incarnation: [u8; 32], from: u64, to: u64, tip_hash: H
 for each lane with new certified blocks: the next contiguous lane heights `from = merged + 1 ..= to`
 that the leader's node has committed. The payload carries them in its execution context
 (`SumeragiLaneMergeSection`), lanes in ascending `LaneId`. Limits: at most `max_merge_blocks`
-(policy) lane blocks per lane, and the block's own transactions plus the transactions of its
-fresh merged blocks fit the block's transaction capacity (the on-chain transaction cap and the
-execution output's network input capacity), so a `G` block's execution stays within its budget.
-The leader reserves capacity for lane blocks first, lanes taking turns (rotating by height) so
+(policy) lane blocks per lane, and the block's own transactions plus its fresh merged blocks fit
+the block's **input slots**, so a `G` block's execution stays within its input budget and its
+executed wire within `max_executed_wire_bytes`:
+
+- The block has `capacity` slots: the on-chain transaction cap and the execution output's
+  network input capacity, whichever is smaller.
+- Each own transaction takes one slot. Its bytes are part of the proposal, which is at most the
+  block's scheduled `max_block_bytes` (`M`).
+- A fresh merged lane block with `n` transactions and authenticated lane payload length `b`
+  (its header's `payload_len`) takes `max(n, ⌈(b + n·C_input) / slot_bytes⌉)` slots, where
+  `slot_bytes = ⌊(W − M − O − C_fixed) / capacity⌋`, saturating at zero. `W` is the execution
+  output's `max_executed_wire_bytes`, `O` its `max_total_output_bytes`, `C_input` is
+  `MERGED_INPUT_OVERHEAD_BYTES` (1 KiB: the execution context and framing a merged input adds)
+  and `C_fixed` is `EXECUTED_WIRE_FIXED_RESERVE_BYTES` (1 MiB: signatures, result framing and
+  the AXT snapshot) plus 48 bytes per permitted output row for the output-merkle leaves. A stale
+  or malformed merged block, and a block without transactions, takes no slot.
+- A fresh merged block whose cost alone exceeds `capacity` fits no `G` block at this height (for
+  example after a governed `max_block_bytes` increase, or from a Byzantine lane quorum). It takes
+  no slot and is merged without effect, like a stale block (§4.3), so it never stalls its lane.
+  A lane selects no more queued work than one `G` block merges at the next global height
+  (`QueueLaneTransactions::candidates`), so honest frames fit under unchanged parameters.
+
+Exceeding the slots makes the `G` block `Invalid`. The slots bound the merged bytes by
+`W − M − O − C_fixed`, and the parameters keep that budget non-negative: genesis, every
+governed parameter change and snapshot restore refuse a successor `max_block_bytes` with
+`M + O + C_fixed > W` (`ExecutionOutputPolicyV1::validate_block_bytes`). FASTPQ transfer transcripts and AXT envelopes, which also grow with
+executed inputs, are not yet inside `O` or `C_fixed` (a `TODO` with the resource owner).
+The leader reserves slots for lane blocks first, lanes taking turns (rotating by height) so
 none starves, and fills the rest with lane-0 transactions. A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
@@ -376,7 +434,8 @@ recomputes the floor from the lane blocks; a different declaration makes the blo
    incarnation, is not active (`h ≤ active_from`), whose `from` is not `merged + 1`, whose `to`
    block or result differs from the lane's committed block, or which violates a limit makes the
    `G` block `Invalid`. A certified lane block whose payload is not a lane batch (only a
-   Byzantine lane quorum certifies one) is merged without effect.
+   Byzantine lane quorum certifies one), or whose slot cost exceeds the block's capacity
+   (§4.2), is merged without effect.
 2. **Freshness:** a merged lane block is *stale* when `anchor_height < h − A`. A stale block is
    merged — the frontier moves past it, so a lane never stalls behind an old block — but its
    transactions are not executed; they stay pending in the queue and are proposed again. (Lane
@@ -413,7 +472,8 @@ recomputes the floor from the lane blocks; a different declaration makes the blo
 4. The **lane step** (in the execution output's finalizer, with the schedule step): the merged
    frontiers advance to `to` (`merged_at = h`, `rescued = 0`); the block's lane-0 transactions
    routed to another lane add to that lane's `rescued`; the load sample of §6.1 is recorded;
-   lanes at their retirement height are removed; fixed lanes are reconciled with the policy;
+   lanes at their retirement height are removed, except an incarnation a registered
+   private-settlement bundle references (§6.3); fixed lanes are reconciled with the policy;
    stalled lanes close (§6.4); at most one autoscale transition applies (§6.2–§6.3).
 
 FASTPQ execution-source capture freezes these same committed native lane incarnations before
@@ -421,13 +481,12 @@ block-start effects. At height `h`, a nonzero lane uses its exact record only wh
 anchor `h - 1`; lane 0 retains the global chain's original incarnation. Physical storage catalogs
 do not grant execution-lane authority, and later lifecycle effects cannot change that frozen scope.
 
-**Parallel execution.** Step 3 fixes the *result*: the canonical serial order above. The executor
-may run merged lane batches concurrently with the deterministic parallel scheduler, which commits
-a transaction only in canonical order and re-executes it on a read/write conflict with an earlier
-one, so the result equals the serial order on every node and every machine. Lane key prefixes
-(`LaneConfig::key_prefix`) and authority-based routing (§5.1) keep most lane batches disjoint, so
-adding lanes adds execution parallelism as well as dissemination and certification capacity;
-transactions that touch several lanes' state serialize on the conflict, never reorder.
+**Execution is serial.** Step 3 fixes both the result and the execution: every node runs the
+merged transactions one after another in the canonical order (`iroha_core::state::output_network`).
+Within a `G` block only stateless checks (signatures, Merkle roots) and transfer-digest
+preparation run in parallel. No conflict scheduler runs in production, and lanes add no
+execution parallelism (§0, Scaling contract). A deterministic parallel executor would shorten a
+node's time to the same serial result without changing that ceiling; it is not implemented.
 
 A lane block that is stale when merged, or that is still unmerged when its lane retires, has no
 effect; its transactions stay in the nodes' queues (§5.3) and are proposed again.
@@ -442,11 +501,12 @@ effect; its transactions stay in the nodes' queues (§5.3) and are proposed agai
   check nothing about lane signatures beyond their own nodes' lane commits, which are the core's
   commits under the pinned committee.
 - A Byzantine `G` leader can only choose *how much* of each lane to merge (not reorder or alter
-  it). The builder respects both the per-lane merge limit and the remaining global input
-  capacity. Given a stable rotation of `L` active lanes, a target `d` native heights ahead
+  it). The builder respects both the per-lane merge limit and the remaining input slots.
+  Given a stable rotation of `L` active lanes, a target `d` native heights ahead
   is reached within `d × L` committed global heights if the winning proposal follows the
   rotating builder at each needed first slot, each next certified frame is then readable
-  and fits the full budget, and the per-height consensus assumptions hold. A locked
+  and fits the full slot capacity, and the per-height consensus assumptions hold. Every
+  readable frame fits: one whose cost exceeds the capacity is merged without effect. A locked
   re-proposal retains its original merge section. The [Lean proofs and assumptions](../formal/lean/README.md#public-multilane-consensus)
   cover certified range agreement, ordered replay and this conditional frontier bound.
 
@@ -650,7 +710,9 @@ The verifier walks the certified global prefix through the exact native executio
 and checks carrier hashes against the durable journal.
 It releases only an original incarnation retired strictly before the floor's predecessor,
 with no live record, retained custody (including evidence) or merge anywhere from that
-predecessor through the durable tip. A replacement with the same lane number has its own
+predecessor through the durable tip. The certified poststate at `floor − 2` must already
+exclude the original incarnation, even if its scheduled height passed earlier. A
+replacement with the same lane number has its own
 instance and storage.
 
 Cleanup skips registered owners and requires nonblocking exclusive custody of both locks.
@@ -758,7 +820,10 @@ the admitted elastic lanes) — keeping the last `window + 1`. Utilization over 
 
 over the last `window` sample intervals. Blocks are work-driven (no empty blocks), so a long
 block interval means idle time, not saturation: latency is not a load signal, and utilization
-already counts the idle time as unused capacity.
+already counts the idle time as unused capacity. `per_lane_target_tps` is a routing target, not
+global capacity: the global chain executes at most `capacity` input slots per
+`block_cadence_ms` whatever the lane count (§0), and scale-out never opens a lane whose target
+would exceed it (§6.2).
 
 ### 6.2 Scale out
 
@@ -768,7 +833,11 @@ policy's lane parameters and `A`, a fresh incarnation, and a committee of `commi
 global validators live at `h` with their registered proofs of possession, ranked by
 `H("iroha/sumeragi/lane/committee-rank/v1" ‖ ι ‖ key)` (so successive lanes spread over the
 validator set) and stored in canonical order. If fewer validators are available, no lane is
-created.
+created. Scale-out never exceeds the global execution ceiling (§0): no lane opens when lane 0,
+the open elastic lanes and the new lane together would target more than
+`⌊capacity × 1000 / (block_cadence_ms × per_lane_target_tps)⌋` lanes, `capacity` being the `G`
+block's input slots (§4.2). More lanes than that add instance, certification and merge cost
+but no throughput. The ceiling never blocks scale-in.
 
 ### 6.3 Scale in and retirement
 
@@ -777,9 +846,16 @@ transition never immediately reverses) and the cooldown has expired, execution s
 `closing = Some(h + 1)` on the highest active, non-closing elastic lane. From `c`:
 routing excludes the lane (§5.1), lane members refuse blocks anchored at or after `c` (§3.2
 step 3), and `G` merges only its blocks anchored before `c` (§4.3). At `G` height `c + A` every
-still-unmerged block of the lane is stale, so its frontier is final; at `c + A + 1` execution
-removes the record and the lane retires. No drain vote or certificate exists: `G` alone decides
-the frontier.
+still-unmerged block of the lane is stale, so its frontier is final. At `c + A + 1` execution
+removes the record and the lane retires, unless a registered private-settlement bundle
+references the incarnation. Finalize continues on that exact incarnation
+(`private_settlement.md`), so the record stays until Finalize, Abort or expiry releases the
+last bundle. Expiry is at most `max_expiry_blocks` after registration. The carrier at
+`c + A + 1` may still reference a certified prefix subject to the ordinary staleness checks.
+A hold extends neither routing nor the merge window. Later carriers cannot propose or
+accept references to that incarnation. Its original custody remains live until the same
+Global step removes the record and sets `retired_at`. Historical readers verify this
+removal in the certified poststate. Only `G` decides the frontier.
 
 ### 6.4 Stalled lanes
 
@@ -804,6 +880,15 @@ itself.
 pinned committee and parameters, activation, closing, merged frontier, stall bookkeeping) and the
 status of the node's instance of it (the same `SumeragiStatus` as `G`'s, or none before the
 instance runs). Lane instances report through the node's log observer like `G`.
+
+Global work (`iroha_core::sumeragi::lanes::work::GlobalBlockWork`) is read from each committed
+`G` block once, by the telemetry actor's classification of the committed chain, so speculative
+execute-before-vote attempts never count: `sumeragi_global_work_inputs_total{lane}` (executed
+inputs by carrying lane, `0` for the block's own), `sumeragi_global_work_merged_frames_total{lane}`
+(merged lane blocks, stale and no-effect ones included), `sumeragi_global_work_block_inputs`
+(inputs of the latest committed block) and `sumeragi_global_work_input_slots` (the block's input
+slots, §4.2). Block inputs at the input slots mean the global chain is saturated; adding lanes
+does not relieve it (§0).
 
 `/v1/sumeragi/diagnostics` reports pressure from its live Queue owner, committed NPoS
 parameters and physical lane governance. It does not retain synthetic lane/data space

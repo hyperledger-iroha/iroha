@@ -6,7 +6,7 @@ import IrohaSwift
 /// Draws Petal Stream frames with CoreGraphics.
 ///
 /// The renderer paints a ``PetalDrawList`` in the order the draw list
-/// documents (background, finder blossoms and notches, the faint `天` clipped
+/// documents (background, finder blossoms and pink accents, the faint `天` clipped
 /// to its disc, the lit petals as notched ellipses along their turned axes,
 /// lit ring dots, then the katakana tiles of the bands above and below the
 /// square), antialiased, so the result matches the reference software
@@ -49,13 +49,17 @@ public enum PetalCoreGraphicsRenderer {
         // 2. finder blossoms, then the notches cut into the petal tips
         let blossoms = CGMutablePath()
         let notches = CGMutablePath()
+        let accents = CGMutablePath()
         for finder in drawList.finders {
             blossoms.addEllipse(in: bounds(finder.core))
             for petal in finder.petals { blossoms.addEllipse(in: bounds(petal)) }
             for notch in finder.notches { notches.addEllipse(in: bounds(notch)) }
+            accents.addEllipse(in: bounds(finder.core))
+            for stamen in finder.stamens { accents.addEllipse(in: bounds(stamen)) }
         }
         fill(blossoms, color(palette.light), in: context)
         fill(notches, color(palette.background), in: context)
+        fill(accents, color(palette.pink), in: context)
 
         // 3. the faint 天 under the petals, clipped to its disc (one path, so the
         //    edges between lattice cells leave no anti-aliasing seams)
@@ -83,16 +87,21 @@ public enum PetalCoreGraphicsRenderer {
         fill(light, color(palette.light), in: context)
         fill(pink, color(palette.pink), in: context)
 
-        // 5. lit ring dots
-        let dots = CGMutablePath()
-        for dot in drawList.dots { dots.addEllipse(in: bounds(dot)) }
-        fill(dots, color(palette.pink), in: context)
+        // 5. lit ring dots, one path per ring colour
+        for (tint, dots) in Dictionary(grouping: drawList.dots, by: \.color) {
+            let path = CGMutablePath()
+            for dot in dots {
+                path.addEllipse(in: CGRect(
+                    x: dot.center.x - dot.radius, y: dot.center.y - dot.radius,
+                    width: 2 * dot.radius, height: 2 * dot.radius
+                ))
+            }
+            fill(path, color(tint), in: context)
+        }
 
-        // 6. the katakana tiles: light tiles filled, then every glyph stroked in
-        //    its tile's colour (ink on light tiles, pink on dark ones)
+        // 6. fill light tiles, then stroke glyphs grouped by colour
         let lightTiles = CGMutablePath()
-        let inkGlyphs = CGMutablePath()
-        let pinkGlyphs = CGMutablePath()
+        var glyphs = [PetalColor: CGMutablePath]()
         let side = CGFloat(PetalDrawList.kanaTileSize)
         let corner = CGFloat(PetalDrawList.kanaCorner)
         for tile in drawList.kanaTiles {
@@ -103,17 +112,16 @@ public enum PetalCoreGraphicsRenderer {
                     cornerWidth: corner,
                     cornerHeight: corner
                 )
-                inkGlyphs.addPath(glyphPaths[tile.glyph], transform: origin)
-            } else {
-                pinkGlyphs.addPath(glyphPaths[tile.glyph], transform: origin)
             }
+            let path = glyphs[tile.glyphColor] ?? CGMutablePath()
+            path.addPath(glyphPaths[tile.glyph], transform: origin)
+            glyphs[tile.glyphColor] = path
         }
         fill(lightTiles, color(palette.light), in: context)
         context.setLineWidth(CGFloat(PetalDrawList.kanaStrokeWidth))
         context.setLineCap(.round)
         context.setLineJoin(.round)
-        stroke(inkGlyphs, color(palette.ink), in: context)
-        stroke(pinkGlyphs, color(palette.pink), in: context)
+        for (tint, path) in glyphs { stroke(path, color(tint), in: context) }
     }
 
     /// Every glyph's strokes in tile-local units

@@ -2,11 +2,13 @@ import { Buffer } from "buffer";
 
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 import { parseCanonicalRequestPublicKeyHeaderValue } from "./canonicalPublicKeyHeader.js";
+import { canonicalBase64DecodedLength } from "./proofAttachment.js";
 import {
   createNativeRuntime,
   resolveNativeRuntimeBinding,
 } from "./nativeRuntime.js";
 import {
+  parseStrictIntegerJsonWithBoundedString,
   parseStrictLosslessIntegerJson,
 } from "./strictLosslessJson.js";
 
@@ -14,6 +16,10 @@ const JSON_MEDIA_TYPE = "application/json";
 const RESPONSE_SMALL_MAX_BYTES = 1024 * 1024;
 const RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024;
 const RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024;
+const REQUEST_RETAINED_MAX_BYTES = 12 * 1024 * 1024;
+// PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1 in the data model.
+const PROOF_MAX_BYTES = 8 * 1024 * 1024;
+const PROOF_MAX_BASE64_LENGTH = 4 * Math.ceil(PROOF_MAX_BYTES / 3);
 const U64_MAX = 0xffffffffffffffffn;
 // Purpose domain that begins every approval signing preimage. A native module
 // built before approvals carried it verified a bare body hash and lacks the
@@ -57,7 +63,7 @@ function operation(path, auth, topLevelFields, maximumRequestBytes) {
   });
 }
 
-/** Closed mutation-route catalog consumed by native-prepared requests. */
+/** Closed route catalog consumed by native-prepared requests. */
 export const AtomicPrivateSettlementOperationV1 = Object.freeze({
   AVAILABILITY_SHARE: operation(
     "/v1/nexus/private-settlements/legs/availability-shares",
@@ -95,6 +101,18 @@ export const AtomicPrivateSettlementOperationV1 = Object.freeze({
     ["audit_policy"],
     1024 * 1024,
   ),
+  RETAINED_PROOF: operation(
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+    AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+    ["manifest", "availability"],
+    REQUEST_RETAINED_MAX_BYTES,
+  ),
+  RETAINED_CAPSULE: operation(
+    "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+    AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+    ["manifest", "availability", "audit_policy"],
+    REQUEST_RETAINED_MAX_BYTES,
+  ),
   AUDIT_APPROVAL: operation(
     "/v1/nexus/private-settlements/legs/{payload_digest}/audit-approvals",
     AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
@@ -111,7 +129,11 @@ export const AtomicPrivateSettlementOperationV1 = Object.freeze({
 
 const OPERATIONS = new Set(Object.values(AtomicPrivateSettlementOperationV1));
 
-function sourceBytes(value, context) {
+function sourceBytes(value, context, maximumBytes) {
+  const length = typeof value === "string" ? Buffer.byteLength(value, "utf8") : value?.byteLength;
+  if (length === 0 || length > maximumBytes) {
+    throw new RangeError("prepared settlement request is empty or exceeds its route bound");
+  }
   if (typeof value === "string") {
     return new TextEncoder().encode(value);
   }
@@ -124,16 +146,23 @@ function sourceBytes(value, context) {
   throw new TypeError(`${context} must be UTF-8 text or bytes`);
 }
 
-function strictObject(bytes, context) {
+function strictObject(bytes, context, proofResponse = false) {
   let text;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch (error) {
     throw new TypeError(`${context} must be exact UTF-8`, { cause: error });
   }
-  const value = parseStrictLosslessIntegerJson(text, context);
+  const value = proofResponse
+    ? parseStrictIntegerJsonWithBoundedString(text, context, "proof", PROOF_MAX_BASE64_LENGTH)
+    : parseStrictLosslessIntegerJson(text, context);
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError(`${context} must be one strict JSON object`);
+  }
+  // The largest proof and one byte over it share a base64 length. Check
+  // padding and decoded length without allocating a second proof buffer.
+  if (proofResponse && canonicalBase64DecodedLength(value.proof, "settlement proof") > PROOF_MAX_BYTES) {
+    throw new RangeError("settlement proof exceeds its byte limit");
   }
   return value;
 }
@@ -214,7 +243,9 @@ export class AtomicPrivateSettlementPreparedRequestV1 {
     if (!OPERATIONS.has(operationValue)) {
       throw new TypeError("settlement operation is not a V1 catalog member");
     }
-    const bytes = sourceBytes(nativePreparedJson, "prepared settlement request");
+    const bytes = sourceBytes(
+      nativePreparedJson, "prepared settlement request", operationValue.maximumRequestBytes,
+    );
     if (bytes.byteLength === 0 || bytes.byteLength > operationValue.maximumRequestBytes) {
       throw new RangeError("prepared settlement request is empty or exceeds its route bound");
     }
@@ -363,6 +394,20 @@ const RESPONSE_FIELDS = Object.freeze([
     ],
   ],
   ["/receipt", ["status", "value"]],
+  [
+    "/retained-proof",
+    [
+      "authoritative_height", "manifest", "audit_policy", "committee_authority",
+      "statement", "proof", "delta", "audit_capsule_digest", "availability",
+    ],
+  ],
+  [
+    "/retained-capsule",
+    [
+      "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+      "committee_authority", "statement", "delta", "audit_capsule", "availability",
+    ],
+  ],
 ]);
 
 function responseFields(route) {
@@ -494,8 +539,7 @@ function auditApprovalRequestContext(request) {
         "proof_digest",
         "capsule_digest",
         "delta_digest",
-        "old_root",
-        "new_root",
+        "anchor_root",
         "authority_digest",
         "authority_context_height",
         "expiry_height",
@@ -1089,7 +1133,11 @@ export class AtomicPrivateSettlementToriiClientV1 {
 
     try {
       const responseBytes = await boundedResponseBytes(response, maximumBytes);
-      const parsedBody = strictObject(responseBytes, "atomic private settlement response");
+      const parsedBody = strictObject(
+        responseBytes,
+        "atomic private settlement response",
+        route.endsWith("/retained-proof") || route.endsWith("/committee-proof"),
+      );
       exactFields(parsedBody, responseFields(route), "atomic private settlement response");
       if (route.endsWith("/bundles")) validateBundleAdmission(parsedBody);
       if (route.endsWith("/audit-capsule")) {
@@ -1170,15 +1218,9 @@ export class AtomicPrivateSettlementToriiClientV1 {
         const { kind, verify } = identity.nativeVerification;
         if (kind === "committee") {
           await verify(responseBytes, identity.network.bytes, identity.value.bytes);
-        } else if (kind === "capsule") {
-          await verify(
-            responseBytes,
-            body,
-            identity.network.bytes,
-            identity.value.bytes,
-            identity.auditorSigningKey,
-          );
-        } else if (kind === "approval") {
+        } else if (kind === "retained") {
+          await verify(responseBytes, body, identity.network.bytes, identity.value.bytes);
+        } else if (kind === "capsule" || kind === "approval") {
           await verify(
             responseBytes,
             body,
@@ -1367,35 +1409,54 @@ export class AtomicPrivateSettlementToriiClientV1 {
   }
 
   async getAuditorCapsule(payloadDigest, request, options) {
+    return this.#roleReadPost(
+      payloadDigest, request, options, AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE,
+      "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1", "capsule", "settlement auditor capsule",
+    );
+  }
+
+  async getRetainedProof(payloadDigest, request, options) {
+    return this.#roleReadPost(
+      payloadDigest, request, options, AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+      "privateSettlementVerifyRetainedProofResponseV1", "retained", "settlement retained proof",
+    );
+  }
+
+  async getRetainedCapsule(payloadDigest, request, options) {
+    return this.#roleReadPost(
+      payloadDigest, request, options, AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+      "privateSettlementVerifyRetainedCapsuleResponseV1", "retained", "settlement retained capsule",
+    );
+  }
+
+  async #roleReadPost(payloadDigest, request, options, operation, verifier, kind, context) {
     if (!(request instanceof AtomicPrivateSettlementPreparedRequestV1)) {
       throw new TypeError("settlement request must be native-prepared");
     }
-    if (request.operation !== AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE) {
+    if (request.operation !== operation) {
       throw new TypeError("prepared settlement request is bound to another operation");
     }
     const normalized = requestOptions(
       options,
       new Set(["roleHeaderProvider", "signal"]),
-      "settlement auditor capsule",
+      context,
     );
     const digest = identifier(payloadDigest);
-    const network = this.#requireAttestationNetwork("settlement auditor capsule");
-    const nativeVerifier = this.#nativeFunction(
-      "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
-    );
-    const route = request.operation.path.replace("{payload_digest}", digest.pathComponent);
+    const network = this.#requireAttestationNetwork(context);
+    const nativeVerifier = this.#nativeFunction(verifier);
+    const route = operation.path.replace("{payload_digest}", digest.pathComponent);
     return this.#request(
       "POST",
       route,
       request.bytes(),
-      requireProvider(normalized.roleHeaderProvider, "settlement auditor capsule"),
+      requireProvider(normalized.roleHeaderProvider, context),
       ROLE_HEADER_NAMES,
       RESPONSE_RESTRICTED_MAX_BYTES,
       {
         value: digest,
         network,
-        auditorKeyFromRoleHeader: true,
-        nativeVerification: { kind: "capsule", verify: nativeVerifier },
+        auditorKeyFromRoleHeader: kind === "capsule",
+        nativeVerification: { kind, verify: nativeVerifier },
         signal: normalized.signal,
       },
     );

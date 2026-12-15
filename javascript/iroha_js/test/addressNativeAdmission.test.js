@@ -164,6 +164,21 @@ nativeTest("ML-DSA account IDs are 50-byte commitments of the whole key", () => 
   }
 });
 
+nativeTest("the published payment QR API agrees with native I105 admission for ML-DSA", async () => {
+  const { NetworkId, encodePaymentQrV1, decodePaymentQrV1 } = await import("@iroha/iroha-js");
+  const vectors = JSON.parse(readFileSync(
+    new URL("../../../fixtures/sdk/payment_qr_v1.json", import.meta.url), "utf8",
+  ));
+  const { accountId, chainDiscriminant } = vectors;
+  const context = { networkId: NetworkId.parse(vectors.networkId), chainDiscriminant };
+  for (const { name, fields, digits } of vectors.valid) {
+    assert.equal(encodePaymentQrV1({ accountId, fields }, context), digits, name);
+    assert.deepEqual(decodePaymentQrV1(digits, context), { accountId, fields }, name);
+  }
+  const { fields } = vectors.valid[0];
+  assert.throws(() => encodePaymentQrV1({ accountId, fields }, { ...context, chainDiscriminant: 753 }));
+});
+
 test("account address declarations expose only the ID and its constructors", () => {
   const result = spawnSync(process.execPath, [
     fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)),

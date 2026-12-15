@@ -12,8 +12,8 @@ use crate::privacy_engines::{
     },
     ivm_private_note::ivm_private_recipient_public_key_v1,
     proof_managed_accumulator::{
-        ProofManagedFrontierPartsV1, build_proof_managed_frontier_v1,
-        private_settlement_funding_path_v1,
+        ProofManagedFrontierPartsV1, append_proof_managed_commitments_v1,
+        build_proof_managed_frontier_v1, private_settlement_funding_path_v1,
     },
 };
 
@@ -65,9 +65,8 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
         let mut statement = fixture.sidecar.payload.statement.clone();
         statement.bundle_id = manifest.bundle_id;
         statement.authority_context_height = manifest.authority_context_height;
-        statement.old_root = old.root;
-        statement.old_epoch = epoch;
-        statement.new_epoch = epoch + 1;
+        statement.anchor_root = old.root;
+        statement.anchor_epoch = epoch;
         statement.nullifiers = bindings.nullifiers.to_vec();
         statement.audit_input_commitment = bindings.audit_input_commitment;
         statement.audit_plaintext_commitment = bindings.audit_plaintext_commitment;
@@ -78,16 +77,6 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
         )
         .unwrap();
         statement.output_commitments = plain.outputs.iter().map(|o| o.note.commitment).collect();
-        let next = append_proof_managed_commitments_v1(
-            ns,
-            old.tree_size,
-            old.leaf,
-            &old.ommers,
-            old.root,
-            &statement.output_commitments,
-        )
-        .unwrap();
-        statement.new_root = next.root;
         let policy = &fixture.sidecar.policy;
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &Zeroizing::new(norito::encode_canonical(&plain).unwrap()),
@@ -132,9 +121,22 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
             &prepared.proof,
         )
         .unwrap();
+        // In this sequential fixture the execution head still equals the proof anchor.
+        // Execution computes the successor after verification.
+        let next = append_proof_managed_commitments_v1(
+            ns,
+            old.tree_size,
+            old.leaf,
+            &old.ommers,
+            old.root,
+            &statement.output_commitments,
+        )
+        .unwrap();
         (statement, next)
     };
     let (first, first_frontier) = prove(&manifest, initial, &frontier, 1);
+    assert!(first.anchor_root == frontier.root);
+    assert_eq!(first.anchor_epoch, 1);
     let mut received: Option<AtomicPrivateSettlementReceivedNoteV1> = None;
     for output in &first.encrypted_outputs {
         let path = private_settlement_funding_path_v1(
@@ -214,7 +216,8 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
         .unwrap();
     assert!(second.plaintext.inputs[0].commitment == first.output_commitments[0]);
     let (second, completed) = prove(&manifest, second, &frontier, 2);
-    assert!(second.old_root == first.new_root);
+    assert!(second.anchor_root == first_frontier.root);
+    assert_eq!(second.anchor_epoch, 2);
     assert!(second.nullifiers[0] == nullifier);
     assert!(
         second
@@ -222,5 +225,10 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
             .iter()
             .all(|n| !first.nullifiers.contains(n))
     );
-    assert!(completed.tree_size == 8 && completed.root == second.new_root);
+    let mut leaves = origin.to_vec();
+    for statement in [&first, &second] {
+        leaves.extend(statement.encrypted_outputs.iter().map(|o| o.commitment));
+    }
+    assert_eq!(completed.tree_size, 8);
+    assert!(completed == build_proof_managed_frontier_v1(ns, &leaves).unwrap());
 }

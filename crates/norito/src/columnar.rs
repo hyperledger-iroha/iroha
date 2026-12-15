@@ -571,14 +571,9 @@ pub fn view_ncb_u64_str_bool(bytes: &[u8]) -> Result<NcbU64StrBoolView<'_>, Erro
 
 /// Convenience to materialize rows from the view.
 pub fn materialize_ncb(view: NcbU64StrBoolView<'_>) -> Result<Vec<(u64, String, bool)>, Error> {
-    let mut out = Vec::with_capacity(view.len());
-    for i in 0..view.len() {
-        let id = view.id(i);
-        let name = view.name(i)?.to_string();
-        let flag = view.flag(i);
-        out.push((id, name, flag));
-    }
-    Ok(out)
+    materialize_rows(view.len(), |i| {
+        Ok((view.id(i), view.name(i)?.to_owned(), view.flag(i)))
+    })
 }
 
 /// Simple heuristic to pick columnar layout over AoS based on row count.
@@ -784,15 +779,38 @@ fn tagged_payload(tag: u8, mut payload: Vec<u8>) -> Vec<u8> {
 }
 
 fn compare_layouts(
-    kind: &str,
+    _kind: &str,
     start: ProbeTimer,
     ncb: Vec<u8>,
-    encode_aos: impl FnOnce() -> Vec<u8>,
+    rows: &[impl aos::Row],
 ) -> Vec<u8> {
-    let ncb_ns = probe_elapsed(start);
+    let _ncb_ns = probe_elapsed(start);
     let timer = probe_start();
-    let aos = encode_aos();
-    finish_two_pass(kind, aos, ncb, probe_elapsed(timer), ncb_ns)
+    let flags = core::effective_layout_flags();
+    let aos_len = aos::body_len(rows, flags);
+    let ncb_len = ncb.len();
+    let tag = if ncb_len < aos_len {
+        ADAPTIVE_TAG_NCB
+    } else {
+        ADAPTIVE_TAG_AOS
+    };
+    let (_aos_ns, payload) = if tag == ADAPTIVE_TAG_NCB {
+        // The probe's count prefix affects the enclosing header even
+        // when we skip writing the AoS body.
+        if core::compact_len_enabled_for_flags(flags) {
+            core::note_compact_len_emitted();
+        }
+        (probe_elapsed(timer), tagged_payload(tag, ncb))
+    } else {
+        let aos = aos::write_rows(rows, flags, aos_len, Some(tag));
+        (probe_elapsed(timer), aos)
+    };
+    telemetry::record_two_pass(tag, aos_len, ncb_len);
+    #[cfg(feature = "adaptive-telemetry")]
+    telemetry::record_two_pass_times(_aos_ns, _ncb_ns);
+    #[cfg(feature = "adaptive-telemetry-log")]
+    log_two_pass(_kind, tag, aos_len, ncb_len, _aos_ns, _ncb_ns);
+    payload
 }
 
 fn select_adaptive(
@@ -800,47 +818,56 @@ fn select_adaptive(
     timer: Option<ProbeTimer>,
     ncb: Option<Vec<u8>>,
     plain_overflow: bool,
-    encode_aos: impl FnOnce() -> Vec<u8>,
+    rows: &[impl aos::Row],
 ) -> Vec<u8> {
     let Some(ncb) = ncb else {
-        return finish_selection(ADAPTIVE_TAG_AOS, encode_aos());
+        return finish_aos(rows);
     };
-    // AoS repeats every name. No need to build a >4 GiB body to compare
-    // against a dictionary block that already fits in u32.
+    // AoS repeats every name. A dictionary block that fits in u32
+    // already beats a plain blob that exceeds it.
     if let Some(start) = timer
         && !(plain_overflow && u32::try_from(ncb.len()).is_ok())
     {
-        return compare_layouts(kind, start, ncb, encode_aos);
+        return compare_layouts(kind, start, ncb, rows);
     }
-    finish_selection(ADAPTIVE_TAG_NCB, ncb)
+    finish_ncb(ncb)
 }
 
-fn finish_two_pass(_kind: &str, aos: Vec<u8>, ncb: Vec<u8>, _aos_ns: u64, _ncb_ns: u64) -> Vec<u8> {
-    let aos_len = aos.len();
-    let ncb_len = ncb.len();
-    let (tag, payload) = if ncb_len < aos_len {
-        (ADAPTIVE_TAG_NCB, ncb)
-    } else {
-        (ADAPTIVE_TAG_AOS, aos)
-    };
-    telemetry::record_two_pass(tag, aos_len, ncb_len);
-    #[cfg(feature = "adaptive-telemetry")]
-    telemetry::record_two_pass_times(_aos_ns, _ncb_ns);
-    #[cfg(feature = "adaptive-telemetry-log")]
-    log_two_pass(_kind, tag, aos_len, ncb_len, _aos_ns, _ncb_ns);
-    tagged_payload(tag, payload)
+fn finish_aos(rows: &[impl aos::Row]) -> Vec<u8> {
+    let payload = aos::encode_rows(rows, Some(ADAPTIVE_TAG_AOS));
+    telemetry::record_selection_only(ADAPTIVE_TAG_AOS);
+    payload
 }
 
-#[inline]
-fn finish_selection(tag: u8, payload: Vec<u8>) -> Vec<u8> {
-    telemetry::record_selection_only(tag);
-    tagged_payload(tag, payload)
+fn finish_ncb(payload: Vec<u8>) -> Vec<u8> {
+    telemetry::record_selection_only(ADAPTIVE_TAG_NCB);
+    tagged_payload(ADAPTIVE_TAG_NCB, payload)
 }
 
-#[inline]
-fn split_tagged_payload(bytes: &[u8]) -> Result<(u8, &[u8]), Error> {
-    let (&tag, body) = bytes.split_first().ok_or_else(|| Error::LengthMismatch)?;
-    Ok((tag, body))
+fn decode_adaptive<Row>(
+    bytes: &[u8],
+    context: &'static str,
+    decode_aos: impl FnOnce(&[u8]) -> Result<Vec<Row>, Error>,
+    decode_ncb: impl FnOnce(&[u8]) -> Result<Vec<Row>, Error>,
+) -> Result<Vec<Row>, Error> {
+    let (&tag, body) = bytes.split_first().ok_or(Error::LengthMismatch)?;
+    match tag {
+        ADAPTIVE_TAG_AOS => decode_aos(body),
+        ADAPTIVE_TAG_NCB => decode_ncb(body),
+        _ => Err(Error::invalid_tag(context, tag)),
+    }
+}
+
+// Keep the exact reservation even when converting a name can fail.
+fn materialize_rows<Row>(
+    count: usize,
+    read: impl Fn(usize) -> Result<Row, Error>,
+) -> Result<Vec<Row>, Error> {
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        rows.push(read(i)?);
+    }
+    Ok(rows)
 }
 
 /// Return a snapshot of adaptive AoS/NCB selection counters.
@@ -955,25 +982,19 @@ pub fn encode_rows_u64_str_bool_adaptive(rows: &[(u64, &str, bool)]) -> Vec<u8> 
         timer,
         try_encode_ncb_str(rows, plain_len),
         plain_len.is_none(),
-        || aos::encode_rows_u64_str_bool(rows),
+        rows,
     )
 }
 
 /// Decode an adaptive payload produced by
 /// `encode_rows_u64_str_bool_adaptive(rows)` back into owned rows.
 pub fn decode_rows_u64_str_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, String, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
-            let view = view_ncb_u64_str_bool(body)?;
-            materialize_ncb(view)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_str_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,str,bool rows",
-            tag,
-        )),
-    }
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,str,bool rows",
+        aos::decode_rows_u64_str_bool,
+        |body| materialize_ncb(view_ncb_u64_str_bool(body)?),
+    )
 }
 
 /// Encode `(u64, Option<&str>, bool)` rows into an NCB payload (auto delta).
@@ -1082,32 +1103,24 @@ pub fn encode_rows_u64_optstr_bool_adaptive(rows: &[(u64, Option<&str>, bool)]) 
         timer,
         try_encode_optional_rows(rows),
         false,
-        || aos::encode_rows_u64_optstr_bool(rows),
+        rows,
     )
 }
 
 pub fn decode_rows_u64_optstr_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, Option<String>, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,optstr,bool rows",
+        aos::decode_rows_u64_optstr_bool,
+        |body| {
             let view = view_ncb_u64_optstr_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                let id = view.id(i);
-                let name = view.name(i)?.map(|s| s.to_string());
-                let flag = view.flag(i);
-                out.push((id, name, flag));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_optstr_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,optstr,bool rows",
-            tag,
-        )),
-    }
+            materialize_rows(view.len(), |i| {
+                Ok((view.id(i), view.name(i)?.map(str::to_owned), view.flag(i)))
+            })
+        },
+    )
 }
 
 /// Adaptive AoS/NCB for `(u64, Option<u32>, bool)`
@@ -1118,32 +1131,22 @@ pub fn encode_rows_u64_optu32_bool_adaptive(rows: &[(u64, Option<u32>, bool)]) -
         timer,
         try_encode_optional_rows(rows),
         false,
-        || aos::encode_rows_u64_optu32_bool(rows),
+        rows,
     )
 }
 
 pub fn decode_rows_u64_optu32_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, Option<u32>, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,optu32,bool rows",
+        aos::decode_rows_u64_optu32_bool,
+        |body| {
             let view = view_ncb_u64_optu32_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                let id = view.id(i);
-                let v = view.val(i);
-                let flag = view.flag(i);
-                out.push((id, v, flag));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_optu32_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,optu32,bool rows",
-            tag,
-        )),
-    }
+            materialize_rows(view.len(), |i| Ok((view.id(i), view.val(i), view.flag(i))))
+        },
+    )
 }
 
 // ===== (u64, bytes, bool) =====
@@ -1245,29 +1248,24 @@ pub fn encode_rows_u64_bytes_bool_adaptive(rows: &[(u64, &[u8], bool)]) -> Vec<u
         timer,
         try_encode_ncb_u64_bytes_bool(rows),
         false,
-        || aos::encode_rows_u64_bytes_bool(rows),
+        rows,
     )
 }
 
 pub fn decode_rows_u64_bytes_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, Vec<u8>, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,bytes,bool rows",
+        aos::decode_rows_u64_bytes_bool,
+        |body| {
             let view = view_ncb_u64_bytes_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                out.push((view.id(i), view.data(i).to_vec(), view.flag(i)));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_bytes_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,bytes,bool rows",
-            tag,
-        )),
-    }
+            materialize_rows(view.len(), |i| {
+                Ok((view.id(i), view.data(i).to_vec(), view.flag(i)))
+            })
+        },
+    )
 }
 
 // ===== (u64, u32, bool) =====
@@ -1354,27 +1352,20 @@ pub fn encode_rows_u64_u32_bool_adaptive(rows: &[(u64, u32, bool)]) -> Vec<u8> {
         timer,
         Some(encode_integer_rows(rows, delta_ids, delta_values)),
         false,
-        || aos::encode_rows_u64_u32_bool(rows),
+        rows,
     )
 }
 
 pub fn decode_rows_u64_u32_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,u32,bool rows",
+        aos::decode_rows_u64_u32_bool,
+        |body| {
             let view = view_ncb_u64_u32_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                out.push((view.id(i), view.val(i), view.flag(i)));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_u32_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,u32,bool rows",
-            tag,
-        )),
-    }
+            materialize_rows(view.len(), |i| Ok((view.id(i), view.val(i), view.flag(i))))
+        },
+    )
 }
 
 // ===== New combo shapes: (u64, &str, u32, bool) and (u64, &[u8], u32, bool) =====
@@ -1698,34 +1689,29 @@ pub fn encode_rows_u64_str_u32_bool_adaptive(rows: &[(u64, &str, u32, bool)]) ->
         timer,
         try_encode_ncb_str_u32(rows, ComboPolicy::default(), plain_len),
         plain_len.is_none(),
-        || aos::encode_rows_u64_str_u32_bool(rows),
+        rows,
     )
 }
 
 pub fn decode_rows_u64_str_u32_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, String, u32, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,str,u32,bool rows",
+        aos::decode_rows_u64_str_u32_bool,
+        |body| {
             let view = view_ncb_u64_str_u32_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                out.push((
+            materialize_rows(view.len(), |i| {
+                Ok((
                     view.id(i),
-                    view.name(i)?.to_string(),
+                    view.name(i)?.to_owned(),
                     view.val(i),
                     view.flag(i),
-                ));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_str_u32_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,str,u32,bool rows",
-            tag,
-        )),
-    }
+                ))
+            })
+        },
+    )
 }
 
 // encode/decode AoS for (u64, str, u32, bool) moved to `crate::aos`
@@ -1906,21 +1892,18 @@ pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)])
     let h = crate::core::heuristics::get();
     let timer = (rows.len() <= h.aos_ncb_small_n).then(probe_start);
     let Some(columns) = BytesU32Columns::plan(rows, h) else {
-        return finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_u32_bool(rows));
+        return finish_aos(rows);
     };
     if let Some(timer) = timer {
-        return compare_layouts("u64_bytes_u32_bool", timer, columns.encode(rows), || {
-            aos::encode_rows_u64_bytes_u32_bool(rows)
-        });
+        return compare_layouts("u64_bytes_u32_bool", timer, columns.encode(rows), rows);
     }
-    let flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
+    let flags = core::effective_layout_flags();
     if let Some(capacity) = columns.smaller_aos_capacity(rows, flags) {
-        let result =
-            aos::encode_tagged_rows_u64_bytes_u32_bool(rows, flags, ADAPTIVE_TAG_AOS, capacity);
+        let result = aos::write_rows(rows, flags, capacity, Some(ADAPTIVE_TAG_AOS));
         telemetry::record_selection_only(ADAPTIVE_TAG_AOS);
         result
     } else {
-        finish_selection(ADAPTIVE_TAG_NCB, columns.encode(rows))
+        finish_ncb(columns.encode(rows))
     }
 }
 
@@ -1928,22 +1911,17 @@ pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)])
 pub fn decode_rows_u64_bytes_u32_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, Vec<u8>, u32, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive u64,bytes,u32,bool rows",
+        aos::decode_rows_u64_bytes_u32_bool,
+        |body| {
             let view = view_ncb_u64_bytes_u32_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                out.push((view.id(i), view.data(i).to_vec(), view.val(i), view.flag(i)));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_TAG_AOS => aos::decode_rows_u64_bytes_u32_bool(body),
-        _ => Err(Error::invalid_tag(
-            "decoding adaptive u64,bytes,u32,bool rows",
-            tag,
-        )),
-    }
+            materialize_rows(view.len(), |i| {
+                Ok((view.id(i), view.data(i).to_vec(), view.val(i), view.flag(i)))
+            })
+        },
+    )
 }
 
 // ===== Borrowed AoS views =====
@@ -2227,16 +2205,14 @@ pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) 
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
     let Some((ncb, plain_blob_len)) = try_encode_enum_columns(rows, use_delta_ids, None, None)
     else {
-        return tagged_payload(ADAPTIVE_ENUM_TAG_AOS, aos::encode_rows_u64_enum_bool(rows));
+        return aos::encode_rows(rows, Some(ADAPTIVE_ENUM_TAG_AOS));
     };
     if let Some(timer) = timer {
         // AoS repeats every name. A block that fits u32 beats a plain blob that exceeds it.
         if plain_blob_len.is_none() && u32::try_from(ncb.len()).is_ok() {
             return tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb);
         }
-        return compare_layouts("u64_enum_bool", timer, ncb, || {
-            aos::encode_rows_u64_enum_bool(rows)
-        });
+        return compare_layouts("u64_enum_bool", timer, ncb, rows);
     }
     tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb)
 }
@@ -2251,30 +2227,61 @@ fn small_smart_n() -> usize {
 pub fn decode_rows_u64_enum_bool_adaptive(
     bytes: &[u8],
 ) -> Result<Vec<(u64, RowEnumOwned, bool)>, Error> {
-    let (tag, body) = split_tagged_payload(bytes)?;
-    match tag {
-        ADAPTIVE_ENUM_TAG_NCB => {
+    decode_adaptive(
+        bytes,
+        "decoding adaptive enum rows",
+        aos::decode_rows_u64_enum_bool,
+        |body| {
             let view = view_ncb_u64_enum_bool(body)?;
-            let mut out = Vec::with_capacity(view.len());
-            for i in 0..view.len() {
-                let id = view.id(i);
-                let flag = view.flag(i);
-                let en = match view.payload(i)? {
-                    ColEnumRef::Name(s) => RowEnumOwned::Name(s.to_string()),
-                    ColEnumRef::Code(v) => RowEnumOwned::Code(v),
+            materialize_rows(view.len(), |i| {
+                let value = match view.payload(i)? {
+                    ColEnumRef::Name(name) => RowEnumOwned::Name(name.to_owned()),
+                    ColEnumRef::Code(code) => RowEnumOwned::Code(code),
                 };
-                out.push((id, en, flag));
-            }
-            Ok(out)
-        }
-        ADAPTIVE_ENUM_TAG_AOS => aos::decode_rows_u64_enum_bool(body),
-        _ => Err(Error::invalid_tag("decoding adaptive enum rows", tag)),
-    }
+                Ok((view.id(i), value, view.flag(i)))
+            })
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_probe_preserves_enclosing_length_flags_when_ncb_wins() {
+        use crate::core::{EncodeContextGuard, WireLayout, WireLayoutGuard};
+
+        let rows = [(1, 2, false); 32];
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let _context = EncodeContextGuard::enter();
+            assert!(!core::compact_len_used());
+            let encoded = encode_rows_u64_u32_bool_adaptive(&rows);
+            assert_eq!(encoded[0], ADAPTIVE_TAG_NCB);
+            assert_eq!(core::compact_len_used(), core::use_compact_len());
+            assert_eq!(decode_rows_u64_u32_bool_adaptive(&encoded).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn adaptive_readers_reject_missing_and_unknown_tags_before_reading_rows() {
+        for (bytes, expected) in [
+            (&[][..], Error::LengthMismatch),
+            (
+                &[2, 0, 1],
+                Error::invalid_tag("decoding adaptive u64,optstr,bool rows", 2),
+            ),
+        ] {
+            let err = decode_rows_u64_optstr_bool_adaptive(bytes).unwrap_err();
+            assert_eq!(err.to_string(), expected.to_string());
+        }
+        let err = decode_rows_u64_enum_bool_adaptive(&[255]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            Error::invalid_tag("decoding adaptive enum rows", 255).to_string()
+        );
+    }
 
     #[test]
     fn adaptive_tag_reuses_planned_space_without_retaining_excess_capacity() {
@@ -3290,7 +3297,7 @@ fn write_str_columns(
 
 // Both row shapes start with the ID and end with the flag. The columns
 // between them have their own layout and alignment rules.
-trait ColumnRow {
+pub(super) trait ColumnRow {
     fn id(&self) -> u64;
     fn flag(&self) -> bool;
 }

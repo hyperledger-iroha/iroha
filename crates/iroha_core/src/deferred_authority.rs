@@ -118,7 +118,7 @@ impl fmt::Display for OpaqueDeferredAuthorityError {
     }
 }
 
-/// Validate the actual effects produced by an opaque host or verified replay.
+/// Validate the actual effects produced by an opaque host.
 ///
 /// Borrow the original ordered effects so every consumption boundary applies the
 /// same recursive signed-plan rule before executing its first instruction.

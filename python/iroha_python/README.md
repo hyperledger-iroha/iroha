@@ -2247,7 +2247,7 @@ under the referendum asset's frozen smallest-unit scale by Core.
 
 A network changes its runtime through governed change sets: SORA Parliament
 schedules a `ChangeSetV1` that moves the universal root from its committed
-selection to a successor selection at an effective height.
+selection to a successor selection. The effective height is the earliest activation height.
 
 The change-set routes (`/v1/runtime/upgrades*`) are operator routes: the client
 signs them with its `operator_signing_context`, so construct it with the
@@ -2306,11 +2306,11 @@ attestation = client.attest_runtime_upgrade_typed(snapshot.items[0].id_hex)
 Both proposal drafts return the `ProposeRuntimeUpgradeProposal` instruction for
 local signing and submission; a proposal with endorsements returns the release
 addition's `ProposeEndorsedRuntimeUpgradeProposal` instead, which a root executes
-once a change set activates it. There is no activation call: at the start of its
-effective height a scheduled change set activates when every committee member
-has attested support for it, its frozen notice has elapsed and it still applies
-to the committed selection; otherwise it lapses. The node, not its operator,
-decides support: `attest_runtime_upgrade` returns one
+once a change set activates it. The support window starts at `effective_height`
+and lasts `support_window_blocks` blocks. Activation at block start requires
+elapsed notice, support from every member of that height’s committee and a change
+that still applies to the committed selection. A change still waiting at the end
+of its window lapses. `attest_runtime_upgrade` returns one
 `iroha.runtime.support.attest.v1` instruction the node signed only if its release
 executes the successor selection and its key is a committee member, and
 `get_runtime_release` names any committed or scheduled selection the release
@@ -2318,8 +2318,9 @@ cannot execute with the first definition it lacks.
 
 `RuntimeUpgradeListItem` types the change-set identity, effective height,
 predecessor and successor selections, status (`Scheduled`, or `Activated`,
-`Lapsed` and `Cancelled` with their height) and frozen `RuntimeNotice`; `record`
-keeps the complete `ChangeSetRecordV1` object, including published definitions,
+`Lapsed` and `Cancelled` with their height), frozen `RuntimeNotice` and
+`support_window_blocks`. The `record` field keeps the complete
+`ChangeSetRecordV1` object, including published definitions,
 transitions and attestations. Change-set identities are exact lowercase
 64-character hex. `GovernanceProposalRuntimeUpgrade` reads a `RuntimeUpgrade`
 Parliament proposal: its `Schedule` or `Cancel` action, the frozen notice and

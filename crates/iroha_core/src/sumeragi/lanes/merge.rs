@@ -11,7 +11,8 @@
 //! this height. Every such rule reads the committed pre-state and the block alone, so every
 //! honest node executes the same entrypoints. Only a malformed reference (a lane that is not
 //! active, a gap, an oversized range, a tip that differs from the lane's committed block, or
-//! more transactions than the block may execute) makes the global block invalid.
+//! more work than the block's input slots, [`MergeBudget`]) makes the global block invalid.
+//! A fresh lane block too large for any global block is merged without effect.
 
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 
@@ -21,7 +22,10 @@ use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::{ExternalExecutionContext, SignedBlock},
-    sumeragi_lanes::{SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneState},
+    parameter::execution_output::MERGED_INPUT_OVERHEAD_BYTES,
+    sumeragi_lanes::{
+        SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneRecord, SumeragiLaneState,
+    },
     transaction::{SignedTransaction, TransactionEntrypoint},
 };
 use iroha_model_base::topology::LaneId;
@@ -44,6 +48,9 @@ pub struct CommittedLaneBlock {
     pub block_hash: Hash32,
     /// Certified result `R`.
     pub result: Hash32,
+    /// The authenticated `len(payload)` of the lane block header: an upper bound on the bytes
+    /// its merged transactions occupy in the executed global block (§4.2).
+    pub payload_len: u32,
     /// The decoded payload; `None` when a (Byzantine) lane committee certified bytes that are
     /// not a lane batch — such a block is merged without effect.
     pub batch: Option<LaneBatch>,
@@ -388,6 +395,80 @@ pub(super) fn block_capacity(world: &impl WorldReadOnly) -> usize {
         .unwrap_or(usize::MAX)
         .min(inputs)
 }
+
+/// The input slots of one global block (`specs/sumeragi_lanes.md` §4.2). Each own transaction
+/// takes one slot; a fresh merged lane block takes [`MergeBudget::frame_cost`] slots, so the
+/// merged bytes never exceed the executed-wire room a full proposal and full outputs leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MergeBudget {
+    /// Slots of the block: [`block_capacity`].
+    pub(super) capacity: usize,
+    /// Executed-wire bytes of merged work one slot carries.
+    pub(super) slot_bytes: u64,
+}
+
+impl MergeBudget {
+    /// The budget of the global block at `height` over the committed `world`: the
+    /// executed-wire room ([`ExecutionOutputPolicyV1::merged_wire_budget`] at the block's
+    /// scheduled `max_block_bytes`) divided evenly among [`block_capacity`] slots. `None`
+    /// while `height` has no scheduled parameters.
+    ///
+    /// [`ExecutionOutputPolicyV1::merged_wire_budget`]:
+    ///     iroha_data_model::parameter::execution_output::ExecutionOutputPolicyV1::merged_wire_budget
+    pub(super) fn at(world: &impl WorldReadOnly, height: u64) -> Option<Self> {
+        let max_block_bytes = world
+            .consensus_schedule()
+            .get(height)?
+            .params()
+            .max_block_bytes;
+        let merged_bytes = world
+            .parameters()
+            .block()
+            .execution_output()
+            .merged_wire_budget(max_block_bytes);
+        Some(Self::new(block_capacity(world), merged_bytes))
+    }
+
+    fn new(capacity: usize, merged_bytes: u64) -> Self {
+        let slot_bytes = u64::try_from(capacity)
+            .ok()
+            .filter(|slots| *slots != 0)
+            .map_or(0, |slots| merged_bytes / slots);
+        Self {
+            capacity,
+            slot_bytes,
+        }
+    }
+
+    /// Slots a fresh merged lane block with `transactions` inputs and lane payload length
+    /// `payload_len` takes: its inputs, or its executed bytes (`payload_len` and
+    /// [`MERGED_INPUT_OVERHEAD_BYTES`] per input) in slots, whichever is larger. A block without
+    /// inputs adds no executed bytes and takes none.
+    pub(super) fn frame_cost(self, transactions: usize, payload_len: u64) -> usize {
+        if transactions == 0 {
+            return 0;
+        }
+        let bytes = u64::try_from(transactions)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(MERGED_INPUT_OVERHEAD_BYTES)
+            .saturating_add(payload_len);
+        let byte_slots = if self.slot_bytes == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(bytes.div_ceil(self.slot_bytes)).unwrap_or(usize::MAX)
+        };
+        transactions.max(byte_slots)
+    }
+
+    /// Slots the transactions of the fresh merged lane `block` with `batch` take, or `None`
+    /// when they cannot fit even an otherwise empty global block: such a block is merged
+    /// without effect, like a stale one, so no certified lane block stalls its lane.
+    pub(super) fn slots(self, block: &CommittedLaneBlock, batch: &LaneBatch) -> Option<usize> {
+        let cost = self.frame_cost(batch.transactions.len(), u64::from(block.payload_len));
+        // SPEC: §13.4 HC820 — a frame too large for any global block is merged without effect.
+        (cost <= self.capacity || cfg!(all(test, sumeragi_core_mutation = "HC820"))).then_some(cost)
+    }
+}
 /// Check the merge references of `proposal` (global height `h`) against the committed
 /// pre-state and the node's lane stores, waiting up to `wait` for lane blocks, and expand them.
 /// The exact State owner and stable publication are retained before releasing the read view.
@@ -533,16 +614,37 @@ fn expand_from_view<'state>(
         request,
     )?;
     step.merges.clone_from(&section.merges);
-    // Candidates: the transactions of fresh merged blocks, in execution order.
-    let candidates = blocks
-        .into_iter()
-        .filter(|(_, stale, _)| !stale)
-        .filter_map(|(lane, _, block)| block.batch.map(|batch| (lane, batch.transactions)))
-        .flat_map(|(lane, transactions)| transactions.into_iter().map(move |tx| (lane, tx)))
-        .collect::<Vec<_>>();
-    if own.len().saturating_add(candidates.len()) > block_capacity(view.world()) {
+    let budget = MergeBudget::at(view.world(), height).ok_or_else(|| {
+        MergeError::Pending(format!(
+            "global height {height} has no scheduled parameters"
+        ))
+    })?;
+    // Candidates: the transactions of fresh merged blocks that fit a global block, in
+    // execution order. Own transactions and those blocks must fit the block's input slots.
+    let mut slots = own.len();
+    let mut candidates = Vec::new();
+    for (lane, stale, block) in blocks {
+        let Some(cost) = block
+            .batch
+            .as_ref()
+            .filter(|_| !stale)
+            .and_then(|batch| budget.slots(&block, batch))
+        else {
+            continue;
+        };
+        slots = slots.saturating_add(cost);
+        let transactions = block.batch.into_iter().flat_map(|batch| batch.transactions);
+        candidates.extend(transactions.map(|tx| (lane, tx)));
+    }
+    // SPEC: §13.4 HC818 — expansion bounds merged work by input slots, not inputs alone.
+    let slots = if cfg!(all(test, sumeragi_core_mutation = "HC818")) {
+        own.len().saturating_add(candidates.len())
+    } else {
+        slots
+    };
+    if slots > budget.capacity {
         return Err(MergeError::Invalid(
-            "the merged transactions exceed the block's capacity".into(),
+            "the merged work exceeds the block's input slots".into(),
         ));
     }
     let floor = candidates
@@ -780,11 +882,19 @@ fn merge_buffer_refusal(error: ChargedBufferError) -> MergeError {
     })
 }
 
+/// The original retirement carrier may still merge a prefix. A settlement hold
+/// keeps the record visible beyond that carrier without extending the window.
+fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
+    !cfg!(all(test, sumeragi_core_mutation = "HC894"))
+        && record.retirement_height().is_some_and(|end| height > end)
+}
+
 /// The merges a leader proposes at global height `height` over the committed state `view`
 /// (§4.2): per active lane, the next contiguous blocks its local store has committed, up to
-/// `max_merge_blocks` and the block's transaction capacity, and the merged transactions they
-/// reserve. Lanes take turns filling the capacity (rotating by height) so none starves; the
-/// merges themselves are listed in ascending lane order.
+/// `max_merge_blocks` and the block's input slots ([`MergeBudget`]), and the slots they
+/// reserve. Lanes take turns filling the slots (rotating by height) so none starves; the
+/// merges themselves are listed in ascending lane order. A fresh block too large for any
+/// global block takes no slot: it is merged without effect.
 ///
 /// # Errors
 /// Local storage, unavailable authenticated authority or resource refusal. Scheduler callers
@@ -805,16 +915,20 @@ pub fn propose<V: StateReadOnly>(
     else {
         return Ok(MergeProposal::default());
     };
-    let capacity = block_capacity(view.world());
     let lanes = view.world().sumeragi_lanes();
     let active = lanes
         .lanes
         .iter()
-        .filter(|record| height > record.active_from)
+        .filter(|record| height > record.active_from && !merge_window_closed(record, height))
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Ok(MergeProposal::default());
     }
+    // A height without scheduled parameters has no proposal; its caller refuses to build.
+    let Some(budget) = MergeBudget::at(view.world(), height) else {
+        return Ok(MergeProposal::default());
+    };
+    let capacity = budget.capacity;
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
     // Each authenticated frame costs a read even when its inputs have gone stale.
@@ -857,12 +971,20 @@ pub fn propose<V: StateReadOnly>(
             let fresh = block
                 .batch
                 .as_ref()
-                .filter(|batch| !record.is_stale(batch.anchor_height, height))
-                .map_or(&[][..], |batch| batch.transactions.as_slice());
-            if used.saturating_add(fresh.len()) > capacity {
+                .filter(|batch| !record.is_stale(batch.anchor_height, height));
+            let fitting = fresh.and_then(|batch| Some((budget.slots(&block, batch)?, batch)));
+            let (cost, fresh) = match fitting {
+                // SPEC: §13.4 HC817 — the builder reserves a frame's bytes, not its inputs alone.
+                Some((_, batch)) if cfg!(all(test, sumeragi_core_mutation = "HC817")) => {
+                    (batch.transactions.len(), batch.transactions.as_slice())
+                }
+                Some((cost, batch)) => (cost, batch.transactions.as_slice()),
+                None => (0, &[][..]),
+            };
+            if used.saturating_add(cost) > capacity {
                 break;
             }
-            used = used.saturating_add(fresh.len());
+            used = used.saturating_add(cost);
             time_floor_ms = time_floor_ms.max(time_floor(fresh));
             end = Some((lane_height, block));
         }
@@ -909,8 +1031,9 @@ fn load(
 ) -> Result<Vec<(LaneId, bool, CommittedLaneBlock)>, MergeError> {
     let invalid =
         |lane: LaneId, reason: &str| MergeError::Invalid(format!("lane {lane}: {reason}"));
+    // Check the entire list before consulting storage. A missing earlier
+    // prefix must not mask a later reference past its retirement carrier.
     let mut previous: Option<LaneId> = None;
-    let mut blocks = Vec::new();
     for merge in merges {
         let lane = merge.lane;
         if previous.is_some_and(|previous| previous >= lane) {
@@ -926,6 +1049,9 @@ fn load(
         if height <= record.active_from {
             return Err(invalid(lane, "the lane is not active yet"));
         }
+        if merge_window_closed(record, height) {
+            return Err(invalid(lane, "the lane merge window has closed"));
+        }
         if record.merged.height.checked_add(1) != Some(merge.from) || merge.is_empty() {
             return Err(invalid(
                 lane,
@@ -935,6 +1061,13 @@ fn load(
         if merge.len() > u64::from(policy.max_merge_blocks) {
             return Err(invalid(lane, "the range exceeds max_merge_blocks"));
         }
+    }
+    let mut blocks = Vec::new();
+    for merge in merges {
+        let lane = merge.lane;
+        let record = lanes
+            .lane(lane)
+            .ok_or_else(|| invalid(lane, "no such lane"))?;
         if !source
             .execution_wait_for(lane, &merge.incarnation, merge.to, wait, request)
             .map_err(MergeError::Storage)?

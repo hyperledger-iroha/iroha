@@ -190,6 +190,7 @@ fn plan_record_matches(
         record.status == status
             && record.change_set == plan.change_set
             && record.notice == plan.notice
+            && record.support_window_blocks == std::num::NonZeroU64::MIN
     })
 }
 
@@ -384,6 +385,7 @@ pub(crate) fn retain_for_test(
             approved_height: 1,
             approved_ms: 0,
             notice,
+            support_window_blocks: std::num::NonZeroU64::MIN,
             attestations: Vec::new(),
         },
     );

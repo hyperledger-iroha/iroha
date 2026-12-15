@@ -40,6 +40,8 @@ def test_comparison_and_nonce_are_source_derived(verifier, item, original, alter
 @pytest.mark.parametrize(("item", "original", "alternate"), [
     ("dispatch", "direct::consume(state, Self::WIRE_ID, &self)?;", ""),
     ("dispatch", "*state.world.runtime_child_admin_state.get_mut() = Some(committed);", ""),
+    ("prepare", "if projection.spartan_cutover {", "if !projection.spartan_cutover {"),
+    ("prepare", "committed.policy.notice.support_window_blocks", "NonZeroU64::MIN"),
     ("prepare", "record.status = ChangeSetStatusV1::Cancelled(height);", ""),
     ("identity", "return Err(rejected(\"the Universal root uses SORA Parliament\"));", "unreachable!()"),
     ("sig", ".verify(&signed.signer, &bytes)", ".verify(&signed.signer, &[])"),

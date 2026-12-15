@@ -85,6 +85,9 @@ struct EncryptedNote {
 #[norito_schema(name = "iroha::private_settlement::WalletOutputKeysV1")]
 pub(super) struct Watch {
     pub(super) reservation: Digest32,
+    // Successful execution authenticates the delta. Only a certified pool
+    // cut authenticates where its outputs entered the tree.
+    pub(super) receipt: Option<Hash>,
     ciphertext: Vec<u8>,
 }
 
@@ -263,8 +266,10 @@ impl Pool {
         let pool = &mut self.frontier;
         if pool.route != delta.route
             || pool.pool_id != delta.pool_id
-            || (pool.root, pool.epoch) != (delta.old_root, delta.old_epoch)
-            || pool.epoch.checked_add(1) != Some(delta.new_epoch)
+            // A registered leg can outlive the admission window.
+            // Its certified anchor may precede the head it appends to.
+            || delta.anchor_epoch > pool.epoch
+            || (delta.anchor_epoch == pool.epoch && delta.anchor_root != pool.root)
             || delta.encrypted_outputs.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
             || delta.output_commitments.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
         {
@@ -318,10 +323,7 @@ impl Pool {
             pool.ommers = next.ommers;
             pool.root = next.root;
         }
-        if pool.root != delta.new_root {
-            return Err(Error::IncompleteHistory);
-        }
-        pool.epoch = delta.new_epoch;
+        pool.epoch = pool.epoch.checked_add(1).ok_or(Error::IncompleteHistory)?;
         Ok(())
     }
 }
@@ -346,8 +348,9 @@ impl FilePrivateSettlementWallet {
 
     /// Replay all pool receipts since the last verified checkpoint. On first use provide
     /// the canonical sorted activation commitments. Thereafter supply an empty funding slice.
-    /// Provide one key pair per expected local output in this suffix. Unmatched, duplicate
-    /// and incorrect keys abort the scan. A matched cover contributes no spendable note.
+    /// Supply one key pair per expected local output except for those already retained
+    /// by [`Self::watch_outputs`]. Unmatched, duplicate and incorrect keys abort the scan.
+    /// A matched cover contributes no spendable note.
     ///
     /// Independently select the current certified Global tip, especially after restoring
     /// a backup. The encrypted store cannot detect rollback of both it and its trust source.
@@ -416,11 +419,28 @@ impl FilePrivateSettlementWallet {
             let delta = cut
                 .verify_receipt(receipt)
                 .map_err(|_| Error::IncompleteHistory)?;
-            // A watched original must publish its new openings and consumed
-            // exclusions together through the SDK's verified cleanup path.
+            // Wait for original settlement cleanup. Then recover change at
+            // its actual leaf positions, including any intervening appends.
             let id = reservation_id(&receipt.manifest.proof_intent(), delta.leg_ordinal)?;
-            if state.watches.iter().any(|w| w.reservation == id) {
-                return Err(Error::IncompleteHistory);
+            if let Some(index) = state.watches.iter().position(|w| w.reservation == id) {
+                let watch = state.watches.swap_remove(index);
+                if watch.receipt != Some(Hash::new(norito::encode_canonical(receipt)?)) {
+                    return Err(Error::IncompleteHistory);
+                }
+                let reservations = &state.inputs.reservations;
+                let position = reservations
+                    .binary_search_by_key(&id, |row| row.id)
+                    .map_err(|_| Error::Binding)?;
+                for (recipient, pair) in self.watched(&reservations[position], &watch)? {
+                    if !delta
+                        .encrypted_outputs
+                        .iter()
+                        .any(|out| out.recipient == recipient)
+                        || keys.insert(recipient, pair).is_some()
+                    {
+                        return Err(Error::Binding);
+                    }
+                }
             }
             height = receipt.finalized_height;
             pool.advance(delta, &mut notes, &mut keys)?;
@@ -550,8 +570,8 @@ impl FilePrivateSettlementWallet {
     }
 
     /// Bind local output credentials to a staged leg before handing it to the prover.
-    /// On settlement they are replaced by the verified positive openings in the same
-    /// publication as consumption. Abort and withdrawal erase them with the reservation.
+    /// After verified consumption the next certified pool scan replaces them with the
+    /// positive openings. Abort and withdrawal erase them with the reservation.
     /// # Errors
     /// Missing pool checkpoint, late registration, changed or foreign key, or storage refusal.
     pub fn watch_outputs(
@@ -611,6 +631,7 @@ impl FilePrivateSettlementWallet {
         }
         state.watches.push(Watch {
             reservation: id,
+            receipt: None,
             ciphertext: self.encrypt(row, "outputs", &bytes)?,
         });
         self.publish(&lock, exists, &state)
@@ -634,65 +655,6 @@ impl FilePrivateSettlementWallet {
             })
             .collect::<Vec<_>>();
         receive_keys(&keys)
-    }
-
-    // The SDK has authenticated the original Finalize instruction, its exact
-    // public deltas and successful Global execution. Extend only a matching
-    // verified predecessor. A gap leaves the original outcome pending cleanup.
-    pub(super) fn reconcile_pool(
-        &self,
-        state: &mut State,
-        position: usize,
-        receipt: &VerifiedPrivateSettlementReceipt,
-        delta: &PrivateSettlementDeltaV1,
-    ) -> Result<(), Error> {
-        let row = &state.inputs.reservations[position];
-        let actual = receipt.receipt();
-        let key = PrivateSettlementPoolKeyV1 {
-            route: delta.route,
-            pool_id: delta.pool_id,
-        };
-        let watch = state.watches.iter().find(|w| w.reservation == row.id);
-        let Some(pool) = state
-            .pools
-            .iter_mut()
-            .find(|p| p.matches(actual.manifest.network_id, key))
-        else {
-            return if watch.is_some() {
-                Err(Error::IncompleteHistory)
-            } else {
-                Ok(())
-            };
-        };
-        if pool.height >= actual.finalized_height {
-            // An independent replay may have scanned this exact original already.
-            if watch.is_some()
-                || pool.frontier.epoch < delta.new_epoch
-                || (pool.frontier.epoch == delta.new_epoch && pool.frontier.root != delta.new_root)
-                || (pool.height == actual.finalized_height && pool.context != receipt.context_id())
-            {
-                return Err(Error::IncompleteHistory);
-            }
-            return Ok(());
-        }
-        let mut keys = watch
-            .map(|w| self.watched(row, w))
-            .transpose()?
-            .unwrap_or_default();
-        let mut notes = pool
-            .notes
-            .iter()
-            .map(|n| pool.open_note(self, n))
-            .collect::<Result<Vec<_>, _>>()?;
-        pool.advance(delta, &mut notes, &mut keys)?;
-        if !keys.is_empty() {
-            return Err(Error::Binding);
-        }
-        pool.height = actual.finalized_height;
-        pool.context = receipt.context_id();
-        pool.seal(self, notes)?;
-        state.watches.retain(|w| w.reservation != row.id);
-        Ok(())
     }
 }
 
@@ -738,7 +700,13 @@ impl State {
                     .reservations
                     .binary_search_by_key(&watch.reservation, |r| r.id)
                     .ok()
-                    .is_none_or(|i| self.inputs.reservations[i].pending.is_none())
+                    .is_none_or(|i| {
+                        let row = &self.inputs.reservations[i];
+                        !matches!(
+                            (&row.pending, row.completion, watch.receipt),
+                            (Some(_), None, None) | (None, Some(Completion::Consumed(_)), Some(_))
+                        )
+                    })
             {
                 return Err(Error::Binding);
             }

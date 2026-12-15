@@ -310,8 +310,12 @@ LIMIT_NAME = re.compile(
     r"(?:^|_)(?:MAX|MAXIMUM)(?:_|$)|LIMIT|BUDGET|CEILING|OVERHEAD|RESERVE"
     r"|(?:^|_)CAP(?:ACITY)?(?:_|$)"
 )
+# An unassigned const generic ends at a comma or closing angle bracket. It
+# can share its name with a real limit in the same file.
+_NOT_CONST_PARAMETER = r"(?!\s*[A-Za-z_][A-Za-z_0-9]*\s*[,>])"
 CONST_DEFINITION = re.compile(
-    r"(?:^|[{;])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:",
+    r"(?:^|[{;])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:"
+    + _NOT_CONST_PARAMETER,
     re.MULTILINE,
 )
 # An immutable `static` is a limit written another way and is scanned like a constant.
@@ -3518,7 +3522,9 @@ def definition_spans(source: str, symbol: str) -> list:
     return list(_all_definition_spans(source).get(symbol, ()))
 
 
-_ITEM_DEFINITION = re.compile(r"\b(?:const|static)\s+([A-Za-z_][A-Za-z_0-9]*)\s*:")
+_ITEM_DEFINITION = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z_0-9]*)\s*:" + _NOT_CONST_PARAMETER
+)
 
 
 def _all_definition_spans(source: str) -> dict:

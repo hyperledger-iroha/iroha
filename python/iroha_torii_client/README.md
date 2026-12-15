@@ -484,12 +484,25 @@ proof reads require the exact validator operator identity; capsule reads and
 approval submission require the exact governed auditor identity. Bundle status
 and receipt reads are public and expose only the protocol allowlist.
 
+Committee and retained proof responses carry `proof` as a standard padded
+Base64 string. The client enforces the 8 MiB decoded proof limit and the
+32 MiB response limit, and passes the original JSON to native verification.
+
+For a retained leg, prepare a `RETAINED_PROOF` request with the final manifest
+and its complete availability certificate, or a `RETAINED_CAPSULE` request
+that also includes the current audit policy. Point the client at the committee
+endpoint holding the share. Call `private_settlement_retained_proof_v1` with
+`validator_signing_context` or `private_settlement_retained_capsule_v1` with
+`auditor_signing_context`. Each signs the exact request bytes and requires
+the native verifier to bind the response to those bytes, the network, and
+the requested payload digest before returning it.
+
 Prepared requests are operation-bound and retained in erasable buffers. Their
 representations and all transport errors redact bodies. Restricted responses
 remain opaque, bounded, strict UTF-8 JSON; unexpected fields, identifier
 substitution, redirects, compressed responses, and noncanonical hash literals
-fail closed. The network must still have the governed feature activated and
-the audited proof profile available. This SDK surface is not evidence that a
+fail closed. New admissions require the governed feature and proof profile.
+Signed custody remains readable through its retention height after admissions close. This SDK surface is not evidence that a
 deployment has passed the independent audit or production qualification gates.
 
 ## SORA Parliament V1

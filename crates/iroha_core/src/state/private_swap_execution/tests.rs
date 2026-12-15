@@ -64,7 +64,8 @@ use crate::{
             PrivateSettlementFinalizationReferenceV1, PrivateSettlementGlobalStateOutcomeV1,
             PrivateSettlementGlobalStateV1, prepare_barrier_from_receipt_v1,
             tests::{
-                install_private_settlement_authority_fixture, world_from_private_settlement_state,
+                appended_head_v1, install_private_settlement_authority_fixture,
+                world_from_private_settlement_state,
             },
         },
     },
@@ -771,7 +772,7 @@ fn settle(fixture: PricedCoreFixtureV1, order: [usize; 2]) -> TestLedgerV1 {
         assert!(ran.result.is_err());
     }
 
-    // Block 20: the sponsor registers. Eighteen resource locks, one pool-head
+    // At block 20 the sponsor takes sixteen resource locks, one swap-head
     // lock, one owner count and no entry in the ordinary expiry index.
     register_bundle(&mut harness, 20, 1, &barrier);
     {
@@ -914,9 +915,10 @@ fn settle(fixture: PricedCoreFixtureV1, order: [usize; 2]) -> TestLedgerV1 {
             settled.notes.pools[&key], before_registration.notes.pools[&key],
             "the note frontier advanced"
         );
+        let appended = appended_head_v1(&registered.notes.pools[&key], delta);
         assert_eq!(
             transaction.private_settlement_pool_head_v1(delta.route, delta.pool_id),
-            Some((delta.new_epoch, delta.new_root))
+            Some(appended)
         );
         let reference = PrivateSettlementFinalizationReferenceV1 {
             bundle_id: bundle_id.0,
@@ -927,8 +929,8 @@ fn settle(fixture: PricedCoreFixtureV1, order: [usize; 2]) -> TestLedgerV1 {
         assert_eq!(
             settled.notes.roots.get(&PrivateSettlementRootKeyV1 {
                 pool: key,
-                epoch: delta.new_epoch,
-                root: delta.new_root,
+                epoch: appended.0,
+                root: appended.1,
             }),
             Some(&PrivateSettlementRootProvenanceV1::Settlement(reference))
         );
@@ -1571,7 +1573,7 @@ fn expiry_is_inclusive_and_release_frees_exactly_the_registered_locks() {
         }
         other => panic!("unexpected bundle state: {other:?}"),
     }
-    // The bystander keeps its eighteen locks and its pool head; the released
+    // The bystander keeps its sixteen resource locks and its swap head. The released
     // bundle moved no note pool, no replay key and no pool head.
     assert_eq!(
         lock_indexes(&transaction),
@@ -1684,8 +1686,9 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
         .barrier(&harness.model, &market, &BarrierSpecV1::new(1));
     let priced_id = priced.manifest.intent.bundle_id;
     assert_ne!(priced_id.0, ordinary.manifest.bundle_id);
-    // The priced bundle holds the heads of the two note pools the ordinary
-    // settlement spends from.
+    // The priced bundle is registered on the two note pools the ordinary
+    // settlement spends from. Both families hold their own nullifier, output and
+    // recipient rows in the note pools. The priced bundle also holds its swap head.
     register_bundle(&mut harness, CONTEXT_HEIGHT, 0, &priced);
     let held = harness.model.clone();
     let held_indexes = (
@@ -1702,21 +1705,40 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
     });
     let abort = |reason| AbortAtomicPrivateSettlementV1::new(ordinary.manifest.clone(), reason);
 
-    // Register: the ordinary barrier finds the note-pool heads locked.
+    // Register: the ordinary barrier registers beside the priced bundle on
+    // the same pools, adds only its own rows, and leaves every priced row,
+    // lock count and pool head as it was.
+    let assert_priced_rows_held =
+        |after: &TestLedgerV1, indexes: &(BTreeMap<Hash, usize>, usize)| {
+            assert_eq!(after.bundles, held.bundles);
+            assert_eq!(after.head_locks, held.head_locks);
+            assert_eq!(after.swap_pools, held.swap_pools);
+            assert_eq!(after.transitions, held.transitions);
+            assert_eq!(after.notes.pools, held.notes.pools);
+            assert_eq!(after.notes.roots, held.notes.roots);
+            assert_eq!(after.notes.nullifiers, held.notes.nullifiers);
+            assert_eq!(after.notes.outputs, held.notes.outputs);
+            for (key, record) in &held.notes.staged_locks {
+                assert_eq!(after.notes.staged_locks.get(key), Some(record));
+            }
+            assert_eq!(
+                indexes.0.get(&priced_id.0),
+                Some(&PRICED_SETTLEMENT_RESOURCE_LOCKS_V1)
+            );
+            assert!(indexes.0.contains_key(&ordinary.manifest.bundle_id));
+        };
     {
         let mut block = harness.state.block(header(CONTEXT_HEIGHT));
         let (accepted, after, indexes) =
             ordinary_carrier_changes(&mut block, &harness.fixture, register.clone());
-        assert!(!accepted);
-        assert_in_step(&after, &held);
-        assert_eq!(indexes, held_indexes);
+        assert!(accepted);
+        assert_priced_rows_held(&after, &indexes);
         let mut transaction = block.transaction();
-        assert!(
-            transaction
-                .apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[])
-                .is_err()
+        assert_eq!(
+            transaction.apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[]),
+            Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
         );
-        assert_in_step(&tables(&transaction), &held);
+        assert_priced_rows_held(&tables(&transaction), &lock_indexes(&transaction));
     }
     // Finalize: there is no ordinary registration to finalize.
     {
@@ -1802,7 +1824,10 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
         assert_in_step(&tables(&transaction), &held);
     }
 
-    // The priced bundle completes; the ordinary bundle's parents are then stale.
+    // The priced bundle completes and appends its outputs to both note pools.
+    // The ordinary barrier stays anchored at the heads it was proved against,
+    // which remain retained inside the window, so it still registers without
+    // a new proof, adds only its own rows and moves no head.
     let commits = [0, 1].map(|leg| harness.fixture.commit(&priced, leg, [0, 1, 2]));
     assert!(!record_commit(
         &mut harness,
@@ -1818,12 +1843,22 @@ fn no_ordinary_carrier_acts_on_a_priced_bundle() {
     ));
     let mut block = harness.state.block(header(CONTEXT_HEIGHT + 2));
     let mut transaction = block.transaction();
-    assert!(
-        transaction
-            .apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[])
-            .is_err()
+    let settled = tables(&transaction);
+    assert_in_step(&settled, &harness.model);
+    assert_eq!(
+        transaction.apply_private_settlement_prepare_locks_v1(&ordinary_barrier, &[]),
+        Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
-    assert_in_step(&tables(&transaction), &harness.model);
+    let registered = tables(&transaction);
+    assert_eq!(registered.notes.pools, settled.notes.pools);
+    assert_eq!(registered.notes.roots, settled.notes.roots);
+    assert_eq!(registered.notes.outputs, settled.notes.outputs);
+    assert_eq!(registered.bundles, settled.bundles);
+    assert!(
+        lock_indexes(&transaction)
+            .0
+            .contains_key(&ordinary.manifest.bundle_id)
+    );
 }
 
 #[test]
@@ -2282,8 +2317,8 @@ fn rotated_governance(
 }
 
 /// A note pool's governance rotates only after the height at which a priced
-/// completion applied a leg to it, as after an ordinary receipt: the head lock
-/// excludes it while the registration is live, the completing height refuses
+/// completion applied a leg to it, as after an ordinary receipt: reserved
+/// outputs exclude it while the registration is live, the completing height refuses
 /// it, and one height later it applies.
 #[test]
 fn a_note_pool_rotates_only_after_the_height_of_its_priced_completion() {
@@ -2505,12 +2540,21 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
     let stores: Vec<_> = (0..6)
         .map(|_| tempfile::tempdir().expect("tempdir"))
         .collect();
+    let members: Vec<_> = stores
+        .iter()
+        .enumerate()
+        .map(|(i, root)| {
+            let signer = PrivateSettlementPhaseSignerV1::new(keys[i / 3][i % 3].clone())
+                .expect("phase signer");
+            (open_store(root.path()), signer)
+        })
+        .collect();
     let certified = certify_payments(
         &fixture,
         &mut evidence,
         &audits,
         &harness.state,
-        &stores,
+        &members,
         PREPARE_HEIGHT,
         keys,
     );
@@ -2541,19 +2585,18 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
             &audits[0],
             &certified[0],
             &view,
-            stores[0].path(),
+            &members[0],
             PREPARE_HEIGHT,
         );
 
+        let mut members = members.into_iter();
         [0_usize, 1].map(|leg| {
             let authority = priced_authority_for_leg_v1(&evidence.authorities, &routes, leg)
                 .expect("leg authority");
             let request = evidence.request(leg);
             let votes = [0_usize, 1, 2].map(|member| {
                 let root = stores[leg * 3 + member].path();
-                let store = open_store(root);
-                let signer = PrivateSettlementPhaseSignerV1::new(keys[leg][member].clone())
-                    .expect("phase signer");
+                let (store, signer) = members.next().expect("availability issuer");
                 assert!(authority.validators.contains(signer.peer_id()));
                 if member == 0 && quote_keys.is_some() {
                     let foreign =
@@ -2591,7 +2634,10 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                         PREPARE_HEIGHT,
                     )
                 };
+                // The invalid approvals and certificates above must fail before reuse.
+                assert_eq!(store.priced_prepare_proof_hits_v1(), 0);
                 let vote = prepare().expect("a member's priced Prepare vote");
+                assert_eq!(store.priced_prepare_proof_hits_v1(), 1);
                 assert_custody_files(root, &["apl1", "apq1", "apw1"]);
                 if leg == 0 && member == 0 {
                     for extension in ["apl1", "apw1"] {
@@ -2599,7 +2645,9 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                             assert_eq!(prepare(), Err(PrivateSettlementCommitteeErrorV1::Rejected));
                         });
                     }
+                    assert_eq!(store.priced_prepare_proof_hits_v1(), 1);
                     assert_eq!(prepare(), Ok(vote.clone()));
+                    assert_eq!(store.priced_prepare_proof_hits_v1(), 2);
                     assert_custody_files(root, &["apl1", "apq1", "apw1"]);
                 }
                 let staged = store
@@ -2622,6 +2670,23 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                     Err(PrivateSettlementPhaseErrorV1),
                     "a staged Prepare alone cannot authorize Commit"
                 );
+                if leg == 0 && member == 0 {
+                    // Reopening keeps both objects and the stage, but no proof verdict.
+                    drop(store);
+                    let cold = open_store(root);
+                    assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
+                    assert_eq!(
+                        signer.priced_prepare_vote(
+                            &view,
+                            &cold,
+                            &request,
+                            &certified[leg],
+                            PREPARE_HEIGHT,
+                        ),
+                        Ok(vote.clone())
+                    );
+                    assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
+                }
                 vote
             });
             if quote_keys.is_some() {
@@ -2906,9 +2971,10 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
     for (index, delta) in barrier.deltas.iter().enumerate() {
         let key = market.sides[index].key();
         assert_ne!(settled.notes.pools[&key], registered.notes.pools[&key]);
+        let appended = appended_head_v1(&registered.notes.pools[&key], delta);
         assert_eq!(
             transaction.private_settlement_pool_head_v1(delta.route, delta.pool_id),
-            Some((delta.new_epoch, delta.new_root))
+            Some(appended)
         );
         let reference = PrivateSettlementFinalizationReferenceV1 {
             bundle_id: bundle_id.0,
@@ -2919,8 +2985,8 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
         assert_eq!(
             settled.notes.roots.get(&PrivateSettlementRootKeyV1 {
                 pool: key,
-                epoch: delta.new_epoch,
-                root: delta.new_root,
+                epoch: appended.0,
+                root: appended.1,
             }),
             Some(&PrivateSettlementRootProvenanceV1::Settlement(reference))
         );

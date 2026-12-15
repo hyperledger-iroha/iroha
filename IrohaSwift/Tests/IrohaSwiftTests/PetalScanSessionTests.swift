@@ -360,21 +360,20 @@ final class PetalScanSessionTests: XCTestCase {
         XCTAssertNotNil(session.push(try cameraFrame(encoder, 0), nowMilliseconds: 0).progress.meta)
         let second = session.push(try cameraFrame(encoder, 1), nowMilliseconds: 900)
         XCTAssertNotNil(second.progress.meta)
-        // the beacon frame's 20 atoms and frame 1's 21, each with 16 more from the turn lanes
+        // Frame 0's 19 atoms and frame 1's 20 each gain 16 from the turn lanes.
         XCTAssertEqual(second.turned, "0123")
-        XCTAssertEqual(second.progress.rank, (20 + 16) + (21 + 16))
+        XCTAssertEqual(second.progress.rank, (19 + 16) + (20 + 16))
         let third = session.push(try cameraFrame(encoder, 2), nowMilliseconds: 1_800)
         XCTAssertNotNil(third.progress.meta, "steady progress keeps the idle timer alive")
-        // 2.5 s after the start the stream is dropped before the frame is read;
-        // frame 3 carries no beacon, so its atoms wait for the next one.
+        // The absolute timeout drops the old atoms. Frame 3 immediately reacquires a field beacon.
         let fourth = session.push(try cameraFrame(encoder, 3), nowMilliseconds: 2_500)
         XCTAssertEqual(fourth.lanes, "D0123")
-        XCTAssertNil(fourth.progress.meta)
-        XCTAssertEqual(fourth.progress.rank, 0)
+        XCTAssertEqual(fourth.progress.meta, encoder.meta)
+        XCTAssertEqual(fourth.progress.rank, 20 + 16)
         XCTAssertEqual(fourth.turned, "0123", "a reset forgets the turn lanes tried")
         let fifth = session.push(try cameraFrame(encoder, 4), nowMilliseconds: 2_600)
         XCTAssertEqual(fifth.progress.meta, encoder.meta)
-        XCTAssertEqual(fifth.progress.rank, (21 + 16) + (20 + 16), "buffered atoms of frame 3 join the restarted stream")
+        XCTAssertEqual(fifth.progress.rank, (20 + 16) + (19 + 16))
     }
 
     func testLocatedCountsCodesThatWereSeenButCouldNotBeRead() throws {
@@ -396,12 +395,39 @@ final class PetalScanSessionTests: XCTestCase {
         var session = PetalScanSession()
         let outcome = session.push(try PetalLuma(width: 512, height: 512, pixels: pixels), nowMilliseconds: 0)
         XCTAssertEqual(outcome.error, .noOrientation)
+        XCTAssertEqual(outcome.phase, .synchronizing)
         XCTAssertEqual(session.stats.located, 1)
         XCTAssertEqual(session.stats.readable, 0)
         // a frame with no code at all is not "located"
         _ = session.push(try PetalLuma(width: 320, height: 240), nowMilliseconds: 100)
         XCTAssertEqual(session.stats.located, 1)
         XCTAssertEqual(session.stats.frames, 2)
+    }
+
+    func testScanFeedbackFollowsRankAndResetsTimersOnStreamChange() throws {
+        let first = try PetalStreamEncoder(payload: Support.payload(4_000, seed: 3), kind: 1)
+        let next = try PetalStreamEncoder(payload: Support.payload(5_000, seed: 3), kind: 2)
+        var session = PetalScanSession(limits: PetalScanLimits(absoluteTimeoutMilliseconds: 2_000))
+        let blank = try PetalLuma(width: 320, height: 240)
+        let image = try cameraFrame(first, 1)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 0).phase, .searching)
+        let lock = session.push(image, nowMilliseconds: 10)
+        XCTAssertEqual(lock.phase, .receiving)
+        XCTAssertEqual(lock.progress.sourceAtoms, first.meta.sourceAtoms)
+        XCTAssertEqual(session.push(image, nowMilliseconds: 1_509).phase, .receiving)
+        let stalled = session.push(image, nowMilliseconds: 1_510)
+        XCTAssertEqual(stalled.phase, .stalled)
+        XCTAssertTrue(stalled.phase.guidance.contains("angle"))
+        XCTAssertEqual(session.push(try cameraFrame(first, 2), nowMilliseconds: 1_550).phase, .receiving)
+        _ = session.push(try cameraFrame(next, 0), nowMilliseconds: 1_600)
+        let switched = session.push(try cameraFrame(next, 1), nowMilliseconds: 1_650)
+        XCTAssertEqual(switched.progress.meta, next.meta)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 3_149).phase, .receiving)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 3_150).phase, .stalled)
+        session.reset()
+        let small = try PetalStreamEncoder(payload: Support.payload(100, seed: 3), kind: 3)
+        XCTAssertEqual(session.push(try cameraFrame(small, 0), nowMilliseconds: 3_200).phase, .complete)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 4_800).phase, .complete)
     }
 
     func testUnreadableFramesDoNotDisturbProgress() throws {

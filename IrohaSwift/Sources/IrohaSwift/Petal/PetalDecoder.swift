@@ -82,10 +82,10 @@ public struct PetalDecodedFrame: Equatable, Sendable {
         d.flatMap { PetalStream.parseDLane($0.data) }
     }
 
-    /// The beacon, when lane `D` decoded on a beacon frame.
+    /// The checked beacon from lane `D` or the rotating field lane.
     public var beacon: PetalBeacon? {
         if case .beacon(let beacon) = dLane { return beacon }
-        return nil
+        return atomPackets.lazy.compactMap(\.beacon).first
     }
 
     /// Atom packets from every lane that decoded: the field lanes in sector
@@ -102,13 +102,12 @@ public struct PetalDecodedFrame: Equatable, Sendable {
     }
 
     /// Offers everything this frame carries to `assembler`.
-    public func feed(_ assembler: inout PetalStreamAssembler) {
-        if let lane = dLane { assembler.push(dLane: lane) }
-        for lane in PetalLane.fields {
-            if let result = self.lane(lane), let packet = PetalStream.parseAtomLane(lane, data: result.data) {
-                assembler.push(atoms: packet)
-            }
-        }
+    /// Returns false when a checked beacon identifies a stream the assembler declined.
+    @discardableResult
+    public func feed(_ assembler: inout PetalStreamAssembler) -> Bool {
+        let ring: PetalBeacon?
+        if case .beacon(let beacon) = dLane { ring = beacon } else { ring = nil }
+        return assembler.push(ring: ring, packets: atomPackets)
     }
 }
 
@@ -191,7 +190,7 @@ public enum PetalDecoder {
     /// and returns the first that reads. For each, the orientation hypotheses
     /// (four quarter turns, optionally mirrored) are ranked by the ring gates;
     /// lane `D` is tried under the best three whose gate score is at least
-    /// 0.2, then the field lanes under the best four.
+    /// 0.2, then the field lanes under all ranked orientations.
     ///
     /// - Throws: ``PetalDecodeError/unsupportedImage`` for unusable sizes,
     ///   ``PetalDecodeError/noFinders`` when no code is visible and
@@ -452,7 +451,7 @@ public enum PetalDecoder {
 
     /// Reads one finder candidate: ranks its orientation hypotheses by gate
     /// score, tries lane `D` under the best three whose gate score is at least
-    /// 0.2, then the field lanes under the best four.
+    /// 0.2, then the field lanes under all ranked orientations.
     static func decodeCandidate(
         _ image: PetalLumaView,
         _ options: PetalDecodeOptions,
@@ -502,7 +501,7 @@ public enum PetalDecoder {
         //    distortion can hide both lane D and the field from a plain pose, so the distortion
         //    is searched under the best orientation whose gates line up even when its plain
         //    pose reads nothing.
-        for (index, candidate) in ranked.prefix(4).enumerated() {
+        for (index, candidate) in ranked.enumerated() {
             let inferred = inferredCorner(candidate.rotation, candidate.mirrored)
             guard let plain = readFieldAt(image, candidate.destination, distortion: 0.0, inferred: inferred) else {
                 continue

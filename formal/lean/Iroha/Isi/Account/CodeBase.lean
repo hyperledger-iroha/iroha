@@ -94,8 +94,6 @@ structure State where
   capParameter : Option Nat
   /-- Pointer width for checked usize arithmetic, either 32 or 64 on supported peers. -/
   pointerMax : Nat
-  /-- Local allocator capacity for the assembled Vec at finalization. -/
-  reserveCapacity : Nat
   c10Marked : Bool
   cycleCeiling : Nat
   budget : Nat

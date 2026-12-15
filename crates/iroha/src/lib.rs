@@ -33,6 +33,8 @@ pub use error::{
 pub use iroha_crypto as crypto;
 pub use iroha_data_model as data_model;
 pub use iroha_executor_data_model as executor_data_model;
+/// QR rendering and unsigned network-bound payment requests.
+pub use iroha_torii_shared::qr;
 
 #[cfg(test)]
 mod frame_identity_tests;

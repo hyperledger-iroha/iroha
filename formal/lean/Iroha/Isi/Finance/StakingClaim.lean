@@ -221,6 +221,8 @@ isi "iroha.instruction.v1::staking::ClaimPublicLaneRewards" where
     "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub(super) fn owner_in_world(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn collect_pending_fee_evidence_records(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn pending_fee_evidence_fits(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::fn pending_proof_len(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::fn encoded_pending_proof_len(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>"]
   model := claim
   characterization := [claim_ok]

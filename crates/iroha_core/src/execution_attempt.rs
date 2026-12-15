@@ -887,6 +887,160 @@ pub(crate) fn vm_attempt_error_with_rejection<E>(
     }
 }
 
+/// Reserve room for `additional` more elements of an execution buffer.
+///
+/// The caller bounds `additional` by committed state or validated input first, so
+/// the request size is the same on every node. Whether the allocator grants it is
+/// this node's capacity: a refusal is [`ExecutionDeferral::AllocationUnavailable`],
+/// never a completed rejection.
+pub(crate) fn reserve_for_execution<T, E>(
+    buffer: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), ExecutionAttemptError<E>> {
+    if execution_reservation_refused() || buffer.try_reserve_exact(additional).is_err() {
+        return Err(ExecutionAttemptError::Deferred(
+            ExecutionDeferral::AllocationUnavailable.into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_EXECUTION_RESERVATIONS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test on this thread stands in for an exhausted allocator.
+#[cfg(test)]
+fn execution_reservation_refused() -> bool {
+    REFUSE_EXECUTION_RESERVATIONS.with(std::cell::Cell::get)
+}
+
+/// Production builds ask only the allocator.
+#[cfg(not(test))]
+const fn execution_reservation_refused() -> bool {
+    false
+}
+
+/// Wire query errors cannot own a local decoder scope. Retain the first
+/// refusal only during a synchronous execution, never during Torii paging.
+#[derive(Default)]
+enum QueryAttempt {
+    #[default]
+    Inactive,
+    Active,
+    Refused(ExecutionDeferred),
+}
+
+thread_local! {
+    static QUERY_ATTEMPT: std::cell::Cell<QueryAttempt> = const { std::cell::Cell::new(QueryAttempt::Inactive) };
+}
+
+/// Save the original execution owner before projecting into the query API.
+pub(crate) fn query_deferral(
+    owner: ExecutionDeferred,
+) -> iroha_data_model::query::error::QueryExecutionFail {
+    QUERY_ATTEMPT.with(|slot| {
+        slot.set(match slot.take() {
+            QueryAttempt::Active => QueryAttempt::Refused(owner),
+            previous => previous,
+        });
+    });
+    iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+}
+
+/// Classify a query buffer reservation whose size the caller bounded first.
+///
+/// Query helpers return `QueryExecutionFail`, which has no local variant, so a
+/// refusal is recorded for the enclosing [`QueryAllocationScope`]: that
+/// scope turns the resulting rejection into
+/// [`ExecutionDeferral::AllocationUnavailable`]. Outside a scope (Torii paging)
+/// the caller still sees `CapacityLimit`.
+pub(crate) fn query_reservation(
+    reserved: Result<(), std::collections::TryReserveError>,
+) -> Result<(), iroha_data_model::query::error::QueryExecutionFail> {
+    query_allocation(|| reserved.ok())
+}
+
+/// Perform a bounded query allocation and retain physical refusal for its execution owner.
+pub(crate) fn query_allocation<T>(
+    allocate: impl FnOnce() -> Option<T>,
+) -> Result<T, iroha_data_model::query::error::QueryExecutionFail> {
+    if !execution_reservation_refused()
+        && let Some(value) = allocate()
+    {
+        return Ok(value);
+    }
+    Err(query_deferral(
+        ExecutionDeferral::AllocationUnavailable.into(),
+    ))
+}
+
+/// Track physical and decoder refusals in one synchronous query on this thread.
+///
+/// Guest queries can run deep in contract execution. Keep the validated
+/// request and the response in the caller's frame, without passing either
+/// through a closure or an extra layer of result storage.
+#[must_use = "finish the scope before interpreting the query result"]
+pub(crate) struct QueryAllocationScope {
+    previous: QueryAttempt,
+    // Restoration must happen on the thread that entered the scope.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl QueryAllocationScope {
+    /// Start an independent observation, saving the enclosing scope.
+    pub(crate) fn enter() -> Self {
+        Self {
+            previous: QUERY_ATTEMPT.with(|slot| slot.replace(QueryAttempt::Active)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Prevent publishing a fallback or rejection after a local refusal.
+    /// Keep any existing typed deferral and its original owner.
+    pub(crate) fn finish<T, E>(self, result: &mut Result<T, ExecutionAttemptError<E>>) {
+        let observed = QUERY_ATTEMPT.with(std::cell::Cell::take);
+        drop(self);
+        if let QueryAttempt::Refused(owner) = observed
+            && !matches!(result, Err(ExecutionAttemptError::Deferred(_)))
+        {
+            *result = Err(ExecutionAttemptError::Deferred(owner));
+        }
+    }
+}
+
+impl Drop for QueryAllocationScope {
+    fn drop(&mut self) {
+        QUERY_ATTEMPT.with(|slot| slot.set(std::mem::take(&mut self.previous)));
+    }
+}
+
+/// Apply the same refusal rule to scratch shared by queries and instructions.
+pub(crate) fn with_query_allocation_scope<T, E>(
+    run: impl FnOnce() -> Result<T, ExecutionAttemptError<E>>,
+) -> Result<T, ExecutionAttemptError<E>> {
+    let scope = QueryAllocationScope::enter();
+    let mut result = run();
+    scope.finish(&mut result);
+    result
+}
+
+/// Run `body` while every [`reserve_for_execution`] on this thread is refused.
+#[cfg(test)]
+pub(crate) fn with_refused_execution_reservations<R>(body: impl FnOnce() -> R) -> R {
+    /// Restores the previous seam state even if `body` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFUSE_EXECUTION_RESERVATIONS.with(|refused| refused.set(self.0));
+        }
+    }
+    let _restore = Restore(REFUSE_EXECUTION_RESERVATIONS.with(|refused| refused.replace(true)));
+    body()
+}
+
 impl crate::state::WorldTransaction<'_, '_> {
     /// Retain the first original local retry owner at the common mutation boundary.
     /// This journal field has no serialization or monetary authority.
@@ -898,6 +1052,20 @@ impl crate::state::WorldTransaction<'_, '_> {
     /// Keep the first retry owner without constructing a diagnostic that a caller discards.
     pub(crate) fn record_execution_deferral(&self, reason: impl Into<ExecutionDeferred>) {
         self.execution_deferral.borrow_mut().record(reason);
+    }
+
+    /// Reserve a committed-bounded instruction buffer, deferring on allocator refusal.
+    ///
+    /// See [`reserve_for_execution`]. A refusal records this transaction's retry
+    /// owner, so the instruction error returned here cannot be published as a
+    /// rejection.
+    pub(crate) fn reserve_for_execution<T>(
+        &self,
+        buffer: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+        reserve_for_execution(buffer, additional)
+            .map_err(|error| self.attempt_error_to_instruction_error(error))
     }
 
     /// Bridge an ISI-owned signature while keeping its original local refusal.
@@ -1095,6 +1263,117 @@ mod tests {
             };
             assert_eq!(original.reason(), expected);
         }
+    }
+
+    #[test]
+    fn query_reservation_refusal_defers_only_inside_a_guest_query_scope() {
+        use iroha_data_model::query::error::QueryExecutionFail;
+        let mut buffer: Vec<u64> = Vec::new();
+        assert!(super::query_reservation(buffer.try_reserve_exact(8)).is_ok());
+        let refused = super::with_refused_execution_reservations(|| {
+            super::query_reservation(buffer.try_reserve_exact(8))
+        });
+        assert_eq!(
+            refused,
+            Err(QueryExecutionFail::CapacityLimit),
+            "outside a guest scope the paging caller keeps its own status"
+        );
+        let scoped: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| {
+                super::with_refused_execution_reservations(|| {
+                    super::query_reservation(buffer.try_reserve_exact(8))
+                })?;
+                Ok(())
+            });
+        let Err(super::ExecutionAttemptError::Deferred(original)) = scoped else {
+            panic!("an allocator refusal inside a guest query cannot become a rejection");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::AllocationUnavailable
+        );
+        let deterministic: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| Err(QueryExecutionFail::NotFound.into()));
+        assert!(matches!(
+            deterministic,
+            Err(super::ExecutionAttemptError::Rejected(
+                QueryExecutionFail::NotFound
+            ))
+        ));
+        let outer: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| {
+                let inner: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+                    super::with_query_allocation_scope(|| {
+                        let _ = super::with_refused_execution_reservations(|| {
+                            super::query_reservation(buffer.try_reserve_exact(8))
+                        });
+                        Ok(())
+                    });
+                assert!(
+                    matches!(inner, Err(super::ExecutionAttemptError::Deferred(_))),
+                    "a swallowed allocation error cannot publish a guest-visible fallback result"
+                );
+                Err(QueryExecutionFail::NotFound.into())
+            });
+        assert!(
+            matches!(outer, Err(super::ExecutionAttemptError::Rejected(_))),
+            "an inner scope's refusal does not leak into its parent"
+        );
+    }
+
+    #[test]
+    fn query_allocation_scope_restores_after_unwind_and_keeps_the_first_owner() {
+        let outer = super::QueryAllocationScope::enter();
+        let _ = super::query_allocation::<()>(|| None);
+        let unwound = std::panic::catch_unwind(|| {
+            let _inner = super::QueryAllocationScope::enter();
+            panic!("leave a nested query before it reports a result");
+        });
+        assert!(unwound.is_err());
+        let mut fallback: Result<(), super::ExecutionAttemptError<()>> = Ok(());
+        outer.finish(&mut fallback);
+        assert!(matches!(
+            fallback,
+            Err(super::ExecutionAttemptError::Deferred(_))
+        ));
+
+        let scope = super::QueryAllocationScope::enter();
+        let _ = super::query_allocation::<()>(|| None);
+        let mut original: Result<(), super::ExecutionAttemptError<()>> =
+            Err(super::ExecutionAttemptError::Deferred(
+                super::ExecutionDeferral::ActiveMemoryCapacity.into(),
+            ));
+        scope.finish(&mut original);
+        let Err(super::ExecutionAttemptError::Deferred(reason)) = original else {
+            panic!("the original deferral must survive");
+        };
+        assert_eq!(
+            reason.reason(),
+            super::ExecutionDeferral::ActiveMemoryCapacity
+        );
+    }
+
+    #[test]
+    fn execution_reservation_refusal_defers_and_success_reserves() {
+        let mut buffer: Vec<u64> = Vec::new();
+        super::reserve_for_execution::<u64, String>(&mut buffer, 16)
+            .expect("an available allocator grants a bounded reservation");
+        assert!(buffer.capacity() >= 16);
+        let mut refused: Vec<u64> = Vec::new();
+        let error = super::with_refused_execution_reservations(|| {
+            super::reserve_for_execution::<u64, String>(&mut refused, 16)
+        })
+        .expect_err("the seam stands in for an exhausted allocator");
+        let super::ExecutionAttemptError::Deferred(original) = error else {
+            panic!("allocator refusal cannot become a completed rejection");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::AllocationUnavailable
+        );
+        assert_eq!(refused.capacity(), 0);
+        super::reserve_for_execution::<u64, String>(&mut refused, 1)
+            .expect("the seam restores the allocator after its scope");
     }
 
     #[test]

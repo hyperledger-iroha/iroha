@@ -312,6 +312,20 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
     accounts: ApsSettlementAccountsV1,
     padding: PrivateSettlementCapsulePaddingV1,
 ) -> ApsSidecarMaterialFixtureV1 {
+    aps_sidecar_material_fixture_for_payment_v1(min_approvals, ordinal, accounts, padding, 0)
+}
+
+/// Build a payment on the same fixture route, pool and anchor. Each call generates
+/// auditor encryption keys, so callers cannot assume matching policy digests.
+/// A different payment seed selects fresh input notes, nullifiers, view keys and bundle terms.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_for_payment_v1(
+    min_approvals: u8,
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    payment_seed: u8,
+) -> ApsSidecarMaterialFixtureV1 {
     assert!((1..=2).contains(&min_approvals));
     let mut additional_auditors = Vec::new();
     if min_approvals == 2 {
@@ -327,7 +341,13 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
             hybrid: additional_hybrid,
         });
     }
-    aps_sidecar_material_fixture_with_auditors_v1(ordinal, accounts, padding, additional_auditors)
+    sidecar_material(
+        ordinal,
+        accounts,
+        padding,
+        additional_auditors,
+        payment_seed,
+    )
 }
 
 /// Seal a fixture for a unanimous policy containing the primary auditor and
@@ -338,6 +358,16 @@ pub fn aps_sidecar_material_fixture_with_auditors_v1(
     accounts: ApsSettlementAccountsV1,
     padding: PrivateSettlementCapsulePaddingV1,
     additional_auditors: Vec<ApsAuditorCredentialV1>,
+) -> ApsSidecarMaterialFixtureV1 {
+    sidecar_material(ordinal, accounts, padding, additional_auditors, 0)
+}
+
+fn sidecar_material(
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    additional_auditors: Vec<ApsAuditorCredentialV1>,
+    payment_seed: u8,
 ) -> ApsSidecarMaterialFixtureV1 {
     let min_approvals = u8::try_from(additional_auditors.len() + 1).expect("fixture auditor count");
     assert!(ordinal < 2);
@@ -458,7 +488,7 @@ pub fn aps_sidecar_material_fixture_with_auditors_v1(
     .expect("restricted pool governance");
     let input_spending_secrets = [[0x81; 32], [0x82; 32]];
     let output_spending_secrets = [[0x91; 32], [0x92; 32], [0x93; 32]];
-    let output_view_secrets = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
+    let output_view_secrets = [0xA1, 0xA2, 0xA3].map(|seed| [seed ^ payment_seed; 32]);
     let output_view_keys = output_view_secrets
         .map(|secret| ivm_private_recipient_public_key_v1(&secret).expect("recipient view key"));
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
@@ -479,10 +509,13 @@ pub fn aps_sidecar_material_fixture_with_auditors_v1(
         sponsor_reimbursement_amount: 5,
         fee_intent_digest: manifest.fee_intent_digest,
         settlement_expiry_height: manifest.expiry_height,
-        reimbursement_terms_salt: [0x3B; 32],
+        reimbursement_terms_salt: [0x3B ^ payment_seed; 32],
         memo: b"settlement memo canary".to_vec(),
         policy_references: vec![pool_governance.governance_digest],
-        inputs: vec![active_opening(0x90, 47), dummy_opening(0x91)],
+        inputs: vec![
+            active_opening(0x90 ^ payment_seed, 47),
+            dummy_opening(0x91 ^ payment_seed),
+        ],
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
@@ -528,13 +561,11 @@ pub fn aps_sidecar_material_fixture_with_auditors_v1(
         authority_context_height: manifest.authority_context_height,
         pool_id: manifest.legs[local].pool_id,
         asset_binding_commitment: manifest.legs[local].asset_binding_commitment,
-        old_root: PrivacyRootV1::new([0x31; 32]),
-        new_root: PrivacyRootV1::new([0x34; 32]),
-        old_epoch: 1,
-        new_epoch: 2,
+        anchor_root: PrivacyRootV1::new([0x31; 32]),
+        anchor_epoch: 1,
         nullifiers: vec![
-            PrivacyNullifierV1::new([0x32; 32]),
-            PrivacyNullifierV1::new([0x33; 32]),
+            PrivacyNullifierV1::new([0x32 ^ payment_seed; 32]),
+            PrivacyNullifierV1::new([0x33 ^ payment_seed; 32]),
         ],
         output_commitments: encrypted_outputs
             .iter()
@@ -681,10 +712,8 @@ pub fn aps_sidecar_material_fixture_with_auditors_v1(
             route,
             pool_id: statement.pool_id,
             asset_binding_commitment: statement.asset_binding_commitment,
-            old_root: statement.old_root,
-            new_root: statement.new_root,
-            old_epoch: statement.old_epoch,
-            new_epoch: statement.new_epoch,
+            anchor_root: statement.anchor_root,
+            anchor_epoch: statement.anchor_epoch,
             nullifiers: statement.nullifiers.clone(),
             output_commitments: statement.output_commitments.clone(),
             encrypted_outputs,

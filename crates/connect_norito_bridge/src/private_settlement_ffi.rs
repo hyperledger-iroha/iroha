@@ -18,11 +18,13 @@ use iroha_data_model::{
 use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
     PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
-    PrivateSettlementCommitteeProofResponseV1,
+    PrivateSettlementCommitteeProofResponseV1, PrivateSettlementResponseValidationErrorV1,
     validate_private_settlement_audit_approval_response_v1,
     validate_private_settlement_auditor_capsule_response_v1,
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
+    validate_private_settlement_retained_capsule_response_v1,
+    validate_private_settlement_retained_proof_response_v1,
 };
 use libc::{c_char, c_int, c_uchar, c_ulong};
 
@@ -32,6 +34,8 @@ use super::{BridgeError, BridgeResult, bridge_result_to_code, read_fixed_array, 
 pub const CONNECT_NORITO_PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1: usize = 32 * 1024 * 1024;
 /// Maximum accepted JSON bytes for one exact governed-auditor request.
 pub const CONNECT_NORITO_PRIVATE_SETTLEMENT_REQUEST_MAX_BYTES_V1: usize = 1024 * 1024;
+/// Maximum accepted JSON bytes for a retained-leg request with its manifest and certificate.
+pub const CONNECT_NORITO_PRIVATE_SETTLEMENT_RETAINED_REQUEST_MAX_BYTES_V1: usize = 12 * 1024 * 1024;
 const PRIVATE_SETTLEMENT_PUBLIC_KEY_LITERAL_MAX_BYTES_V1: usize = 1024;
 
 unsafe fn read_bounded_public_bytes(
@@ -148,6 +152,108 @@ pub unsafe extern "C" fn connect_norito_private_settlement_committee_proof_respo
         |_| BridgeError::PrivateSettlementResponse.code(),
         bridge_result_to_code,
     )
+}
+
+unsafe fn verify_retained_json<
+    Request: norito::json::JsonDeserialize,
+    Response: norito::json::JsonDeserialize,
+>(
+    response: (*const c_uchar, c_ulong),
+    request: (*const c_uchar, c_ulong),
+    network: (*const c_uchar, c_ulong),
+    payload: (*const c_uchar, c_ulong),
+    verify: fn(
+        &NetworkId,
+        Hash,
+        &Request,
+        &Response,
+    ) -> Result<(), PrivateSettlementResponseValidationErrorV1>,
+) -> c_int {
+    let result = std::panic::catch_unwind(|| {
+        let invalid = || BridgeError::PrivateSettlementResponse;
+        let bytes = |(ptr, length): (*const c_uchar, c_ulong), limit| {
+            let length = usize::try_from(length).map_err(|_| invalid())?;
+            if ptr.is_null() || length == 0 || length > limit {
+                return Err(invalid());
+            }
+            // SAFETY: the C caller retains this initialized input for the duration of verification.
+            Ok(unsafe { core::slice::from_raw_parts(ptr, length) })
+        };
+        let marked_hash = |input| {
+            let raw: [u8; 32] = bytes(input, 32)?.try_into().map_err(|_| invalid())?;
+            Hash::from_marked_bytes(raw).ok_or_else(invalid)
+        };
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(marked_hash(network)?));
+        let payload = marked_hash(payload)?;
+        let request = bytes(
+            request,
+            CONNECT_NORITO_PRIVATE_SETTLEMENT_RETAINED_REQUEST_MAX_BYTES_V1,
+        )?;
+        let response = bytes(
+            response,
+            CONNECT_NORITO_PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1,
+        )?;
+        let request = norito::json::from_slice(request).map_err(|_| invalid())?;
+        let response = norito::json::from_slice(response).map_err(|_| invalid())?;
+        verify(&network, payload, &request, &response).map_err(|_| invalid())
+    });
+    result.map_or_else(
+        |_| BridgeError::PrivateSettlementResponse.code(),
+        bridge_result_to_code,
+    )
+}
+
+/// Verify the retained proof against the exact identity-signed request and network.
+///
+/// # Safety
+/// Each non-null input must point to its stated number of readable bytes until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_private_settlement_retained_proof_response_verify_v1(
+    response_json_ptr: *const c_uchar,
+    response_json_len: c_ulong,
+    request_json_ptr: *const c_uchar,
+    request_json_len: c_ulong,
+    expected_network_id_ptr: *const c_uchar,
+    expected_network_id_len: c_ulong,
+    requested_payload_digest_ptr: *const c_uchar,
+    requested_payload_digest_len: c_ulong,
+) -> c_int {
+    unsafe {
+        verify_retained_json(
+            (response_json_ptr, response_json_len),
+            (request_json_ptr, request_json_len),
+            (expected_network_id_ptr, expected_network_id_len),
+            (requested_payload_digest_ptr, requested_payload_digest_len),
+            validate_private_settlement_retained_proof_response_v1,
+        )
+    }
+}
+
+/// Verify the retained capsule against the exact identity-signed request and network.
+///
+/// # Safety
+/// Each non-null input must point to its stated number of readable bytes until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_private_settlement_retained_capsule_response_verify_v1(
+    response_json_ptr: *const c_uchar,
+    response_json_len: c_ulong,
+    request_json_ptr: *const c_uchar,
+    request_json_len: c_ulong,
+    expected_network_id_ptr: *const c_uchar,
+    expected_network_id_len: c_ulong,
+    requested_payload_digest_ptr: *const c_uchar,
+    requested_payload_digest_len: c_ulong,
+) -> c_int {
+    unsafe {
+        verify_retained_json(
+            (response_json_ptr, response_json_len),
+            (request_json_ptr, request_json_len),
+            (expected_network_id_ptr, expected_network_id_len),
+            (requested_payload_digest_ptr, requested_payload_digest_len),
+            validate_private_settlement_retained_capsule_response_v1,
+        )
+    }
 }
 
 /// Verify one exact auditor capsule request/response pair and governed identity.
@@ -311,6 +417,81 @@ mod tests {
     use super::*;
 
     const EXPECTED_ERROR: c_int = -507;
+
+    #[test]
+    fn retained_bridges_verify_shared_vectors_and_reject_substitution() {
+        type Verify = unsafe extern "C" fn(
+            *const c_uchar,
+            c_ulong,
+            *const c_uchar,
+            c_ulong,
+            *const c_uchar,
+            c_ulong,
+            *const c_uchar,
+            c_ulong,
+        ) -> c_int;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json");
+        let vectors: norito::json::Value =
+            norito::json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let vectors = &vectors["retained_vectors"];
+        let network = hex::decode(vectors["network_hex"].as_str().unwrap()).unwrap();
+        let payload = hex::decode(vectors["payload_hex"].as_str().unwrap()).unwrap();
+
+        let cases: [(&str, Verify); 2] = [
+            (
+                "proof",
+                connect_norito_private_settlement_retained_proof_response_verify_v1,
+            ),
+            (
+                "capsule",
+                connect_norito_private_settlement_retained_capsule_response_verify_v1,
+            ),
+        ];
+        for (kind, verify) in cases {
+            let request = &vectors[format!("{kind}_request").as_str()];
+            let response =
+                norito::json::to_vec(&vectors[format!("{kind}_response").as_str()]).unwrap();
+            let check = |request: &[u8], network: &[u8], payload: &[u8]| unsafe {
+                verify(
+                    response.as_ptr(),
+                    response.len() as c_ulong,
+                    request.as_ptr(),
+                    request.len() as c_ulong,
+                    network.as_ptr(),
+                    network.len() as c_ulong,
+                    payload.as_ptr(),
+                    payload.len() as c_ulong,
+                )
+            };
+            let mut original = norito::json::to_vec(request).unwrap();
+            assert_eq!(check(&original, &network, &payload), 0);
+
+            let mut wrong = request.clone();
+            *wrong
+                .get_mut("manifest")
+                .unwrap()
+                .get_mut("bundle_id")
+                .unwrap() = norito::json::to_value(&Hash::new(b"another retained bundle")).unwrap();
+            assert_eq!(
+                check(&norito::json::to_vec(&wrong).unwrap(), &network, &payload),
+                EXPECTED_ERROR
+            );
+            let mut unmarked = payload.clone();
+            unmarked[31] &= !1;
+            assert_eq!(check(&original, &network, &unmarked), EXPECTED_ERROR);
+            let mut unmarked = network.clone();
+            unmarked[31] &= !1;
+            assert_eq!(check(&original, &unmarked, &payload), EXPECTED_ERROR);
+            original.resize(
+                CONNECT_NORITO_PRIVATE_SETTLEMENT_RETAINED_REQUEST_MAX_BYTES_V1,
+                b' ',
+            );
+            assert_eq!(check(&original, &network, &payload), 0);
+            original.push(b' ');
+            assert_eq!(check(&original, &network, &payload), EXPECTED_ERROR);
+        }
+    }
 
     #[test]
     fn committee_proof_bridge_rejects_untyped_json() {

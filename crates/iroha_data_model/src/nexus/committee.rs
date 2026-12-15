@@ -1437,7 +1437,7 @@ mod tests {
         changed.credentials = None;
         assert_eq!(
             changed.readiness_context(4).unwrap_err(),
-            "native committee key order or proof shape is invalid"
+            "native committee suite, order or proof shape is invalid"
         );
         changed = original.clone();
         changed.preparation.version = 0;

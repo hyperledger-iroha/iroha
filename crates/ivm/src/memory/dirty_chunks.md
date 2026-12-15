@@ -36,7 +36,12 @@ keeps its own pending leaves and adds the restored ones. There is no warm dirty-
 reservation or allocation-refusal hook. IVM still refuses unrelated private
 range copies before mutation and preserves program, lineage, and geometry checks.
 
-TODO: Complete original execution funding for write logs, retained snapshot
+Per-access histories require `Memory::attach_access_logs()` or
+`IVM::attach_access_logs()`. Production VMs skip them. The dirty bitmaps,
+call-frame initialization and the separate diagnostic recorder remain
+independent of that observer.
+
+TODO: Complete original execution funding for retained snapshot
 scratch, canonical cached Merkle nodes, hardware staging and output buffers,
 and remaining dynamic execution owners. This bitmap change does not establish
 a complete execution-memory bound or make every memory-commit path allocation-free.

@@ -30,14 +30,11 @@ use crate::{
             PricedAvailabilityRequestV1, PricedAvailabilityShareV1, PricedPrepareEvidenceV1,
         },
         committee::{
-            Apz1PricedLegProofSystemV1, PricedCommitteeRefusalV1, PricedPrepareRequestV1,
-            PricedVerifiedLegKeysV1, verify_priced_prepare_leg_v1,
+            PricedCommitteeRefusalV1, PricedPrepareRequestV1, PricedVerifiedLegKeysV1,
+            verify_stored_priced_prepare_v1,
         },
         planner::{PrivateSwapLedgerReadV1, exact_priced_lock_keys_v1},
-        protocol::{
-            Apx1PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
-            verify_priced_prepare_barrier_v1,
-        },
+        protocol::{sign_priced_phase_vote_v1, verify_priced_prepare_barrier_v1},
     },
     state::{
         State, StateView,
@@ -170,7 +167,7 @@ impl PrivateSettlementPhaseSignerV1 {
         authoritative_height: u64,
     ) -> Result<PricedAvailabilityShareV1, PrivateSettlementCommitteeErrorV1> {
         let refused = PrivateSettlementCommitteeErrorV1::Rejected;
-        let (body, admission) = {
+        let (body, admission, verified) = {
             let snapshot = state.view();
             if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
                 return Err(refused);
@@ -182,8 +179,8 @@ impl PrivateSettlementPhaseSignerV1 {
             let admission = store
                 .admit_priced_material_v1(upload, body)
                 .map_err(|_| refused)?;
-            upload.verify_proofs(&view)?;
-            (body, admission)
+            let verified = upload.verify_proofs(&view, &self.peer_id)?;
+            (body, admission, verified)
         };
         let snapshot = state.view();
         if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
@@ -195,7 +192,11 @@ impl PrivateSettlementPhaseSignerV1 {
         }
         upload.check_head(&view)?;
         admission.persist().map_err(|_| refused)?;
-        body.sign_after_custody(&self.key_pair)
+        let share = body.sign_after_custody(&self.key_pair)?;
+        if let Some(verified) = verified {
+            store.remember_priced_proofs_v1(verified);
+        }
+        Ok(share)
     }
 
     /// Verify the final priced availability certificate and local approvals
@@ -235,18 +236,8 @@ impl PrivateSettlementPhaseSignerV1 {
         {
             return Err(refused);
         }
-        let verified = verify_priced_prepare_leg_v1(
-            &view.ledger,
-            &view.context,
-            &view.admission(),
-            &Apx1PrivateSwapProofSystemV1,
-            &Apz1PricedLegProofSystemV1 {
-                canonical_genesis_hash: *state.network_id.as_bytes(),
-            },
-            &self.peer_id,
-            request,
-        )
-        .map_err(PricedCommitteeRefusalV1::redact)?;
+        let verified = verify_stored_priced_prepare_v1(&view, store, &self.peer_id, request)
+            .map_err(PricedCommitteeRefusalV1::redact)?;
         store
             .stage_priced_prepare_v1(&request.shared, &verified)
             .map_err(|_| refused)?;

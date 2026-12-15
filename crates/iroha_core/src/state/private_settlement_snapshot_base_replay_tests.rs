@@ -1,5 +1,6 @@
-// The frozen governance rows re-encode byte for byte and reproduce their original
-// digests and World root. The pre-account-cutover native owner cannot resume execution.
+// A frozen settlement snapshot still reproduces its exact bytes, governance digests and
+// World root. The account commitment cutover retired its native implementation. Test
+// startup refusal separately from the historical data and current-release restore.
 //
 // `tests/fixtures/private_settlement_rotated_pool_world.json` is the canonical World
 // snapshot JSON of a default World holding one governed pool after one rotation (current
@@ -87,33 +88,8 @@ fn frame_hex<T: norito::NoritoSerialize>(value: &T) -> String {
     hex::encode(norito::to_bytes(value).expect("canonical frame"))
 }
 
-#[test]
-fn rotated_pool_world_from_base_cannot_restart_with_the_retired_native_owner() {
-    // The account commitment cutover retires this implementation. Exercise all
-    // restore checks up to the runtime gate and require that exact refusal.
-    let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
-    omit_members_added_after_the_base(&mut map);
-    let ivm = IVM::new(0);
-    let result = parse_world(
-        &iroha_allocation::AllocationBudget::new(
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-        ),
-        map,
-        &IvmSeed {
-            ivm: &ivm,
-            _marker: PhantomData,
-        },
-    );
-    assert!(matches!(
-        result,
-        Err(StateRestoreError::RuntimeUnsupported(id))
-            if hex::encode(id.0) == "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1"
-    ));
-}
-
-#[test]
-fn rotated_pool_world_from_base_replays() {
-    let ivm = IVM::new(0);
+/// Keep the exact frozen World fields available for both startup and data checks.
+fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
     let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
     let mut added = omit_members_added_after_the_base(&mut map);
     added.sort_unstable();
@@ -132,7 +108,40 @@ fn rotated_pool_world_from_base_replays() {
         ],
         "the World members added after the base"
     );
-    // Audit the stored rows independently of permission to run the old selection.
+    (map, added)
+}
+
+#[test]
+fn rotated_pool_startup_refuses_the_retired_native_definition() {
+    // iroha.baseline at the series base. The account commitment cutover
+    // changes its identity (specs/account_id_commitment.md §9.2).
+    const BASE_NATIVE: &str = "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
+    let ivm = IVM::new(0);
+    let (map, _) = frozen_pool_fields();
+    let result = parse_world(
+        &iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        ),
+        map,
+        &IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        },
+    );
+    match result {
+        Err(StateRestoreError::RuntimeUnsupported(id)) => {
+            assert_eq!(hex::encode(id.0), BASE_NATIVE)
+        }
+        Err(error) => panic!("unexpected refusal of frozen World: {error}"),
+        Ok(_) => panic!("retired native definition accepted at startup"),
+    }
+}
+
+#[test]
+fn rotated_pool_world_from_base_replays() {
+    let ivm = IVM::new(0);
+    let (map, added) = frozen_pool_fields();
+    // Only inspect the frozen projection here. Startup support is checked above.
     let restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
@@ -256,5 +265,36 @@ fn rotated_pool_world_from_base_replays() {
         ),
         BASE_WORLD_ROOT,
         "the World state root of the base snapshot is unchanged"
+    );
+    drop(block);
+
+    // A newly constructed World selects this release. Exercise ordinary restore
+    // with the same three settlement tables, without importing any old selection.
+    let mut current = World::default();
+    std::mem::swap(
+        &mut current.private_settlement_governance,
+        &mut restored.private_settlement_governance,
+    );
+    std::mem::swap(
+        &mut current.private_settlement_pools,
+        &mut restored.private_settlement_pools,
+    );
+    std::mem::swap(
+        &mut current.private_settlement_roots,
+        &mut restored.private_settlement_roots,
+    );
+    {
+        let mut block = current.block();
+        let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
+            .expect("capture current World");
+        *block.state_accumulator.get_mut() = captured;
+        block.commit();
+    }
+    let reopened = decode_world_component_for_testing(&current)
+        .expect("restore rotated pool rows under the current selection");
+    assert_eq!(
+        json::to_json(&reopened).unwrap(),
+        json::to_json(&current).unwrap(),
+        "current rotated-pool World re-encodes byte for byte"
     );
 }

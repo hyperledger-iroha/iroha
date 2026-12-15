@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3751,
+  "proved": 3759,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -1967,6 +1967,9 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn validate_for(&self, address: &ContractAddress)",
+    "crates/iroha_data_model/src/smart_contract.rs::pub fn subject_id(&self)",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn enable_registered_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_registered_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_pending_contract_lifecycle(",
@@ -2206,7 +2209,16 @@
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
-    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn validate_for(&self, address: &ContractAddress)",
+    "crates/iroha_data_model/src/smart_contract.rs::pub fn subject_id(&self)",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(in crate::smartcontracts::isi) fn create_contract_subject(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn precheck_account_bindings(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn ensure_not_rekeyed(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_account_id_is_not_retired_rekey_predecessor(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn is_fx_corridor_escrow_account(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn is_escrow(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn reopen_account(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
@@ -2303,6 +2315,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (e : Iroha.Isi.Account.Deploy.Environment) (who : Iroha.AccountId) (i : Iroha.Isi.Account.Deploy.Input)\n  (w t : Iroha.World Iroha.Isi.Account.Deploy.State),\n  (Iroha.Isi.Account.Deploy.exec e who i).run w = Except.ok ((), t) →\n    ∀ (other : Iroha.Isi.Account.Deploy.Input),\n      other.nonce = i.nonce →\n        ∀ (u : Iroha.World Iroha.Isi.Account.Deploy.State),\n          (Iroha.Isi.Account.Deploy.exec e who other).run t ≠ Except.ok ((), u)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Deploy.fresh_lifecycle",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (e : Iroha.Isi.Account.Deploy.Environment) (who : Iroha.AccountId) (i : Iroha.Isi.Account.Deploy.Input)\n  (w t : Iroha.World Iroha.Isi.Account.Deploy.State),\n  (Iroha.Isi.Account.Deploy.exec e who i).run w = Except.ok ((), t) →\n    Iroha.Isi.Account.Activation.fetchSubject\n        (Iroha.Isi.Account.Deploy.project Iroha.Isi.Account.Deploy.activationLens w) i.addr =\n      Except.ok none",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -5746,6 +5772,7 @@
    "model": "Iroha.Isi.Asset.Numeric.Burn.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Burn<Quantity, Asset>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_burn_asset_initial(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
@@ -6086,6 +6113,7 @@
    "model": "Iroha.Isi.Asset.Numeric.Mint.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Mint<Quantity, Asset>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_mint_asset(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
@@ -6282,6 +6310,7 @@
    "model": "Iroha.Isi.Asset.Numeric.Transfer.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
@@ -14118,6 +14147,8 @@
     "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub(super) fn owner_in_world(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn collect_pending_fee_evidence_records(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn pending_fee_evidence_fits(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::fn pending_proof_len(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::fn encoded_pending_proof_len(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>"
    ],
    "obligations": [
@@ -17154,6 +17185,18 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Game.claim_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (who : Iroha.AccountId)\n  (a : Iroha.Isi.Game.ClaimArgs) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.claim\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          who a).run\n      w =\n    (Iroha.Isi.Game.claim ctx who a).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Game.claim_conserves",
      "kind": "conservation",
      "status": "proved",
@@ -17422,6 +17465,18 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Game.expire_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat)\n  (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.expire\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          id).run\n      w =\n    (Iroha.Isi.Game.expire ctx id).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Game.expire_conserves",
      "kind": "conservation",
      "status": "proved",
@@ -17468,6 +17523,8 @@
    "model": "Iroha.Isi.Game.joinSession",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for JoinGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_admission",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_invitation",
     "crates/iroha_core/src/smartcontracts/isi/game_resources.rs::pub(super) fn prepare_admission",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_reservations_v1",
@@ -17504,7 +17561,20 @@
      "id": "Iroha.Isi.Game.joinSession_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        w.ledger.account who = true ∧\n          a.manifestHash = s.manifestHash ∧\n            a.asset = s.asset ∧\n              a.stake = s.stake ∧\n                s.phase = Iroha.Isi.Game.Phase.lobby ∧\n                  ctx.height ≤ s.deadline ∧\n                    who ≠ s.custody ∧\n                      (∀ (p : Iroha.Isi.Game.Participant), p ∈ s.players → p.account ≠ who ∧ p.key ≠ a.key) ∧\n                        (s.stake ≠ 0 → ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true)",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        w.ledger.account who = true ∧\n          a.manifestHash = s.manifestHash ∧\n            a.asset = s.asset ∧\n              a.stake = s.stake ∧\n                s.phase = Iroha.Isi.Game.Phase.lobby ∧\n                  ctx.height ≤ s.deadline ∧\n                    who ≠ s.custody ∧\n                      (∀ (p : Iroha.Isi.Game.Participant), p ∈ s.players → p.account ≠ who ∧ p.key ≠ a.key) ∧\n                        (s.stake ≠ 0 →\n                          s.profile = ctx.crypto.stockProfile ∧ Iroha.Isi.Game.stockEntry ctx s who a = true ∨\n                            s.profile ≠ ctx.crypto.stockProfile ∧\n                              ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.joinSession_stock",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {s : Iroha.Isi.Game.Session},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    w.fam.sessions a.id = some s →\n      s.profile = ctx.crypto.stockProfile →\n        s.stake ≠ 0 →\n          ctx.entryAsset = some a.asset ∧\n            s.manifest.payout = Iroha.Isi.Game.PayoutPolicy.equalWinnersOrRefund ∧\n              s.liability = s.stake * s.players.length ∧ ctx.crypto.admitted (Iroha.Isi.Game.joined ctx s who a) = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17560,6 +17630,7 @@
    "model": "Iroha.Isi.Game.openSession",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for OpenGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"
@@ -17598,6 +17669,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.OpenArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.openSession ctx who a).run w = Except.ok ((), w') →\n    w.ledger.account who = true ∧\n      Iroha.Isi.Game.rulesOk ctx a = true ∧\n        (a.stake ≠ 0 → ∃ scale, Iroha.Isi.Game.payoutCapacity a.stake a.manifest.maxPlayers scale = true)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.openSession_stock",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.OpenArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.openSession ctx who a).run w = Except.ok ((), w') →\n    a.manifest.profile = ctx.crypto.stockProfile →\n      a.stake ≠ 0 → a.manifest.payout = Iroha.Isi.Game.PayoutPolicy.equalWinnersOrRefund ∧ ctx.entryAsset = some a.asset",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -17865,6 +17950,18 @@
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settle_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat) (p : Iroha.Isi.Game.Proof)\n  (o : Iroha.Isi.Game.Outcome) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settle\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settle ctx id p o).run w",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -21495,6 +21592,9 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("
    ],
@@ -21672,7 +21772,9 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(",
     "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("
    ],
    "obligations": [
@@ -35181,6 +35283,9 @@
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_admission(",
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_sponsor_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_prepare_locks_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_registration_has_capacity_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::fn ensure_pool_registration_capacity_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement.rs::pub const fn private_settlement_anchor_in_window_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
@@ -35420,7 +35525,7 @@
     "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1",
     "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1",
     "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(",
-    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_head_lock_range_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_output_lock_range_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(",
@@ -35674,8 +35779,10 @@
     "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_commit_record_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::fn plan_note_legs_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn plan_note_leg_v1(",
+    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
+    "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn append_proof_managed_commitments_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
-    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn exact_priced_lock_keys_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_continuation_v1("
    ],
@@ -35881,10 +35988,15 @@
     "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_prepare_registration_with_proof_system_v1<",
     "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn check_priced_manifest_gates_v1<",
     "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn check_priced_head_gates_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::fn check_priced_note_registration_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_registration_has_capacity_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement.rs::pub const fn private_settlement_anchor_in_window_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::fn plan_note_legs_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn plan_note_leg_v1(",
+    "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
+    "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn append_proof_managed_commitments_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
-    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn exact_priced_lock_keys_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1("
    ],
@@ -35981,7 +36093,7 @@
     "crates/iroha_core/src/state/private_swap_execution.rs::fn release_priced_locks_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub fn plan_priced_release_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::pub fn priced_staged_lock_records_v1(",
-    "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn exact_priced_lock_keys_v1(",
     "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_continuation_v1("
    ],
@@ -36066,7 +36178,7 @@
      "id": "Iroha.Isi.Witness.PrivateSwap.releaseExpired_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.PrivateSwap.releaseExpired Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov 55 70).succeeds\n    Iroha.Isi.Witness.PrivateSwap.expired =\n  true",
+     "title": "(Iroha.Isi.PrivateSwap.releaseExpired Iroha.Isi.Witness.PrivateSwap.rules Iroha.Isi.Witness.Privacy.gov 56 70).succeeds\n    Iroha.Isi.Witness.PrivateSwap.expired =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -38318,6 +38430,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn precheck_register_account(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn precheck_account_bindings(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn register_account(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_registration_controller(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_revealed_controller_admitted(",
@@ -42445,7 +42558,7 @@
      "id": "Iroha.Isi.Runtime.ConsensusKeys.registerCommittee_proved",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Runtime.ConsensusKeys.Crypto} {a : Iroha.AccountId} {r : Iroha.Isi.Runtime.ConsensusKeys.Registration}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ConsensusKeys.State},\n  (Iroha.Isi.Runtime.ConsensusKeys.registerCommittee c a r).run w = Except.ok ((), w') →\n    c.popNormal r.peer r.pop = true ∧\n      r.peer ∈ w'.fam.peers ∧\n        (w.fam.height ≠ 1 →\n          (Iroha.Isi.Runtime.ConsensusKeys.committeeKey c w.fam r).activation =\n            Iroha.Isi.Runtime.satAdd w.fam.height w.fam.lead)",
+     "title": "∀ {c : Iroha.Isi.Runtime.ConsensusKeys.Crypto} {a : Iroha.AccountId} {r : Iroha.Isi.Runtime.ConsensusKeys.Registration}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ConsensusKeys.State},\n  (Iroha.Isi.Runtime.ConsensusKeys.registerCommittee c a r).run w = Except.ok ((), w') →\n    c.popConsensus r.peer r.pop = true ∧\n      r.peer ∈ w'.fam.peers ∧\n        (w.fam.height ≠ 1 →\n          (Iroha.Isi.Runtime.ConsensusKeys.committeeKey c w.fam r).activation =\n            Iroha.Isi.Runtime.satAdd w.fam.height w.fam.lead)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42488,6 +42601,8 @@
    "model": "Iroha.Isi.Runtime.Boundary.ratify",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RatifyRuntimeAdoptionAnchorV1 {",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn selected(",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn require_keyed(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn ratify_anchor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::fn committed_chain<'a>(",
     "crates/iroha_data_model/src/runtime/checkpoint.rs::pub fn check_ratification(",
@@ -42499,7 +42614,7 @@
      "id": "Iroha.Isi.Runtime.Boundary.ratify_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.boundaries = [] ∧\n      r.network = w.fam.network ∧\n        (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n          Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n            (∀ (g : Bool × Iroha.Err),\n                g ∈\n                    Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                      (c.anchorOk r) ss →\n                  g.fst = true) ∧\n              w' =\n                { ledger := w.ledger, authz := w.authz,\n                  fam :=\n                    have __src := w.fam;\n                    { network := __src.network, height := __src.height, nowMs := __src.nowMs, hashes := __src.hashes,\n                      committee := __src.committee, installed := __src.installed, policy := __src.policy,\n                      boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
+     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.keyed = true ∧\n      w.fam.boundaries = [] ∧\n        r.network = w.fam.network ∧\n          (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n            Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n              (∀ (g : Bool × Iroha.Err),\n                  g ∈\n                      Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                        (c.anchorOk r) ss →\n                    g.fst = true) ∧\n                w' =\n                  { ledger := w.ledger, authz := w.authz,\n                    fam :=\n                      have __src := w.fam;\n                      { network := __src.network, height := __src.height, nowMs := __src.nowMs, hashes := __src.hashes,\n                        committee := __src.committee, installed := __src.installed, keyed := __src.keyed,\n                        policy := __src.policy, boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42574,6 +42689,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Runtime.Boundary.ratify_requires_keyed",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) {w : Iroha.World Iroha.Isi.Runtime.Boundary.State},\n  w.fam.keyed = false → (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.error Iroha.Err.policy",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.RuntimeBoundary.ratify_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -42593,6 +42721,8 @@
    "model": "Iroha.Isi.Runtime.Boundary.raise",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RaiseRuntimeStartupFloorV1 {",
+    "crates/iroha_core/src/runtime/keyed_state.rs::pub fn selected(",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn require_keyed(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn raise_floor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub fn latest_floor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub fn committed_anchor(",
@@ -42703,6 +42833,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Boundary.raise_requires_keyed",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (f : Iroha.Isi.Runtime.Boundary.Floor)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) {w : Iroha.World Iroha.Isi.Runtime.Boundary.State},\n  w.fam.keyed = false → (Iroha.Isi.Runtime.Boundary.raise c a f ss).run w = Except.error Iroha.Err.policy",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -44095,7 +44238,7 @@
      "id": "Iroha.Isi.Runtime.ChangeSets.attest_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (who : Iroha.AccountId) (a : Iroha.Isi.Runtime.ChangeSets.Attestation)\n  (w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State),\n  (Iroha.Isi.Runtime.ChangeSets.attest c who a).run w = Except.ok ((), w') ↔\n    ∃ r,\n      w.fam.records a.changeSet = some r ∧\n        Iroha.Isi.Runtime.ChangeSets.Supports c w.fam a r ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { network := __src.network, height := __src.height, nowMs := __src.nowMs, committee := __src.committee,\n                  selection := __src.selection, bindings := __src.bindings,\n                  records :=\n                    Iroha.Isi.Runtime.put w.fam.records a.changeSet\n                      (some\n                        { changeSet := r.changeSet, status := r.status, proposedMs := r.proposedMs,\n                          approvedHeight := r.approvedHeight, approvedMs := r.approvedMs, notice := r.notice,\n                          attestations := Iroha.Isi.Runtime.ChangeSets.recordAtt a r.attestations }),\n                  containments := __src.containments, childEntry := __src.childEntry, ordinary := __src.ordinary,\n                  childService := __src.childService, identity := __src.identity, foundation := __src.foundation,\n                  admin := __src.admin, taira := __src.taira, chain := __src.chain, roster := __src.roster,\n                  boundary := __src.boundary, receipts := __src.receipts, globalScope := __src.globalScope,\n                  registeredAccount := __src.registeredAccount } }",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (who : Iroha.AccountId) (a : Iroha.Isi.Runtime.ChangeSets.Attestation)\n  (w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State),\n  (Iroha.Isi.Runtime.ChangeSets.attest c who a).run w = Except.ok ((), w') ↔\n    ∃ r,\n      w.fam.records a.changeSet = some r ∧\n        Iroha.Isi.Runtime.ChangeSets.Supports c w.fam a r ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { network := __src.network, height := __src.height, nowMs := __src.nowMs, committee := __src.committee,\n                  selection := __src.selection, bindings := __src.bindings,\n                  records :=\n                    Iroha.Isi.Runtime.put w.fam.records a.changeSet\n                      (some\n                        { changeSet := r.changeSet, status := r.status, proposedMs := r.proposedMs,\n                          approvedHeight := r.approvedHeight, approvedMs := r.approvedMs, notice := r.notice,\n                          window := r.window,\n                          attestations := Iroha.Isi.Runtime.ChangeSets.recordAtt a r.attestations }),\n                  containments := __src.containments, childEntry := __src.childEntry, ordinary := __src.ordinary,\n                  childService := __src.childService, identity := __src.identity, foundation := __src.foundation,\n                  admin := __src.admin, taira := __src.taira, chain := __src.chain, roster := __src.roster,\n                  boundary := __src.boundary, receipts := __src.receipts, globalScope := __src.globalScope,\n                  registeredAccount := __src.registeredAccount } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44118,7 +44261,7 @@
      "id": "Iroha.Isi.Runtime.ChangeSets.attest_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {who : Iroha.AccountId} {a : Iroha.Isi.Runtime.ChangeSets.Attestation}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.attest c who a).run w = Except.ok ((), w') →\n    c.verify a = true ∧ a.validator ∈ w.fam.committee ∧ a.committee = c.digest w.fam.committee",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {who : Iroha.AccountId} {a : Iroha.Isi.Runtime.ChangeSets.Attestation}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.attest c who a).run w = Except.ok ((), w') →\n    c.verify a = true ∧ a.validator ∈ w.fam.committee",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44201,7 +44344,9 @@
     "crates/iroha_core/src/runtime/taira_keyed_state.rs::fn validate_context(",
     "crates/iroha_core/src/runtime/keyed_state.rs::pub fn taira_next_change_set(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
    ],
    "obligations": [
     {
@@ -44299,7 +44444,9 @@
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
    ],
    "obligations": [
     {
@@ -44391,7 +44538,9 @@
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_read_scope.rs::pub(super) fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
    ],
    "obligations": [
     {
@@ -44481,7 +44630,9 @@
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
    ],
    "obligations": [
     {

@@ -1,10 +1,12 @@
 import Iroha.Isi.Privacy.SettlementPrepare
 
-/-! Global settlement publishes every checked leg atomically. Nullifier, root and recipient
-references include the exact receipt digest, ordinal and consensus height. A bridge bundle's
-Finalize also redeems its ordinary-account plan in the same transaction: each funding lock pays
-its whole amount from custody to its credit and is closed. Finalize releases the bundle's pins
-with its other staged rows and redeems exactly the locks it pinned. -/
+/-! Global settlement publishes every checked leg atomically. Each leg's outputs append to the
+current pool in block order. Its anchor must still be retained, however far the head has moved
+since registration. Nullifier, root and recipient references include the exact receipt digest,
+ordinal and consensus height. A bridge bundle's Finalize also redeems its ordinary-account plan
+in the same transaction. Each funding lock pays its whole amount from custody to its credit and
+is closed. Finalize releases the bundle's pins with its other staged rows and redeems exactly
+the locks it pinned. -/
 namespace Iroha.Isi.Privacy.Settlement
 
 def Receipt.shape (c : Material) (r : Receipt) : Bool :=
@@ -64,13 +66,13 @@ def finalizePlan (c : Material) (s : CarrierState) (a : AccountId) (v : Commit)
   let binding ← consume c s hash instruction
   let _ ← accountAuthorization c m b.deltas plan
   let r := Receipt.mk v s.ctx.height
-  guard (continuation c s && m.network == s.network && r.shape c && authorities c s b)
+  guard (continuation c s && m.network == s.network && r.shape c && continuedAuthorities c s b)
   guard (r.verified c && s.ctx.height != 0 && (s.receipts m.bundle).isNone && (s.aborts m.bundle).isNone)
   let ks ← exactLocks c.toWire s.staged b
   let digest ← c.receiptHash r
   guard (decide ((b.deltas.map Delta.key).Nodup))
   let plans ← b.deltas.zipIdx.mapM fun (d,i) => do
-    let p ← nextPool c s m d
+    let p ← nextPool c.hashes s.toState m.context m.expiry s.ctx.height d
     guard (fresh s d p)
     return Planned.mk d p ⟨m.bundle,digest,i,s.ctx.height⟩
   return ⟨binding,r,ks,pinsOf s.staged m.bundle,plans⟩

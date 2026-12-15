@@ -10,11 +10,15 @@ use iroha_data_model::{
 use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
     PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
-    PrivateSettlementCommitteeProofResponseV1,
+    PrivateSettlementCommitteeProofResponseV1, PrivateSettlementRetainedCapsuleRequestV1,
+    PrivateSettlementRetainedCapsuleResponseV1, PrivateSettlementRetainedProofRequestV1,
+    PrivateSettlementRetainedProofResponseV1,
     validate_private_settlement_audit_approval_response_v1,
     validate_private_settlement_auditor_capsule_response_v1,
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
+    validate_private_settlement_retained_capsule_response_v1,
+    validate_private_settlement_retained_proof_response_v1,
 };
 use napi::bindgen_prelude::{Buffer, Uint8Array};
 use napi_derive::napi;
@@ -22,6 +26,7 @@ use norito::json;
 use std::str::FromStr;
 
 const RESPONSE_JSON_MAX_BYTES_V1: usize = 32 * 1024 * 1024;
+const RETAINED_REQUEST_JSON_MAX_BYTES_V1: usize = 12 * 1024 * 1024;
 const APPROVAL_REQUEST_JSON_MAX_BYTES_V1: usize = 1024 * 1024;
 const AUDITOR_SIGNING_KEY_MAX_BYTES_V1: usize = 1024;
 
@@ -39,18 +44,22 @@ fn bounded_json(bytes: &Uint8Array, maximum: usize) -> napi::Result<&[u8]> {
     Ok(bytes.as_ref())
 }
 
-fn fixed_hash(bytes: &Uint8Array) -> napi::Result<[u8; 32]> {
-    bytes.as_ref().try_into().map_err(|_| invalid())
+fn decode_json<T: json::JsonDeserialize>(bytes: &Uint8Array, maximum: usize) -> napi::Result<T> {
+    json::from_slice(bounded_json(bytes, maximum)?).map_err(|_| invalid())
+}
+
+fn marked_hash(bytes: &Uint8Array) -> napi::Result<Hash> {
+    Hash::from_marked_bytes(bytes.as_ref().try_into().map_err(|_| invalid())?).ok_or_else(invalid)
 }
 
 fn expected_network(bytes: &Uint8Array) -> napi::Result<NetworkId> {
     Ok(NetworkId::from_genesis_hash(
-        HashOf::from_untyped_unchecked(Hash::prehashed(fixed_hash(bytes)?)),
+        HashOf::from_untyped_unchecked(marked_hash(bytes)?),
     ))
 }
 
 fn requested_payload(bytes: &Uint8Array) -> napi::Result<Hash> {
-    fixed_hash(bytes).map(Hash::prehashed)
+    marked_hash(bytes)
 }
 
 fn auditor_signing_key(literal: &str) -> napi::Result<PublicKey> {
@@ -81,6 +90,48 @@ pub fn verify_committee_proof_response_v1(
     validate_private_settlement_committee_proof_response_v1(
         &expected_network(&expected_network_id)?,
         requested_payload(&requested_payload_digest)?,
+        &response,
+    )
+    .map_err(|_| invalid())
+}
+
+/// Verify a retained proof against the signed request, network and payload digest.
+#[napi(js_name = "privateSettlementVerifyRetainedProofResponseV1")]
+pub fn verify_retained_proof_response_v1(
+    response_json: Uint8Array,
+    request_json: Uint8Array,
+    expected_network_id: Uint8Array,
+    requested_payload_digest: Uint8Array,
+) -> napi::Result<()> {
+    let request: PrivateSettlementRetainedProofRequestV1 =
+        decode_json(&request_json, RETAINED_REQUEST_JSON_MAX_BYTES_V1)?;
+    let response: PrivateSettlementRetainedProofResponseV1 =
+        decode_json(&response_json, RESPONSE_JSON_MAX_BYTES_V1)?;
+    validate_private_settlement_retained_proof_response_v1(
+        &expected_network(&expected_network_id)?,
+        requested_payload(&requested_payload_digest)?,
+        &request,
+        &response,
+    )
+    .map_err(|_| invalid())
+}
+
+/// Verify a retained capsule against the signed auditor request, network and payload digest.
+#[napi(js_name = "privateSettlementVerifyRetainedCapsuleResponseV1")]
+pub fn verify_retained_capsule_response_v1(
+    response_json: Uint8Array,
+    request_json: Uint8Array,
+    expected_network_id: Uint8Array,
+    requested_payload_digest: Uint8Array,
+) -> napi::Result<()> {
+    let request: PrivateSettlementRetainedCapsuleRequestV1 =
+        decode_json(&request_json, RETAINED_REQUEST_JSON_MAX_BYTES_V1)?;
+    let response: PrivateSettlementRetainedCapsuleResponseV1 =
+        decode_json(&response_json, RESPONSE_JSON_MAX_BYTES_V1)?;
+    validate_private_settlement_retained_capsule_response_v1(
+        &expected_network(&expected_network_id)?,
+        requested_payload(&requested_payload_digest)?,
+        &request,
         &response,
     )
     .map_err(|_| invalid())
@@ -166,6 +217,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_and_leg_bind_the_exact_marked_bytes() {
+        let marked = Uint8Array::from(vec![0x31; 32]);
+        assert_eq!(
+            expected_network(&marked).unwrap().as_bytes().as_slice(),
+            marked.as_ref()
+        );
+        assert_eq!(
+            requested_payload(&marked).unwrap().as_ref().as_slice(),
+            marked.as_ref()
+        );
+        let unmarked = Uint8Array::from(vec![0x30; 32]);
+        assert!(expected_network(&unmarked).is_err());
+        assert!(requested_payload(&unmarked).is_err());
+    }
+
+    #[test]
+    fn retained_verifiers_authenticate_the_frozen_requests_and_reject_substitution() {
+        type Verify = fn(Uint8Array, Uint8Array, Uint8Array, Uint8Array) -> napi::Result<()>;
+        let fixture: json::Value = json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"
+        )))
+        .expect("settlement transport fixture");
+        let vector = &fixture["retained_vectors"];
+        let hash = |name: &str| {
+            Uint8Array::from(
+                hex::decode(vector[name].as_str().expect("hash text")).expect("marked hash"),
+            )
+        };
+        let cases: [(Verify, &str, &str); 2] = [
+            (
+                verify_retained_proof_response_v1,
+                "proof_request",
+                "proof_response",
+            ),
+            (
+                verify_retained_capsule_response_v1,
+                "capsule_request",
+                "capsule_response",
+            ),
+        ];
+        for (verify, request, response) in cases {
+            let verify_with = |request: &json::Value, network, payload| {
+                verify(
+                    Uint8Array::from(json::to_vec(&vector[response]).expect("response JSON")),
+                    Uint8Array::from(json::to_vec(request).expect("request JSON")),
+                    network,
+                    payload,
+                )
+            };
+            let original = &vector[request];
+            verify_with(original, hash("network_hex"), hash("payload_hex")).expect("exact request");
+            let other = Uint8Array::from(Hash::new(b"other network").as_ref().to_vec());
+            assert!(verify_with(original, other, hash("payload_hex")).is_err());
+            let other = Uint8Array::from(Hash::new(b"other leg").as_ref().to_vec());
+            assert!(verify_with(original, hash("network_hex"), other).is_err());
+            let mut other = original.clone();
+            *other
+                .get_mut("manifest")
+                .and_then(|manifest| manifest.get_mut("expiry_height"))
+                .expect("manifest expiry") = json::Value::from(0_u64);
+            assert!(verify_with(&other, hash("network_hex"), hash("payload_hex")).is_err());
+        }
+    }
+
+    #[test]
     fn exported_signature_domain_is_the_approval_domain() {
         assert_eq!(
             audit_approval_signature_domain_v1().as_ref(),
@@ -233,6 +350,20 @@ mod tests {
                 Uint8Array::from(vec![1; 32]),
             )
             .expect_err("short network must fail"),
+            verify_retained_proof_response_v1(
+                Uint8Array::from(b"{}".to_vec()),
+                Uint8Array::from(b"{}".to_vec()),
+                Uint8Array::from(vec![1; 32]),
+                Uint8Array::from(vec![1; 32]),
+            )
+            .expect_err("incomplete retained proof request must fail"),
+            verify_retained_capsule_response_v1(
+                Uint8Array::from(b"{}".to_vec()),
+                Uint8Array::from(b"{}".to_vec()),
+                Uint8Array::from(vec![1; 32]),
+                Uint8Array::from(vec![1; 32]),
+            )
+            .expect_err("incomplete retained capsule request must fail"),
             verify_auditor_capsule_response_with_request_v1(
                 Uint8Array::from(b"{}".to_vec()),
                 Uint8Array::from(b"{}".to_vec()),

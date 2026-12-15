@@ -32,7 +32,7 @@ const DESCRIPTOR: &[u8] = concat!(
     ":radix65536:carry=3-bytes:euclidean-oracle-operands-cancel-powers-of-ten:floor-and-ceil",
     ":inverse=strict-and-liquid:no-trade-preserves-blind:full-fill",
     ":base557:profile-aux1:profile-fixed134:profile-constraints1377:trace16384:degree4",
-    ":quotient=4-masked-blocks:cap18432:stride18295:boundary137fp4",
+    ":quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4",
     ":public-input=sha3-384-fixed-width-statement-v1:expiry-height-u64be-after-intent",
 )
 .as_bytes();
@@ -64,7 +64,7 @@ const SWAP_DOMAINS: aggregate::AggregateStarkDomainsV1 = aggregate::AggregateSta
     query_seed: b"private-swap-stark-query-seed-v1",
 };
 
-fn protocol() -> ProofManagedNoteStarkProtocolV1 {
+pub(in crate::privacy_engines) fn protocol() -> ProofManagedNoteStarkProtocolV1 {
     ProofManagedNoteStarkProtocolV1 {
         parameters: PARAMETERS,
         domains: SWAP_DOMAINS,

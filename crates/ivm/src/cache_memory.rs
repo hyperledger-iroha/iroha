@@ -7,11 +7,11 @@
 //! Payload owners and retained index capacities share one admission budget.
 //! Cache control, shard arrays and eviction-registry allocations remain active
 //! infrastructure even when retention is disabled.
-//! TODO: Complete active scratch ownership/admission and classify composite
-//! retained owners before claiming complete process-memory accounting. Active invocation
-//! scratch reports an explicitly unmeasured footprint until a VM returns to its
-//! pool.
-//! Allocator bookkeeping and fragmentation are not included.
+//! [The execution plan](crate::execution_memory::worst_case_transaction_bytes)
+//! bounds the public runtime chain. Active scratch stays unmeasured in this
+//! retention ledger until the runtime returns to its pool.
+//! TODO: Fund remaining host scratch and classify composite retained owners.
+//! Process memory also includes allocator bookkeeping and fragmentation.
 
 use crate::error::VmDeferral;
 use std::{
@@ -635,17 +635,31 @@ impl<T> SharedValue<T> {
         Self::with_budget(value, heap_bytes, &current_budget())
     }
 
+    /// Charge known backing storage while keeping the incomplete owner cold.
+    pub(crate) fn new_partial(value: T, known_heap_bytes: usize) -> Self {
+        Self::with_footprint(value, known_heap_bytes, false, &current_budget())
+    }
+
     fn with_budget(value: T, heap_bytes: Option<usize>, budget: &MemoryBudget) -> Self {
+        Self::with_footprint(value, heap_bytes.unwrap_or(0), heap_bytes.is_some(), budget)
+    }
+
+    fn with_footprint(
+        value: T,
+        known_heap_bytes: usize,
+        complete: bool,
+        budget: &MemoryBudget,
+    ) -> Self {
         let owner_bytes = std::alloc::Layout::new::<(usize, usize)>()
             .extend(std::alloc::Layout::new::<ValueAllocation<T>>())
             .expect("shared metadata owner layout fits")
             .0
             .pad_to_align()
             .size();
-        let measured_bytes = heap_bytes.and_then(|bytes| bytes.checked_add(owner_bytes));
+        let measured_bytes = known_heap_bytes.checked_add(owner_bytes);
         let bytes = measured_bytes.unwrap_or(owner_bytes);
         let mut reservation = budget.reserve(bytes);
-        if measured_bytes.is_none() {
+        if !complete || measured_bytes.is_none() {
             reservation.mark_unmeasured();
         }
         let owner = Self(

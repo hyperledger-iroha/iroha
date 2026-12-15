@@ -147,7 +147,7 @@ its issuance, exits and suspension switches.
 | Orchard | Sole Orchard/PostNu6_3 profile with two-pass preparation and authorization. | Audited parameter/proof provenance and full native/SDK/network qualification. |
 | FCMP++ | Native membership, generalized Bulletproofs, ranges, linkability, conservation and wallet paths. | Complete maximum-shape, cross-authority, resource and release qualification. |
 | IVM private note | Native profile and lifecycle integration exist. | Shared STARK soundness/qualification, program/authority adversaries, SDK and network evidence. |
-| PQ-MASP | Native note/AIR/profile and lifecycle integration exist. | Shared STARK soundness/qualification, full action/asset conservation, SDK and network evidence. |
+| PQ-MASP | Native note/AIR/profile and lifecycle integration exist. | Shared STARK soundness/qualification, unlinkable spend authorization (ZK-AUDIT-38), full action/asset conservation, SDK and network evidence. |
 
 The X509 candidate uses the shared 136-query, eightfold-LDE profile. MAIN
 retains six native groups under joined base and auxiliary roots with a log-22

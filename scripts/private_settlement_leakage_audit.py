@@ -1464,18 +1464,15 @@ _ENCRYPTED_OUTPUT = {
     "ciphertext": _STR,
 }
 _DELTA = {
-    # The pinned private-note workload has no ordinary-account plan.
-    "account_batch_digest": _NULL,
+    "account_batch_digest": _optional(_HASH),
     "version": _INT,
     "bundle_id": _HASH,
     "leg_ordinal": _INT,
     "route": _ROUTE,
     "pool_id": _FIXED,
     "asset_binding_commitment": _HASH,
-    "old_root": _FIXED,
-    "new_root": _FIXED,
-    "old_epoch": _INT,
-    "new_epoch": _INT,
+    "anchor_root": _FIXED,
+    "anchor_epoch": _INT,
     "nullifiers": _list_of(_FIXED),
     "output_commitments": _list_of(_FIXED),
     "encrypted_outputs": _list_of(_ENCRYPTED_OUTPUT),
@@ -1593,13 +1590,14 @@ _STAGED_LOCK_RECORDS = {
             "prepared_bundle_digest": _HASH,
         },
         "registered_at_height": _INT,
-        "pinned_locks": _exactly(0, _STR),
+        # EscrowId writes its inner hash as a scalar, in debit order.
+        "pinned_locks": _list_of(_HASH),
     },
     "Resource": {"bundle_id": _HASH, "prepared_bundle_digest": _HASH, "leg_ordinal": _INT},
 }
-# `PrivateSettlementStagedLockKeyV1` discriminants in declaration order.
-# The account bridge's AccountLock is outside this private-note profile.
-_STAGED_LOCK_KEY_VARIANTS = ("Bundle", "PoolHead", "Nullifier", "Output", "Recipient")
+# `PrivateSettlementStagedLockKeyV1` discriminants, in declaration order
+# (`crates/iroha_core/src/private_settlement/global_state.rs:130`).
+_STAGED_LOCK_KEY_VARIANTS = ("Bundle", "Nullifier", "Output", "Recipient", "AccountLock")
 # Map keys: Norito-framed keys in uppercase hex, and receipt keys as a checksummed hash literal.
 _STATE_KEY = re.compile(r"(?:[0-9A-F]{2})+")
 _RECEIPT_KEY = re.compile(r"hash:[0-9A-F]{64}#[0-9A-F]{4}")
@@ -1684,6 +1682,8 @@ def _settlement_row(
         _state_signature(value["record"], _STAGED_LOCK_RECORDS[kind], f"{path}.record", signature)
         if kind == "Bundle":
             return ("barrier",), signature
+        # AccountLock uses this field for the debit index. Keep it scoped
+        # to its own variant so it cannot link a debit to a note leg.
         return ("resource", variant, value["record"]["leg_ordinal"]), signature
     _state_signature(value, _SETTLEMENT_ROW_SCHEMAS[subtree], path, signature)
     if subtree == "private_settlement_pools":
@@ -1729,6 +1729,20 @@ def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
                         raise AuditInputError(f"{label} {path} entry is not a revert value")
                     entry = entry["value"]
                 role, signature = _settlement_row(subtree, key, entry, path)
+                # The codec also describes account-funded settlements. The registered
+                # private-note comparison must reject an account substitution even
+                # when it appears on both sides, including in an undo value.
+                if role == ("barrier",):
+                    if entry["record"]["pinned_locks"]:
+                        raise AuditInputError(f"{label} private-note bundle has pinned_locks")
+                    if any(delta["account_batch_digest"] is not None
+                           for delta in entry["record"]["barrier"]["deltas"]):
+                        raise AuditInputError(f"{label} private-note barrier has account_batch_digest")
+                elif role == ("receipt",):
+                    if any(leg["delta"]["account_batch_digest"] is not None for leg in entry["legs"]):
+                        raise AuditInputError(f"{label} private-note receipt has account_batch_digest")
+                elif role[:2] == ("resource", "AccountLock"):
+                    raise AuditInputError(f"{label} private-note snapshot has an AccountLock")
                 decoded.append((subtree, section, key, role, signature, entry))
                 if section == "blocks":
                     live[subtree][key] = role

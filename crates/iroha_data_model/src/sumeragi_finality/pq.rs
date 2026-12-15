@@ -107,7 +107,8 @@ impl SumeragiPqVerifierV1 {
     ///
     /// # Errors
     /// Invalid genesis or native committee, wrong network or root, bad chain label,
-    /// absent ML-DSA support, or an incomplete, duplicate or wrong-suite assignment.
+    /// absent ML-DSA support, an ML-DSA roster under a classical genesis signer,
+    /// or an incomplete, duplicate or wrong-suite assignment.
     pub fn new(
         genesis: &SignedBlock,
         network: NetworkId,
@@ -132,6 +133,20 @@ impl SumeragiPqVerifierV1 {
                 && native.initial_epoch().network_id == network,
             "PQ finality requires the selected Global genesis",
         )?;
+        // Native verification has already authenticated the single authority
+        // of every genesis transaction and the block's index-zero signature.
+        // A native PQ deployment must use that suite at the root as well.
+        // Other deployments can still verify supplemental execution votes.
+        if native.initial_epoch().committee.iter().any(|member| {
+            member.validator.public_key().try_algorithm().ok() == Some(Algorithm::MlDsa)
+        }) {
+            need(
+                genesis.external_transactions().next().is_some_and(|tx| {
+                    tx.authority().single_key_algorithm() == Ok(Algorithm::MlDsa)
+                }),
+                "native ML-DSA finality requires an ML-DSA genesis authority",
+            )?;
+        }
         let proposal = genesis.canonical_resultless_proposal().map_err(malformed)?;
         let genesis = Sha3_384::digest(proposal.encode_wire().map_err(malformed)?).into();
         Ok(Self {
@@ -237,6 +252,15 @@ impl SumeragiPqVerifierV1 {
         self.tip.as_ref().map(|tip| &tip.digest)
     }
 
+    /// True only for a native ML-DSA validator roster pinned from genesis.
+    /// The digest relation forbids changes of the native signature suite.
+    #[must_use]
+    pub fn native_is_mldsa(&self) -> bool {
+        self.native.initial_epoch().committee.iter().all(|member| {
+            member.validator.public_key().try_algorithm().ok() == Some(Algorithm::MlDsa)
+        })
+    }
+
     fn signing_keys(&self) -> &[PublicKey] {
         self.tip
             .as_ref()
@@ -324,6 +348,19 @@ impl SumeragiPqVerifierV1 {
         framed(&mut digest, certificate.result_preimage())?;
         framed(&mut digest, &block.canonical_executed_wire()?)?;
         let schedule = &block.commitment().schedule;
+        for epoch in
+            std::iter::once(&schedule.current).chain(schedule.boundary.iter().map(|b| &b.next))
+        {
+            need(
+                epoch.committee.iter().all(|m| {
+                    let key = m.validator.public_key();
+                    (key.try_algorithm().ok() == Some(Algorithm::MlDsa)) == self.native_is_mldsa()
+                        && !keys.contains(key)
+                        && next_keys.is_none_or(|next| !next.contains(key))
+                }),
+                "native validator suite changed or a finality key was reused",
+            )?;
+        }
         bind_rosters(
             &mut digest,
             &schedule.current,

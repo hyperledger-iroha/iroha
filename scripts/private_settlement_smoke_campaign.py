@@ -449,7 +449,8 @@ def state_identity(observation: Any, peer: int, label: str) -> Any:
     for name in ("commitment", "ledger_commitment", "replicated_staged_lock_commitment", "staged_lock_commitment"):
         protocol_hash(observation[name], f"{label}.{name}", allow_empty=True)
     counts = dict(result[3])
-    require(counts["staged_pool_heads"] <= 3 and counts["replicated_staged_locks"] in (0, 28),
+    # One bundle row and eight resource rows per leg; no row names a pool head.
+    require(counts["staged_output_commitments"] <= 9 and counts["replicated_staged_locks"] in (0, 25),
             f"{label} has wrong N=3 lock geometry")
     return result
 
@@ -500,7 +501,7 @@ def validate_states(evidence: dict[str, Any], finalized_height: int,
     registered = vectors["registered"][0][1]
     require(registered != before[1], "sponsor's replicated Prepare commitment remained empty")
     for phase in ("collecting", "audited", "prepared", "registered", "commit-certified"):
-        expected = (registered, 28) if phase in ("registered", "commit-certified") else (before[1], 0)
+        expected = (registered, 25) if phase in ("registered", "commit-certified") else (before[1], 0)
         require(all((row[1], dict(row[3])["replicated_staged_locks"]) == expected
                     for row in vectors[phase]), f"wrong replicated Prepare map during {phase}")
     for phase, vector in vectors.items():
@@ -820,6 +821,50 @@ def validate_smoke_result_heights(result: dict[str, Any]) -> tuple[int, int, int
     return activation, authority, finalized
 
 
+def privacy_digest(value: Any, label: str) -> bytes:
+    """Read the Norito one-field digest newtype with a nonzero 32-byte payload."""
+    require(isinstance(value, list) and len(value) == 1, f"invalid {label} wrapper")
+    byte_vector(value[0], label, minimum=32, maximum=32)
+    return bytes(value[0])
+
+
+def validate_smoke_delta(value: Any, commitment: dict[str, Any], bundle: str) -> None:
+    """Bind the two inputs and three encrypted outputs to one fresh note-funded pool."""
+    delta = fields(value, {"account_batch_digest", "version", "bundle_id", "leg_ordinal", "route",
+                           "pool_id", "asset_binding_commitment", "anchor_root", "anchor_epoch",
+                           "nullifiers", "output_commitments", "encrypted_outputs", "statement_digest",
+                           "proof_digest", "capsule_digest", "audit_policy_digest", "audit_key_epoch"},
+                   "private-note delta")
+    integer(delta["version"], 1, 1, "delta version")
+    # Each smoke network spends the activation notes once. A reused pool may
+    # have a later retained anchor and belongs to a different experiment.
+    integer(delta["anchor_epoch"], 1, 1, "smoke activation epoch")
+    privacy_digest(delta["anchor_root"], "smoke activation root")
+    integer(delta["audit_key_epoch"], 1, 2**64 - 1, "audit key epoch")
+    require(delta["account_batch_digest"] is None and delta["bundle_id"] == bundle,
+            "smoke requires the original private-note bundle")
+    privacy_digest(delta["pool_id"], "delta pool")
+    for name in ("asset_binding_commitment", "audit_policy_digest", "statement_digest",
+                 "proof_digest", "capsule_digest"):
+        protocol_hash(delta[name], name)
+    for name in ("pool_id", "asset_binding_commitment", "audit_policy_digest"):
+        require(canonical(delta[name]) == canonical(commitment.get(name)), f"delta {name} substitution")
+    for name, count in (("nullifiers", 2), ("output_commitments", 3)):
+        slots = delta[name]
+        require(isinstance(slots, list) and len(slots) == count
+                and len({privacy_digest(slot, name) for slot in slots}) == count,
+                f"incorrect smoke {name} slots")
+    encrypted = delta["encrypted_outputs"]
+    require(isinstance(encrypted, list) and len(encrypted) == 3, "incomplete encrypted outputs")
+    for output, expected in zip(encrypted, delta["output_commitments"]):
+        fields(output, {"recipient", "ephemeral_public_key", "commitment", "ciphertext"}, "encrypted output")
+        privacy_digest(output["recipient"], "recipient")
+        privacy_digest(output["ephemeral_public_key"], "ephemeral key")
+        require(canonical(output["commitment"]) == canonical(expected)
+                and isinstance(output["ciphertext"], str) and output["ciphertext"],
+                "encrypted output missing or out of order")
+
+
 def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], identities: list[Any]) -> bytes:
     """Check the retained three participant authorities and full Prepare/Commit/receipt bindings."""
     receipt = fields(evidence["receipt.json"], {"version", "manifest", "authority_catalog", "legs",
@@ -827,6 +872,8 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
     barrier = fields(evidence["prepare-barrier.json"], {"version", "manifest", "authority_catalog", "deltas",
                         "prepare_certificates", "prepared_bundle_digest"}, "Prepare barrier")
     manifest = receipt["manifest"]
+    require("sponsor_policy" in manifest and manifest["sponsor_policy"] is None,
+            "smoke requires the single-key sponsor policy field")
     activation, authority, finalized = validate_smoke_result_heights(result)
     manifest_authority = integer(manifest["authority_context_height"], activation + 1, 2**64 - 1,
                                  "manifest authority height")
@@ -836,7 +883,7 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
             "receipt/Prepare authority or expiry window substitution")
     require(all(type(row["version"]) is int and row["version"] == 1 for row in (receipt, barrier, manifest))
             and receipt["finalized_height"] == result["finalized_height"]
-            and receipt["manifest"] == barrier["manifest"]
+            and canonical(receipt["manifest"]) == canonical(barrier["manifest"])
             and receipt["authority_catalog"] == barrier["authority_catalog"]
             and manifest["network_id"] == result["network_id"]
             and manifest["authority_context_height"] == result["authority_context_height"]
@@ -867,8 +914,9 @@ def validate_certificates(evidence: dict[str, Any], result: dict[str, Any], iden
             byte_vector(pop, "participant PoP", minimum=96, maximum=96)
         leg = fields(receipt["legs"][ordinal], {"delta", "prepare", "commit"}, "receipt leg")
         commitment = manifest["legs"][ordinal]
+        validate_smoke_delta(leg["delta"], commitment, manifest["bundle_id"])
         require(integer(commitment["ordinal"], 0, 2, "manifest leg ordinal") == ordinal and commitment["route"] == route
-                and leg["delta"] == barrier["deltas"][ordinal]
+                and canonical(leg["delta"]) == canonical(barrier["deltas"][ordinal])
                 and integer(leg["delta"]["leg_ordinal"], 0, 2, "delta leg ordinal") == ordinal and leg["delta"]["route"] == route
                 and leg["prepare"] == barrier["prepare_certificates"][ordinal]
                 and leg["commit"] == commits[ordinal], "leg certificate/delta/route substitution")

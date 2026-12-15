@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import importlib.util
 import json
@@ -941,8 +942,10 @@ def _sample_world() -> dict[str, object]:
     output["reference"]["leg_ordinal"] = delta["leg_ordinal"]  # type: ignore[index]
     output["encrypted_output"] = delta["encrypted_outputs"][0]  # type: ignore[index]
     bundle_key = "00" * 40 + "00000000" + "AB" * 33
-    resource_key = "00" * 40 + "02000000" + "CD" * 120
+    # Discriminant 1 is a nullifier reservation; no variant names a pool head.
+    resource_key = "00" * 40 + "01000000" + "CD" * 120
     bundle = {"kind": "Bundle", "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Bundle"])}
+    bundle["record"]["pinned_locks"] = []  # type: ignore[index]
     resource = {
         "kind": "Resource",
         "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Resource"]),
@@ -1005,7 +1008,7 @@ class SettlementStateStructureTests(unittest.TestCase):
         bundle = next(row for row in locks.values() if row["kind"] == "Bundle")
         barrier = bundle["record"]["barrier"]
         policies = (False, {}, {"version": 1, "threshold": 1, "members": []})
-        digests = (False, _SAMPLE_CANONICAL["hash_literal"])
+        digests = (False, "invalid")
         for name, row, field, expected, substitutions in (
             ("receipt", receipt["manifest"], "sponsor_policy", None, policies),
             ("barrier", barrier["manifest"], "sponsor_policy", None, policies),
@@ -1030,6 +1033,82 @@ class SettlementStateStructureTests(unittest.TestCase):
             {"peer-000.json": []}, {"peer-000.json": []}
         )
         self.assertFalse(report["passed"])
+
+    def test_account_batch_and_pinned_lock_shape(self) -> None:
+        world = _sample_world()
+        locks = world["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+        bundle = next(row["record"] for row in locks.values() if row["kind"] == "Bundle")
+        digest = _SAMPLE_CANONICAL["hash_literal"]
+        bundle["barrier"]["deltas"][0]["account_batch_digest"] = digest
+        bundle["pinned_locks"] = [digest]
+        receipt = next(iter(world["private_settlement_receipts"]["blocks"].values()))  # type: ignore[union-attr]
+        receipt["legs"][0]["delta"]["account_batch_digest"] = digest
+        pin_key = "00" * 40 + "04000000" + "AB" * 33
+        locks[pin_key] = {
+            "kind": "Resource",
+            "record": _sample_state(MODULE._STAGED_LOCK_RECORDS["Resource"]),
+        }
+        self.assertEqual(MODULE._staged_lock_variant(pin_key), "AccountLock")
+        # Account records have a defined shape, independently of their exclusion
+        # from the registered private-note workload.
+        subtree = "private_settlement_staged_locks"
+        role, _ = MODULE._settlement_row(subtree, pin_key, locks[pin_key], "pin")
+        self.assertEqual(role[:2], ("resource", "AccountLock"))
+        for table in (subtree, "private_settlement_receipts"):
+            key, entry = next(iter(world[table]["blocks"].items()))
+            account = MODULE._settlement_row(table, key, entry, table)
+            self.assertEqual(account, MODULE._settlement_row(table, key, copy.deepcopy(entry), table))
+            note = _sample_world()[table]["blocks"][key]
+            self.assertNotEqual(account, MODULE._settlement_row(table, key, note, table))
+        with self.assertRaisesRegex(MODULE.AuditInputError, "private-note"):
+            self.compare(world, world)
+        with self.assertRaisesRegex(MODULE.AuditInputError, "private-note"):
+            self.compare(_sample_world(), world)
+        # A nested wrapper would change the scalar EscrowId JSON layout.
+        bundle["pinned_locks"] = [[digest]]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "pinned_locks.*canonical"):
+            self.compare(world, world)
+        bundle["pinned_locks"] = [digest]
+        receipt["legs"][0]["delta"]["account_batch_digest"] = "invalid"
+        with self.assertRaisesRegex(MODULE.AuditInputError, "account_batch_digest.*canonical"):
+            MODULE._settlement_row("private_settlement_receipts", "", receipt, "receipt")
+
+    def test_registered_note_profile_rejects_account_material_on_both_sides(self) -> None:
+        digest = _SAMPLE_CANONICAL["hash_literal"]
+        for section in ("blocks", "revert"):
+            for field in ("receipt", "barrier", "pin", "resource"):
+                with self.subTest(section=section, field=field):
+                    world = _sample_world()
+                    locks = world["private_settlement_staged_locks"]
+                    receipts = world["private_settlement_receipts"]
+                    table = receipts if field == "receipt" else locks
+                    key, row = next(iter(table["blocks"].items()))
+                    if section == "revert":
+                        row = copy.deepcopy(row)
+                    if field == "receipt":
+                        row["legs"][0]["delta"]["account_batch_digest"] = digest
+                    elif field == "barrier":
+                        row["record"]["barrier"]["deltas"][0]["account_batch_digest"] = digest
+                    elif field == "pin":
+                        row["record"]["pinned_locks"] = [digest]
+                    else:
+                        key = "00" * 40 + "04000000" + "AB" * 33
+                        row = next(entry for entry in locks["blocks"].values() if entry["kind"] == "Resource")
+                    table[section][key] = row if section == "blocks" else {"value": row}
+                    with self.assertRaisesRegex(MODULE.AuditInputError, "private-note"):
+                        self.compare(world, world)
+
+    def test_note_only_records_still_require_account_fields(self) -> None:
+        world = _sample_world()
+        locks = world["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+        bundle = next(row["record"] for row in locks.values() if row["kind"] == "Bundle")
+        del bundle["pinned_locks"]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
+            self.compare(world, world)
+        bundle["pinned_locks"] = []
+        del bundle["barrier"]["deltas"][0]["account_batch_digest"]
+        with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
+            self.compare(world, world)
 
     def test_every_validator_needs_a_compared_generation(self) -> None:
         document = json.dumps({"block_hashes": ["h"] * 9, "world": _sample_world()}).encode()
@@ -1133,14 +1212,19 @@ class SettlementStateStructureTests(unittest.TestCase):
         output["reference"]["extra"] = 1
         with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
             self.compare(_sample_world(), right)
-        for name, discriminant in (("AccountLock", 5), ("unknown", 7)):
-            with self.subTest(variant=name):
-                locks = _sample_world()
-                blocks = locks["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
-                resource = next(row for row in blocks.values() if row["kind"] == "Resource")
-                blocks["00" * 40 + struct.pack("<I", discriminant).hex() + "CD" * 32] = resource
-                with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
-                    self.compare(locks, locks)
+        locks = _sample_world()
+        locks["private_settlement_staged_locks"]["blocks"][  # type: ignore[index]
+            "00" * 40 + "07000000"
+        ] = {"kind": "Resource", "record": {}}
+        with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
+            self.compare(_sample_world(), locks)
+        # Discriminant 4 names a funding lock. There is no sixth variant.
+        past_last = _sample_world()
+        past_last["private_settlement_staged_locks"]["blocks"][  # type: ignore[index]
+            "00" * 40 + "05000000"
+        ] = {"kind": "Resource", "record": {}}
+        with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
+            self.compare(_sample_world(), past_last)
 
 
 

@@ -69,6 +69,7 @@ impl Selection {
                     || advanced
                     || merge.lane != self.lane
                     || height <= self.active_from
+                    || self.retirement.is_some_and(|end| height > end)
                     || merge.is_empty()
                     || self.frontier.height.checked_add(1) != Some(merge.from)
                 {
@@ -94,13 +95,18 @@ impl Selection {
                 || (advanced && record.merged_at != height)
                 || self
                     .retirement
-                    .is_some_and(|end| end <= height || record.retirement_height() != Some(end))
+                    .is_some_and(|end| record.retirement_height() != Some(end))
             {
                 return Err("historical lane frontier differs from certified poststate".into());
             }
             self.retirement = record.retirement_height();
         } else if !self.retired {
-            if self.retirement != Some(height) {
+            // Settlement can keep the original closing record in the certified
+            // poststate past its due height. Only actual absence proves removal.
+            if self.retirement.is_none_or(|end| height < end)
+                || (cfg!(all(test, sumeragi_core_mutation = "HC892"))
+                    && self.retirement != Some(height))
+            {
                 return Err("historical lane disappeared before retirement".into());
             }
             self.retired = true;
@@ -312,6 +318,17 @@ mod tests {
         };
         assert!(selection.observe(10, &gone, Some(&section)).is_err());
         section.merges[0].from = 1;
+        let mut held = selection;
+        live.lanes[0] = record;
+        held.observe(10, &live, None).unwrap();
+        assert!(!held.retired);
+        assert!(held.observe(11, &live, Some(&section)).is_err());
+        held.observe(11, &live, None).unwrap();
+        assert!(
+            held.observe(12, &gone, None).is_ok() && held.retired,
+            "a certified release after the scheduled height must retire the held lane"
+        );
+        assert!(held.observe(13, &live, None).is_err());
         selection.observe(10, &gone, Some(&section)).unwrap();
         assert!(selection.retired);
         assert_eq!(selection.frontier.height, 2);

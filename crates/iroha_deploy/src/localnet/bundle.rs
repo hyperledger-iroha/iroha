@@ -53,11 +53,17 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
     let shell_out_dir = crate::shell::absolute_quote_path(out_dir)
         .wrap_err("validate localnet output path for shell handoff commands")?;
     let torii_url = request.public_host.torii_url(request.opts.base_api_port);
+    let launch_note = if request.validator_algorithm == Algorithm::MlDsa {
+        "Use the native launch scripts for this ML-DSA committee. The Docker Compose generator requires BLS-normal validators."
+    } else {
+        "`kagami docker --config-dir .` renders Docker Compose from this bundle. Every container mounts its validator's `nodes/peerN`."
+    };
     let readme = format!(
         concat!(
             "# Kagami localnet\n\n",
             "A disposable developer network: {peers} validators, `{consensus}` consensus, ",
             "chain `{chain}`.\n\n",
+            "- Sumeragi validator algorithm: `{validator_algorithm}`\n",
             "- Torii: {torii_url}\n",
             "- `client.toml`: the funded client signer; it pays fees in XOR (`xor#universal`), ",
             "deploys contracts and registers accounts.\n",
@@ -78,11 +84,12 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
             "bash ./stop.sh\n",
             "```\n\n",
             "`bash ./start.sh --peer-index N` starts one validator. Set `IROHAD_BIN` to choose ",
-            "the `iroha3d` binary. `kagami docker --config-dir .` renders Docker Compose from ",
-            "this bundle: every container mounts its validator's `{nodes}/peerN`.\n",
+            "the `iroha3d` binary. {launch_note}\n",
         ),
+        launch_note = launch_note,
         peers = peers,
         consensus = consensus_mode_label(request.opts.consensus_mode),
+        validator_algorithm = request.validator_algorithm,
         chain = request.chain_id,
         torii_url = torii_url,
         operator_key = OPERATOR_SIGNER_KEY_FILE,
@@ -105,6 +112,11 @@ pub(super) fn write_summary<T: Write>(
     let shell_out_dir = crate::shell::absolute_quote_path(out_dir)?;
     writeln!(writer, "out_dir: {}", out_dir.display())?;
     writeln!(writer, "chain_id: {}", request.chain_id)?;
+    writeln!(
+        writer,
+        "validator_algorithm: {}",
+        request.validator_algorithm
+    )?;
     writeln!(
         writer,
         "consensus_mode: {}",
@@ -202,6 +214,11 @@ fn start_script(peers: u16) -> Result<String> {
     let records = records
         .to_str()
         .ok_or_else(|| eyre!("the safety-record directory name is not UTF-8"))?;
+    let log = config::installation_log_in_data_dir();
+    let log = log
+        .to_str()
+        .ok_or_else(|| eyre!("the installation log name is not UTF-8"))?;
+    let decision = crate::first_boot::start_decision_function();
     Ok(format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -237,7 +254,7 @@ if [ -z "$IROHAD_BIN_RESOLVED" ] || [ ! -x "$IROHAD_BIN_RESOLVED" ]; then
   exit 1
 fi
 echo "Using IROHAD_BIN=$IROHAD_BIN_RESOLVED" >&2
-for i in $SELECTED_PEERS; do
+{decision}for i in $SELECTED_PEERS; do
   PIDFILE="$DIR/peer${{i}}.pid"
   if [ -f "$PIDFILE" ]; then
     existing_pid="$(cat "$PIDFILE" 2>/dev/null || true)"
@@ -251,9 +268,10 @@ for i in $SELECTED_PEERS; do
   # Each validator owns the node data directory its config names as data_dir: keys in
   # secrets/, state in state/.
   NODE_DIR="$DIR/{nodes}/peer${{i}}"
-  # A fresh key is asserted only on the first start, before safety records exist.
-  if [ ! -d "$NODE_DIR/{records}" ]; then
-    set -- "$@" --sumeragi-assert-fresh-key
+  # Only the validator's consumed first-boot token asserts that its key never signed (§7.4).
+  sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/{records}" "$NODE_DIR/{log}" || exit 1
+  if [ -n "$SUMERAGI_FRESH_KEY_ARG" ]; then
+    set -- "$@" "$SUMERAGI_FRESH_KEY_ARG"
   fi
   # Each validator runs from its own data directory, so node defaults that name relative
   # paths stay isolated per peer.

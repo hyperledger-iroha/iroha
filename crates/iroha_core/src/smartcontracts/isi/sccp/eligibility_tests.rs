@@ -891,7 +891,8 @@ fn charged_parent_self_claim_is_not_reclassified_by_expired_executing_world() {
     let before = store::inbound_messages::get(&*stx.world, &parent.settleable)
         .unwrap()
         .clone();
-    crate::executor::validate_transaction_fee_admission(&mut stx, &transaction)
+    let input = crate::executor::ExecutionFeeInput::new(&transaction);
+    crate::executor::validate_transaction_fee_admission(&mut stx, &input)
         .expect_err("charged parent decision must enforce signed fee limits instead of quoting zero against the executing World");
     assert_eq!(
         store::inbound_messages::get(&*stx.world, &parent.settleable),

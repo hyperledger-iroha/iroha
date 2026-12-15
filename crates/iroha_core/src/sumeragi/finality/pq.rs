@@ -46,7 +46,7 @@ pub enum PqSigningErrorV1 {
     #[error("PQ finality signing record is invalid or changed")]
     Record,
     /// The installed keys do not match the local identity or the authenticated seat.
-    #[error("PQ finality requires a local BLS validator and its dedicated ML-DSA-65 key")]
+    #[error("PQ finality requires a local consensus validator and its dedicated ML-DSA-65 key")]
     Identity,
     /// The verifier has no authenticated successor, or State and Kura disagree.
     #[error("no matching durable executed successor for PQ finality")]
@@ -319,7 +319,10 @@ impl PqFinalitySignerV1 {
 }
 
 fn check_algorithms(identity: &NodeIdentity, key_pair: &KeyPair) -> Result<()> {
-    if identity.node_id.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
+    if !matches!(
+        identity.node_id.public_key().try_algorithm(),
+        Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+    ) || identity.node_id.public_key() == key_pair.public_key()
         || key_pair.algorithm() != Algorithm::MlDsa
     {
         return Err(PqSigningErrorV1::Identity);

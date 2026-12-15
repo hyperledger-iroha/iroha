@@ -54,6 +54,7 @@ from ._canonical_values import (
 )
 from ._authority_witness import normalize_authority_witness_json
 from ._public_key_multihash import decode_canonical_public_key_multihash
+from ._strict_json_response import decode_exact_json_bytes
 from .attachment_client import authenticated_attachment_request
 from .canonical_request_v1 import (
     CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
@@ -1548,6 +1549,65 @@ def _require_optional_u64(value: Any, context: str) -> Optional[int]:
     return _require_u64(value, context)
 
 
+_ACCOUNT_QR_SQUARE = re.compile(r"M([1-9][0-9]?),([1-9][0-9]?)h1v1h-1z")
+
+
+def _validate_account_qr_svg(svg: str, version: int) -> None:
+    """Check the renderer's single path and quiet zone, without decoding the symbol."""
+    width = 17 + 4 * version
+    total = width + 8
+    start = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" '
+        f'viewBox="0 0 {total} {total}" shape-rendering="crispEdges">'
+        '<rect width="100%" height="100%" fill="#FFFFFF"/><path d="'
+    )
+    end = '" fill="#000000"/></svg>'
+    if not svg.startswith(start) or not svg.endswith(end) or len(svg) <= len(start) + len(end):
+        raise ValueError("invalid explorer account QR SVG")
+    pos = len(start)
+    previous = -1
+    while pos < len(svg) - len(end):
+        square = _ACCOUNT_QR_SQUARE.match(svg, pos)
+        if square is None:
+            raise ValueError("invalid explorer account QR path")
+        x, y = int(square[1]) - 4, int(square[2]) - 4
+        index = y * width + x
+        if not (0 <= x < width and 0 <= y < width and previous < index):
+            raise ValueError("invalid explorer account QR module layout")
+        previous = index
+        pos = square.end()
+
+
+def _validate_explorer_account_qr(payload: Any) -> Mapping[str, Any]:
+    """Validate the account metadata and exact SVG layout for both Python clients."""
+    fields = {
+        "canonical_id": str, "literal": str, "network_prefix": int,
+        "error_correction": str, "modules": int, "qr_version": int, "svg": str,
+    }
+    if not isinstance(payload, Mapping) or payload.keys() != fields.keys():
+        raise TypeError("explorer account QR requires exactly the seven response fields")
+    if any(type(payload[key]) is not kind for key, kind in fields.items()):
+        raise TypeError("invalid explorer account QR field type")
+    literal = payload["literal"]
+    prefix = payload["network_prefix"]
+    if literal != payload["canonical_id"] or len(literal) > 72 or not 0 <= prefix <= 65535:
+        raise ValueError("invalid explorer account QR identity")
+    _account_id_codec.decode_canonical_i105_account_id(literal, expected_discriminant=prefix)
+
+    # Level M capacities after UTF-8 ECI 26 and a single byte segment.
+    # Every 50-byte I105 commitment fits versions 5 through 10.
+    capacities = (83, 105, 121, 151, 179, 212)
+    size = len(literal.encode("utf-8"))
+    version = next((i for i, capacity in enumerate(capacities, 5) if size <= capacity), None)
+    if (
+        payload["error_correction"] != "M"
+        or payload["modules"] != 192
+        or payload["qr_version"] != version
+    ):
+        raise ValueError("invalid explorer account QR parameters")
+    _validate_account_qr_svg(payload["svg"], payload["qr_version"])
+    return payload
+
 
 @dataclass(frozen=True)
 class ExplorerAccountQr:
@@ -1792,10 +1852,10 @@ class RuntimeChangeSetStatus:
 class RuntimeUpgradeListItem:
     """One recorded change set returned by `/v1/runtime/upgrades`.
 
-    The typed fields are the ones a client acts on. ``record`` keeps the complete
-    ``ChangeSetRecordV1`` object as Torii returned it: the change set with its
-    published definitions and transitions, the approval times and the validator
-    attestations.
+    The support window starts at ``effective_height`` and lasts
+    ``support_window_blocks`` blocks. ``record`` keeps the complete
+    ``ChangeSetRecordV1`` returned by Torii, including published definitions,
+    transitions, approval times and validator attestations.
     """
 
     id_hex: str
@@ -1804,6 +1864,7 @@ class RuntimeUpgradeListItem:
     successor_hex: str
     status: RuntimeChangeSetStatus
     notice: RuntimeNotice
+    support_window_blocks: int
     record: Dict[str, Any]
 
 
@@ -1813,15 +1874,15 @@ class RuntimeUpgradesSnapshot:
 
     ``selection_id_hex`` is the identity a new change set names as its
     predecessor and ``selection`` the committed ``RootSelectionV1`` object.
-    ``committee`` lists the validator public keys that attest a change set
-    before it activates, and ``committee_digest_hex`` is the digest each
-    attestation binds. ``items`` are ordered by effective height, then identity.
+    ``committee`` lists the validator keys scheduled for the next block.
+    Membership can change before activation. Signed support follows
+    the validator key.
+    ``items`` are ordered by effective height, then identity.
     """
 
     selection_id_hex: str
     selection: Dict[str, Any]
     committee: List[str]
-    committee_digest_hex: str
     items: List[RuntimeUpgradeListItem]
 
 
@@ -1892,7 +1953,6 @@ _RUNTIME_UPGRADES_SNAPSHOT_FIELDS = (
     "selection_id_hex",
     "selection",
     "committee",
-    "committee_digest_hex",
     "items",
 )
 _RUNTIME_UPGRADE_ITEM_FIELDS = ("id_hex", "record")
@@ -1903,6 +1963,7 @@ _RUNTIME_CHANGE_SET_RECORD_FIELDS = (
     "approved_height",
     "approved_ms",
     "notice",
+    "support_window_blocks",
     "attestations",
 )
 _RUNTIME_NOTICE_FIELDS = ("blocks", "ms", "approval_cushion_ms")
@@ -3901,9 +3962,9 @@ class ToriiClient(
         *,
         canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
     ) -> ExplorerAccountQr:
-        """Fetch optionally account-signed QR metadata for an Explorer account."""
+        """Fetch the QR for an exact I105 literal, optionally signing the HTTP request."""
 
-        canonical = self._normalize_canonical_account_id(account_id, "account_id")
+        canonical = self._require_exact_i105_account_id(account_id, "account_id")
         path = f"/v1/explorer/accounts/{quote(canonical, safe='')}/qr"
         if canonical_auth is None:
             response = self._request(
@@ -3920,11 +3981,7 @@ class ToriiClient(
                 context="explorer account QR",
             )
         self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account QR endpoint returned no payload")
-        mapping = self._ensure_mapping(payload, "explorer account QR response")
-        return self._parse_explorer_account_qr(mapping, context="explorer account QR response")
+        return ExplorerAccountQr(**self._explorer_account_qr_response(response, canonical))
 
     # ------------------------------------------------------------------
     # Configuration & time surfaces
@@ -8708,46 +8765,18 @@ class ToriiClient(
         return instructions
 
     @staticmethod
-    def _parse_explorer_account_qr(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> ExplorerAccountQr:
-        record = ToriiClient._ensure_mapping(value, context)
-        canonical = ToriiClient._require_non_empty_string(
-            record.get("canonical_id", record.get("canonicalId")),
-            f"{context}.canonical_id",
+    def _explorer_account_qr_response(
+        response: requests.Response,
+        requested: str,
+    ) -> Mapping[str, Any]:
+        # Even a fully dark version 10 symbol has only 57² unit squares.
+        payload = decode_exact_json_bytes(
+            response.content, "explorer account QR response", maximum_bytes=64 * 1024
         )
-        literal = ToriiClient._require_non_empty_string(
-            record.get("literal"),
-            f"{context}.literal",
-        )
-        network_prefix = ToriiClient._coerce_int(
-            record.get("network_prefix", record.get("networkPrefix")),
-            f"{context}.network_prefix",
-        )
-        error_correction = ToriiClient._require_non_empty_string(
-            record.get("error_correction", record.get("errorCorrection")),
-            f"{context}.error_correction",
-        )
-        modules = ToriiClient._coerce_int(record.get("modules"), f"{context}.modules")
-        qr_version = ToriiClient._coerce_int(
-            record.get("qr_version", record.get("qrVersion")),
-            f"{context}.qr_version",
-        )
-        svg = ToriiClient._require_non_empty_string(
-            record.get("svg"),
-            f"{context}.svg",
-        )
-        return ExplorerAccountQr(
-            canonical_id=canonical,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
-        )
+        record = _validate_explorer_account_qr(payload)
+        if record["literal"] != requested:
+            raise ValueError("explorer account QR does not match the requested account")
+        return record
 
     def _parse_status_payload(
         self,
@@ -11871,11 +11900,6 @@ class ToriiClient(
             except TypeError as exc:
                 raise RuntimeError(str(exc)) from exc
             committee.append(literal)
-        committee_digest_hex = ToriiClient._require_exact_lower_hex_string(
-            record["committee_digest_hex"],
-            context=f"{context}.committee_digest_hex",
-            expected_length=64,
-        )
         items_payload = record["items"]
         if not isinstance(items_payload, list):
             raise RuntimeError(f"{context}.items must be a list")
@@ -11895,7 +11919,6 @@ class ToriiClient(
             selection_id_hex=selection_id_hex,
             selection=dict(selection),
             committee=committee,
-            committee_digest_hex=committee_digest_hex,
             items=items,
         )
 
@@ -11938,6 +11961,11 @@ class ToriiClient(
         )
         for field in ("proposed_ms", "approved_height", "approved_ms"):
             ToriiClient._require_wire_u64(record[field], f"{record_context}.{field}")
+        support_window_blocks = ToriiClient._require_wire_u64(
+            record["support_window_blocks"], f"{record_context}.support_window_blocks"
+        )
+        if support_window_blocks == 0:
+            raise RuntimeError(f"{record_context}.support_window_blocks must be positive")
         attestations = record["attestations"]
         if not isinstance(attestations, list) or not all(
             isinstance(attestation, Mapping) for attestation in attestations
@@ -11950,6 +11978,7 @@ class ToriiClient(
             successor_hex=successor,
             status=status,
             notice=notice,
+            support_window_blocks=support_window_blocks,
             record=dict(record),
         )
 

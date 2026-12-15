@@ -1,4 +1,185 @@
 #[tokio::test]
+async fn finite_finality_waits_in_order_without_holding_workers() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let available = pool.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let workers = app.query_inflight.available_permits();
+    let heavy = app.query_heavy_inflight.available_permits();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Even a single occupied byte competes with the default full native owner.
+    let held = pool.try_acquire_parts([1]).unwrap();
+    let queue = || {
+        let admission = try_acquire_query_admission(&app, true).unwrap();
+        Box::pin(acquire_finite_finality_memory(&app, admission, deadline))
+    };
+    let mut first = queue();
+    let mut second = queue();
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(app.query_inflight.available_permits(), workers);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 2);
+    drop(held);
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let grant = first.await.unwrap();
+    assert_eq!(app.query_inflight.available_permits(), workers - 1);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy - 1);
+    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(
+        grant
+            .fanout_memory
+            .as_ref()
+            .unwrap()
+            .admitted_envelope(&app)
+            .unwrap(),
+        QueryFanoutMemoryEnvelope::for_native_finality(
+            app.finality_working_set_bytes,
+            app.torii_proxy_max_response_bytes,
+        )
+        .unwrap()
+    );
+    drop(grant);
+    drop(second.await.unwrap());
+    assert_eq!(pool.available_permits(), available);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    assert_eq!(app.query_inflight.available_permits(), workers);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+}
+
+#[tokio::test]
+async fn finite_finality_cancellation_and_worker_races_refund_all_credit() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let available = pool.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let workers = app.query_inflight.available_permits();
+    let heavy = app.query_heavy_inflight.available_permits();
+    for busy in [
+        None,
+        Some(&app.query_inflight),
+        Some(&app.query_heavy_inflight),
+    ] {
+        let held = pool.try_acquire_parts([1]).unwrap();
+        let mut waiting = Box::pin(acquire_finite_finality_memory(
+            &app,
+            try_acquire_query_admission(&app, true).unwrap(),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        ));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(held);
+        if let Some(workers) = busy {
+            let permits = u32::try_from(workers.available_permits()).unwrap();
+            let occupied = Arc::clone(workers).try_acquire_many_owned(permits).unwrap();
+            let refusal = waiting.await.err().expect("reacquisition must not wait");
+            assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+            drop(occupied);
+        } else {
+            // Cancellation after the grant, before the waiter is polled again.
+            drop(waiting);
+        }
+        assert_eq!(pool.available_permits(), available);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        assert_eq!(app.query_inflight.available_permits(), workers);
+        assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_finality_pool_refusals_respect_route_queue_and_zero_timeouts() {
+    for (queue_ms, route_ms) in [(0, 100), (100, 20), (20, 100)] {
+        let mut app = mk_native_app_state_for_tests();
+        Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(queue_ms);
+        let pool = &app.query_fanout_inflight;
+        let available = pool.available_permits();
+        let held = pool.try_acquire_parts([1]).unwrap();
+        let start = tokio::time::Instant::now();
+        let deadline = Extension(finality_interval::RouteExecutionDeadline(
+            (start + Duration::from_millis(route_ms)).into_std(),
+        ));
+        let refused = if route_ms < queue_ms {
+            handler_bridge_finality_interval(
+                State(app.clone()),
+                axum::extract::Path((1, 2)),
+                deadline,
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
+        } else {
+            handler_bridge_finality_proof(
+                State(app.clone()),
+                axum::extract::Path(1),
+                deadline,
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
+        }
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()["x-iroha-reject-code"],
+            "query_capacity_exceeded"
+        );
+        let expected = Duration::from_millis(queue_ms.min(route_ms));
+        assert!(start.elapsed() >= expected);
+        assert!(start.elapsed() <= expected + Duration::from_millis(1));
+        drop(held);
+        assert_eq!(pool.available_permits(), available);
+    }
+}
+
+#[tokio::test]
+async fn finite_finality_keeps_inherited_geometry_without_reacquisition() {
+    let app = mk_native_app_state_for_tests();
+    let mut admission = try_acquire_query_admission(&app, true).unwrap();
+    admission.fanout_memory = Some(try_acquire_new_query_fanout_memory(&app).unwrap());
+    let before = history_producer::HistoryProducerOwner::from_admission(&admission).unwrap();
+    let remaining = app.query_fanout_inflight.available_permits();
+    let inherited = acquire_finite_finality_memory(&app, admission, tokio::time::Instant::now())
+        .await
+        .unwrap();
+    let after = history_producer::HistoryProducerOwner::from_admission(&inherited).unwrap();
+    assert!(before.cold_frames().same_pool(after.cold_frames()));
+    assert_eq!(app.query_fanout_inflight.available_permits(), remaining);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_finality_worker_wait_spends_the_earliest_deadline() {
+    for (queue_ms, route_ms, ambient_ms) in [(100, 20, 50), (100, 50, 20), (20, 100, 50)] {
+        let mut app = mk_native_app_state_for_tests();
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(0));
+        state.query_queue_timeout = Duration::from_millis(queue_ms);
+        let available = app.query_fanout_inflight.available_permits();
+        let start = tokio::time::Instant::now();
+        let result = APP_ROUTED_READ_DEADLINE
+            .scope(
+                start + Duration::from_millis(ambient_ms),
+                handler_bridge_finality_proof(
+                    State(app.clone()),
+                    axum::extract::Path(1),
+                    Extension(finality_interval::RouteExecutionDeadline(
+                        (start + Duration::from_millis(route_ms)).into_std(),
+                    )),
+                    HeaderMap::new(),
+                    crate::loopback_connect_info(),
+                ),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Query(ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            )))
+        ));
+        assert!((20..=21).contains(&start.elapsed().as_millis()));
+        assert_eq!(app.query_fanout_inflight.available_permits(), available);
+    }
+}
+
+#[tokio::test]
 async fn finality_proof_routes_require_heavy_query_admission() {
     let mut app = mk_native_app_state_for_tests();
     let app_mut = Arc::get_mut(&mut app).expect("unique Torii app fixture");

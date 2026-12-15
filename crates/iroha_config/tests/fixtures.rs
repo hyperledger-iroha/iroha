@@ -447,6 +447,42 @@ fn torii_max_content_len_defaults_to_sixty_four_megabytes() {
         "minimal configs must retain the per-query phase when aggregate concurrency increases"
     );
 }
+
+#[test]
+fn torii_endpoint_execution_has_an_independent_finite_limit() {
+    let default = load_config_from_fixtures("minimal_with_trusted_peers.toml").unwrap();
+    assert_eq!(
+        default.torii.endpoint_execution_max_bytes.get(),
+        512 * 1024 * 1024
+    );
+    let read_limit = |bytes: u64| {
+        ConfigReader::new()
+            .without_env()
+            .read_toml_with_extends(fixtures_dir().join("minimal_with_trusted_peers.toml"))
+            .unwrap()
+            .with_toml_source(TomlSource::inline(
+                format!("[torii]\nendpoint_execution_max_bytes = {bytes}")
+                    .parse()
+                    .unwrap(),
+            ))
+            .read_and_complete::<UserConfig>()
+            .unwrap()
+            .parse()
+    };
+    let explicit = read_limit(4096).unwrap();
+    assert_eq!(explicit.torii.endpoint_execution_max_bytes.get(), 4096);
+    assert_eq!(
+        explicit.pipeline.ivm_execution_max_bytes,
+        default.pipeline.ivm_execution_max_bytes
+    );
+    assert_eq!(
+        explicit.torii.query_fanout_max_retained_bytes.get(),
+        default.torii.query_fanout_max_retained_bytes.get()
+    );
+    let error = read_limit(0).unwrap_err();
+    assert!(format!("{error:?}").contains("torii.endpoint_execution_max_bytes must be positive"));
+}
+
 #[test]
 fn sccp_history_cache_has_its_own_finite_default_and_exact_override() {
     let default = load_config_from_fixtures("minimal_with_trusted_peers.toml").unwrap();
@@ -2699,7 +2735,7 @@ fn gost_config_rejects_tc26_consensus_keys() {
     let message = strip_ansi_codes(&format!("{error:?}"));
     assert_contains!(
         message,
-        "public_key/private_key must be BLS-normal for consensus"
+        "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus"
     );
 }
 #[test]

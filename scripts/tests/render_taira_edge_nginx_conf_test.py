@@ -415,6 +415,10 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
     )
     assert "location" in MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS
     assert "retry-after" in MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS
+    # The browser verifies both before reporting a successful submission.
+    assert {"x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"} <= set(
+        MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS.split(", ")
+    )
 
 
 def test_public_edge_is_the_only_trusted_torii_forwarding_hop() -> None:

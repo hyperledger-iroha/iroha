@@ -43,6 +43,8 @@ def transcript(signing=False, *, omit=None):
 
 
 @pytest.mark.parametrize("name", [
+    "sim::scenarios::tests::f24_rotates_record_faults_independently_of_committee_size",
+    "sim::tests::f24_restored_keys_lose_local_provenance_before_instance_installation",
     "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
     "sim::tests::f01_demoted_successor_withholds_its_own_votes",
     "machine::tests::signing::det_prepare_context_restart_reservation_alone_is_uncertified",

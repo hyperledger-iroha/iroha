@@ -1019,7 +1019,7 @@ mod tests {
     ) {
         use crate::{
             governance::parliament_anonymous::test_driver::{network, operator},
-            runtime::change_set::{self, test_support::release_signers},
+            runtime::change_set::{self, test_support::install_support_committee},
         };
         use iroha_data_model::{
             governance::{
@@ -1031,10 +1031,10 @@ mod tests {
                 lifecycle::{
                     ChangeSetV1, RestrictionKindV1, RootScopeV1, RuntimeNoticeV1,
                     RuntimeUpgradeActionV1, SelectionTransitionV1, SupportAttestationV1,
-                    committee_digest,
                 },
             },
         };
+        let validators = install_support_committee(state, effective_height);
         let mut block = state.block(header(1, 1));
         let mut tx = block.transaction();
         tx.world
@@ -1069,6 +1069,10 @@ mod tests {
             }],
             qualification: [0x4a; 32],
         };
+        change_set::test_support::commit_policy(
+            &mut tx,
+            &change_set::test_support::short_policy(1),
+        );
         change_set::enact(
             &mut tx,
             &RuntimeUpgradeProposal {
@@ -1085,7 +1089,6 @@ mod tests {
         .expect("the change is scheduled while there is no production attempt");
         let id = change.id().unwrap();
         let record = tx.world.runtime_change_sets.get_mut(&id).unwrap();
-        let validators = release_signers(4);
         let committee: Vec<_> = validators
             .iter()
             .map(|key| key.public_key().clone())
@@ -1097,7 +1100,6 @@ mod tests {
                 change_set: id,
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 1,
                 valid_until: effective_height + 1,
@@ -1149,11 +1151,15 @@ mod tests {
         // The signed creation fixture installs three ready slots in its 100-block genesis epoch.
         let mut creation = state.block(header(5, 1_000_000));
         let mut tx = creation.transaction();
+        let activation_schedule = tx.world.consensus_schedule.get().clone();
         let driver = create_bootstrap_driver(
             &mut tx,
             RuntimeUpgradeActionV1::Cancel(competing),
             &crate::governance::parliament_anonymous::test_driver::lifecycle_parameters(),
         );
+        // The creation fixture only needs its NPoS cadence at height 5. Use the control's
+        // exact signed window again for the independent activation-height block.
+        *tx.world.consensus_schedule.get_mut() = activation_schedule;
         tx.apply();
         creation.commit_world_overlay_for_testing().unwrap();
         let mut driver = driver.drive_to_policy_reflection();
@@ -1320,7 +1326,6 @@ mod tests {
                 change_set,
                 predecessor: spartan.predecessor,
                 successor: spartan.successor,
-                committee: [0x31; 32],
                 tested_checkpoint: at.height,
                 valid_from: at.height,
                 valid_until: spartan.effective_height + 1,

@@ -49,8 +49,29 @@ mod rejected_payment;
 #[cfg(unix)]
 #[path = "native_payment_network/resource_bound.rs"]
 mod resource_bound;
+#[path = "support/retained_state.rs"]
+mod retained_state;
 #[path = "native_payment_network/transfer_throughput.rs"]
 mod transfer_throughput;
+
+/// Independently reconstruct a common certified cut from one closed validator.
+fn replay_stopped(network: &Network, height: u64) -> Result<Arc<iroha_core::state::State>> {
+    let peer = &network.validators()[0];
+    ensure!(!peer.is_running());
+    let (config, sora) = peer
+        .latest_start_config()
+        .ok_or_else(|| eyre!("missing original payment run configuration"))?;
+    ensure!(!sora, "unexpected profile for permissioned payment fixture");
+    let voters = network.validators().iter().map(|peer| peer.id()).collect();
+    retained_state::replay(
+        &config,
+        &peer.kura_store_dir(),
+        &network.genesis(),
+        &network.chain_id(),
+        &voters,
+        height,
+    )
+}
 
 /// Successfully consume every collection page before treating an absent balance as zero.
 fn account_snapshot(
@@ -363,6 +384,20 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         // Persisted completion and inbox bytes grant no verification status. Stop every node,
         // replay the same stores, and refetch the original proof through a different gateway.
         rt.block_on(network.shutdown());
+        // Exercise the same Strict replay as the maximum-size case on the
+        // ordinary test stack, independently of the maximum transport budget.
+        {
+            use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
+
+            let state = replay_stopped(&network, final_height)?;
+            let view = state.try_view_once()?;
+            let receipts = view.world().settlement_receipts();
+            ensure!(receipts.iter().count() == 1);
+            ensure!(
+                receipts.get(&request.intent().settlement_id) == Some(&original_settlement),
+                "cold replay changed the authenticated payment receipt"
+            );
+        }
         rt.block_on(network.start_all())?;
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;

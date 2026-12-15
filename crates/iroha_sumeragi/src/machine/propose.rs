@@ -419,7 +419,7 @@ impl Core {
                         && proposal.justify == justify
                 })
             })
-            .and_then(|record| record.proposal_signature);
+            .and_then(|record| record.proposal_signature.clone());
         let sig = if let Some(signature) = retained {
             signature
         } else {
@@ -483,7 +483,7 @@ impl Core {
                 return;
             };
             if let Some(record) = self.safety.as_mut() {
-                record.proposal_signature = Some(signature);
+                record.proposal_signature = Some(signature.clone());
             }
             #[cfg(not(sumeragi_mutation = "MS76"))]
             self.persist();

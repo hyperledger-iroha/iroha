@@ -13,7 +13,8 @@ use super::{
 ///
 /// The callback receives the frame length measured by this codec invocation; it
 /// supplies no lengths back to the codec. A length-only destination visits the
-/// payload once. A byte buffer also serializes the payload once: it appends the
+/// payload once. A byte buffer or unmetered immutable scratch without a
+/// length table also serializes the payload once: it appends the
 /// payload, computes its checksum and layout flags from those bytes, and then
 /// places the prefix, header and padding in front of it. A streaming destination
 /// measures checksum and layout flags, then emits a checked second pass. No path
@@ -41,7 +42,7 @@ where
 {
     let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
     validate_layout_code(flags)?;
-    if writer.in_place_buffer().is_some() {
+    if writer.in_place_frame_bytes().is_some() {
         return append_frame_in_place(value, writer, flags, prefix);
     }
     if writer.compares_in_place() {
@@ -79,7 +80,7 @@ where
 {
     let _work = super::encode_work::ValueGuard::enter()?;
     let start = writer
-        .in_place_buffer()
+        .in_place_frame_bytes()
         .ok_or_else(|| Error::LengthMismatch)?
         .len();
     let payload_guard = EncodeContextGuard::enter();
@@ -91,7 +92,7 @@ where
     drop(payload_guard);
     // An overrun or a newly entered bound means the bytes cannot be trusted.
     let buffer = writer
-        .in_place_buffer()
+        .in_place_frame_bytes()
         .ok_or_else(|| Error::LengthMismatch)?;
     let payload = buffer.get(start..).ok_or_else(|| Error::LengthMismatch)?;
     let payload_len = payload.len();
@@ -111,22 +112,7 @@ where
         checksum,
     );
     header.set_layout_code(flags);
-    // A prefix that swapped the destination or entered a bound leaves bytes
-    // this frame cannot place; the caller discards the partial output.
-    let buffer = writer
-        .in_place_buffer()
-        .ok_or_else(|| Error::NonCanonicalEncoding)?;
-    header.write(&mut *buffer)?;
-    buffer.resize(
-        buffer
-            .len()
-            .checked_add(padding)
-            .ok_or_else(|| Error::LengthMismatch)?,
-        0,
-    );
-    let head_len = buffer.len() - payload_end;
-    buffer[start..].rotate_right(head_len);
-    Ok(())
+    writer.finish_in_place_frame(start, payload_end, &header, padding)
 }
 
 /// Compare `value`'s frame, preceded by `prefix`, with the encoder's expected bytes.
@@ -215,6 +201,21 @@ where
     T: NoritoSerialize,
     P: SerializePayload + ?Sized,
 {
+    compare_typed_frame_with_payload::<T, P>(value, expected, base_flags, None)
+}
+
+/// Compare the entire canonical frame as usual. A prepared decoder can
+/// supply the checksum of its still-borrowed, independently verified payload.
+pub(super) fn compare_typed_frame_with_payload<'e, T, P>(
+    value: &P,
+    expected: &'e [u8],
+    base_flags: u8,
+    checked: Option<super::prepared_scope::CheckedPayload<'_>>,
+) -> (Result<(), Error>, ExactSliceWriter<'e>)
+where
+    T: NoritoSerialize,
+    P: SerializePayload + ?Sized,
+{
     let mut exact = ExactSliceWriter::new(expected);
     if super::encode_work::thread_accounting_active() {
         let result = write_typed_payload_frame::<T, P, _>(value, &mut exact, base_flags);
@@ -244,10 +245,16 @@ where
     let Ok(header_payload_len) = u64::try_from(payload_len) else {
         return (Err(Error::LengthMismatch), exact);
     };
+    // Every byte in this range has just matched the serializer. A shorter
+    // encoding or a different padding offset cannot inherit the original CRC.
+    let matched = &expected_payload[..payload_len];
+    let checksum = checked
+        .and_then(|payload| payload.checksum_for(matched))
+        .unwrap_or_else(|| crc64(matched));
     let mut header = Header::new(
         crate::schema::identity::frame_hash::<T>(),
         header_payload_len,
-        crc64(&expected_payload[..payload_len]),
+        checksum,
     );
     header.set_layout_code(flags);
     // Header and padding, on the stack: verification allocates nothing.
@@ -624,6 +631,66 @@ mod tests {
                 "each streamed frame retains its two checked passes"
             );
         }
+    }
+
+    #[test]
+    fn scratch_frames_visit_once_without_consuming_immutable_stream_slots() {
+        use crate::core::{write_fixed_len_prefixed, write_len_prefixed};
+
+        #[derive(crate::NoritoSchema)]
+        #[norito_schema(name = "norito.test.core.encode_frames.Inside")]
+        struct Inside<'a>(&'a Cell<usize>);
+        impl SerializePayload for Inside<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                self.0.set(self.0.get() + 1);
+                write_len_prefixed(writer, &7_u32)
+            }
+        }
+        struct Row<'a>(Framed<Inside<'a>>);
+        impl SerializePayload for Row<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                self.0.serialize(writer)?;
+                // The table records this one-byte sibling, never the four-byte
+                // field inside the independently framed value above.
+                write_len_prefixed(writer, &9_u8)
+            }
+        }
+        struct Record<'a>(Row<'a>);
+        impl SerializePayload for Record<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                write_fixed_len_prefixed(writer, &self.0)
+            }
+        }
+        let _flags = DecodeFlagsGuard::enter(default_encode_flags());
+        let visits = Cell::new(0);
+        let record = Record(Row(Framed(Inside(&visits))));
+        let mut expected = Vec::new();
+        crate::core::serialize_to_writer(&record, &mut expected).unwrap();
+        let len = expected.len();
+        let mut bytes = vec![0xa5; len + 1];
+        for cap in [0, len - 4, len - 1, len, len + 1] {
+            visits.set(0);
+            bytes.fill(0xa5);
+            let used =
+                crate::codec::encode_adaptive_into_scratch(&record, &mut bytes[..cap]).unwrap();
+            assert_eq!(used, (cap >= len).then_some(len));
+            if used.is_some() {
+                assert_eq!(visits.get(), 1);
+                assert_eq!(&bytes[..len], expected);
+                assert_eq!(bytes[len], 0xa5);
+            }
+        }
+        visits.set(0);
+        let mut streamed = Vec::new();
+        Encoder::new(&mut streamed)
+            .write_immutable_payload(&record)
+            .unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(
+            visits.get(),
+            3,
+            "one measurement and two streamed frame visits"
+        );
     }
 
     #[test]

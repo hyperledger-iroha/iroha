@@ -820,13 +820,13 @@ fn collect_phase(
     let availability =
         transcript::<Vec<PrivateSettlementSidecarAvailabilityV1>>(journal, AVAILABILITY)?;
     let manifest = request.manifest_with(&availability)?;
-    // The request already computed every digest once; none can fail here.
+    // These exact content addresses were checked at request construction.
     let payload_digests = request
         .0
         .materials
         .iter()
-        .map(PrivateSettlementProvisionalLegMaterialV1::payload_digest)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .map(|material| material.availability_body.payload_digest)
+        .collect::<Vec<_>>();
     if phase == PREPARE {
         let statement = manifest
             .manifest_digest()
@@ -976,7 +976,7 @@ fn collect_phase(
                 } else {
                     let (answers, result) = client
                         .promote_leg_members_v1(
-                            &request.0.materials,
+                            AvailabilityMaterials::Prepared(request),
                             &availability,
                             &request.0.endpoints,
                             &selection,
@@ -1072,7 +1072,7 @@ fn collect_phase(
         return encode(&certificates);
     }
     if phase == COMMIT {
-        let barrier = request.barrier(journal)?;
+        let barrier = request.barrier_with(manifest, transcript(journal, PREPARE)?)?;
         let (round, statement) = (
             round_binding(journal, COMMIT),
             barrier.prepared_bundle_digest,

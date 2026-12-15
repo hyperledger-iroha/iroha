@@ -107,6 +107,37 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
 ) -> jint {
     1
 }
+
+/// Report the native ceilings for epoch evidence (high 32 bits) and full
+/// ledger finality (low 32 bits). This is informational only. It never selects
+/// a protocol or increases the SDK's own input limits.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_finalityBounds(
+    _env: jni::EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jlong {
+    finality_bounds()
+}
+
+const fn finality_bounds() -> jlong {
+    use iroha_data_model::{
+        kagemusha::KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1 as LEDGER,
+        sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1 as EPOCH,
+    };
+    const { assert!(EPOCH <= i32::MAX as usize && LEDGER <= i32::MAX as usize) };
+    ((EPOCH as jlong) << 32) | LEDGER as jlong
+}
+
+#[test]
+fn finality_bounds_match_both_native_admission_paths() {
+    let value = finality_bounds();
+    let epoch = iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1;
+    let ledger = iroha_data_model::kagemusha::KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+    assert_eq!(usize::try_from(value >> 32).unwrap(), epoch);
+    assert_eq!(usize::try_from(value & 0xffff_ffff).unwrap(), ledger);
+    assert_eq!(ledger, epoch + 1024 * 1024 + 16 * 1024);
+}
+
 /// Begin account admission from exact originals under a native-provisioned runtime.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B(

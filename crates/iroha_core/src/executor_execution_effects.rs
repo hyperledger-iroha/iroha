@@ -2,7 +2,7 @@
 //!
 //! The agreed limits count `InstructionBox` entries and their individual fixed V1
 //! bare encodings. They do not bound durable state, AXT, callbacks or host memory.
-//! Every authored group and consumed VM/replay group debits one retained owner.
+//! Every authored group and consumed VM group debits one retained owner.
 
 use super::*;
 use std::io::{self, Write};
@@ -29,7 +29,7 @@ enum EffectState {
 enum RootKind {
     Instructions,
     Carrier,
-    Replay,
+    ProvedUnavailable,
     Vm,
     Batch,
 }
@@ -84,6 +84,47 @@ struct BoundedByteCount {
     exceeded: bool,
 }
 
+impl BoundedByteCount {
+    /// Count a closed asset transfer with the fixed V1 serializer. A length-only
+    /// destination traverses the real instruction (including its current registry
+    /// binding and frame), without checksumming or replaying the embedded bytes.
+    /// Only a complete fit advances this group. On every miss the original writer
+    /// owns both the first failing write and its classification.
+    fn try_count_transfer(&mut self, instruction: &InstructionBox) -> bool {
+        use norito::core as ncore;
+
+        if !ncore::unmetered_encode_root()
+            || !matches!(
+                instruction.as_any().downcast_ref::<TransferBox>(),
+                Some(TransferBox::Asset(_))
+            )
+        {
+            return false;
+        }
+        let ceiling = if self.maximum == 0 {
+            u64::MAX
+        } else {
+            self.maximum
+        };
+        let allowance = usize::try_from(ceiling.saturating_sub(self.bytes)).unwrap_or(usize::MAX);
+        let _layout = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
+        let Ok(length) = ncore::encoded_payload_len_bounded(instruction, allowance) else {
+            return false;
+        };
+        let Some(next) = u64::try_from(length)
+            .ok()
+            .and_then(|len| self.bytes.checked_add(len))
+        else {
+            return false;
+        };
+        if next > ceiling {
+            return false;
+        }
+        self.bytes = next;
+        true
+    }
+}
+
 impl Write for BoundedByteCount {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
@@ -135,6 +176,9 @@ impl RootEffects {
             exceeded: false,
         };
         for instruction in instructions {
+            if writer.try_count_transfer(instruction) {
+                continue;
+            }
             if let Err(error) = norito::codec::encode_adaptive_into(instruction, &mut writer) {
                 return Err(if writer.exceeded {
                     EffectFault::Bytes {
@@ -200,7 +244,7 @@ impl StateTransaction<'_, '_> {
                     RootKind::Instructions
                 }
             }
-            Executable::IvmProved(_) => RootKind::Replay,
+            Executable::IvmProved(_) => RootKind::ProvedUnavailable,
             Executable::Ivm(_) | Executable::ContractCall(_) => RootKind::Vm,
             Executable::Batch(_) => RootKind::Batch,
         };
@@ -242,15 +286,7 @@ impl StateTransaction<'_, '_> {
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
     ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, false, false)
-    }
-
-    /// Admit an authenticated replay's actual queued instructions before applying it.
-    pub(crate) fn admit_replayed_execution_effects<'a>(
-        &mut self,
-        instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
-    ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, true, false)
+        self.admit_execution_effect_group(instructions, false)
     }
 
     /// Called only by the consuming actual `HostExecutionArtifacts` apply boundary.
@@ -258,7 +294,7 @@ impl StateTransaction<'_, '_> {
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
     ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, false, true)
+        self.admit_execution_effect_group(instructions, true)
     }
 
     /// Consume the private carrier host's already validated typed group exactly once.
@@ -314,7 +350,6 @@ impl StateTransaction<'_, '_> {
     fn admit_execution_effect_group<'a>(
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
-        replay: bool,
         host: bool,
     ) -> Result<(), ValidationFail> {
         match &self.execution_effects.state {
@@ -348,8 +383,6 @@ impl StateTransaction<'_, '_> {
         let legal_group = if host {
             (root.kind == RootKind::Vm && root.artifact_groups == 0)
                 || (root.kind == RootKind::Batch && root.authored)
-        } else if replay {
-            root.kind == RootKind::Replay && !root.authored
         } else {
             matches!(
                 root.kind,
@@ -503,6 +536,102 @@ mod byte_tests {
             closed: false,
             fault: None,
         }
+    }
+
+    #[test]
+    fn transfer_count_preserves_bare_v1_limits_and_live_codec_meters() {
+        let asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let transfer = |scope, amount: Quantity| -> InstructionBox {
+            Transfer::asset_quantity(
+                AssetId::with_scope(asset.clone(), ALICE_ID.clone(), scope),
+                amount,
+                iroha_test_samples::BOB_ID.clone(),
+            )
+            .into()
+        };
+        let payments = [
+            transfer(AssetBalanceScope::Global, Quantity::one()),
+            transfer(
+                AssetBalanceScope::Dataspace(DataSpaceId::new(77)),
+                "1.25".parse().unwrap(),
+            ),
+            transfer(
+                AssetBalanceScope::Global,
+                format!("1{}", "0".repeat(153)).parse().unwrap(),
+            ),
+        ];
+        let exact = payments
+            .iter()
+            .map(|instruction| u64::try_from(instruction.encode().len()).unwrap())
+            .sum::<u64>();
+        for layout in [
+            ncore::WireLayout::Fixed,
+            ncore::WireLayout::Dense,
+            ncore::WireLayout::Compact,
+        ] {
+            let _ambient = ncore::WireLayoutGuard::enter(layout);
+            let mut count = BoundedByteCount {
+                bytes: 7,
+                maximum: exact + 7,
+                exceeded: false,
+            };
+            for payment in &payments {
+                assert!(count.try_count_transfer(payment));
+                assert_eq!(ncore::effective_layout(), layout);
+            }
+            assert_eq!(count.bytes, exact + 7);
+            assert!(!count.try_count_transfer(&payments[0]));
+            assert_eq!(count.bytes, exact + 7);
+            assert!(!count.exceeded);
+            let mut root = counter_root(exact - 1);
+            assert!(
+                matches!(root.admit(payments.iter()), Err(EffectFault::Bytes { maximum }) if maximum == exact - 1)
+            );
+            assert_eq!((root.instructions, root.bytes), (0, 0));
+            root.max_bytes = exact;
+            assert!(root.admit(payments.iter()).is_ok());
+            assert_eq!((root.instructions, root.bytes), (payments.len(), exact));
+            assert_eq!(ncore::effective_layout(), layout);
+        }
+
+        let mut count = BoundedByteCount {
+            bytes: 0,
+            maximum: 0,
+            exceeded: false,
+        };
+        assert!(!count.try_count_transfer(&instructions()[0]));
+        ncore::with_decode_limits_scope(norito::canonical_decode_limits(4096), || {
+            assert!(!count.try_count_transfer(&payments[0]));
+        });
+        let limits = ncore::EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let mut root = counter_root(0);
+        let refused = ncore::with_bounded_encode_work(limits, || {
+            assert!(!count.try_count_transfer(&payments[0]));
+            assert!(matches!(
+                root.admit(payments.iter()),
+                Err(EffectFault::Owner(_))
+            ));
+            Ok(())
+        });
+        assert!(matches!(
+            refused,
+            Err(ncore::BoundedEncodeWorkError::Refused(_))
+        ));
+        assert_eq!((root.instructions, root.bytes), (0, 0));
+        root.bytes = u64::MAX - 1;
+        assert!(matches!(
+            root.admit(payments.iter()),
+            Err(EffectFault::Owner(_))
+        ));
+        assert_eq!((root.instructions, root.bytes), (0, u64::MAX - 1));
     }
 
     #[test]

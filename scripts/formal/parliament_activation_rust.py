@@ -18,24 +18,37 @@ from sumeragi_rust_source import _scope, _source_code, read_body
 ROOT = Path(__file__).resolve().parents[2]
 LIFECYCLE = "crates/iroha_data_model/src/runtime/lifecycle.rs"
 CORE = "crates/iroha_core/src/runtime/change_set.rs"
+ATTESTATION = "crates/iroha_core/src/runtime/attestation.rs"
+SCHEDULE = "crates/iroha_core/src/sumeragi/schedule.rs"
+EPOCH = "crates/iroha_data_model/src/sumeragi_finality/epoch_graph.rs"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/ActivationRustSource.lean"
 
 # Each fragment is matched by rustc's own token matcher. The names in braces below
 # identify the ONLY holes; a different branch, caller operand or effect needs review.
 RULES = {
+    "covers": (LIFECYCLE, "SupportAttestationV1", "pub fn covers(", """
+        pub fn covers(&self, change_set: ChangeSetId, start: u64, end: u64) -> bool {
+            @covers@
+        }"""),
+    "window_end": (LIFECYCLE, "ChangeSetRecordV1", "pub fn support_window_end(", """
+        pub fn support_window_end(&self) -> Option<u64> {
+            self.change_set.effective_height.checked_add(self.support_window_blocks.get())
+        }"""),
+    "in_window": (LIFECYCLE, "ChangeSetRecordV1", "pub fn in_support_window(", """
+        pub fn in_support_window(&self, height: u64) -> bool {
+            self.change_set.effective_height <= height
+                && self.support_window_end().is_some_and(|end| height < end)
+        }"""),
+    "has_later": (LIFECYCLE, "ChangeSetRecordV1", "pub fn has_later_height(", """
+        pub fn has_later_height(&self, height: u64) -> bool {
+            self.support_window_end().is_some_and(|end| height.saturating_add(1) < end)
+        }"""),
     "counts": (LIFECYCLE, "SupportAttestationV1", "pub fn counts_for(", """
-        pub fn counts_for(&self, change_set: ChangeSetId, height: u64, committee: [u8; 32]) -> bool {
+        pub fn counts_for(&self, change_set: ChangeSetId, height: u64) -> bool {
             @counts@
         }"""),
     "notice": (LIFECYCLE, "ChangeSetRecordV1", "pub fn notice_elapsed(", """
         pub fn notice_elapsed(&self, now_ms: u64) -> bool { @notice@ }"""),
-    "digest": (LIFECYCLE, None, "pub fn committee_digest(", """
-        pub fn committee_digest(committee: &[PublicKey]) -> Result<[u8; 32], LifecycleSignatureError> {
-            let mut members = committee.to_vec(); members.sort(); members.dedup();
-            let bytes = norito::encode_canonical(&members)
-                .map_err(|error| LifecycleSignatureError::Encoding(error.to_string()))?;
-            Ok(Hash::new_from_chunks(&[COMMITTEE_DOMAIN, &bytes]).into())
-        }"""),
     "payload": (LIFECYCLE, None, "fn signing_payload(", """
         fn signing_payload(domain: &[u8], value: &impl norito::core::NoritoSerialize,)
             -> Result<Vec<u8>, LifecycleSignatureError> {
@@ -55,13 +68,15 @@ RULES = {
                     .map_err(|_| LifecycleSignatureError::BadSignature)
             }
         }"""),
+    "member": (LIFECYCLE, None, "fn member_supports(", """
+        fn member_supports(member: &PublicKey, attestations: &[SignedSupportAttestationV1],
+            change_set: ChangeSetId, height: u64,) -> bool {
+            attestations.iter().$inner:ident(|signed| { @witness@ })
+        }"""),
     "support": (LIFECYCLE, None, "pub fn committee_supports(", """
         pub fn committee_supports(committee: &[PublicKey], attestations: &[SignedSupportAttestationV1],
             change_set: ChangeSetId, height: u64,) -> bool {
-            let Ok(digest) = committee_digest(committee) else { return $digest_failure:literal; };
-            committee.iter().$outer:ident(|member| {
-                attestations.iter().$inner:ident(|signed| { @witness@ })
-            })
+            committee.iter().$outer:ident(|member| member_supports(member, attestations, change_set, height))
         }"""),
     "ready": (CORE, None, "pub fn ready(", """
         pub fn ready(record: &ChangeSetRecordV1, id: ChangeSetId, height: u64, now_ms: u64,
@@ -137,10 +152,17 @@ RULES = {
                 || attestation.$f_network:ident != change_set.$c_network:ident
                 || attestation.$f_root:ident != change_set.$c_root:ident { return Err(invalid($identity_error:literal)); }
             if !committee.contains(&attestation.validator) { return Err(invalid($member_error:literal)); }
-            let digest = committee_digest(committee).map_err(|error| invalid(&error.to_string()))?;
-            if attestation.committee != digest { return Err(invalid($digest_error:literal)); }
-            if !attestation.counts_for(id, change_set.effective_height, digest) {
+            let end = record.support_window_end().ok_or_else(|| invalid($overflows:literal))?;
+            if !attestation.covers(id, change_set.effective_height, end) {
                 return Err(invalid($interval_error:literal)); }
+            let incoming = (attestation.valid_until, attestation.tested_checkpoint);
+            if record.attestations.iter().any(|existing| {
+                let prior = &existing.attestation;
+                let retained = (prior.valid_until, prior.tested_checkpoint);
+                prior.validator == attestation.validator && incoming < retained
+            }) {
+                return Err(invalid($older_error:literal));
+            }
             signed.verify().map_err(|_| invalid($sig_error:literal))
         }"""),
     "record": (CORE, None, "pub fn record_attestation(", """
@@ -151,14 +173,73 @@ RULES = {
                 Err(index) => record.attestations.insert(index, signed),
             }
         }"""),
+    "slot_height": (EPOCH, "ScheduledSlot", "pub const fn height(", """
+        pub const fn height(&self) -> u64 {
+            match self {
+                Self::Ready(config) => config.height,
+                Self::PendingBoundary { height, .. } => *height,
+            }
+        }"""),
+    "slot_lookup": (EPOCH, "ConsensusSchedule", "pub fn get(", """
+        pub fn get(&self, height: u64) -> Option<&ScheduledSlot> {
+            self.entries.iter().find(|entry| entry.height() == height)
+        }"""),
+    "slot_ready": (EPOCH, "ConsensusSchedule", "pub fn ready(", """
+        pub fn ready(&self, height: u64) -> Result<&ScheduledConfig, ScheduleError> {
+            match self.get(height) {
+                Some(ScheduledSlot::Ready(config)) => Ok(config),
+                Some(ScheduledSlot::PendingBoundary { .. }) => Err(ScheduleError::Epoch(
+                    $pending:literal.into(),
+                )),
+                None => Err(ScheduleError::Malformed),
+            }
+        }"""),
+    "scheduled_committee": (SCHEDULE, None, "pub fn scheduled_committee(", """
+        pub fn scheduled_committee(world: &impl crate::state::WorldReadOnly,
+            height: u64,) -> Result<Vec<PeerId>, ScheduleError> {
+            let schedule = world.consensus_schedule();
+            if !schedule.is_well_formed() { return Err(ScheduleError::Malformed); }
+            let config = schedule.ready(height)?;
+            config.height_config()?;
+            Ok(config.epoch.committee.iter().map(|member| member.validator.clone()).collect())
+        }"""),
+    "support_committee": (ATTESTATION, None, "pub fn support_committee(", """
+        pub fn support_committee(world: &impl WorldReadOnly, height: u64,)
+            -> Result<Vec<PublicKey>, ExecutionAttemptError<crate::sumeragi::schedule::ScheduleError>> {
+            let peers = crate::sumeragi::schedule::scheduled_committee(world, height)
+                .map_err(schedule_attempt_error)?;
+            Ok(peers.iter().map(|peer| peer.public_key().clone()).collect())
+        }"""),
+    "schedule_error": (ATTESTATION, None, "fn schedule_attempt_error(", """
+        fn schedule_attempt_error(error: crate::sumeragi::schedule::ScheduleError,)
+            -> ExecutionAttemptError<crate::sumeragi::schedule::ScheduleError> {
+            use crate::sumeragi::schedule::ScheduleError;
+            match error {
+                ScheduleError::Admission(original) => ExecutionAttemptError::Deferred(original.into()),
+                ScheduleError::Allocator { requested_bytes } => {
+                    let original = iroha_allocation::AllocatorRefusal::try_from(
+                        iroha_allocation::ChargedBufferError::Allocator { requested_bytes },
+                    ).expect($allocation:literal);
+                    ExecutionAttemptError::Deferred(original.into())
+                }
+                ScheduleError::CommittedSource(_) => {
+                    ExecutionAttemptError::Deferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())
+                }
+                invalid => ExecutionAttemptError::Rejected(invalid),
+            }
+        }"""),
     "submit": (CORE, None, "pub fn attest(", """
         pub fn attest(state_transaction: &mut crate::state::StateTransaction<'_, '_>,
             signed: SignedSupportAttestationV1,) -> Result<(), Error> {
             use iroha_data_model::events::data::runtime_upgrade::{RuntimeUpgradeAttested, RuntimeUpgradeEvent,};
             let id = signed.attestation.change_set;
             let mut record = scheduled(state_transaction, &id)?;
-            let committee: Vec<PublicKey> = state_transaction.commit_topology().get().iter()
-                .map(|peer| peer.public_key().clone()).collect();
+            let committee = super::attestation::support_committee(
+                &state_transaction.world, state_transaction.block_height(),
+            ).map_err(|error| {
+                state_transaction.attempt_error_to_instruction_error(
+                    error.map_rejection(|reason| Error::InvariantViolation(reason.to_string().into())),)
+            })?;
             check_attestation(&record, id, &signed, &committee)?;
             let validator = signed.attestation.validator.clone();
             record_attestation(&mut record, signed);
@@ -180,28 +261,43 @@ RULES = {
                 crate::state::StateStorageAdmissionError::UnsupportedRuntime { height, reason: error.to_string(), }
             })?;
             let holding = super::containment::holding(wtx);
-            let live = if due.is_empty() { super::obligations::LiveObligations::default() }
-                else { super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms) };
+            let mut live = None;
+            let mut waiting = false;
             for (_, id) in due {
                 let Some(mut record) = wtx.runtime_change_sets.get(&id).cloned() else { continue; };
                 let current = wtx.runtime_selection.get().clone();
+                let can_activate = !waiting && ready(@call_ready@);
+                if !can_activate && record.has_later_height(height)
+                    && (waiting || iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&current)
+                        .map_err(|original| {
+                            super::attestation::ReleaseSupportError::Codec(original).into_block_start(height)
+                        })? == record.change_set.predecessor) {
+                    waiting = true;
+                    continue;
+                }
                 let mut support_refusal = None;
                 let mut replication_index = std::collections::BTreeMap::new();
-                let applied = if ready(@call_ready@) {
+                let applied = if can_activate {
                     record.change_set.apply(&current, &PublishedDefinitions(&wtx.runtime_definitions))
                         .ok().filter(|applied| { @common@ }).filter(|applied| {
                             match super::attestation::release_support_with_definitions(
                                 catalog, &applied.selection,
                                 &Staged { published: &PublishedDefinitions(&wtx.runtime_definitions),
                                     added: &applied.published }, ) {
-                                Ok(super::attestation::ReleaseSupport::Missing(_)) => return $missing:literal,
+                                Ok(super::attestation::ReleaseSupport::Missing(definition)) => {
+                                    let named = record.change_set.successor;
+                                    support_refusal = Some(crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                                        height, reason: format!($intermediate_message:literal),
+                                    });
+                                    return false;
+                                }
                                 Ok(super::attestation::ReleaseSupport::Supported) => {},
-                                Err(original) => { support_refusal = Some(original); return false; }
+                                Err(original) => { support_refusal = Some(original.into_block_start(height)); return false; }
                             }
                             @native@
                         })
                 } else { None };
-                if let Some(original) = support_refusal { return Err(original.into_block_start(height)); }
+                if let Some(original) = support_refusal { return Err(original); }
                 let event = if let Some(applied) = applied {
                     for (key, value) in replication_index {
                         wtx.smart_contract_state.insert(key, value);
@@ -258,7 +354,9 @@ COMMON = """
     if !super::catalog::sccp::retains_profiles(&*wtx, &applied.selection) {
         iroha_logger::warn!(change_set = %id, $sccp_verifier_log:literal); return false; }
     let stranded = super::obligations::stranded(&current, &applied.selection,
-        &PublishedDefinitions(&wtx.runtime_definitions), &live,);
+        &PublishedDefinitions(&wtx.runtime_definitions), live.get_or_insert_with(|| {
+            super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
+        }),);
     if let Some(reason) = &stranded { iroha_logger::warn!(change_set = %id, %reason, $stranded_log:literal); }
     stranded.$absence:ident()
 """
@@ -417,8 +515,8 @@ class Expression:
               "validator": "validator", "committee": "committee", "status": "status",
               "predecessor": "predecessor", "successor": "successor", "network": "network", "root": "root"}
     variables = {"record": "r", "height": "height", "now_ms": "nowMs", "signed": "a", "member": "v",
-                 "committee": "committee", "id": "id", "change_set": "id", "digest": "d",
-                 "previous": "prev"}
+                 "committee": "committee", "id": "id", "change_set": "id", "previous": "prev",
+                 "start": "start", "end": "finish"}
     relations = {"==": "==", "!=": "!=", "<=": "≤", ">=": "≥", "<": "<", ">": ">"}
     precedence = {"||": 1, "&&": 2, **dict.fromkeys(relations, 3)}
 
@@ -477,7 +575,7 @@ class Expression:
             args = self.arguments()
             if len(args) != 4:
                 raise ValueError("committee_supports arity")
-            result = "(committeeSupports verify digest " + " ".join(args) + ")"
+            result = "(committeeSupports verify " + " ".join(args) + ")"
         else:
             result = self.variables[word]
         while self.peek() == ".":
@@ -485,7 +583,8 @@ class Expression:
             field = self.take()
             if self.peek() == "(":
                 args = self.arguments()
-                arity = {"verify": 0, "is_ok": 0, "counts_for": 3, "notice_elapsed": 1, "saturating_add": 1}
+                arity = {"verify": 0, "is_ok": 0, "counts_for": 2, "notice_elapsed": 1,
+                         "in_support_window": 1, "saturating_add": 1}
                 if len(args) != arity[field]:
                     raise ValueError(f"unsupported arity for {field}")
                 if field == "is_ok":
@@ -493,7 +592,7 @@ class Expression:
                         raise ValueError("is_ok outside the signature verifier")
                 else:
                     function = {"verify": "verify", "counts_for": "countsFor", "notice_elapsed": "noticeElapsed",
-                                "saturating_add": "u64SatAdd"}[field]
+                                "in_support_window": "inWindow", "saturating_add": "u64SatAdd"}[field]
                     result = "(" + " ".join([function, result, *args]) + ")"
             elif field == "attestation" and result == "a":
                 # The model's attestation contains the signed payload and a signature identity.
@@ -552,20 +651,32 @@ open Upgrade (Store Block Outcome Definitions Publications)
 /-- Rust's unsigned saturating addition, in the natural-number representation of u64. -/
 def u64SatAdd (x y : Nat) : Nat := if x + y > 2^64 - 1 then 2^64 - 1 else x + y
 
-def countsFor (a : Attestation) (id height committee : Nat) : Bool :=
+def countsFor (a : Attestation) (id height : Nat) : Bool :=
   {guard(fields["counts"], "a")}
+
+def covers (a : Attestation) (id start finish : Nat) : Bool :=
+  {guard(fields["covers"], "a")}
+
+/-- The Rust Option is observed only by strict comparisons with natural heights.
+An absent end admits no height, represented by an empty interval ending at zero. -/
+def supportWindowEnd (r : Record) : Nat :=
+  if validWindow r.changeSet.effective r.window then r.changeSet.effective + r.window else 0
+
+def inWindow (r : Record) (height : Nat) : Bool :=
+  decide (r.changeSet.effective ≤ height) && decide (height < supportWindowEnd r)
+
+def hasLater (r : Record) (height : Nat) : Bool :=
+  decide (u64SatAdd height 1 < supportWindowEnd r)
 
 def noticeElapsed (r : Record) (nowMs : Nat) : Bool :=
   {guard(fields["notice"], "r")}
 
-def committeeSupports (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+def committeeSupports (verify : Attestation → Bool) (committee : List Nat)
     (attestations : List Attestation) (id height : Nat) : Bool :=
-  match digest with
-  | none => {convert("digest_failure", boolean)}
-  | some d => committee.{convert("outer", iterator)} fun v => attestations.{convert("inner", iterator)} fun a =>
-      {guard(fields["witness"])}
+  committee.{convert("outer", iterator)} fun v => attestations.{convert("inner", iterator)} fun a =>
+    {guard(fields["witness"])}
 
-def ready (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+def ready (verify : Attestation → Bool) (committee : List Nat)
     (id height nowMs : Nat) (r : Record) : Bool :=
   {guard(fields["ready"])}
 
@@ -622,15 +733,15 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
 def common (x : Observations) : Bool :=
   x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.stranded.{convert("absence", option)}
 
-/-- The callback returns true immediately for a missing definition. An encoding refusal
-escapes the row before any of its writes. The supported case runs the native filter. -/
+/-- A missing definition or an encoding refusal stops this node before any row writes.
+Only a supported selection reaches the native filter. -/
 def filterRelease (x : Observations) (candidate : Option Candidate) : Option (Option Candidate) :=
   match candidate with
   | none => some none
   | some applied =>
     match x.support with
     | .refusal => none
-    | .missing => some (if {convert("missing", boolean)} then some applied else none)
+    | .missing => none
     | .supported => some (if nativePass x.native then some applied else none)
 
 /-- Pointwise view of inserting every published key/value into runtime_definitions. -/
@@ -646,20 +757,28 @@ structure RowResult where
   store : Store
   event : Option (Outcome × Nat × Nat × Option Nat)
 
-def runRow (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult := do
-  if !due r b.height then return ⟨.skipped, r, s, none⟩
-  let candidate := if ready b.verify b.digest b.committee id b.height b.nowMs r then
-    (apply s r x).filter (fun _ => common x) else none
-  let accepted ← filterRelease x candidate
-  match accepted with
-  | none =>
-    return ⟨.lapsed, {{r with status := .{convert("failed_status", outcome)} b.height}}, s,
-      some (.{convert("failed_event", outcome)}, id, b.height, none)⟩
-  | some applied =>
-    if !x.installs then none else
-      return ⟨.activated, {{r with status := .{convert("passed_status", outcome)} b.height}},
-        ⟨applied.selection, insertAll s.definitions applied.published⟩,
-        some (.{convert("passed_event", outcome)}, id, b.height, some r.changeSet.successor)⟩
+def runDue (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult := do
+  let canActivate := ready b.verify b.committee id b.height b.nowMs r
+  if !canActivate && hasLater r b.height then
+    if !x.predecessorEncodes then none
+    else if s.selection == r.changeSet.predecessor then return ⟨.skipped, r, s, none⟩
+    else return ⟨.lapsed, {{r with status := .lapsed b.height}}, s, some (.lapsed, id, b.height, none)⟩
+  else
+    let candidate := if canActivate then
+      (apply s r x).filter (fun _ => common x) else none
+    let accepted ← filterRelease x candidate
+    match accepted with
+    | none =>
+      return ⟨.lapsed, {{r with status := .{convert("failed_status", outcome)} b.height}}, s,
+        some (.{convert("failed_event", outcome)}, id, b.height, none)⟩
+    | some applied =>
+      if !x.installs then none else
+        return ⟨.activated, {{r with status := .{convert("passed_status", outcome)} b.height}},
+          ⟨applied.selection, insertAll s.definitions applied.published⟩,
+          some (.{convert("passed_event", outcome)}, id, b.height, some r.changeSet.successor)⟩
+
+def runRow (b : Block) (id : Nat) (r : Record) (s : Store) (x : Observations) : Option RowResult :=
+  if !due r b.height then some ⟨.skipped, r, s, none⟩ else runDue b id r s x
 
 /-- A retrieved row in the due worklist's lexicographic (effective height, change ID) order.
 The callback result is relative to the store left by the previous row. -/
@@ -668,11 +787,25 @@ structure Work where
   record : Record
   observations : Store → Observations
 
-def runRows (b : Block) (s : Store) : List Work → Option Store
+/-- Waiting is sticky for this pass, even if an intervening blocked row expires. -/
+def blockedRow (b : Block) (id : Nat) (r : Record) (s : Store) : RowResult :=
+  if hasLater r b.height then ⟨.skipped, r, s, none⟩
+  else ⟨.lapsed, {{r with status := .lapsed b.height}}, s, some (.lapsed, id, b.height, none)⟩
+
+def stepRow (b : Block) (waiting : Bool) (s : Store) (w : Work) : Option RowResult :=
+  if waiting && due w.record b.height then some (blockedRow b w.id w.record s)
+  else runRow b w.id w.record s (w.observations s)
+
+def advance (b : Block) (waiting : Bool) (w : Work) (row : RowResult) : Bool :=
+  waiting || (due w.record b.height && row.outcome == .skipped)
+
+def runRowsFrom (b : Block) (waiting : Bool) (s : Store) : List Work → Option Store
   | [] => some s
   | w :: ws => do
-    let row ← runRow b w.id w.record s (w.observations s)
-    runRows b row.store ws
+    let row ← stepRow b waiting s w
+    runRowsFrom b (advance b waiting w row) row.store ws
+
+def runRows (b : Block) (s : Store) := runRowsFrom b false s
 
 /-- Final release support is recomputed after all rows. Output and retirement are the
 two remaining fallible operations on this staged World. -/
@@ -690,12 +823,13 @@ def runBlock (catalogOk : Bool) (b : Block) (s : Store) (ws : List Work)
     let t ← runRows b s ws
     if canCommit (finish t) then some t else none
 
-/-- `check_attestation` under its production caller. Digest failure fails admission. -/
-def admits (verify : Attestation → Bool) (digest : Option Nat) (committee : List Nat)
+/-- `check_attestation` under its production caller. The attestation names no committee. -/
+def admits (verify : Attestation → Bool) (committee : List Nat)
     (r : Record) (id : Nat) (a : Attestation) : Bool :=
   r.status == .scheduled && !{guard(wrong, "admission")} &&
-    committee.contains a.validator && digest.any (fun d =>
-      a.committee == d && countsFor a id r.changeSet.effective d && verify a)
+    committee.contains a.validator && validWindow r.changeSet.effective r.window &&
+    covers a id r.changeSet.effective (r.changeSet.effective + r.window) &&
+    noRegression a r.attestations && verify a
 
 /-- The result of slice::binary_search_by, with the production comparator on validator keys. -/
 inductive Search | found (index : Nat) | vacant (index : Nat)
@@ -710,12 +844,21 @@ structure Submission where
 
 /-- Submit against the exact signed ID, producing a row and event together. All failures
 leave the transaction without a published attestation. -/
-def submit (verify : Attestation → Bool) (digest : Option Nat) (s : State)
+def submit (verify : Attestation → Bool) (s : State)
     (a : Attestation) (search : Search) : Option Submission := do
   let r ← s.records a.changeSet
-  if r.status != .scheduled || !admits verify digest s.committee r a.changeSet a then none
+  if r.status != .scheduled || !admits verify s.committee r a.changeSet a then none
   else return ⟨Iroha.Isi.Runtime.put s.records a.changeSet
     (some {{r with attestations := recordAt r.attestations a search}}), (a.changeSet, a.validator)⟩
+
+/-- Only the outcome of submission is observable here. Rust looks up the scheduled
+record before asking for the carrier's validated Ready slot. Either failure yields
+no publication. The caller supplies the ordered keys from that slot on success. -/
+def submitAt (verify : Attestation → Bool)
+    (committeeAt : Nat → Option (List Nat)) (s : State) (a : Attestation)
+    (search : Search) : Option Submission := do
+  let members ← committeeAt s.height
+  submit verify {{s with committee := members}} a search
 
 end ParliamentUpgrade.ActivationRust
 '''

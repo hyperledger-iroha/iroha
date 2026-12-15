@@ -1,4 +1,4 @@
-// Petal Stream format 5: the katakana bands of the card.
+// Petal Stream format 6: the katakana bands of the card.
 //
 // Ports of the reference `glyphs`, `kana` and card `layout` unit tests and of the renderer's tile
 // test, the band reader on clean cards, and the reader's intermediates on the golden captures.
@@ -362,6 +362,8 @@ test("katakana tiles show their polarity and glyph", () => {
   const top = PETAL_LAYOUT.squareTop;
   kanaTiles().forEach((tile, index) => {
     // the pixel centres of the tile's square, against the definition
+    const i = tile.band === 0 ? 9 - tile.row : tile.row;
+    const rowInk = palette.pink.map((pink, c) => Math.floor((pink * (9 - i) + palette.ice[c] * i + 4) / 9));
     const x0 = Math.ceil(tile.x);
     const y0 = Math.ceil(tile.y + top);
     for (const [dx, dy] of [
@@ -375,7 +377,7 @@ test("katakana tiles show their polarity and glyph", () => {
       const inked = kanaInked(glyphs[index], px + 0.5 - tile.x, py + 0.5 - top - tile.y);
       let expected;
       if (light[index] === 1) expected = inked ? palette.ink : palette.light;
-      else expected = inked ? palette.pink : palette.background;
+      else expected = inked ? rowInk : palette.background;
       const at = (py * 1024 + px) * 4;
       assert.deepEqual(Array.from(image.data.subarray(at, at + 3)), expected, `tile ${index} at (${dx}, ${dy})`);
     }
@@ -394,6 +396,7 @@ test("katakana tiles show their polarity and glyph", () => {
   const inked = renderPetalFrame(frame, { size: 256, supersample: 1, palette: { ink: [1, 2, 3] } });
   assert.ok(inked.data.some((_, index) => index % 4 === 0 && inked.data[index] === 1 && inked.data[index + 1] === 2));
   assert.throws(() => renderPetalFrame(frame, { palette: { ink: [1, 2] } }), TypeError);
+  assert.throws(() => renderPetalFrame(frame, { palette: { ice: [1, 2, 256] } }), TypeError);
 });
 
 // ---------------------------------------------------------------- the band reader
@@ -506,7 +509,7 @@ test("a tracked capture reads the bands under the tracked pose", () => {
 
 // ---------------------------------------------------------------- golden captures
 
-const captureFixture = JSON.parse(readFileSync(new URL("../../../fixtures/petal/petal_captures_v5.json", import.meta.url), "utf8"));
+const captureFixture = JSON.parse(readFileSync(new URL("../../../fixtures/petal/petal_captures_v6.json", import.meta.url), "utf8"));
 
 function captureLuma(entry, key = "luma_zlib_base64") {
   return new PetalLuma(entry.width, entry.height, new Uint8Array(inflateSync(Buffer.from(entry[key], "base64"))));
@@ -527,11 +530,11 @@ const REFERENCE_KANA = Object.freeze({
   "clean-512": ["P0:0/0 K0:0/0 P1:0/0 K1:0/0", "0:0/8/298 1:0/8/298"],
   "modern-720p-rotated": ["P0:- K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286"],
   "legacy-540p-tilted": ["P0:- K0:- P1:8/0 K1:-", "0:3/5/188 1:3/6/255"],
-  "soft-480p-blur1.9": ["P0:- K0:- P1:- K1:-", "0:4/5/285 1:4/4/245"],
-  "small-480p": ["P0:2/0 K0:- P1:1/0 K1:-", "0:4/6/294 1:4/6/294"],
+  "soft-480p-blur1.9": ["P0:12/8 K0:- P1:- K1:-", "0:4/5/285 1:4/4/245"],
+  "small-480p": ["P0:2/0 K0:- P1:0/0 K1:-", "0:4/6/294 1:4/6/294"],
   "selfie-mirrored-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/145 1:2/4/110"],
   "overexposed-540p": ["P0:- K0:- P1:12/8 K1:-", "0:2/5/207 1:2/6/250"],
-  "veiled-720p": ["P0:6/0 K0:16/0 P1:0/0 K1:9/0", "0:2/6/283 1:2/8/298"],
+  "veiled-720p": ["P0:6/0 K0:16/0 P1:0/0 K1:10/0", "0:2/6/283 1:2/8/298"],
   "shadow-band-540p": ["P0:- K0:- P1:- K1:-", "0:1/3/44 1:1/3/44"],
   "hidden-corner-540p": ["P0:- K0:- P1:- K1:-", "0:2/5/146 1:2/5/184"],
   "cut-corner-720p": ["P0:1/0 K0:1/0 P1:- K1:-", "0:1/7/296 1:1/4/179"],

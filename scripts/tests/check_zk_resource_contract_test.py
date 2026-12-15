@@ -368,17 +368,20 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
         )
         == 10_485_760
     )
-    assert values["transport.frame_overhead_bytes"] == 264_224
-    assert values["transport.chain_frame_limit_bytes"] == 17_305_664
-    # A 16 MiB payload needs 17,305,664 bytes of frame for a sync response.
+    assert values["transport.ml_dsa_signature_len"] == 3_309
+    assert values["transport.max_signature_bundle_bytes"] == 31 * 3_309
+    assert values["rs16.max_availability_frame_bytes"] == 3_424_497
+    assert values["transport.frame_overhead_bytes"] == 5_970_122
+    assert values["transport.chain_frame_limit_bytes"] == 28_717_460
+    # A 16 MiB payload needs 28,717,460 bytes of frame for a sync response.
     target = {**values, "block.max_block_bytes": 16 * MIB}
     assert (
         evaluate(
             "block.max_block_bytes + 2 * transport.frame_overhead_bytes", target, "test"
         )
-        == 17_305_664
+        == 28_717_460
     )
-    assert values["transport.max_plaintext_frame_bytes"] == 17_825_792
+    assert values["transport.max_plaintext_frame_bytes"] == 32 * MIB
     # The largest payload for which a feasible sync setting exists today.
     assert (
         evaluate(
@@ -2078,14 +2081,22 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     assert len(catalogs["execution_policy_digest_v1"]["fields"]) == 15
     assert len(catalogs["zk_consensus_policy_hash"]["fields"]) == 45
     assert catalogs["nexus_consensus_policy_v1"]["fields"] == {}
-    # The execution-policy digest binds 157 fields: fraud is one exact typed policy,
+    # The execution-policy digest binds 163 fields: fraud is one exact typed policy,
     # and ten committee sizes come from a loop. Ordinary signing admission now has
     # the separate committed CryptoAdmissionPolicyV1 owner, so the four retired
     # node-local crypto fields are absent from this digest. The five frozen
     # runtime-provenance baseline slots remain signed through their builder helper.
     execution_source = (ROOT / catalogs["execution_policy_digest_v1"]["path"]).read_text(encoding="utf-8")
     execution_fields = CHECKER["catalog_fields"](execution_source, catalogs["execution_policy_digest_v1"], "t")
-    assert len(execution_fields) == 157
+    assert len(execution_fields) == 163
+    assert execution_fields[0] == "chain_id"
+    assert [field for field in execution_fields if field.startswith("governance.parliament_tle_")] == [
+        "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+        "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+        "governance.parliament_tle_partial_release_signer_provider_handle",
+        "governance.parliament_tle_partial_release_signer_provider_revision",
+        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+    ]
     assert {
         "crypto.default_hash",
         "crypto.allowed_signing",
@@ -3610,6 +3621,19 @@ def test_mutation_sweep_changes_every_limit_of_a_scope_and_reports_survivors() -
     assert changed == 1 and survivors == ["crates/iroha_data_model/src/sccp/commitment.rs: SCCP_HISTORY_MAX_SIZE_V1"]
 
 
+def test_signature_limit_ignores_const_generic_parameters() -> None:
+    source = (
+        "impl SharedDomain for Domain { const MAX: usize = MAX_SIGNATURE_BUNDLE_BYTES; }\n"
+        "struct SignatureBytes<const MAX: usize>(Storage);\n"
+        "impl<\n    const MAX: usize,\n    const LIMIT: usize,\n> SignatureBytes<MAX> {}\n"
+    )
+    scope = {"path": "signatures.rs", "kind": "const"}
+    assert CHECKER["scope_symbols"](source, scope, "x") == ["MAX"]
+    assert CHECKER["scope_expression"](source, scope, "MAX", "x") == "MAX_SIGNATURE_BUNDLE_BYTES"
+    changed = CHECKER["mutate_limit"](source, scope, "MAX", "x")
+    assert changed == source.replace("MAX_SIGNATURE_BUNDLE_BYTES", "1")
+
+
 def test_definition_reader_and_limit_mutation(tmp_path: Path) -> None:
     """Expressions are read whole: array types, blocks, literals, statics and trait constants."""
     source = (
@@ -5101,6 +5125,25 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
     assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
     assert holders[swap_depth][1].startswith("Shape and range constants of the private-swap family")
+    # The pool scan counts three reserved output rows for each registered leg.
+    # The registration limit and the window apply across transactions.
+    pool_path = "crates/iroha_data_model/src/nexus/private_settlement.rs"
+    pool_owner = "crates/iroha_core/src/private_settlement/global_state.rs"
+    slots = (pool_path, "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1")
+    scan = "PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1"
+    shape, reason = holders[slots]
+    assert shape["exprs"] == {
+        "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1": "3",
+        "PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1": "1024",
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1": "4096",
+    }
+    assert excluded_terms[slots] == [f"{pool_owner}: {scan}"]
+    bound_owner, bound_reason = holders[(pool_owner, scan)]
+    assert bound_owner["exprs"][scan] == (
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1"
+    )
+    assert bound_reason == reason
+    assert reason.startswith("Settlement pool capacity and anchor freshness")
     # SCCP subtracts the committee pin margin from the maximum outbound lifetime.
     params = "crates/iroha_data_model/src/sccp/params.rs"
     pin_margin = (params, "SCCP_PIN_MARGIN_MS_V1")
@@ -5125,7 +5168,7 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert reason.startswith("The SoraFS services of Torii")
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term, swap_depth, pin_margin) and key not in por_terms:
+        if key not in (geometry_term, bls_term, swap_depth, slots, pin_margin) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.

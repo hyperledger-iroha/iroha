@@ -6080,6 +6080,10 @@ pub mod isi {
         #[test]
         fn sccp_fx_custody_guards_preserve_decoder_refusals() {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
+            assert_eq!(
+                FxCorridorPolicyRegistry::PARAMETER_ID_STR,
+                FxCorridorPolicyRegistry::parameter_id().name().as_ref()
+            );
             for selected in 0..3 {
                 for malformed in [false, true] {
                     let holder = authority(1);

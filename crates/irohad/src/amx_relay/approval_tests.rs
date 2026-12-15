@@ -192,6 +192,7 @@ struct Custody {
     sends: AtomicUsize,
     source: Arc<ApprovalSource>,
     revoke_during_preflight: AtomicBool,
+    refuse_preflight: AtomicBool,
 }
 impl Custody {
     fn identity(&self) -> TransactionIdentityV1 {
@@ -243,6 +244,12 @@ impl WorkflowLedger for Custody {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
+            if self.refuse_preflight.load(Ordering::Relaxed) {
+                return Err(StepFailure::new(
+                    WorkflowErrorCode::UnsupportedOperation,
+                    "destination declined the transport preflight",
+                ));
+            }
             if self.revoke_during_preflight.load(Ordering::Relaxed) {
                 self.source.reported_height.store(3, Ordering::Relaxed);
             }
@@ -425,6 +432,7 @@ fn fixture_to_height(terminal_height: u64, capacity: usize) -> ApprovalFixture {
         sends: AtomicUsize::new(0),
         source: source.clone(),
         revoke_during_preflight: AtomicBool::new(false),
+        refuse_preflight: AtomicBool::new(false),
     });
     let ledger = Arc::new(
         RelayLedger {
@@ -607,6 +615,35 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
         1,
         "reauthenticated consent resumes the exact already signed carrier"
     );
+}
+
+#[tokio::test]
+async fn refused_transport_preflight_cannot_manufacture_an_ambiguous_send() {
+    let (ledger, custody, _, source) = fixture();
+    let bytes = custody.signed.encode_wire_v1().unwrap();
+    let identity = custody.identity();
+    source.available.store(true, Ordering::Relaxed);
+    custody.refuse_preflight.store(true, Ordering::Relaxed);
+    let result = ledger.prepare_dispatch(&bytes, &identity).await;
+    assert!(
+        matches!(
+            result,
+            Err(StepFailure {
+                code: WorkflowErrorCode::UnsupportedOperation,
+                ..
+            })
+        ),
+        "a transport preflight refusal must return no dispatch future"
+    );
+    assert!(source.approval_heights.lock().unwrap().is_empty());
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
+
+    custody.refuse_preflight.store(false, Ordering::Relaxed);
+    let request = ledger.prepare_dispatch(&bytes, &identity).await.unwrap();
+    assert_eq!(*source.approval_heights.lock().unwrap(), [2]);
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
+    assert!(matches!(request.await, DispatchOutcome::Ambiguous { .. }));
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -884,13 +921,29 @@ async fn approval_gate_failures_preserve_exact_reservations_across_file_restart(
 
 #[tokio::test]
 async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
+    check_last_dispatch(ApprovalFailure::GenesisEncoding).await;
+}
+
+#[tokio::test]
+async fn revoked_or_changed_grant_keeps_the_final_unsent_dispatch_across_restart() {
+    for cause in [
+        ApprovalFailure::Permission,
+        ApprovalFailure::CutChanged,
+        ApprovalFailure::Proof,
+        ApprovalFailure::ResponseBinding,
+    ] {
+        check_last_dispatch(cause).await;
+    }
+}
+
+async fn check_last_dispatch(cause: ApprovalFailure) {
     use iroha::workflow::{
         TransactionStateV1, WorkflowJournalV1, WorkflowStorage,
         contract::MAX_DISPATCHES_PER_IDENTITY_V1,
     };
     let (original, custody, _, source) = fixture();
     let trust = original.original.clone();
-    *source.failure.lock().unwrap() = ApprovalFailure::GenesisEncoding;
+    *source.failure.lock().unwrap() = cause;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("last-dispatch");
     let plan = WorkflowPlanV1 {
@@ -932,7 +985,7 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
         assert_eq!(
             failure.code,
             if turn == 0 {
-                WorkflowErrorCode::LocalResourceUnavailable
+                cause.code()
             } else {
                 WorkflowErrorCode::SubmissionOutcomeUnknown
             },
@@ -954,6 +1007,10 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
         );
         if turn == bound {
             assert!(
+                failure.detail.contains(&format!("{:?}", cause.code())),
+                "{failure:?}"
+            );
+            assert!(
                 failure
                     .detail
                     .contains("retransmission was not sent because a local preflight"),
@@ -963,7 +1020,7 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
             assert_eq!(
                 Some(operation),
                 previous.as_ref(),
-                "a local refusal changed the seventh uncertain dispatch"
+                "preflight changed the seventh uncertain dispatch"
             );
         }
         // The local refusal defers the last dispatch by one turn.

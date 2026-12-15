@@ -46,6 +46,10 @@ structure RT where
   provenance : Option (Option (List Nat × Nat))
   scheduled : Nat → Bool
   applies : ChangeSet → Bool
+  /-- Committed width and the projected owner transition at proposal admission.
+  Scheduling reads the then-current policy again. Neither value enters the proposal. -/
+  window : Nat
+  spartan : ChangeSet → Bool
   /-- `bound_to(selection, wire)`. -/
   boundTo : Nat → List Nat
   containments : Nat → Option Containment
@@ -72,6 +76,11 @@ def noticeOf (p : Notice × Notice) : RAction → Notice
   | .schedule c => if c.disables then p.2 else p.1
   | .cancel _ => p.1
 
+/-- The exclusive end must be representable even for an exact-height cutover. -/
+def validProposalWindow (r : RT) (c : ChangeSet) : Bool :=
+  let width := if r.spartan c then 1 else r.window
+  decide (0 < width ∧ c.effective + width ≤ 18446744073709551615)
+
 /-- `admit_proposal`: `es = none` is the baseline instruction, which checks no provenance. -/
 def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : List (Bool × Err) :=
   let r := s.runtime
@@ -82,7 +91,7 @@ def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : 
    (match x with
     | .schedule c => [(c.network == s.network, .policy), (c.universal, .policy),
         (r.policy.all (fun p => decide (s.height + (noticeOf p x).blocks ≤ c.effective)), .policy),
-        (c.id.isSome, .malformed), (r.applies c, .policy)]
+        (c.id.isSome, .malformed), (r.applies c, .policy), (validProposalWindow r c, .policy)]
     | .cancel id => [(r.scheduled id, .notFound)]))
 
 /-- `record_review`. -/
@@ -188,7 +197,7 @@ theorem provenance_not_checked {c rc a x w w'} (p : Option (Option (List Nat × 
   · cases x <;> exact h₂
 
 isi "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -233,7 +242,7 @@ theorem endorsed {c rc a k es w w' signers threshold}
   exact of_decide_eq_true this
 
 isi "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

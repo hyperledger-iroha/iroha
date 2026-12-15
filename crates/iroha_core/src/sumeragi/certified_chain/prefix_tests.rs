@@ -524,6 +524,53 @@ fn standalone_and_scoped_frame_reads_agree_without_skipping_shape_checks() {
     ));
 }
 
+#[test]
+fn measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate() {
+    let (chain, _) = chain();
+    let original = frame(&chain, 3);
+    let budget = chain.state().ivm_execution_budget();
+    let read = |block: iroha_data_model::block::SharedSignedBlock| {
+        let wire = block.encode_wire().unwrap();
+        let measured = MeasuredBlockWire::measure(block, &wire);
+        assert!(measured.proposal_identity().is_some());
+        AdmittedCommittedBlock::read(
+            measured,
+            3,
+            chain.root_scope(),
+            &mut EpochValidationScope::new(),
+            &budget,
+        )
+        .map(AdmittedCommittedBlock::into_owned)
+    };
+    let expected = read_frame(original.clone(), 3, chain.root_scope()).unwrap();
+    let actual = read(original.clone()).unwrap();
+    assert_eq!(actual.id(), expected.id());
+    assert_eq!(actual.commitment(), expected.commitment());
+    for changed in [
+        with_parts(&original, |header, _, _| {
+            header.payload_hash = Hash32([7; 32])
+        }),
+        with_parts(&original, |header, _, _| header.payload_len += 1),
+        with_parts(&original, |_, _, preimage| {
+            let (x, mut body) = fixture_result_parts(preimage);
+            body.execution.executed_block_wire_hash = Hash::new(b"another execution");
+            *preimage = fixture_result_preimage(&x, &body);
+        }),
+        with_parts(&original, |_, _, preimage| {
+            let (x, mut body) = fixture_result_parts(preimage);
+            body.execution.executed_block_wire_len += 1;
+            *preimage = fixture_result_preimage(&x, &body);
+        }),
+    ] {
+        let expected = read_frame(changed.clone(), 3, chain.root_scope()).unwrap_err();
+        let actual = read(changed).unwrap_err();
+        assert_eq!(
+            crate::execution_attempt::expect_completed_rejection(actual),
+            crate::execution_attempt::expect_completed_rejection(expected),
+        );
+    }
+}
+
 /// Pure epoch-shape reuse must still admit and authenticate every actual source,
 /// and a later read of the same State cut must refuse a newly corrupted ancestor.
 #[test]

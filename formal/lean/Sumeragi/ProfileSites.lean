@@ -170,21 +170,21 @@ theorem outcome_eq_of_vec (a g t : UInt64) (c : Config) {size : Nat}
     outcome a g t (some (.ready c)) = some (HeightResume.enter a g t (some (.ready c))) :=
   outcome_eq a g t _ fun c' h => by cases h; exact enter_capacity_of_vec c vec wide
 
-/-! ## `minimum_transport_frame_bytes` (pacemaker.rs:42)
+/-! ## `minimum_transport_frame_bytes` (pacemaker.rs:48)
 
 `max_block_bytes as u64 + 2 * FRAME_OVERHEAD as u64`. The translator folded
-`2 * FRAME_OVERHEAD` to `528448`; `FRAME_OVERHEAD = 264224` appears in
+`2 * FRAME_OVERHEAD` to `11940244`; `FRAME_OVERHEAD = 5970122` appears in
 `CompiledValidateHeight.chain`. -/
 
 theorem minimum_frame_fits (m : UInt32) :
-    2 * 264224 < 2^64 ∧ CompiledValidateHeight.minimumFrame m.toNat = m.toNat + 2 * 264224 ∧
+    2 * 5970122 < 2^64 ∧ CompiledValidateHeight.minimumFrame m.toNat = m.toNat + 2 * 5970122 ∧
       CompiledValidateHeight.minimumFrame m.toNat < 2^64 := by
   have := m.toNat_lt
   refine ⟨by decide, rfl, ?_⟩
   simp only [CompiledValidateHeight.minimumFrame]
   omega
 
-/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:781)
+/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:867)
 
 The pool translator checks `report`'s exact MIR and projects its effects away;
 no generated definition carries the cap. `n` is the committee vector's length. -/
@@ -286,7 +286,7 @@ theorem recent_headers_capacity (len window : UInt64) :
     refine ⟨by simp, ?_⟩
     simp; omega
 
-/-! ## `LocalParams::default` and `ChainParams::default` (api.rs:110, types.rs:406)
+/-! ## `LocalParams::default` and `ChainParams::default` (api.rs:110, types.rs:398)
 
 `16 * 1024 * 1024` on `u32` (`max_block_bytes`), and in `LocalParams` that plus
 `FRAME_OVERHEAD` (`sync_max_bytes`). Every operand is a constant, so the dev build's
@@ -294,7 +294,7 @@ checks see exactly these steps; `--check` re-reads them from the MIR (premise
 `default-sizes`). Each result is below `2^32`, so no check fails. -/
 
 theorem default_sizes_fit :
-    16 * 1024 < 2^32 ∧ 16 * 1024 * 1024 < 2^32 ∧ 16 * 1024 * 1024 + 264224 < 2^32 := by
+    16 * 1024 < 2^32 ∧ 16 * 1024 * 1024 < 2^32 ∧ 16 * 1024 * 1024 + 5970122 < 2^32 := by
   decide
 
 end Sumeragi.ProfileSites

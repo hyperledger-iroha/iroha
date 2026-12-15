@@ -21,13 +21,13 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    /// At most eight independent reads during the integration test's lifetime.
+    /// Five reads per wallet action, for settlement and an optional deferred claim.
     /// Repeated requests for the same height still authenticate the exact row.
     pub(super) fn run(mut self, stop: mpsc::Receiver<()>) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(20 * 60);
         let mut tip = None;
         let expected = Hash::new(SESSION);
-        for index in 0..8 {
+        for index in 0..16 {
             let request = format!("request-{index}.norito");
             let bytes = loop {
                 if Instant::now() >= deadline {

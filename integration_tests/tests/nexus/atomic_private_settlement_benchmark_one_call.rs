@@ -27,10 +27,9 @@ use std::sync::{Arc, Mutex, mpsc};
 
 /// Interval of the Prepare audit wait in every measured call.
 ///
-/// The independent auditors in `observe_leg` poll for the promotion every 10 ms and then
-/// approve, so the wallet's wait passes run at the same cadence. Left unset, the wait would run
-/// at the workflow `POLL_INTERVAL` (250 ms) and add up to 250 ms of polling delay between the
-/// last approval and the Prepare vote request of every measured call. It paces nothing else.
+/// The wallet checks for completed approvals every 10 ms. The independent auditors
+/// start their promotion reads immediately and slow down only while waiting. The
+/// workflow's other waits keep their original `POLL_INTERVAL` (250 ms).
 const MEASURED_PREPARE_AUDIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Options of the one measured call: the workflow `POLL_INTERVAL` and `FINALITY_TIMEOUT`, and
@@ -144,7 +143,7 @@ pub(super) struct Case {
     checkpoints: mpsc::Receiver<usize>,
     starting_balance: Quantity,
     manifest: AtomicPrivateSettlementV1,
-    require_all_promotions: bool,
+    same_promotion_height: bool,
     _custody: tempfile::TempDir,
 }
 
@@ -316,15 +315,15 @@ impl Case {
             checkpoints,
             starting_balance: sponsor_nexus_fee_balance(sponsor)?,
             manifest: manifest.clone(),
-            require_all_promotions: false,
+            same_promotion_height: false,
             _custody: custody,
         })
     }
 
-    // The reuse test needs the same audited proof on every member across successive
-    // payments. Keep the measured workload's ordinary quorum timing unchanged.
-    pub(super) fn require_all_promotions(mut self) -> Self {
-        self.require_all_promotions = true;
+    // In the serialized reuse journey no other carrier can advance the head
+    // during promotion. Keep height in the signed material compared for N16.
+    pub(super) fn require_same_promotion_height(mut self) -> Self {
+        self.same_promotion_height = true;
         self
     }
 
@@ -404,7 +403,7 @@ impl Case {
                                 &governed[i],
                                 &committees[i],
                                 &certs[i],
-                                self.require_all_promotions,
+                                self.same_promotion_height,
                                 started + FINALITY_TIMEOUT,
                                 || work.is_finished(),
                             )
@@ -547,33 +546,115 @@ struct LegAudit {
     bytes: u64,
 }
 
-// Promotion runs concurrently with the independent auditor. A quorum may
-// already be visible while the fourth upload is still being rehydrated.
-// Poll only missing observations. A conflicting signed view fails immediately.
-fn wait_for_all_promotions(
+/// Poll only for an authenticated capsule read. Quorum passes contact the
+/// complete roster. Receipts, approvals and proof reads stay outside
+/// this loop. The deadline includes proving and availability certification.
+fn wait_for_auditor_read<T>(
     deadline: Instant,
-    done: impl Fn() -> bool + Sync,
-    matches: impl Fn(usize) -> Result<bool> + Sync,
-) -> Result<()> {
-    benchmark_fanout(VALIDATORS_PER_LANE, |index| {
-        loop {
-            ensure!(
-                !done() && Instant::now() < deadline,
-                "incomplete committee promotion"
-            );
-            match matches(index) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
-                    return Err(eyre!("committee promotion differs from the signed quorum"));
-                }
-                Err(_) => thread::sleep(
-                    MEASURED_PREPARE_AUDIT_POLL_INTERVAL
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                ),
-            }
+    bundle_byte: u8,
+    done: impl Fn() -> bool,
+    mut read: impl FnMut() -> Result<T>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T> {
+    use iroha::client::PrivateSettlementAdmissionError as Admission;
+
+    // Retain the first 10 ms wait. Separate subsequent polls by a stable offset
+    // from the public bundle identifier so wallets need no extra random source.
+    let offset = Duration::from_millis(u64::from(bundle_byte & 15));
+    let mut delay = Duration::from_millis(10);
+    let mut passes = 0_u32;
+    let mut last = "none";
+    loop {
+        // A sleep can cross the deadline or outlive the wallet. Avoid replacing
+        // the previous observation with a pass of locally expired requests.
+        let stop = if done() {
+            Some("wallet stopped")
+        } else if now() >= deadline {
+            Some("deadline reached")
+        } else {
+            None
+        };
+        if let Some(reason) = stop {
+            return Err(eyre!(
+                "auditor capsule wait ended ({reason}, passes={passes}, last={last})"
+            ));
         }
-    })?;
+        passes += 1;
+        let (outcome, requested) = match read() {
+            Ok(view) => return Ok(view),
+            Err(error) => match error.downcast_ref::<Admission>() {
+                Some(
+                    Admission::Overloaded { retry_after }
+                    | Admission::AccountBusy { retry_after }
+                    | Admission::AdmissionPending { retry_after },
+                ) => ("admission refusal", retry_after.unwrap_or_default()),
+                Some(Admission::SponsorQuotaExceeded | Admission::UploadNotAdmissible) => {
+                    return Err(error);
+                }
+                None => ("no verified quorum", Duration::ZERO),
+            },
+        };
+        last = outcome;
+        let remaining = deadline.saturating_duration_since(now());
+        if !remaining.is_zero() && !done() {
+            sleep(delay.max(requested).min(remaining));
+        }
+        delay = (delay * 2 + offset).min(Duration::from_millis(320));
+    }
+}
+
+// Called only after signature verification at each member's own height. A
+// concurrent benchmark permits progress by other carriers during the fan-out.
+// Reuse has a single payment in flight and requires exact agreement.
+fn promotion_height_for_comparison(same_height: bool, quorum: u64, member: u64) -> u64 {
+    if same_height { member } else { quorum }
+}
+
+// The pinned authority already validates roster uniqueness. Check endpoint
+// order explicitly, including the peer outside the minimum approval quorum.
+fn require_promoted_members<K: Eq, V: Eq>(
+    roster: &[K],
+    expected: &V,
+    members: &[(K, V)],
+) -> Result<()> {
+    ensure!(
+        roster.len() == VALIDATORS_PER_LANE
+            && members.len() == roster.len()
+            && roster
+                .iter()
+                .zip(members)
+                .all(|(key, (responder, view))| key == responder && view == expected),
+        "incomplete or inconsistent promoted committee"
+    );
     Ok(())
+}
+
+#[test]
+fn one_call_auditor_requires_every_promoted_member_before_approval() {
+    let roster = [1, 2, 3, 4];
+    let ready = roster.map(|id| (id, 7));
+    require_promoted_members(&roster, &7, &ready).unwrap();
+    assert!(require_promoted_members(&roster, &7, &ready[..3]).is_err());
+    assert!(require_promoted_members(&roster[..3], &7, &ready[..3]).is_err());
+    for replacement in [(3, 7), (5, 7), (4, 8)] {
+        let mut changed = ready;
+        changed[3] = replacement;
+        assert!(require_promoted_members(&roster, &7, &changed).is_err());
+    }
+    let mut reordered = ready;
+    reordered.swap(0, 3);
+    assert!(require_promoted_members(&roster, &7, &reordered).is_err());
+    // Three members match the quorum. The fourth supplied the same material
+    // at another authenticated height. Only a concurrent run permits that.
+    for same_height in [true, false] {
+        let mut members = ready;
+        members[3].1 = promotion_height_for_comparison(same_height, 7, 8);
+        assert_eq!(
+            require_promoted_members(&roster, &7, &members).is_err(),
+            same_height
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,7 +666,7 @@ fn observe_leg(
     leg: &GovernedLeg,
     committee: &CommitteeEndpoints,
     cert: &PrivateSettlementSidecarAvailabilityV1,
-    require_all_promotions: bool,
+    same_promotion_height: bool,
     deadline: Instant,
     done: impl Fn() -> bool + Sync,
 ) -> Result<LegAudit> {
@@ -600,22 +681,22 @@ fn observe_leg(
         audit_policy: leg.policy.clone(),
     };
     let client = sponsor.client().with_request_deadline(deadline);
-    let fetched = loop {
-        // The SDK promotes the certified leg in its next phase. Read-only observations
-        // may precede promotion. Only an authenticated quorum response can advance.
-        match client.private_settlement_auditor_capsule_quorum_for_authority_v1(
-            &committee.endpoints,
-            &committee.authority,
-            digest,
-            &request,
-            &signer,
-        ) {
-            Ok(view) => break view,
-            Err(error) if done() || Instant::now() >= deadline => return Err(error),
-            Err(_) => thread::sleep(Duration::from_millis(10)),
-        }
-    };
-    let promoted = Instant::now();
+    let fetched = wait_for_auditor_read(
+        deadline,
+        original.bundle_id.as_ref()[0],
+        &done,
+        || {
+            client.private_settlement_auditor_capsule_quorum_for_authority_v1(
+                &committee.endpoints,
+                &committee.authority,
+                digest,
+                &request,
+                &signer,
+            )
+        },
+        Instant::now,
+        thread::sleep,
+    )?;
     ensure!(
         fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting
             && fetched.manifest.proof_intent() == original.proof_intent()
@@ -623,21 +704,38 @@ fn observe_leg(
             && fetched.audit_policy == leg.policy
             && fetched.committee_authority == committee.authority
     );
-    if require_all_promotions {
-        ensure!(committee.endpoints.len() == VALIDATORS_PER_LANE);
-        let expected = fetched.view_digest_material();
-        wait_for_all_promotions(deadline, done, |member| {
-            let signed = client.private_settlement_auditor_capsule_from_v1(
-                &committee.endpoints[member],
-                digest,
-                &request,
-                &signer,
-            )?;
-            Ok(signed.responder_attestation.body.responder
-                == committee.authority.validators[member]
-                && signed.view_digest_material() == expected)
-        })?;
-    }
+    // The approval quorum can succeed before the fourth member's upload
+    // completes. An approval sent to that member too soon is lost, and the
+    // subsequent all-member proof check must then reject its Collecting view.
+    // Retain the SDK quorum and require each authenticated member to be
+    // ready for the single approval. Each slow member polls independently.
+    let expected = fetched.view_digest_material();
+    let members = benchmark_fanout(committee.endpoints.len(), |member| {
+        let view = wait_for_auditor_read(
+            deadline,
+            original.bundle_id.as_ref()[0],
+            &done,
+            || {
+                client.private_settlement_auditor_capsule_from_v1(
+                    &committee.endpoints[member],
+                    digest,
+                    &request,
+                    &signer,
+                )
+            },
+            Instant::now,
+            thread::sleep,
+        )?;
+        let mut observed = view.view_digest_material();
+        observed.authoritative_height = promotion_height_for_comparison(
+            same_promotion_height,
+            expected.authoritative_height,
+            observed.authoritative_height,
+        );
+        Ok((view.responder_attestation.body.responder, observed))
+    })?;
+    require_promoted_members(&committee.authority.validators, &expected, &members)?;
+    let promoted = Instant::now();
     let height = fetched.authoritative_height;
     let view = PrivateSettlementAuditorSidecarViewV1 {
         manifest: fetched.manifest,
@@ -743,27 +841,159 @@ fn stage_ms(start: Instant, end: Instant) -> Result<f64> {
 }
 
 #[test]
-fn pool_reuse_waits_for_the_last_promotion_and_rejects_conflicting_views() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let reads = [const { AtomicUsize::new(0) }; VALIDATORS_PER_LANE];
-    let deadline = Instant::now() + FINALITY_TIMEOUT;
-    wait_for_all_promotions(
-        deadline,
+fn one_call_auditor_returns_the_first_verified_view_without_waiting() {
+    let start = Instant::now();
+    let mut reads = 0;
+    let view = wait_for_auditor_read(
+        start + FINALITY_TIMEOUT,
+        7,
         || false,
-        |index| {
-            let prior = reads[index].fetch_add(1, Ordering::Relaxed);
-            if index == VALIDATORS_PER_LANE - 1 && prior == 0 {
-                return Err(eyre!("last promotion pending"));
-            }
-            Ok(true)
+        || {
+            reads += 1;
+            Ok(17)
+        },
+        || start,
+        |_| panic!("ready quorum must not sleep"),
+    )
+    .unwrap();
+    assert_eq!((reads, view), (1, 17));
+}
+
+#[test]
+fn one_call_auditor_spaces_pending_reads_and_caps_the_delay() {
+    let clock = std::cell::Cell::new(Instant::now());
+    let mut reads = 0;
+    let mut waits = Vec::new();
+    wait_for_auditor_read(
+        clock.get() + FINALITY_TIMEOUT,
+        1,
+        || false,
+        || {
+            reads += 1;
+            ensure!(reads == 8, "pending promotion");
+            Ok(())
+        },
+        || clock.get(),
+        |delay| {
+            clock.set(clock.get() + delay);
+            waits.push(delay.as_millis());
         },
     )
     .unwrap();
-    assert_eq!(reads.map(AtomicUsize::into_inner), [1, 1, 1, 2]);
-    assert!(wait_for_all_promotions(deadline, || false, |index| Ok(index != 3)).is_err());
-    assert!(wait_for_all_promotions(Instant::now(), || false, |_| panic!("expired")).is_err());
-    assert!(wait_for_all_promotions(deadline, || true, |_| panic!("already done")).is_err());
+    assert_eq!(waits, [10, 21, 43, 87, 175, 320, 320]);
+    assert_eq!(reads, 8);
+}
+
+#[test]
+fn one_call_auditor_clips_sleep_and_never_reads_at_expiry() {
+    let clock = std::cell::Cell::new(Instant::now());
+    let deadline = clock.get() + Duration::from_millis(23);
+    let mut reads = 0;
+    let error = wait_for_auditor_read::<()>(
+        deadline,
+        0,
+        || false,
+        || {
+            assert!(clock.get() < deadline);
+            reads += 1;
+            Err(eyre!("private endpoint information"))
+        },
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap_err();
+    assert_eq!(reads, 2);
+    assert_eq!(clock.get(), deadline);
+    assert_eq!(
+        format!("{error:#}"),
+        "auditor capsule wait ended (deadline reached, passes=2, last=no verified quorum)"
+    );
+    assert!(
+        wait_for_auditor_read::<()>(
+            deadline,
+            0,
+            || false,
+            || panic!("already expired"),
+            || clock.get(),
+            |_| panic!("already expired"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn one_call_auditor_does_not_poll_after_the_wallet_stops() {
+    let start = Instant::now();
+    let stopped = std::cell::Cell::new(false);
+    let mut reads = 0;
+    let error = wait_for_auditor_read::<()>(
+        start + FINALITY_TIMEOUT,
+        0,
+        || stopped.get(),
+        || {
+            reads += 1;
+            Err(eyre!("promotion pending"))
+        },
+        || start,
+        |_| stopped.set(true),
+    )
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert!(error.to_string().contains("wallet stopped"));
+}
+
+#[test]
+fn one_call_auditor_never_polls_a_permanent_refusal() {
+    use iroha::client::PrivateSettlementAdmissionError as Admission;
+    for refusal in [
+        Admission::SponsorQuotaExceeded,
+        Admission::UploadNotAdmissible,
+    ] {
+        let mut reads = 0;
+        let start = Instant::now();
+        let result = wait_for_auditor_read::<()>(
+            start + FINALITY_TIMEOUT,
+            0,
+            || false,
+            || {
+                reads += 1;
+                Err(eyre::Report::new(refusal))
+            },
+            || start,
+            |_| panic!("permanent refusal was retried"),
+        );
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<Admission>(),
+            Some(&refusal)
+        );
+        assert_eq!(reads, 1);
+    }
+}
+
+#[test]
+fn one_call_auditor_respects_the_server_wait_without_extending_the_window() {
+    let clock = std::cell::Cell::new(Instant::now());
+    let deadline = clock.get() + Duration::from_millis(500);
+    let mut reads = 0;
+    let error = wait_for_auditor_read::<()>(
+        deadline,
+        0,
+        || false,
+        || {
+            reads += 1;
+            Err(eyre::Report::new(
+                iroha::client::PrivateSettlementAdmissionError::Overloaded {
+                    retry_after: Some(Duration::from_secs(1)),
+                },
+            ))
+        },
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    )
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert_eq!(clock.get(), deadline);
+    assert!(error.to_string().contains("last=admission refusal"));
 }
 
 #[test]

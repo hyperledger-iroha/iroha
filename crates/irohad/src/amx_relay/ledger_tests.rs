@@ -9,8 +9,7 @@ use std::collections::BTreeMap;
 
 struct FixtureSource {
     proofs: BTreeMap<u64, SumeragiFinalityProof>,
-    height: Option<u64>,
-    absent: bool,
+    location: Option<Location>,
 }
 impl Source for FixtureSource {
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
@@ -18,11 +17,8 @@ impl Source for FixtureSource {
     }
     fn locate(&self, _: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
         Box::pin(async {
-            Ok(if self.absent {
-                Location::Absent
-            } else {
-                Location::Observed(self.height)
-            })
+            self.location
+                .ok_or_else(|| eyre!("fixture status unavailable"))
         })
     }
     fn proof(&self, height: NonZeroU64) -> WorkflowFuture<'_, Result<ProofInput>> {
@@ -54,8 +50,20 @@ impl WorkflowLedger for NoDispatch {
 pub(super) fn fixture(
     rejected: bool,
 ) -> (RelayLedger, TransactionIdentityV1, SumeragiFinalityVerifier) {
+    carrier_fixture(rejected, 2, Some(Location::Observed(Some(2))))
+}
+fn carrier_fixture(
+    rejected: bool,
+    height: u64,
+    location: Option<Location>,
+) -> (RelayLedger, TransactionIdentityV1, SumeragiFinalityVerifier) {
     let mut fixture = NativeFinalityFixture::start("amx-relay-proof");
     let root = fixture.verifier();
+    let mut proofs = BTreeMap::from([(1, fixture.genesis_proof().clone())]);
+    for prior in 2..height {
+        let block = fixture.block_with_submitted_work(fixture.next_header());
+        proofs.insert(prior, fixture.certify(block));
+    }
     let mut block = fixture.block_with_submitted_work(fixture.next_header());
     let transaction = block.external_transactions().next().unwrap();
     let identity = TransactionIdentityV1 {
@@ -76,12 +84,8 @@ pub(super) fn fixture(
             ))],
         );
     }
-    let proof = fixture.certify(block);
-    let source = FixtureSource {
-        proofs: [(1, fixture.genesis_proof().clone()), (2, proof)].into(),
-        height: Some(2),
-        absent: false,
-    };
+    proofs.insert(height, fixture.certify(block));
+    let source = FixtureSource { proofs, location };
     let ledger = RelayLedger {
         source: Arc::new(source),
         dispatch: Arc::new(NoDispatch),
@@ -170,8 +174,7 @@ async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
         ledger.custody = ledger.custody.reopen_for_test();
         ledger.source = Arc::new(FixtureSource {
             proofs: BTreeMap::new(),
-            height: None,
-            absent: true,
+            location: Some(Location::Absent),
         });
         let instruction = ledger.instruction.lock().unwrap().unwrap();
         ledger.begin_test_observation(instruction, None).unwrap();
@@ -234,8 +237,7 @@ async fn pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk()
         ledger.custody = ledger.custody.reopen_for_test();
         ledger.source = Arc::new(FixtureSource {
             proofs,
-            height: None,
-            absent: true,
+            location: Some(Location::Absent),
         });
         ledger.begin_test_observation(instruction, None).unwrap();
         ledger.reads.store(1, Ordering::Relaxed);
@@ -267,6 +269,65 @@ async fn pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk()
 }
 
 #[tokio::test]
+async fn stale_or_unavailable_locator_still_recovers_exact_final_tip() {
+    for location in [
+        Some(Location::Observed(Some(2))),
+        Some(Location::Observed(None)),
+        None,
+    ] {
+        let (mut ledger, identity, _) = carrier_fixture(false, 3, location);
+        // A complete walk to H2 has no saved target ahead and no matching input.
+        // The final H3 must still be discoverable after a restart, with one read.
+        ledger.select_carrier_identity(&identity).await.unwrap();
+        let prefix = ledger.carrier_block(&identity, 2).await.unwrap();
+        assert!(
+            RelayLedger::carrier_index(prefix.block(), &identity)
+                .unwrap()
+                .is_none()
+        );
+        drop(prefix);
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.begin_test_observation(instruction, None).unwrap();
+        ledger.reads.store(1, Ordering::Relaxed);
+        let outcome = ledger.committed_outcome(&identity).await;
+        assert_eq!(
+            outcome,
+            CommittedOutcome::Applied {
+                block_height: Some(3)
+            },
+            "an unusable locator must not strand the original certified carrier"
+        );
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
+async fn tip_search_without_canonical_absence_cannot_authorize_retransmission() {
+    for location in [Some(Location::Observed(None)), None] {
+        let (ledger, _, _) = carrier_fixture(false, 2, location);
+        let hash = *Hash::new(b"unsubmitted AMX carrier").as_ref();
+        let identity = TransactionIdentityV1 {
+            signed_transaction_hash: hash,
+            entrypoint_hash: hash,
+        };
+        ledger.reads.store(2, Ordering::Relaxed);
+        for _ in 0..2 {
+            let outcome = ledger.committed_outcome(&identity).await;
+            if location.is_some() {
+                assert_eq!(outcome, CommittedOutcome::ObservedNotFinal);
+            } else {
+                assert!(matches!(outcome, CommittedOutcome::ReadFailed { .. }));
+            }
+            assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+            assert!(ledger.authorize_new_identity().await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn inflated_missing_carrier_hint_cannot_require_an_idle_successor() {
     let (mut ledger, _, _) = fixture(false);
     let hash = *Hash::new(b"unsubmitted AMX carrier").as_ref();
@@ -284,8 +345,7 @@ async fn inflated_missing_carrier_hint_cannot_require_an_idle_successor() {
         .unwrap();
     ledger.source = Arc::new(FixtureSource {
         proofs: [(2, h2.decode_checked().unwrap())].into(),
-        height: None,
-        absent: true,
+        location: Some(Location::Absent),
     });
     ledger.reads.store(1, Ordering::Relaxed);
     assert_eq!(
@@ -341,8 +401,7 @@ async fn relay_rejects_substituted_history_and_locator_without_proof() {
     ));
     ledger.source = Arc::new(FixtureSource {
         proofs: BTreeMap::new(),
-        height: None,
-        absent: false,
+        location: Some(Location::Observed(None)),
     });
     assert_eq!(
         ledger.committed_outcome(&identity).await,

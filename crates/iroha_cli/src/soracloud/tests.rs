@@ -26,6 +26,184 @@ mod rolling_preseed_tests;
 mod wait_tests;
 use readiness_tests::mock_commit_app_status;
 
+#[test]
+fn config_set_token_file_is_exclusive_and_command_local() {
+    use clap::{Parser as _, error::ErrorKind};
+
+    #[derive(clap::Parser, Debug)]
+    struct ServiceParser {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    }
+
+    let parse = |extra: &[&str]| {
+        ServiceParser::try_parse_from(
+            [
+                "service",
+                "config-set",
+                "--service-name",
+                "example",
+                "--config-name",
+                "setting",
+                "--value-json",
+                "true",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+    };
+    let parsed = parse(&["--api-token-file", "private/token"]).unwrap();
+    assert!(!parsed.command.allows_fallback_config());
+    let ServiceCommand::ConfigSet(args) = parsed.command else {
+        panic!("expected config-set");
+    };
+    assert_eq!(
+        args.api_token_file.as_deref(),
+        Some(Path::new("private/token"))
+    );
+    assert!(args.api_token.is_none());
+    let ServiceCommand::ConfigSet(args) = parse(&["--api-token", "inline"]).unwrap().command else {
+        panic!("expected config-set");
+    };
+    assert_eq!(args.api_token.as_deref(), Some("inline"));
+    assert!(args.api_token_file.is_none());
+    assert!(parse(&[]).is_ok());
+    assert!(parse(&["--api-token-file"]).is_err());
+    for extra in [
+        ["--api-token", "inline", "--api-token-file", "token"],
+        ["--api-token-file", "token", "--api-token", "inline"],
+        ["--api-token-file", "token", "--api-token-file", "other"],
+    ] {
+        assert_eq!(
+            parse(&extra).unwrap_err().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    assert_eq!(
+        ServiceParser::try_parse_from([
+            "service",
+            "config-delete",
+            "--config-name",
+            "setting",
+            "--api-token-file",
+            "token",
+        ])
+        .unwrap_err()
+        .kind(),
+        ErrorKind::UnknownArgument
+    );
+}
+
+#[test]
+fn config_set_token_accepts_exactly_visible_ascii_and_one_optional_lf() {
+    for byte in 0_u8..=255 {
+        let wire = [b'!', byte, b'~'];
+        let actual = config_api_token(&wire);
+        if (0x21..=0x7e).contains(&byte) {
+            assert_eq!(actual.unwrap().as_bytes(), wire);
+        } else {
+            assert!(actual.is_err());
+        }
+    }
+    assert_eq!(config_api_token(b"abc+/-=\n").unwrap(), "abc+/-=");
+    for bytes in [
+        b"".as_slice(),
+        b"\n",
+        b" abc",
+        b"abc ",
+        b"abc\r\n",
+        b"abc\n\n",
+        b"abc\nmore",
+        "aé".as_bytes(),
+    ] {
+        assert_eq!(
+            config_api_token(bytes).unwrap_err().to_string(),
+            "invalid --api-token-file contents"
+        );
+    }
+}
+
+#[test]
+fn config_set_token_file_bounds_and_failures_precede_submission() {
+    use iroha_fs::{PrivateDirectory, PublishMode};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    let path = dir.path().join("synthetic-token");
+    let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
+    let error = with_config_api_token(None, Some(&path), post).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "failed to read private --api-token-file"
+    );
+    dir.write_atomic("synthetic-token", b"fixture+X/9=\n", PublishMode::CreateNew)
+        .unwrap();
+    with_config_api_token(None, Some(&path), |token| {
+        assert_eq!(token, Some("fixture+X/9="));
+        Ok(())
+    })
+    .unwrap();
+    assert!(with_config_api_token(Some("inline"), Some(&path), post).is_err());
+    for inline in [None, Some("inline")] {
+        with_config_api_token(inline, None, |token| {
+            assert_eq!(token, inline);
+            Ok(())
+        })
+        .unwrap();
+    }
+    let error = with_config_api_token::<()>(None, Some(&path), |token| {
+        Err(eyre!("reflected {}", token.unwrap()))
+    })
+    .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "Soracloud service config-set submission failed"
+    );
+    let mut bytes = vec![b'x'; MAX_CONFIG_API_TOKEN_FILE_BYTES];
+    dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
+        .unwrap();
+    with_config_api_token(None, Some(&path), |token| {
+        assert_eq!(token.unwrap().as_bytes(), bytes);
+        Ok(())
+    })
+    .unwrap();
+    bytes.push(b'\n');
+    dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
+        .unwrap();
+    assert!(with_config_api_token(None, Some(&path), post).is_err());
+    dir.write_atomic("synthetic-token", b"bad\r\n", PublishMode::Replace)
+        .unwrap();
+    let error = with_config_api_token(None, Some(&path), post).unwrap_err();
+    assert_eq!(format!("{error:#}"), "invalid --api-token-file contents");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_token_file_refuses_shared_permissions_and_links() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    let alias = dir.path().join("alias");
+    let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
+    fs::write(&path, b"fixture").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(with_config_api_token(None, Some(&path), post).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    with_config_api_token(None, Some(&path), |token| {
+        assert_eq!(token, Some("fixture"));
+        Ok(())
+    })
+    .unwrap();
+    symlink(&path, &alias).unwrap();
+    assert!(with_config_api_token(None, Some(&alias), post).is_err());
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    for linked in [&path, &alias] {
+        assert!(with_config_api_token(None, Some(linked), post).is_err());
+    }
+}
+
 fn prepared_inrou_test_transaction(key: &KeyPair) -> SignedTransaction {
     use iroha_data_model::{
         Level,

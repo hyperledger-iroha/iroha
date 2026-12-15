@@ -119,7 +119,7 @@ fn retired_worker_recovers_first_qc_and_signed_rows_without_restarting_a_driver(
             let (tx, rx) = mpsc::channel();
             inputs.ingress = Some(ingress.clone());
             inputs.net = Arc::new(Transport(tx));
-            let mut runner = LaneRunner::new(inputs);
+            let mut runner = LaneRunner::new(inputs).expect("read the global safety record");
             runner.history = spawn(&runner.inner).unwrap();
             let deadline = Instant::now() + Duration::from_secs(60);
             let send = |request: &Frame| {

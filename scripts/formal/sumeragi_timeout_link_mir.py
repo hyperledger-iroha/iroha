@@ -243,9 +243,9 @@ def _sign_chain():
 def _build_chain():
     core, cfg, me = LAYOUTS["Core"], LAYOUTS["HeightConfig"], LAYOUTS["Me"]
     return {
-        "_12": "<O<Signature> as Try>::branch(move _13)",
+        "_12": "<O<IndividualWire> as Try>::branch(move _13)",
         "_19": "discriminant(_12)",
-        "_20": "copy ((_12 as Continue).0: types::Signature)",
+        "_20": "move ((_12 as Continue).0: types::signatures::IndividualWire)",
         "_22": f"copy ((*_1).{core['instance']}: types::Hash32)",
         "_28": f"no_retag copy (((*_1).{core['cfg']}: types::HeightConfig).{cfg['epoch']}: "
                "std::boxed::Box<types::EpochConfig>)",
@@ -269,14 +269,14 @@ def _restore_chain():
         "_69": "&_8",
         "_68": f"{c2} {{ self: copy _1, me: move _69 }}",
         "_65": f"O::<RecordedTimeout>::and_then::<TimeoutVote, {c2}>(move _66, move _68)",
-        "_118": "move _65",
-        "_120": "&(*_1)",
-        "_121": "&_99",
-        "_119": f"{c7} {{ self: move _120, h0: move _121 }}",
-        "_117": f"O::<TimeoutVote>::filter::<{c7}>(move _118, move _119)",
-        "_122": "discriminant(_117)",
-        "_123": "move ((_117 as Some).0: message::TimeoutVote)",
-        "_124": "timeout::<impl Core>::timeout_insert(copy _1, copy _123)",
+        "_120": "move _65",
+        "_122": "&(*_1)",
+        "_123": "&_100",
+        "_121": f"{c7} {{ self: move _122, h0: move _123 }}",
+        "_119": f"O::<TimeoutVote>::filter::<{c7}>(move _120, move _121)",
+        "_124": "discriminant(_119)",
+        "_125": "move ((_119 as Some).0: message::TimeoutVote)",
+        "_126": "timeout::<impl Core>::timeout_insert(copy _1, copy _125)",
     }
 
 
@@ -351,7 +351,7 @@ def extracted(mir):
     _, _, graph = _function(mir, *RESTORE)
     where = _flow("restore_round", graph, _restore_chain())
     _parameters("restore_round", graph, ("_2",))
-    _entered("restore_round", graph, where["_123"], "_122", "1")
+    _entered("restore_round", graph, where["_125"], "_124", "1")
     inserts = [row for _, rows in graph.values() for row in rows if "::timeout_insert(" in row]
     require(len(inserts) == 1, "restore_round: one timeout_insert")
     return read
