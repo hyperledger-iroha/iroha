@@ -1,6 +1,6 @@
 import type { CryptoAlgorithm } from "./index.js";
 import type { NexusTransactionCodec } from "./nexus-app.js";
-import type { NetworkId } from "./index.js";
+import type { NetworkId, NativeAccountIdentity } from "./index.js";
 
 /** Browser-safe structural view of the runtime KotodamaQuantity class. */
 export interface BrowserKotodamaQuantity {
@@ -69,7 +69,15 @@ export interface BrowserTransferInput {
   networkPrefix: number;
 }
 
-export interface BrowserInstructionTransactionInput {
+/** Native I105 admission for direct game instructions in a browser. Supply both fields together. */
+export interface BrowserGameAuthorityInspection {
+  readonly nativeIdentity?: NativeAccountIdentity;
+  readonly baseUrl?: string | URL;
+  /** A second, fresh Torii inspection for the sole ClaimGamePayoutV1 destination. */
+  readonly payoutIdentity?: NativeAccountIdentity;
+}
+
+export interface BrowserInstructionTransactionInput extends BrowserGameAuthorityInspection {
   networkId: NetworkId;
   chain?: never;
   chainId?: never;
@@ -118,7 +126,7 @@ export interface BrowserExecutableBatchInput {
   networkPrefix: number;
 }
 
-export interface BrowserTransactionSignable {
+export interface BrowserTransactionSignable extends BrowserGameAuthorityInspection {
   /** Application-pinned exact NetworkId expected in payloadBytes. */
   networkId: NetworkId;
   networkPrefix: number;
@@ -136,7 +144,7 @@ export interface BrowserTransactionSignableConstraints {
   signingPublicKey?: BrowserTransactionBytes | string | null;
 }
 
-export interface ValidatedBrowserTransactionSignable {
+export interface ValidatedBrowserTransactionSignable extends BrowserGameAuthorityInspection {
   networkId: NetworkId;
   networkPrefix: number;
   payloadBytes: Uint8Array;

@@ -81,7 +81,20 @@ def test_pointer_assertion_operand_and_frame_arithmetic(gate, compiled, translat
                          {"_1": gate.Val("HeightConfig", "h"), "_2": gate.Val("u64", "budget")}, "result:unit")
     frame = gate.item(compiled, "fn minimum_transport_frame_bytes(_1: u32) -> u64 {", runtime=True)
     size = {"_1": gate.Number("size", 2**32-1, "u32")}
-    assert translator.frame.evaluate(frame, size.copy()).code == "(size + 528448)"
-    assert translator.frame.evaluate(frame.replace("const 2_u64", "const 1_u64"), size.copy()).code == "(size + 264224)"
+    assert translator.frame.evaluate(frame, size.copy()).code == "(size + 11940244)"
+    assert translator.frame.evaluate(frame.replace("const 2_u64", "const 1_u64"), size.copy()).code == "(size + 5970122)"
     with pytest.raises(gate.Unsupported):
         translator.frame.evaluate(frame.replace("const 2_u64", "const 18446744073709551615_u64"), size.copy())
+
+
+@pytest.mark.parametrize("constant,width,additional", [
+    ("MAX_PUBLIC_KEY_LEN", 1952, 1024),
+    ("ML_DSA_SIGNATURE_LEN", 3309, 1 + 1024 + 4 * 31 + 1),
+    ("MAX_ML_DSA_SIGNATURES", 31, 4 * 3309),
+])
+def test_detached_frame_capacity_follows_each_native_constant(gate, compiled, constant, width, additional):
+    old = f"const {constant}: usize = const {width}_usize;"
+    assert compiled.count(old) == 1
+    changed = compiled.replace(old, f"const {constant}: usize = const {width + 1}_usize;")
+    overhead = gate.Frame(changed).constant("pacemaker::FRAME_OVERHEAD")
+    assert overhead.high == 5_970_122 + additional

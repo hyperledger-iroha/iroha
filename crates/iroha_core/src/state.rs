@@ -21621,7 +21621,7 @@ impl World {
                 return Err("native game roster is impossible for its manifest and phase".into());
             }
             let admission = GameAdmissionBodyV1::from_session(session);
-            admission.validate()?;
+            admission.validate_for_manifest(&session.manifest)?;
             if session.phase != GamePhaseV1::Lobby
                 && session.roster_hash != game_roster_hash_v1(&session.network_id, id, &admission)
             {
@@ -21629,6 +21629,7 @@ impl World {
                     "native game admission commitment differs from its immutable records".into(),
                 );
             }
+            crate::smartcontracts::isi::game::validate_restored_game_history(session)?;
             crate::smartcontracts::isi::game::items::validate_restored_items(self, session)?;
             crate::smartcontracts::isi::game::resources::validate_restored_resources(
                 self, session,
@@ -37090,11 +37091,15 @@ fn validate_autoscale_lane_committee_shape(
         || committee
             .validator_set
             .iter()
-            .any(|peer| peer.public_key().algorithm() != Algorithm::BlsNormal)
-        || committee
-            .validator_pops
-            .iter()
-            .any(|pop| pop.len() != iroha_crypto::BlsNormal::signature_len())
+            .zip(&committee.validator_pops)
+            .any(|(peer, pop)| {
+                let Ok(suite) = peer.public_key().try_algorithm() else {
+                    return true;
+                };
+                !matches!(suite, Algorithm::BlsNormal | Algorithm::MlDsa)
+                    || committee.validator_set[0].public_key().try_algorithm().ok() != Some(suite)
+                    || pop.len() != suite.signature_payload_len()
+            })
         || usize::try_from(committee.min_quorum).ok() != Some(expected_quorum)
     {
         return Err("autoscale committee shape, hash, ordering, algorithm, or quorum is invalid");
@@ -37108,9 +37113,9 @@ fn validate_autoscale_lane_committee_pops(
         .validator_set
         .iter()
         .zip(&committee.validator_pops)
-        .any(|(peer, pop)| iroha_crypto::bls_normal_pop_verify(peer.public_key(), pop).is_err())
+        .any(|(peer, pop)| iroha_crypto::consensus_pop_verify(peer.public_key(), pop).is_err())
     {
-        return Err("autoscale committee contains an invalid BLS proof-of-possession");
+        return Err("autoscale committee contains an invalid validator proof-of-possession");
     }
     Ok(())
 }

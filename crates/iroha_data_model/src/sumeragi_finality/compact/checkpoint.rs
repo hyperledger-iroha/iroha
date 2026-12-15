@@ -9,9 +9,9 @@ use super::*;
 
 /// Finite canonical frame bound for two epoch contexts and their root identity.
 ///
-/// Each context has at most 31 BLS keys of 48 bytes and proofs of possession of 96 bytes;
+/// Each context has at most 31 keys of up to 1952 bytes and proofs of possession of up to 3309 bytes;
 /// its availability layout, authorization, seeds and other fields have fixed size. The
-/// existing 64 KiB result-preimage allowance more than covers each such context. Two of
+/// existing 512 KiB result-preimage allowance more than covers each such context. Two of
 /// those allowances plus 4 KiB cover both contexts, the existing 1024-byte local-checkpoint
 /// chain-label bound, fixed root identities and canonical framing. This is a local-reader
 /// resource limit, not a new consensus epoch-size rule.

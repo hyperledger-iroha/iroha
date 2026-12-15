@@ -77,6 +77,7 @@ pub use portable_prefix::{
 mod page;
 pub use page::{VerifiedFinalityPage, certified_block_context_id, verify_checkpoint_page};
 pub mod keyed_schema;
+pub mod pq;
 pub use keyed_schema::{CarrierStateSchemaError, SelectedStateSchemaV1};
 mod keyed_rows;
 pub use keyed_rows::{
@@ -543,7 +544,7 @@ pub fn verify_payload_availability_with_admission<E>(
 #[norito(deny_unknown_fields, no_fast_from_json)]
 #[norito_schema(name = "iroha_data_model::sumeragi_finality::FinalityValidator")]
 pub struct FinalityValidator {
-    /// BLS-normal validator key.
+    /// Consensus validator key.
     pub public_key: PublicKey,
     /// Canonical proof of possession for this key.
     pub proof_of_possession: Vec<u8>,
@@ -1001,6 +1002,7 @@ impl VerifiedSumeragiBlock {
         // certificate-verification authority is created by this hash-only adapter value.
         let crypto = ProofCrypto {
             keys: BTreeMap::new(),
+            pq: Default::default(),
         };
         let expected = crate::block::consensus::SumeragiRootScope::Global
             .instance_id(&crypto, expected_network, expected_chain)
@@ -1714,7 +1716,7 @@ pub struct SumeragiFinalityAttestationBody {
     pub observed_at_unix_ms: u64,
     /// Genesis-derived selected network.
     pub network_id: NetworkId,
-    /// Signing node's BLS identity.
+    /// Signing node's consensus identity.
     pub node_id: PeerId,
     /// Hash of canonical encoded node identity.
     pub node_fingerprint: Hash,
@@ -1752,7 +1754,10 @@ impl SumeragiFinalityAttestationBody {
             self.challenge != [0; 32]
                 && self.observed_at_unix_ms != 0
                 && self.node_fingerprint == Hash::new(self.node_id.encode())
-                && self.node_id.public_key().algorithm() == Algorithm::BlsNormal
+                && matches!(
+                    self.node_id.public_key().try_algorithm(),
+                    Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+                )
                 && self.network_id == NetworkId::from_genesis_hash(self.genesis_block_hash)
                 && self.genesis_finality_proof.height() == 1
                 && self.genesis_finality_proof.block_header.hash() == self.genesis_block_hash
@@ -1803,7 +1808,7 @@ impl SumeragiFinalityAttestationBody {
     }
 }
 
-/// BLS node signature over one exact current finality capture.
+/// Validator signature over one exact current finality capture.
 #[derive(
     Debug,
     Clone,
@@ -1828,7 +1833,7 @@ impl SumeragiFinalityAttestation {
     /// Check body consistency and its declared node's signature; callers must select that node independently.
     ///
     /// # Errors
-    /// Malformed body or invalid BLS signature.
+    /// Malformed body or invalid validator signature.
     pub fn verify(&self, scope: CertifiedResultScope) -> Result<(), FinalityReadError> {
         self.body.validate_consistency(scope)?;
         Ok(self
@@ -1838,10 +1843,11 @@ impl SumeragiFinalityAttestation {
     }
 }
 
-/// BLS-normal crypto over one proof-of-possession-verified committee, in canonical order.
+/// Suite-pinned crypto over one proof-of-possession-verified committee, in canonical order.
 /// Shared with the AMX foreign-committee tracker (`crate::sumeragi_amx`).
 pub(crate) struct ProofCrypto {
     keys: BTreeMap<CoreKey, BlsNormalPopVerifiedKey>,
+    pq: std::collections::BTreeSet<CoreKey>,
 }
 impl ProofCrypto {
     pub(crate) fn new(
@@ -1863,19 +1869,26 @@ impl ProofCrypto {
             "committee must have exact first-release global voting geometry",
         )?;
         let mut keys = BTreeMap::new();
+        let mut pq = std::collections::BTreeSet::new();
         let mut ordered = Vec::with_capacity(validators.len());
         for (public_key, proof) in validators {
             let (algorithm, bytes) = public_key.try_to_bytes().map_err(malformed)?;
-            need(
-                algorithm == Algorithm::BlsNormal,
-                "committee key is not BLS-normal",
-            )?;
             let key = CoreKey::new(bytes.to_vec()).map_err(malformed)?;
-            let verified = BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
-            need(
-                keys.insert(key.clone(), verified).is_none(),
-                "duplicate committee key",
-            )?;
+            match algorithm {
+                Algorithm::BlsNormal if pq.is_empty() => {
+                    let verified =
+                        BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
+                    need(
+                        keys.insert(key.clone(), verified).is_none(),
+                        "duplicate committee key",
+                    )?;
+                }
+                Algorithm::MlDsa if keys.is_empty() => {
+                    iroha_crypto::consensus_pop_verify(public_key, proof).map_err(malformed)?;
+                    need(pq.insert(key.clone()), "duplicate committee key")?;
+                }
+                _ => return Err(FinalityError("mixed or unsupported committee keys".into())),
+            }
             ordered.push(key);
         }
         need(
@@ -1883,7 +1896,7 @@ impl ProofCrypto {
             "committee is not in canonical consensus key order",
         )?;
         let committee = Committee::new(ordered).map_err(malformed)?;
-        Ok((Self { keys }, committee))
+        Ok((Self { keys, pq }, committee))
     }
 }
 impl Crypto for ProofCrypto {
@@ -1894,19 +1907,35 @@ impl Crypto for ProofCrypto {
         Hash32(Hash::new_from_chunks(chunks).into())
     }
     fn verify(&self, pk: &CoreKey, msg: &[u8], signature: &Signature) -> bool {
+        if pk.is_mldsa() {
+            return !self.pq.is_empty()
+                && iroha_sumeragi::crypto::mldsa::verify(pk, msg, signature);
+        }
+        if !self.pq.is_empty() {
+            return false;
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         let Some(digest) = ConsensusDigest::from_preimage(msg) else {
             return false;
         };
         if let Some(admitted) = self.keys.get(pk) {
-            return consensus::verify(admitted, &digest, &signature.0);
+            return consensus::verify(admitted, &digest, signature);
         }
         let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
             return false;
         };
-        iroha_crypto::bls::consensus::verify_public_key(key, &digest, &signature.0)
+        iroha_crypto::bls::consensus::verify_public_key(key, &digest, signature)
     }
     fn aggregate(&self, signatures: &[Signature]) -> Result<AggregateSignature, AggregationError> {
-        consensus::aggregate(signatures.iter().map(|signature| &signature.0))
+        if !self.pq.is_empty() {
+            return iroha_sumeragi::crypto::mldsa::aggregate(signatures);
+        }
+        if signatures.iter().any(|s| s.bls().is_none()) {
+            return Err(AggregationError::InvalidInput);
+        }
+        consensus::aggregate(signatures.iter().filter_map(Signature::bls))
             .map(AggregateSignature)
             .map_err(|_| AggregationError::Refused)
     }
@@ -1917,6 +1946,13 @@ impl Crypto for ProofCrypto {
         message: &[u8],
         signature: &AggregateSignature,
     ) -> bool {
+        if !self.pq.is_empty() {
+            return keys.iter().all(|key| self.pq.contains(*key))
+                && iroha_sumeragi::crypto::mldsa::verify_aggregate(keys, message, signature);
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         let Some(digest) = ConsensusDigest::from_preimage(message) else {
             return false;
         };
@@ -1926,7 +1962,7 @@ impl Crypto for ProofCrypto {
         consensus::verify_fast_aggregate_iter(
             keys.iter().filter_map(|key| self.keys.get(*key)),
             &digest,
-            &signature.0,
+            signature,
         )
     }
     fn verify_aggregate_multi(
@@ -1934,6 +1970,15 @@ impl Crypto for ProofCrypto {
         groups: &[(Vec<&CoreKey>, Vec<u8>)],
         signature: &AggregateSignature,
     ) -> bool {
+        if !self.pq.is_empty() {
+            return groups
+                .iter()
+                .all(|(keys, _)| keys.iter().all(|key| self.pq.contains(*key)))
+                && iroha_sumeragi::crypto::mldsa::verify_aggregate_multi(groups, signature);
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         if groups.iter().any(|(keys, message)| {
             ConsensusDigest::from_preimage(message).is_none()
                 || keys.iter().any(|key| !self.keys.contains_key(*key))
@@ -1945,7 +1990,7 @@ impl Crypto for ProofCrypto {
                 ConsensusDigest::from_preimage(message)
                     .map(|digest| (keys.iter().filter_map(|key| self.keys.get(*key)), digest))
             }),
-            &signature.0,
+            signature,
         )
     }
 }

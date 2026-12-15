@@ -451,6 +451,27 @@ pub fn sign_mldsa(
         Ok(())
     })
 }
+/// Sign a replay-stable transcript with the deterministic variant of FIPS 204 §5.2.
+/// This is reserved for protocols requiring identical signatures after recovery.
+///
+/// # Errors
+/// Returns an error on an invalid context, secret key or signature encoding.
+pub fn sign_mldsa_deterministic(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> Result<MlDsaSignature, MlDsaError> {
+    if context.len() > ML_DSA_CONTEXT_MAX_LEN {
+        return Err(MlDsaError::ContextTooLong { len: context.len() });
+    }
+    suite.validate_secret_key(secret_key)?;
+    // FIPS 204 deterministic Sign explicitly supplies zero rnd. The hedged
+    // API continues to reject all-zero draws from a failing entropy source.
+    let signature = backend::sign(suite, secret_key, context, message, &[0; 32])?;
+    MlDsaSignature::try_new(suite, signature)
+}
+
 fn sign_with_coin_source(
     suite: MlDsaSuite,
     secret_key: &[u8],

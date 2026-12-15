@@ -108,6 +108,92 @@ def fields(mir: str, typ: str) -> dict[str, int]:
     return {name: index for index, name in enumerate(layouts.pop())}
 
 
+def check_signature_clones(mir: str) -> None:
+    """Bind the abstract copy of a signature to each compiled storage clone.
+
+    Both wrappers must forward only their own field. A PQ clone shares the same
+    original bytes, never the pending allocation of an untrusted frame. As for
+    the other collection operations, Arc and ChargedShared cloning are trusted
+    to preserve their referents on normal return.
+    """
+    def check(path: str, typ: str, expected: tuple[str, ...]) -> None:
+        item = method(mir, f"crates/iroha_sumeragi/src/{path}.rs", "clone", f"(_1: &{typ}) -> {typ}")
+        actual = {bb: " ".join(rows) for bb, rows in blocks(item).items()}
+        if actual != {f"bb{i}": row for i, row in enumerate(expected)}:
+            raise Unsupported(f"unreviewed consensus signature clone: {typ}")
+
+    for typ, width in (("IndividualWire", 3309), ("AggregateWire", 31 * 3309)):
+        check("types/signatures", typ, (
+            f"_3 = &((*_1).0: types::signatures::SignatureBytes<{width}>); "
+            f"_2 = <SignatureBytes<{width}> as Clone>::clone(copy _3) -> [return: bb1, unwind continue];",
+            f"_0 = {typ}(move _2); return;",
+        ))
+    check("types/signatures", "SignatureBytes<MAX>", (
+        "_3 = &((*_1).0: types::signatures::Storage); "
+        "_2 = <signatures::Storage as Clone>::clone(copy _3) -> [return: bb1, unwind continue];",
+        "_0 = SignatureBytes::<MAX>(move _2); return;",
+    ))
+    check("types/signatures", "signatures::Storage", (
+        "_2 = discriminant((*_1)); switchInt(move _2) -> [0: bb3, 1: bb2, otherwise: bb1];",
+        "unreachable;",
+        "_5 = &(((*_1) as Pq).0: bytes::ByteSequence<bytes::shared::SharedBytes<types::signatures::Domain>>); "
+        "_6 = <ByteSequence<SharedBytes<Domain>> as Clone>::clone(copy _5) -> [return: bb4, unwind continue];",
+        "_3 = &(((*_1) as Bls).0: [u8; 96]); _4 = copy (*_3); "
+        "_0 = signatures::Storage::Bls(move _4); goto -> bb5;",
+        "_0 = signatures::Storage::Pq(move _6); goto -> bb5;",
+        "return;",
+    ))
+    check("bytes", "ByteSequence<S>", (
+        "_3 = &((*_1).0: S); _2 = <S as Clone>::clone(copy _3) -> [return: bb1, unwind continue];",
+        "_0 = ByteSequence::<S> { storage: move _2 }; return;",
+    ))
+    check("bytes/shared", "SharedBytes<D>", (
+        "_3 = &((*_1).0: bytes::shared::Owner); _4 = discriminant((*_3)); "
+        "switchInt(move _4) -> [0: bb3, 1: bb2, otherwise: bb1];",
+        "unreachable;",
+        "_8 = &(((*_3) as Admitted).0: iroha_allocation::ChargedShared<iroha_allocation::ChargedBuffer<u8>>); "
+        "_9 = <ChargedShared<ChargedBuffer<u8>> as Clone>::clone(copy _8) -> [return: bb5, unwind continue];",
+        "_5 = &(((*_3) as Untrusted).0: std::sync::Arc<std::vec::Vec<u8>>); "
+        "_6 = <Arc<std::vec::Vec<u8>> as Clone>::clone(copy _5) -> [return: bb4, unwind continue];",
+        "_7 = std::option::Option::<ChargedBuffer<u8>>::None; "
+        "_2 = Owner::Untrusted { source: move _6, pending: move _7 }; goto -> bb6;",
+        "_2 = Owner::Admitted(move _9); goto -> bb6;",
+        "_10 = move _2; _0 = SharedBytes::<D> { owner: move _10, domain: const ZeroSized: PhantomData<D> }; return;",
+    ))
+
+
+def check_vote_clone(mir: str) -> None:
+    """Check every compiled field transfer before treating Vote::clone as a copy."""
+    check_signature_clones(mir)
+    for name, owner in (("VoteKind", "message"), ("Hash32", "types"), ("EpochId", "types")):
+        item = method(mir, f"crates/iroha_sumeragi/src/{owner}.rs", "clone", f"(_1: &{name}) -> {name}")
+        if blocks(item) != {"bb0": ["_0 = copy (*_1);", "return;"]}:
+            raise Unsupported(f"unreviewed vote field clone: {name}")
+    vote = method(mir, "crates/iroha_sumeragi/src/message.rs", "clone", "(_1: &Vote) -> Vote")
+    names = ("kind", "instance", "epoch", "height", "view", "block_hash", "result", "signer", "sig")
+    if fields(mir, "Vote") != {n: i for i, n in enumerate(names)}:
+        raise Unsupported("unreviewed vote clone layout")
+    types = ("message::VoteKind", "types::Hash32", "types::EpochId", "u64", "u64", "types::Hash32",
+             "types::Hash32", "u32", "types::signatures::IndividualWire")
+    expected: dict[str, list[str]] = {"bb0": []}
+    bb = 0
+    for i, typ in enumerate(types):
+        dst, src = 2 + 2 * i, 3 + 2 * i
+        rows = expected[f"bb{bb}"]
+        rows.append(f"_{src} = &((*_1).{i}: {typ});")
+        if typ in ("u64", "u32"):
+            rows.append(f"_{dst} = copy (*_{src});")
+        else:
+            bb += 1
+            rows.append(f"_{dst} = <{typ.split('::')[-1]} as Clone>::clone(copy _{src}) "
+                        f"-> [return: bb{bb}, unwind continue];")
+            expected[f"bb{bb}"] = []
+    args = ", ".join(f"{name}: move _{2 + 2 * i}" for i, name in enumerate(names))
+    expected[f"bb{bb}"] = ["_0 = Vote { " + args + " };", "return;"]
+    if blocks(vote) != expected:
+        raise Unsupported("unreviewed vote clone transfers")
+
+
 def main() -> None:
     """Emit one production library's MIR to a named file for the checks that accept one."""
     parser = argparse.ArgumentParser(description=__doc__)

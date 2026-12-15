@@ -46,13 +46,19 @@ pub enum CommitteeAdmissionError {
         /// Original fixed envelope error, without formatting or payload cloning.
         error: PublicKeyEnvelopeError,
     },
-    /// Native consensus only admits BLS-normal keys.
-    #[error("committee member {index} uses {algorithm}, not BLS-normal")]
+    /// Wrong or mixed consensus algorithm.
+    #[error("committee member {index} uses an incompatible algorithm {algorithm}")]
     Algorithm {
         /// Position in the original immutable source.
         index: usize,
         /// Original key's algorithm.
         algorithm: Algorithm,
+    },
+    /// A validator failed ML-DSA proof of possession.
+    #[error("committee member {index} has an invalid ML-DSA proof of possession")]
+    PqProof {
+        /// Position in the supplied immutable roster.
+        index: usize,
     },
     /// The original member's exact proof failed the shared uncached `PoP` relation.
     #[error("committee member {index} has an invalid proof of possession: {error:?}")]
@@ -101,8 +107,22 @@ impl PendingKey {
         // The moved key is owned inside this allocation-free relation, which reuses only an
         // exact (key, proof) relation already verified in this process and otherwise runs the
         // uncached verifier. It is destroyed there if unwinding occurs, before the caller's charge.
+        if key.try_algorithm() == Ok(Algorithm::MlDsa) {
+            if iroha_crypto::consensus_pop_verify(&key, proof).is_err() {
+                drop(key);
+                drop(charge);
+                return Err(CommitteeAdmissionError::PqProof { index });
+            }
+            return Ok(Credential {
+                verified: AdmittedKey::MlDsa(key),
+                charge,
+            });
+        }
         match BlsNormalPopVerifiedKey::from_owned_retained(key, proof) {
-            Ok(verified) => Ok(Credential { verified, charge }),
+            Ok(verified) => Ok(Credential {
+                verified: AdmittedKey::Bls(verified),
+                charge,
+            }),
             Err((key, error)) => {
                 drop(key);
                 drop(charge);
@@ -113,7 +133,7 @@ impl PendingKey {
 }
 struct Credential {
     // Declaration order is physical custody: free compact bytes, then refund.
-    verified: BlsNormalPopVerifiedKey,
+    verified: AdmittedKey,
     charge: AllocationCharge,
 }
 
@@ -130,11 +150,17 @@ struct Credential {
 /// This owner alone must not enable the HTTP proof routes.
 pub struct FundedBlsCommittee {
     credentials: ChargedBuffer<Credential>,
-    scratch: Mutex<ConsensusAggregateScratch<AllocationCharge>>,
+    scratch: Option<Mutex<ConsensusAggregateScratch<AllocationCharge>>>,
 }
 
 fn pairing_layout() -> Layout {
     ConsensusAggregateScratch::<()>::backing_layout()
+}
+
+fn is_mldsa_committee(members: &[ValidatorCommitteeMemberV1]) -> bool {
+    members
+        .first()
+        .is_some_and(|member| member.validator.public_key().try_algorithm() == Ok(Algorithm::MlDsa))
 }
 
 impl FundedBlsCommittee {
@@ -155,7 +181,11 @@ impl FundedBlsCommittee {
             .map_err(|_| AllocationRefusal::DemandOverflow)?;
         let bytes = backing
             .size()
-            .checked_add(pairing_layout().size())
+            .checked_add(if is_mldsa_committee(members) {
+                0
+            } else {
+                pairing_layout().size()
+            })
             .ok_or(AllocationRefusal::DemandOverflow)?;
         members.iter().try_fold(bytes, |sum, member| {
             sum.checked_add(
@@ -202,34 +232,40 @@ impl FundedBlsCommittee {
             return Err(CommitteeAdmissionError::ForeignPool);
         }
         let mut original = parent.try_partition_bytes(Self::allocation_demand(members)?)?;
-        let pairing = pairing_layout();
-        let scratch = ConsensusAggregateScratch::new(|bytes| {
-            debug_assert_eq!(bytes, pairing.size());
-            original.try_split(pairing)
-        })
-        .map_err(|error| match error {
-            consensus::AggregateScratchError::Admission(original) => {
-                CommitteeAdmissionError::Reservation(original)
-            }
-            consensus::AggregateScratchError::Allocator { error, layout } => {
-                #[cfg(all(test, sumeragi_core_mutation = "HC940"))]
-                {
-                    let _ = (error, layout);
-                    CommitteeAdmissionError::Admission(AllocationRefusal::DemandOverflow)
+        let pq = is_mldsa_committee(members);
+        let scratch = if pq {
+            None
+        } else {
+            let pairing = pairing_layout();
+            let scratch = ConsensusAggregateScratch::new(|bytes| {
+                debug_assert_eq!(bytes, pairing.size());
+                original.try_split(pairing)
+            })
+            .map_err(|error| match error {
+                consensus::AggregateScratchError::Admission(original) => {
+                    CommitteeAdmissionError::Reservation(original)
                 }
-                #[cfg(not(all(test, sumeragi_core_mutation = "HC940")))]
-                CommitteeAdmissionError::PhysicalAllocation(PairingBackingError::Allocator(
-                    AllocatorRefusal::from_vec_reserve(error, layout),
-                ))
-            }
-            consensus::AggregateScratchError::UnsupportedGeometry { context_bytes } => {
-                CommitteeAdmissionError::PhysicalAllocation(PairingBackingError::Geometry {
-                    context_bytes,
-                })
-            }
-        })?;
-        #[cfg(test)]
-        construction_checkpoint(Checkpoint::Pairing);
+                consensus::AggregateScratchError::Allocator { error, layout } => {
+                    #[cfg(all(test, sumeragi_core_mutation = "HC940"))]
+                    {
+                        let _ = (error, layout);
+                        CommitteeAdmissionError::Admission(AllocationRefusal::DemandOverflow)
+                    }
+                    #[cfg(not(all(test, sumeragi_core_mutation = "HC940")))]
+                    CommitteeAdmissionError::PhysicalAllocation(PairingBackingError::Allocator(
+                        AllocatorRefusal::from_vec_reserve(error, layout),
+                    ))
+                }
+                consensus::AggregateScratchError::UnsupportedGeometry { context_bytes } => {
+                    CommitteeAdmissionError::PhysicalAllocation(PairingBackingError::Geometry {
+                        context_bytes,
+                    })
+                }
+            })?;
+            #[cfg(test)]
+            construction_checkpoint(Checkpoint::Pairing);
+            Some(Mutex::new(scratch))
+        };
         let mut credentials = ChargedBuffer::from_reservation(members.len(), &mut original)?;
         #[cfg(test)]
         construction_checkpoint(Checkpoint::CredentialBacking);
@@ -238,7 +274,13 @@ impl FundedBlsCommittee {
             let (algorithm, _) = key
                 .borrowed_parts()
                 .map_err(|error| CommitteeAdmissionError::Envelope { index, error })?;
-            if algorithm != Algorithm::BlsNormal {
+            if algorithm
+                != (if pq {
+                    Algorithm::MlDsa
+                } else {
+                    Algorithm::BlsNormal
+                })
+            {
                 return Err(CommitteeAdmissionError::Algorithm { index, algorithm });
             }
             let charge = original.try_split(key.retained_allocation_layout())?;
@@ -281,7 +323,7 @@ impl FundedBlsCommittee {
         construction_checkpoint(Checkpoint::Complete);
         Ok(Self {
             credentials,
-            scratch: Mutex::new(scratch),
+            scratch,
         })
     }
 
@@ -305,8 +347,15 @@ impl FundedBlsCommittee {
         self.credentials
             .as_slice()
             .iter()
-            .find(|credential| credential.verified.payload() == key.as_bytes())
-            .map(|credential| &credential.verified)
+            .filter_map(|credential| credential.verified.bls())
+            .find(|verified| verified.payload() == key.as_bytes())
+    }
+
+    fn admitted_mldsa(&self, key: &PublicKey) -> bool {
+        self.credentials.as_slice().iter().any(|credential| {
+            matches!(&credential.verified, AdmittedKey::MlDsa(admitted)
+                if admitted.borrowed_parts().is_ok_and(|(_, payload)| payload == key.as_bytes()))
+        })
     }
 
     /// Use exactly the node owner's shared admission checks and aggregate relation.
@@ -316,6 +365,10 @@ impl FundedBlsCommittee {
         message: &[u8],
         aggregate: &AggregateSignature,
     ) -> bool {
+        let Some(scratch) = self.scratch.as_ref() else {
+            return keys.iter().all(|key| self.admitted_mldsa(key))
+                && mldsa::verify_aggregate(keys, message, aggregate);
+        };
         let Some(digest) = ConsensusDigest::from_preimage(message) else {
             return false;
         };
@@ -323,7 +376,7 @@ impl FundedBlsCommittee {
         let Some(input) = AggregateInput::prepare(keys, digest, lookup) else {
             return false;
         };
-        input.verify(&mut self.scratch.lock(), lookup, aggregate)
+        input.verify(&mut scratch.lock(), lookup, aggregate)
     }
 
     /// Use exactly the node owner's shared grouped admission and signature relation.
@@ -332,11 +385,18 @@ impl FundedBlsCommittee {
         groups: &[(Vec<&PublicKey>, Vec<u8>)],
         aggregate: &AggregateSignature,
     ) -> bool {
+        let Some(scratch) = self.scratch.as_ref() else {
+            return groups
+                .iter()
+                .flat_map(|(keys, _)| keys)
+                .all(|key| self.admitted_mldsa(key))
+                && mldsa::verify_aggregate_multi(groups, aggregate);
+        };
         let lookup = |key: &PublicKey| self.lookup(key);
         let Some(input) = AggregateGroups::prepare(groups, lookup) else {
             return false;
         };
-        input.verify(&mut self.scratch.lock(), lookup, aggregate)
+        input.verify(&mut scratch.lock(), lookup, aggregate)
     }
 }
 

@@ -19,6 +19,12 @@ pub mod race;
 mod race_air;
 mod registry;
 mod stark;
+mod stock;
+
+pub use stock::{
+    derive_stock_checkpoint_v1, derive_stock_settlement_v1, validate_retained_stock_history_v1,
+    validate_stock_checkpoint_v1, verify_stock_settlement_v1,
+};
 
 pub use error::ExecutionProofErrorV1;
 pub use proof::{

@@ -766,6 +766,10 @@ test("quoteFees account-signs an exact non-default-network draft and returns typ
     canonicalAuth: { accountId: authority, privateKey: Buffer.alloc(32, 14) },
   });
   assert.deepEqual(result, quote);
+  assert.deepEqual(ToriiClient.validateFeeQuoteForDraft(payload, quote), result);
+  assert.throws(() =>
+    ToriiClient.validateFeeQuoteForDraft(payload, { ...quote, components: [] }),
+  );
   assert.deepEqual(JSON.parse(lastRequest.init.body), { payload, authority_witness: AUTHORITY_WITNESS });
   assert.equal(new URL(lastRequest.input).pathname, "/v1/fees/quote");
 });

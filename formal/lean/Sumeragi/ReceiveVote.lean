@@ -263,7 +263,7 @@ def onVoteRust := "pub(super) fn on_vote(&mut self, x: Vote) {
     && let Some(qc) = self.high_pqc.clone().filter(|qc| qc.view == x.view)
     && self.answered.insert((x.view, x.signer)) && let Some(to) = self.member_key(x.signer)
   { self.send(to, WireMessage::Qc(qc)); }
-  let held = self.votes.get(x.kind, x.view, x.signer).copied();
+  let held = self.votes.get(x.kind, x.view, x.signer).cloned();
   if held.as_ref().is_some_and(|old| same_value(old, &x)) { return; }
   #[cfg(not(sumeragi_mutation = \"MS38\"))]
   if self.verifier(&self.cfg).verify_vote(&x).is_err() { return; }

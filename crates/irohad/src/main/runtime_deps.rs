@@ -19,6 +19,9 @@ pub struct IrohaRuntimeDeps {
     /// The operator's one-shot `--sumeragi-assert-fresh-key` boot flag (§7.4): the node's
     /// consensus keys never signed for this chain. Never a configuration key.
     sumeragi_assert_fresh_key: bool,
+    /// Only the explicit PQ launcher may attach a publication service.
+    sumeragi_pq_finality:
+        Option<Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>>,
     sumeragi_global_beacon_partial_signer:
         Option<Arc<dyn iroha_core::beacon::GlobalThresholdBeaconPartialSignerV1>>,
     bootle_lantern_issuance_provider_registry: Option<
@@ -294,7 +297,8 @@ impl IrohaRuntimeDeps {
     /// process-local authority when configuration requested no provider.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.sumeragi_global_beacon_partial_signer.is_none()
+        self.sumeragi_pq_finality.is_none()
+            && self.sumeragi_global_beacon_partial_signer.is_none()
             && self.bootle_lantern_issuance_provider_registry.is_none()
             && self.moderation_quarantine_key_wrapper.is_none()
             && self.privacy_cycle_prf_provider.is_none()

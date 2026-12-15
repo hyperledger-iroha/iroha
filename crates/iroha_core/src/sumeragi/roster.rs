@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 /// Build the initial validator topology as the authenticated subset of trusted peers.
 ///
-/// Every returned validator is a trusted peer with a BLS-normal key and an
+/// Every returned validator is a trusted peer with a consensus key and an
 /// explicit, valid proof of possession. An empty `PoP` map therefore yields an
 /// empty validator roster, while `PoPs` for keys outside the trusted-peer set are
 /// ignored. The result is deduplicated and canonically ordered by [`PeerId`].
@@ -16,8 +16,15 @@ pub fn filter_validators_from_trusted(
     let iter = std::iter::once(tp.myself.clone()).chain(tp.others.clone());
     for peer in iter {
         let pk = peer.id().public_key();
-        if !crate::crypto_util::is_bls_normal_public_key(pk) {
-            iroha_logger::warn!(?pk, "excluding peer: validator identity must be BLS-normal");
+        if !matches!(
+            pk.try_algorithm(),
+            Ok(iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa)
+        ) || pk.try_algorithm().ok() != tp.myself.id().public_key().try_algorithm().ok()
+        {
+            iroha_logger::warn!(
+                ?pk,
+                "excluding peer: validator identity must use the configured consensus suite"
+            );
             continue;
         }
         baseline.insert(PeerId::new(pk.clone()));
@@ -30,7 +37,7 @@ pub fn filter_validators_from_trusted(
             missing = missing.saturating_add(1);
             continue;
         };
-        if let Err(error) = iroha_crypto::bls_normal_pop_verify(pk, pop) {
+        if let Err(error) = iroha_crypto::consensus_pop_verify(pk, pop) {
             iroha_logger::warn!(?pk, ?error, "invalid PoP; excluding peer from consensus");
             continue;
         }

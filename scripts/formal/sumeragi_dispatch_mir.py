@@ -146,7 +146,7 @@ def apply_call(match, values, reads, ops, tag):
     dst, name, args, target = match.groups()
     actual = [read_operand(x, values) for x in args.split(", ")]
     values[dst] = "unit"
-    if name == "<u64 as Ord>::max":
+    if name == "<u64 as std::cmp::Ord>::max":
         require(sorted(actual) == ["clock", "incomingTime"], line)
         values[dst] = "maximum"
     elif name in ("std::option::Option::<HaltReason>::is_some", "std::option::Option::<HaltReason>::is_none"):

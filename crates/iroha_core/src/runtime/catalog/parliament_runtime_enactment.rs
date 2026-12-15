@@ -281,11 +281,12 @@ pub(crate) mod tests {
         (applied.selection, published)
     }
 
-    /// Taira's last certified selection: release R's keyed cutover after Time and Ironwood,
-    /// then the certified scoped-read permission, with everything such a chain published.
-    pub(crate) fn taira_scoped(
+    /// Replay the keyed and scoped transitions using the compiled catalog and its
+    /// publication history. A catalog projection cannot certify a deployed selection.
+    pub(crate) fn compiled_scoped(
         catalog: &ReleaseCatalog,
     ) -> (
+        RootSelectionV1,
         RootSelectionV1,
         BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     ) {
@@ -305,22 +306,44 @@ pub(crate) mod tests {
             .unwrap()
             .apply(&predecessor, &published)
             .unwrap();
-        assert_eq!(
-            keyed.selection.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
-        );
         published.extend(keyed.published);
+        keyed.selection.check_closure(&published).unwrap();
+        assert!(crate::runtime::keyed_state::selected(&keyed.selection));
+        assert!(!state_scope_permission::selected(&keyed.selection));
         let scoped =
             state_scope_permission::activation(&keyed.selection, &published, network(), 5, [1; 32])
                 .unwrap()
                 .apply(&keyed.selection, &published)
                 .unwrap();
         published.extend(scoped.published);
+        scoped.selection.check_closure(&published).unwrap();
+        assert!(catalog.unsupported(&scoped.selection).is_none());
+        let mut expected = keyed.selection.clone();
+        expected
+            .active
+            .push(iroha_data_model::runtime::taira_read_scope::SCOPED_PERMISSION);
+        expected.active.sort_unstable();
+        assert_eq!(scoped.selection, expected);
+        (keyed.selection, scoped.selection, published)
+    }
+
+    /// Verify both historical certificate identities independently of SDK generation.
+    pub(crate) fn taira_scoped(
+        catalog: &ReleaseCatalog,
+    ) -> (
+        RootSelectionV1,
+        BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    ) {
+        let (keyed, scoped, published) = compiled_scoped(catalog);
         assert_eq!(
-            scoped.selection.id().unwrap(),
+            keyed.id().unwrap(),
+            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
+        );
+        assert_eq!(
+            scoped.id().unwrap(),
             iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
         );
-        (scoped.selection, published)
+        (scoped, published)
     }
 
     fn timed_ovn_interfaces(selection: &RootSelectionV1) -> Vec<DefinitionId> {

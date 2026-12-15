@@ -3764,6 +3764,15 @@ impl Iroha {
                 handle.startup_recovery(),
                 supervisor.shutdown_signal(),
             ));
+            if let Some(runtime) = runtime_deps.sumeragi_pq_finality.clone() {
+                supervisor.monitor(iroha_core::sumeragi::finality::pq::service::start(
+                    Arc::clone(&state),
+                    handle.identity().clone(),
+                    handle.startup_recovery(),
+                    supervisor.shutdown_signal(),
+                    runtime,
+                ));
+            }
             // Current attestations read only their tip pair once this child has
             // minted the retained authority after the same completed recovery.
             supervisor.monitor(
@@ -4800,8 +4809,12 @@ impl Iroha {
         } else {
             None
         };
-        let (private_settlement_availability_signer, private_settlement_phase_signer) =
-            private_settlement_signers_from_node_key(&config.common.key_pair)?;
+        // Atomic private sidecars have their own BLS-only certificate protocol.
+        // Never derive a BLS identity or offer those routes on an ML-DSA node.
+        let private_signers = match config.common.key_pair.algorithm() {
+            Algorithm::MlDsa => None,
+            _ => Some(private_settlement_signers_from_node_key(&config.common.key_pair)?),
+        };
         // Keep the late by-value builder scratch in a separate synchronous call frame
         // instead of the activation poll; no State observation or startup stage moves.
         #[allow(clippy::redundant_closure_call)]
@@ -4826,9 +4839,12 @@ impl Iroha {
         } else {
             runtime_deps
         };
-        let runtime_deps = runtime_deps
-            .with_private_settlement_availability_signer(private_settlement_availability_signer)
-            .with_private_settlement_phase_signer(private_settlement_phase_signer);
+        let runtime_deps = match private_signers {
+            Some((availability, phase)) => runtime_deps
+                .with_private_settlement_availability_signer(availability)
+                .with_private_settlement_phase_signer(phase),
+            None => runtime_deps.with_ml_dsa_consensus(),
+        };
         let runtime_deps = if let Some(inventory) = native_provider_attestation_inventory.as_ref() {
             runtime_deps.with_sorafs_provider_attestation_inventory(Arc::clone(inventory))
         } else {
@@ -8237,6 +8253,24 @@ pub fn run_with_runtime_provider_registry(
 ) -> ReportResult<(), MainError> {
     run_main(build, Some(registry), None)
 }
+/// Launch a validator with an independently commissioned PQ publication service.
+///
+/// The deployment supplies the implementation directly. The standard provider
+/// catalog cannot install it, request signing keys, or choose the PQ roster.
+/// Pass `None` to retain the standard launcher policy for other credentials.
+/// Defer custody access until the supervisor calls the runtime's `open` after
+/// successful native recovery. External launchers cannot host Inrou V1.
+///
+/// # Errors
+/// Returns a launcher error for a non-validator or emergency Fast configuration,
+/// failed provider resolution, startup failure or failed supervised execution.
+pub fn run_with_sumeragi_pq_finality(
+    build: CompiledBuildMetadata,
+    registry: Option<&dyn IrohaRuntimeProviderRegistryV1>,
+    runtime: Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>,
+) -> ReportResult<(), MainError> {
+    run_main_with_config_guard(build, registry, None, None, Some(runtime))
+}
 /// Deployment-launcher guard evaluated over the parsed daemon configuration.
 type IrohaLauncherConfigGuardV1 = fn(&Config) -> Result<(), String>;
 /// Run the standard CLI launcher with a deployment-owned configuration guard.
@@ -8250,7 +8284,7 @@ pub(crate) fn run_with_config_guard(
     build: CompiledBuildMetadata,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, None, None, Some(guard))
+    run_main_with_config_guard(build, None, None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned provider registry and
 /// configuration guard.
@@ -8262,7 +8296,7 @@ pub(crate) fn run_with_runtime_provider_registry_and_config_guard(
     registry: &dyn IrohaRuntimeProviderRegistryV1,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, Some(registry), None, Some(guard))
+    run_main_with_config_guard(build, Some(registry), None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned private Musubi publication factory.
 ///
@@ -8564,6 +8598,7 @@ fn run_main(
         runtime_provider_registry,
         musubi_publication_factory,
         None,
+        None,
     )
 }
 fn run_main_with_config_guard(
@@ -8573,6 +8608,7 @@ fn run_main_with_config_guard(
         Box<dyn musubi_publication_service::MusubiPublicationPrivateServiceFactoryV1>,
     >,
     launcher_config_guard: Option<IrohaLauncherConfigGuardV1>,
+    pq_runtime: Option<Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>>,
 ) -> ReportResult<(), MainError> {
     let args = parse_args(build);
     let lang = i18n::detect_language(args.language.as_deref());
@@ -8608,6 +8644,13 @@ fn run_main_with_config_guard(
         .map_err(|error| Report::new(MainError::Config).attach(error))?;
     }
     let emergency_fast = config.kura.init_mode == InitMode::Fast;
+    if pq_runtime.is_some()
+        && (emergency_fast
+            || config.sumeragi.role != iroha_config::parameters::actual::NodeRole::Validator)
+    {
+        return Err(Report::new(MainError::Config)
+            .attach("Sumeragi PQ publication requires a validator with authenticated recovery"));
+    }
     if let Some(guard) = launcher_config_guard {
         guard(&config).map_err(|error| {
             Report::new(MainError::Config).attach(format!(
@@ -8906,6 +8949,8 @@ fn run_main_with_config_guard(
                 }
             }
         };
+        let mut runtime_deps = runtime_deps;
+        runtime_deps.sumeragi_pq_finality = pq_runtime;
         Ok(runtime_deps.with_sumeragi_fresh_key_assertion(args.startup.sumeragi_assert_fresh_key))
     }) {
         Ok((mut prepared, runtime_deps)) => {
@@ -9867,12 +9912,13 @@ fn verify_genesis_metadata(
                     "genesis lacks RegisterPeerWithPop for validator {peer_id}"
                 ))
             })?;
-        let bls_pk = peer_id.public_key();
-        match bls_pk.try_algorithm() {
-            Ok(Algorithm::BlsNormal) => {}
+        let key = peer_id.public_key();
+        match key.try_algorithm() {
+            Ok(algorithm @ (Algorithm::BlsNormal | Algorithm::MlDsa))
+                if algorithm == config.common.key_pair.algorithm() => {}
             Ok(_) => {
                 return Err(Report::new(MainError::Config)
-                    .attach(format!("trusted peer {peer_id} must use a BLS-normal key")));
+                    .attach(format!("trusted peer {peer_id} must match the node consensus suite")));
             }
             Err(err) => {
                 return Err(Report::new(MainError::Config).attach(format!(
@@ -9880,7 +9926,7 @@ fn verify_genesis_metadata(
                 )));
             }
         }
-        if let Some(expected_pop) = trusted.pops.get(bls_pk) {
+        if let Some(expected_pop) = trusted.pops.get(key) {
             if &entry.pop != expected_pop {
                 return Err(Report::new(MainError::Config).attach(format!(
                     "genesis PoP for peer {peer_id} does not match configuration"
@@ -9891,7 +9937,7 @@ fn verify_genesis_metadata(
                 "trusted peer {peer_id} missing PoP in configuration"
             )));
         }
-        if let Err(err) = iroha_crypto::bls_normal_pop_verify(bls_pk, &entry.pop) {
+        if let Err(err) = iroha_crypto::consensus_pop_verify(key, &entry.pop) {
             return Err(Report::new(MainError::Config).attach(format!(
                 "genesis PoP for peer {peer_id} failed verification: {err}"
             )));

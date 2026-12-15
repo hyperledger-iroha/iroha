@@ -135,12 +135,12 @@ fn intake_rule3_status_reply_to_members_behind() {
         &h.bh(&old),
         &result_of(&old),
     );
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out), vec![vec![h.key_at(behind)]]);
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert!(status_to(&out).is_empty(), "rate-limited per peer");
     h.now += h.local.rebroadcast_interval;
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out).len(), 1);
     // Not from a non-member.
     let stranger = PublicKey::new(vec![0x77; 32]).unwrap();
@@ -287,7 +287,7 @@ fn votes_window_equivocation_and_formation_broadcast() {
     let v1 = h.vote(VoteKind::Prepare, o[1], 0, &b);
     let v2 = h.vote(VoteKind::Prepare, o[1], 0, &h.block(0, b"B2"));
     h.deliver(o[1], WireMessage::Vote(v1));
-    let out = h.deliver(o[1], WireMessage::Vote(v2));
+    let out = h.deliver(o[1], WireMessage::Vote(v2.clone()));
     assert!(matches!(
         evidence(&out)[..],
         [Evidence::VoteEquivocation(..)]
@@ -613,7 +613,7 @@ fn oversized_payload_waits_for_bounded_rebuild() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));
@@ -634,7 +634,7 @@ fn payload_at_the_committed_limit_is_proposed_and_one_byte_over_is_not() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));

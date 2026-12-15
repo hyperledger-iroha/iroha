@@ -904,7 +904,7 @@ fn private_genesis(
         SumeragiConsensusMode::Permissioned,
     )?;
     let genesis = append_peer_pop(genesis, peers)?;
-    validate_localnet_crypto_policy(genesis)?.with_consensus_meta()
+    validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?.with_consensus_meta()
 }
 
 #[cfg(test)]

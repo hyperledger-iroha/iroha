@@ -86,17 +86,10 @@ impl LaneProofRead {
             }
         };
         let crypto = BlsCrypto::new();
-        if let Err(error) = context.authority.visit_members(|key, proof| {
-            let key = iroha_crypto::PublicKey::from_bytes(iroha_crypto::Algorithm::BlsNormal, key)
-                .map_err(|_| {
-                    crate::query::native_receipts::lane_payload::LanePayloadError::Source
-                })?;
-            crypto.admit(&key, proof).map_err(|_| {
-                crate::query::native_receipts::lane_payload::LanePayloadError::Source
-            })?;
-            Ok(())
-        }) {
-            return Err((context, payload_error(error)));
+        if let Err(error) =
+            crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &context.authority)
+        {
+            return Err((context, error));
         }
         let LaneEvidenceContext {
             authority,
@@ -299,7 +292,7 @@ impl LaneProofRead {
                         )
                     })?;
                 let peer_key = iroha_crypto::PreparedPublicKeyDecode::try_from_material(
-                    iroha_crypto::Algorithm::BlsNormal,
+                    crate::sumeragi::crypto::validator_algorithm(key),
                     key.as_bytes(),
                     budget,
                 )

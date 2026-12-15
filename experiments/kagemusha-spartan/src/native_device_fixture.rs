@@ -975,6 +975,349 @@ mod tests {
         two_wallet_round_trip(Flow::Plain);
     }
 
+    struct ProvenExchange {
+        payer: iroha_data_model::account::AccountId,
+        receiver: iroha_data_model::account::AccountId,
+        payer_credential: Vec<u8>,
+        receiver_credential: Vec<u8>,
+        open: Vec<u8>,
+        payment_original: Vec<u8>,
+        status: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FirstLeg {
+        Report,
+        Measure,
+    }
+
+    impl FirstLeg {
+        fn timed<T>(self, stage: &str, work: impl FnOnce() -> T) -> T {
+            if self != Self::Measure {
+                return work();
+            }
+            let start = std::time::Instant::now();
+            let result = work();
+            self.record(stage, start.elapsed(), None);
+            result
+        }
+
+        // Sample only after the monotonic timer stops. VmHWM is the process
+        // high-water mark since launch, including both installed wallets. Do
+        // not reset it between operations or label it as per-proof allocation.
+        fn record(self, stage: &str, wall: std::time::Duration, proof: Option<[u128; 3]>) {
+            if self != Self::Measure {
+                return;
+            }
+            let sample = crate::prof::measured::sample();
+            let peak = match sample.rss_peak {
+                0 => "unavailable".to_owned(),
+                n => n.to_string(),
+            };
+            let detail = match proof {
+                Some([prepare, sign, finalize]) => format!(
+                    " prepare_us={prepare} software_receipt_us={sign} finalize_us={finalize}"
+                ),
+                None => String::new(),
+            };
+            eprintln!(
+                "spartan_first_leg stage={stage} wall_us={} process_vm_hwm_bytes={peak}{detail}",
+                wall.as_micros()
+            );
+        }
+    }
+
+    // Independent installations under the fixture genesis, with a real linked
+    // proof on every transition. Only the reproducible report vectors fix entropy.
+    fn prove_first_leg(
+        release: &std::path::Path,
+        scope: &KagemushaWalletAssetScopeV1,
+        run: FirstLeg,
+    ) -> ProvenExchange {
+        use crate::native::engine::test_schedule;
+        use iroha_data_model::account::AccountId;
+        use std::time::Instant;
+
+        let wallet_a = run.timed("install_payer", || install_test_bundle(release).unwrap());
+        // The ignored lib-test uses the same isolated software Send approval
+        // as two_wallet_round_trip. An installed app never takes this path.
+        #[cfg(target_os = "android")]
+        let wallet_a = if run == FirstLeg::Measure {
+            AuthenticatedParameters {
+                confirmation: ConfirmationScope::FixtureSend,
+                ..wallet_a
+            }
+        } else {
+            wallet_a
+        };
+        let wallet_b = run.timed("install_receiver", || install_test_bundle(release).unwrap());
+        let (engine_a, engine_b) = (NativeEngine::default(), NativeEngine::default());
+        let advance = |engine: &NativeEngine,
+                       parameters: &AuthenticatedParameters,
+                       sign: &dyn Fn(&PreparedOperation) -> Result<HardwareAdvanceReceipt>,
+                       head: &VerifiedWalletHead,
+                       witness: &ExactOperationWitness,
+                       label: &str,
+                       entropy: &[u8]| {
+            let start = Instant::now();
+            let prepared = engine.prepare(witness, head, parameters).unwrap();
+            let ready = Instant::now();
+            let receipt = sign(&prepared).unwrap();
+            if run == FirstLeg::Report {
+                test_schedule::fix_next_entropy(*blake3::hash(entropy).as_bytes());
+            }
+            let signed = Instant::now();
+            let result = engine
+                .finalize_selected(prepared, &receipt, parameters)
+                .unwrap();
+            let end = Instant::now();
+            run.record(
+                label,
+                end - start,
+                Some([
+                    (ready - start).as_micros(),
+                    (signed - ready).as_micros(),
+                    (end - signed).as_micros(),
+                ]),
+            );
+            result
+        };
+
+        // A: the payer, enrolled for the registered asset and a canonical
+        // account (RFC 8032 test 1 public key; B holds the test 2 key).
+        let payer = AccountId::new(
+            "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+                .parse()
+                .unwrap(),
+        );
+        let receiver = Counterparty::software_account();
+        let (a_key, a_bootstrap, a_marker) = run.timed("issue_payer", || {
+            registered_bootstrap(&wallet_a, scope, &payer)
+        });
+        let a_sign = |prepared: &PreparedOperation| {
+            sign_selected(
+                prepared,
+                &a_key.d,
+                "installed Activation fixture wallet receipt",
+            )
+        };
+        let ExactOperationWitness::Bootstrap(a_input) = &a_bootstrap else {
+            unreachable!()
+        };
+        let a_origin = engine_a
+            .enrollment_origin(a_input, a_marker, &wallet_a)
+            .unwrap();
+        let (_, a_enrolled) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            &a_origin,
+            &a_bootstrap,
+            "bootstrap_payer",
+            b"report vectors A Bootstrap",
+        );
+        let a_load = run.timed("certify_load", || load100(&a_bootstrap).unwrap());
+        let (_, a_loaded) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_enrolled.head(),
+            &a_load,
+            "load",
+            b"report vectors A Load100",
+        );
+
+        // B: the receiver under A's scheme and asset makes the Request; A pays it.
+        let b = run.timed("issue_receiver", || {
+            Counterparty::new(&wallet_b, a_bootstrap.credential()).unwrap()
+        });
+        let b_sign = |prepared: &PreparedOperation| b.sign(prepared);
+        let b_origin = b.origin(&engine_b, &wallet_b).unwrap();
+        let (_, b_enrolled) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            &b_origin,
+            b.bootstrap(),
+            "bootstrap_receiver",
+            b"report vectors B Bootstrap",
+        );
+        let (open, request_signature) = run.timed("issue_request", || {
+            let request = request_to(&a_load, b.credential()).unwrap();
+            let signature = b.sign_request(&request).unwrap();
+            (b.open_request_wire(&request, signature).unwrap(), signature)
+        });
+        let quote = run.timed("verify_request", || {
+            engine_a
+                .authenticate_open_request_peer(&open, &wallet_a)
+                .unwrap()
+        });
+        let send = run.timed("send_witness", || {
+            send10_to(&a_load, b.credential(), request_signature).unwrap()
+        });
+        let (_, sent) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_loaded.head(),
+            &send,
+            "send",
+            b"report vectors A Send10 to B",
+        );
+        let payment_original = sent.completion().output_part(1).unwrap();
+
+        // B verifies the exact Payment, receives it and releases its CreditStatus.
+        let payment = run.timed("verify_incoming_payment", || {
+            engine_b
+                .verify_payment(&payment_original, &wallet_b)
+                .unwrap()
+        });
+        let receive = run.timed("receive_witness", || {
+            receive_from(
+                b.bootstrap(),
+                b.bootstrap(),
+                b_enrolled.head().profile(),
+                &payment,
+            )
+            .unwrap()
+        });
+        let (b_receive, received) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            b_enrolled.head(),
+            &receive,
+            "receive",
+            b"report vectors B Receive",
+        );
+        let status = run.timed("encode_credit_status", || {
+            engine_b
+                .encode_credit_status_peer(
+                    b_receive.capsule(),
+                    received.completion(),
+                    &open,
+                    &payment,
+                    &wallet_b,
+                )
+                .unwrap()
+        });
+
+        let original =
+            |credential: &Credential| [credential.body.as_slice(), &credential.signature].concat();
+        let payer_credential = original(a_bootstrap.credential());
+        let receiver_credential = original(b.credential());
+        assert!(original(payment.payer()) == payer_credential);
+        assert!(quote.receiver_credential == receiver_credential);
+        let sent_payment = run.timed("verify_outgoing_payment", || {
+            engine_a
+                .verify_payment(&payment_original, &wallet_a)
+                .unwrap()
+        });
+        let verdict = run.timed("verify_credit_status", || {
+            engine_a
+                .verify_credit_status_peer(&status, &open, &sent_payment, &wallet_a)
+                .unwrap()
+        });
+        assert_eq!(verdict, VerifiedCreditStatus::Credited);
+        ProvenExchange {
+            payer,
+            receiver,
+            payer_credential,
+            receiver_credential,
+            open,
+            payment_original,
+            status,
+        }
+    }
+
+    // Both modes produce the same real, fresh proofs. Only the export test
+    // writes public originals. The measurement excludes file output.
+    fn measured_first_leg(release: &std::path::Path) -> ProvenExchange {
+        // Exclude the test allocator's accounting overhead, as in measurement_run.
+        crate::prof::counted::stop();
+        let run = FirstLeg::Measure;
+        eprintln!("spartan_first_leg approvals=software_fixture proof_entropy=os wallets=2");
+        let exchange = run.timed("total", || {
+            let scope = run.timed("asset_scope", vector_asset);
+            prove_first_leg(release, &scope, run)
+        });
+        eprintln!(
+            "spartan_first_leg credited=true request_bytes={} payment_bytes={} status_bytes={}",
+            exchange.open.len(),
+            exchange.payment_original.len(),
+            exchange.status.len()
+        );
+        exchange
+    }
+
+    /// Run alone in a fresh process. This measures native Spartan linked proofs
+    /// and verification, with test-only funding and software approval. The
+    /// independent ML-DSA measurements and protected custody are outside it.
+    #[test]
+    #[ignore = "proves five operations in memory using an isolated signed test bundle"]
+    fn measure_spartan_pq_first_leg() {
+        let release = std::path::PathBuf::from(
+            std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap(),
+        );
+        drop(measured_first_leg(&release));
+    }
+
+    /// Produce public IPM1 originals for the separate native ML-DSA integration
+    /// test. The fixture issuer, Load event and software signing keys are test
+    /// inputs. Neither private keys nor any custody frames cross this boundary.
+    #[test]
+    #[ignore = "requires signed four-kind test artifacts and a new PQ originals directory"]
+    fn export_spartan_pq_exchange() {
+        use std::{fs, io::Write as _, path::PathBuf};
+
+        let release =
+            PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap());
+        let output = PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_PQ_ORIGINALS").unwrap());
+        fs::create_dir(&output).expect("new PQ originals directory");
+        let manifest = fs::read(release.join("parameter-manifest.norito")).unwrap();
+        assert!(!AuthenticatedParameters::is_five_manifest(&manifest));
+        let exchange = measured_first_leg(&release);
+        let scope = vector_asset();
+        for (credential, account) in [
+            (&exchange.payer_credential, &exchange.payer),
+            (&exchange.receiver_credential, &exchange.receiver),
+        ] {
+            let fields = NativeEngine::credential_original_fields(credential).unwrap();
+            assert_eq!(fields.scheme_id, scheme().scheme_id());
+            assert_eq!(fields.asset_digest, scope.asset_digest());
+            assert_eq!(
+                fields.account_digest,
+                kagemusha_wallet_account_digest_v1(account).unwrap()
+            );
+        }
+
+        // Reframe the opposite verdict with valid IPM1 hashes. A new endorsement
+        // cannot turn the real credited membership proof into a burn proof.
+        let mut altered = crate::payment_wire::decode_peer_payload(
+            4,
+            &exchange.status,
+            MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(altered[8], 0);
+        altered[8] = 1;
+        let invalid = crate::payment_wire::encode_peer_payload(4, &altered);
+        for (name, bytes) in [
+            ("request.bin", exchange.open),
+            ("payment.bin", exchange.payment_original),
+            ("credit-status.bin", exchange.status),
+            ("invalid-credit-status.bin", invalid),
+            ("payer.credential", exchange.payer_credential),
+            ("receiver.credential", exchange.receiver_credential),
+        ] {
+            let mut file = fs::File::create_new(output.join(name)).expect(name);
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            eprintln!("public Spartan original {name}: {} B", bytes.len());
+        }
+    }
+
     /// Public test vectors for a service that verifies offline exchange reports
     /// (`ExchangeReportVerifier`): the first leg of the two-wallet round trip,
     /// with A enrolled for the release's registered asset and a canonical account.
@@ -994,7 +1337,7 @@ mod tests {
     fn exports_one_exchange_for_report_verifiers() {
         use crate::native::{
             CredentialIssuerParameters, ExchangeReportDelivery, ExchangeReportVerifier,
-            ProgramProfileV2, engine::test_schedule,
+            ProgramProfileV2,
         };
         use iroha_data_model::{
             account::AccountId, isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
@@ -1041,117 +1384,14 @@ mod tests {
             read("world-manifest-digest.bin")
         );
 
-        let wallet_a = install_test_bundle(&release).unwrap();
-        let wallet_b = install_test_bundle(&release).unwrap();
-        let (engine_a, engine_b) = (NativeEngine::default(), NativeEngine::default());
-        let advance = |engine: &NativeEngine,
-                       parameters: &AuthenticatedParameters,
-                       sign: &dyn Fn(&PreparedOperation) -> Result<HardwareAdvanceReceipt>,
-                       head: &VerifiedWalletHead,
-                       witness: &ExactOperationWitness,
-                       entropy: &[u8]| {
-            let prepared = engine.prepare(witness, head, parameters).unwrap();
-            let receipt = sign(&prepared).unwrap();
-            test_schedule::fix_next_entropy(*blake3::hash(entropy).as_bytes());
-            engine
-                .finalize_selected(prepared, &receipt, parameters)
-                .unwrap()
-        };
-
-        // A: the payer, enrolled for the registered asset and a canonical
-        // account (RFC 8032 test 1 public key; B holds the test 2 key).
-        let payer = AccountId::new(
-            "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
-                .parse()
-                .unwrap(),
-        );
-        let receiver = Counterparty::software_account();
-        let (a_key, a_bootstrap, a_marker) = registered_bootstrap(&wallet_a, &scope, &payer);
-        let a_sign = |prepared: &PreparedOperation| {
-            sign_selected(
-                prepared,
-                &a_key.d,
-                "installed Activation fixture wallet receipt",
-            )
-        };
-        let ExactOperationWitness::Bootstrap(a_input) = &a_bootstrap else {
-            unreachable!()
-        };
-        let a_origin = engine_a
-            .enrollment_origin(a_input, a_marker, &wallet_a)
-            .unwrap();
-        let (_, a_enrolled) = advance(
-            &engine_a,
-            &wallet_a,
-            &a_sign,
-            &a_origin,
-            &a_bootstrap,
-            b"report vectors A Bootstrap",
-        );
-        let a_load = load100(&a_bootstrap).unwrap();
-        let (_, a_loaded) = advance(
-            &engine_a,
-            &wallet_a,
-            &a_sign,
-            a_enrolled.head(),
-            &a_load,
-            b"report vectors A Load100",
-        );
-
-        // B: the receiver under A's scheme and asset makes the Request; A pays it.
-        let b = Counterparty::new(&wallet_b, a_bootstrap.credential()).unwrap();
-        let b_sign = |prepared: &PreparedOperation| b.sign(prepared);
-        let b_origin = b.origin(&engine_b, &wallet_b).unwrap();
-        let (_, b_enrolled) = advance(
-            &engine_b,
-            &wallet_b,
-            &b_sign,
-            &b_origin,
-            b.bootstrap(),
-            b"report vectors B Bootstrap",
-        );
-        let request = request_to(&a_load, b.credential()).unwrap();
-        let request_signature = b.sign_request(&request).unwrap();
-        let send = send10_to(&a_load, b.credential(), request_signature).unwrap();
-        let (_, sent) = advance(
-            &engine_a,
-            &wallet_a,
-            &a_sign,
-            a_loaded.head(),
-            &send,
-            b"report vectors A Send10 to B",
-        );
-        let payment_original = sent.completion().output_part(1).unwrap();
-
-        // B verifies the exact Payment, receives it and releases its CreditStatus.
-        let payment = engine_b
-            .verify_payment(&payment_original, &wallet_b)
-            .unwrap();
-        let receive = receive_from(
-            b.bootstrap(),
-            b.bootstrap(),
-            b_enrolled.head().profile(),
-            &payment,
-        )
-        .unwrap();
-        let (b_receive, received) = advance(
-            &engine_b,
-            &wallet_b,
-            &b_sign,
-            b_enrolled.head(),
-            &receive,
-            b"report vectors B Receive",
-        );
-        let open = b.open_request_wire(&request, request_signature).unwrap();
-        let status = engine_b
-            .encode_credit_status_peer(
-                b_receive.capsule(),
-                received.completion(),
-                &open,
-                &payment,
-                &wallet_b,
-            )
-            .unwrap();
+        let ProvenExchange {
+            payer,
+            receiver,
+            open,
+            payment_original,
+            status,
+            ..
+        } = prove_first_leg(&release, &scope, FirstLeg::Report);
 
         // The service verifier built from the World installation alone
         // authenticates both reports and their signed facts.

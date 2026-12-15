@@ -42,7 +42,8 @@ npos_min_self_bond = 1
 [static]
 
 [static.sumeragi.keys]
-allowed_algorithms = ["bls_normal"]
+# Each validator roster still uses a single suite.
+allowed_algorithms = ["bls_normal", "ml-dsa"]
 
 # Gossip must carry a maximum committed transaction plus its signed relay metadata.
 # Consensus, control and block-sync retain their protocol defaults.

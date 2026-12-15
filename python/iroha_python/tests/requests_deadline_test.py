@@ -851,7 +851,7 @@ def test_bounded_staking_admission_retains_original_closed_inputs_after_caller_r
     from iroha_python.validator_staking import encode_staking_preparation_frame_v1
     from staking_preparation_test import client, fixture
     request, prepared, request_bytes, _ = fixture()
-    api = client("http://127.0.0.1:1", prepared.network_id)
+    api = client("http://127.0.0.1:1", prepared.network_id, timeout=3)
     timeout, network, frozen = owner.check_preparation_inputs(api, request, prepared.xor_asset_definition_id)
     configuration = owner.check_bounded_client(api)
     original_headers = dict(api._default_headers)

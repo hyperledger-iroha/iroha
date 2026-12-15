@@ -15,13 +15,13 @@ mod inclusion;
 pub use inclusion::CertifiedTransactionInclusionV1;
 
 const MAX_COMMIT_HEADER_BYTES: usize = 64 * 1024;
-const MAX_COMMIT_QC_BYTES: usize = 4 * 1024;
+const MAX_COMMIT_QC_BYTES: usize = 128 * 1024;
 
 /// Maximum canonical original certificate frame for one bounded epoch-sync response.
-/// This power-of-two ceiling covers the existing 64 KiB header, 4 KiB QC and 64 KiB result
+/// This power-of-two ceiling covers the existing 64 KiB header, 128 KiB QC and 512 KiB result
 /// limits plus canonical struct/vector/schema framing. The individual component limits
 /// still apply; this is a transport allocation bound, not an enlarged consensus result.
-pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 256 * 1024;
+pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 1024 * 1024;
 
 /// Original native header, `CommitQC` and signed execution-result preimage, without a block body.
 /// The ordered signing roster comes exclusively from independently authenticated epochs.
@@ -33,7 +33,7 @@ pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 256 * 1024;
 pub struct SumeragiCommitCertificateV1 {
     /// Canonical native consensus header named by the quorum certificate.
     pub consensus_header: Vec<u8>,
-    /// Canonical exact-quorum BLS Commit certificate.
+    /// Canonical exact-quorum Commit certificate.
     pub commit_qc: Vec<u8>,
     /// Complete canonical native execution result, including its counted event root.
     pub result_preimage: Vec<u8>,
@@ -413,7 +413,7 @@ impl SumeragiCommitVerifierV1 {
     ///
     /// # Errors
     /// Missing epoch transitions, stale or substituted rosters, wrong scope, height/result
-    /// bindings, noncanonical bytes, malformed schedules and invalid exact-quorum BLS fail.
+    /// bindings, noncanonical bytes, malformed schedules and invalid exact-quorum fail.
     /// A failure leaves all retained authority unchanged.
     pub fn verify(
         &mut self,

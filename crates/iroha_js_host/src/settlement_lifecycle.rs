@@ -22,6 +22,17 @@ use crate::{
     scoped_chain_discriminant_for_literal,
 };
 
+#[path = "stock_settlement.rs"]
+mod stock_settlement;
+pub use stock_settlement::{
+    JsStockEvidencePartsV1, JsStockHistoryV1, advance_stock_history_v1, canonical_stock_session_v1,
+    clear_stock_history_review_v1, create_stock_history_v1, derive_stock_settlement_v1,
+    fork_stock_history_v1, inspect_stock_lobby_v1, receipt_stock_history_v1,
+    review_stock_history_v1, split_stock_evidence_v1, verify_stock_checkpoint_v1,
+    verify_stock_claim_v1, verify_stock_finality_v1, verify_stock_open_receipt_v1,
+    verify_stock_receipt_v1, verify_stock_settlement_v1,
+};
+
 /// Upper bound for JSON accepted by these helpers.
 const LIFECYCLE_JSON_MAX_BYTES: usize = 1024 * 1024;
 

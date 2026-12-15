@@ -1231,18 +1231,18 @@ pub mod isi {
             ));
         }
         match algo {
-            Algorithm::BlsNormal => {
+            Algorithm::BlsNormal | Algorithm::MlDsa => {
                 let Some(pop) = record.pop.as_deref() else {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(
-                            "BLS proof-of-possession required for consensus key".into(),
+                            "proof-of-possession required for consensus key".into(),
                         ),
                     ));
                 };
-                if let Err(err) = iroha_crypto::bls_normal_pop_verify(&record.public_key, pop) {
+                if let Err(err) = iroha_crypto::consensus_pop_verify(&record.public_key, pop) {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(format!(
-                            "invalid BLS proof-of-possession: {err}"
+                            "invalid consensus proof-of-possession: {err}"
                         )),
                     ));
                 }
@@ -1251,14 +1251,14 @@ pub mod isi {
                 let Some(pop) = record.pop.as_deref() else {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(
-                            "BLS proof-of-possession required for consensus key".into(),
+                            "proof-of-possession required for consensus key".into(),
                         ),
                     ));
                 };
                 if let Err(err) = iroha_crypto::bls_small_pop_verify(&record.public_key, pop) {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(format!(
-                            "invalid BLS proof-of-possession: {err}"
+                            "invalid consensus proof-of-possession: {err}"
                         )),
                     ));
                 }
@@ -14653,8 +14653,10 @@ pub mod isi {
         instruction_name: &'static str,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<Option<ConsensusKeyRecord>, Error> {
-        // Every lane-consensus identity must support BLS batching.
-        if state_transaction.pipeline.signature_batch_max_bls == 0 {
+        // Only BLS committees need BLS batching.
+        if crate::crypto_util::is_bls_normal_public_key(peer_id.public_key())
+            && state_transaction.pipeline.signature_batch_max_bls == 0
+        {
             iroha_logger::error!(
                 peer = %peer_id,
                 cap = state_transaction.pipeline.signature_batch_max_bls,
@@ -14667,26 +14669,29 @@ pub mod isi {
                 ),
             ));
         }
-        if !crate::crypto_util::is_bls_normal_public_key(peer_id.public_key()) {
+        if !matches!(
+            peer_id.public_key().try_algorithm(),
+            Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+        ) {
             crate::status::record_peer_key_policy_reject(
                 PeerKeyPolicyRejectReason::DisallowedAlgorithm,
             );
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(
-                    "peer public_key must use BLS-Normal (BLS-Small unsupported for peers)".into(),
+                    "peer public_key must use ML-DSA-65 or BLS-Normal".into(),
                 ),
             ));
         }
-        if let Err(err) = iroha_crypto::bls_normal_pop_verify(peer_id.public_key(), &pop) {
+        if let Err(err) = iroha_crypto::consensus_pop_verify(peer_id.public_key(), &pop) {
             iroha_logger::error!(
                 %peer_id,
                 ?err,
                 instruction = instruction_name,
-                "peer registration rejected: invalid BLS PoP"
+                "peer registration rejected: invalid consensus PoP"
             );
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(format!(
-                    "invalid BLS proof-of-possession: {err}"
+                    "invalid consensus proof-of-possession: {err}"
                 )),
             ));
         }
@@ -14840,7 +14845,7 @@ pub mod isi {
         upsert_consensus_key(world, &record.id, record.clone());
         world.emit_events(Some(PeerEvent::Added(peer_id)));
     }
-    /// Register a global-voter peer (BLS-normal with `PoP`).
+    /// Register a global-voter peer (consensus key with `PoP`).
     impl Execute for iroha_data_model::isi::register::RegisterPeerWithPop {
         #[metrics(+"register_peer")]
         fn execute(

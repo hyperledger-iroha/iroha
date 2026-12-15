@@ -69,7 +69,7 @@ fn complete_committee_graph_prepaid_once_and_verification_allocates_nothing() {
         .credentials
         .as_slice()
         .iter()
-        .map(|key| key.verified.payload().as_ptr())
+        .map(|key| key.verified.bls().expect("BLS fixture").payload().as_ptr())
         .collect();
     let keys: Vec<_> = signers.iter().map(Signer::public_key).collect();
     let preimage = message(1);
@@ -89,7 +89,15 @@ fn complete_committee_graph_prepaid_once_and_verification_allocates_nothing() {
     assert_eq!(verification_allocations, 0);
     assert_eq!(budget.reserved_bytes(), demand);
     for (credential, original) in owned.credentials.as_slice().iter().zip(pointers) {
-        assert_eq!(credential.verified.payload().as_ptr(), original);
+        assert_eq!(
+            credential
+                .verified
+                .bls()
+                .expect("BLS fixture")
+                .payload()
+                .as_ptr(),
+            original
+        );
         assert!(credential.charge.belongs_to(&budget));
     }
     drop(owned);
@@ -545,15 +553,16 @@ fn shared_aggregation_refuses_invalid_shares_without_allocating_or_consuming_inp
         .map(|signer| signer.sign(&preimage).unwrap())
         .collect();
     let original = shares.clone();
-    let expected =
-        AggregateSignature(consensus::aggregate(shares.iter().map(|sig| &sig.0)).unwrap());
+    let expected = AggregateSignature(
+        consensus::aggregate(shares.iter().map(|sig| sig.bls().unwrap())).unwrap(),
+    );
     let keys: Vec<_> = signers.iter().map(Signer::public_key).collect();
     let mut identity = [0; iroha_sumeragi::types::SIGNATURE_LEN];
     identity[0] = 0xc0;
     let zero = [Signature([0; iroha_sumeragi::types::SIGNATURE_LEN])];
     let identity = [Signature(identity)];
     let malformed = [Signature([0xff; iroha_sumeragi::types::SIGNATURE_LEN])];
-    let invalid_tail = [shares[0], malformed[0]];
+    let invalid_tail = [shares[0].clone(), malformed[0].clone()];
 
     // The original credentials stay funded even when new pool admissions are disabled.
     budget.set_limit_bytes(0);
@@ -572,12 +581,75 @@ fn shared_aggregation_refuses_invalid_shares_without_allocating_or_consuming_inp
             assert_eq!(budget.reserved_bytes(), demand);
         }
         let (result, allocations) = observed(|| crypto.aggregate(&shares));
-        assert_eq!(result, Ok(expected));
+        assert_eq!(result, Ok(expected.clone()));
         assert_eq!(allocations, 0);
         assert_eq!(shares, original);
         assert!(funded.verify_aggregate(&keys, &preimage, &result.unwrap()));
         assert_eq!(budget.reserved_bytes(), demand);
     }
     drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn mldsa_commit_is_independently_checked_by_live_query_and_funded_readers() {
+    let mut pairs = (1..=4)
+        .map(|n| KeyPair::try_from_seed(vec![n; 32], Algorithm::MlDsa).unwrap())
+        .collect::<Vec<_>>();
+    pairs.sort_by_key(|key| core_key(key.public_key()).unwrap());
+    let members = pairs
+        .iter()
+        .map(|pair| ValidatorCommitteeMemberV1 {
+            validator: PeerId::new(pair.public_key().clone()),
+            proof_of_possession: iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let node = BlsCrypto::new();
+    let roster = node
+        .admit_committee(members.iter().map(|member| {
+            (
+                member.validator.public_key(),
+                member.proof_of_possession.as_slice(),
+            )
+        }))
+        .unwrap();
+    let query = BlsCrypto::for_query_committee(&members, &mut |_| Ok(())).unwrap();
+    assert!(query.aggregate_scratch.is_none());
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let reader = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    assert!(reader.scratch.is_none());
+    assert_eq!(budget.reserved_bytes(), demand);
+
+    let preimage = message(7);
+    let signatures = pairs[..3]
+        .iter()
+        .map(|pair| {
+            let signer = KeyPairSigner::new(pair).unwrap();
+            let original = signer.sign(&preimage).unwrap();
+            assert_eq!(signer.sign(&preimage).unwrap(), original);
+            assert_eq!(iroha_key(signer.public_key()).unwrap(), *pair.public_key());
+            original
+        })
+        .collect::<Vec<_>>();
+    let bundle = node.aggregate(&signatures).unwrap();
+    let keys = roster[..3].iter().collect::<Vec<_>>();
+    let mut forged = bundle.clone();
+    forged.0[iroha_crypto::ML_DSA_65_SIGNATURE_BYTES] ^= 1;
+    let wrong = roster[1..].iter().collect::<Vec<_>>();
+    let owners: [&dyn Crypto; 3] = [&node, &query, &reader];
+    for owner in owners {
+        assert!(owner.verify_aggregate(&keys, &preimage, &bundle));
+        assert!(!owner.verify_aggregate(&keys, &preimage, &forged));
+        assert!(!owner.verify_aggregate(&wrong, &preimage, &bundle));
+        assert!(!owner.verify_aggregate(&keys, &message(8), &bundle));
+        assert!(!owner.verify_aggregate(&keys, &preimage, &AggregateSignature([0; 96])));
+    }
+    assert!(!BlsCrypto::new().verify_aggregate(&keys, &preimage, &bundle));
+    drop(reader);
+    assert_eq!(budget.reserved_bytes(), 0);
+    let mut wrong_proof = members;
+    wrong_proof[0].proof_of_possession[0] ^= 1;
+    assert!(FundedBlsCommittee::admit(&wrong_proof, &budget).is_err());
     assert_eq!(budget.reserved_bytes(), 0);
 }

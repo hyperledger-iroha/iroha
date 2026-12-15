@@ -110,7 +110,7 @@ impl ChainParamsRecord {
 pub const RESULT_TAG: &[u8] = b"iroha/sumeragi/result/v1";
 
 /// Hard bound for the canonical result preimage, including complete bounded epoch contexts.
-pub const MAX_RESULT_PREIMAGE_BYTES: usize = 64 * 1024;
+pub const MAX_RESULT_PREIMAGE_BYTES: usize = 512 * 1024;
 
 /// The chain hash `H` (§1): `iroha_crypto::Hash` as a core [`Hash32`].
 #[must_use]
@@ -356,8 +356,9 @@ impl ExecutionResultCommitment {
         // The compact wire retains complete current/boundary/preparation credentials once;
         // decoding charges the reconstructed Ready-slot epochs to the same inherited budget.
         // Credential byte arrays need input-derived cumulative element/allocation limits at
-        // 31 seats, alongside the tighter per-sequence, field and nesting caps. The 64 KiB
-        // frame ceiling bounds both budgets; stricter original caller limits stay in force.
+        // 31 seats. The largest individual sequence is one ML-DSA proof of
+        // possession. The frame cap, cumulative budgets and stricter caller
+        // limits remain in force. Validation still bounds each committee.
         // Decode accounting alone grants no production pool owner.
         // Capture the actual enforcing scope before it retires. An enclosing owner alone
         // does not make an intrinsic schema/protocol ceiling a local resource refusal.
@@ -365,7 +366,7 @@ impl ExecutionResultCommitment {
         norito::decode_canonical_for_admission_into(
             preimage,
             norito::DecodeLimits::new(
-                96,
+                iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
                 super::MAX_RESULT_BODY_BYTES,
                 canonical.max_total_elements(),
                 canonical.max_total_allocated_bytes(),

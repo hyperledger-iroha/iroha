@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3668,
+  "proved": 3675,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -16866,6 +16866,7 @@
    "model": "Iroha.Isi.Game.advanceDeadline",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for AdvanceGameDeadlineV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn frontier_commitments",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"
    ],
    "obligations": [
@@ -16971,7 +16972,7 @@
      "id": "Iroha.Isi.Game.challenge_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id epoch slot : Nat} {g : Iroha.Isi.Game.Sig}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.challenge ctx id epoch slot g).run w = Except.ok ((), w') →\n    ∃ s p,\n      w.fam.sessions id = some s ∧\n        s.players[slot]? = some p ∧\n          p.dnf = none ∧\n            epoch = s.epoch ∧\n              s.phase = Iroha.Isi.Game.Phase.playing ∧\n                ctx.crypto.signed p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot) = true",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id epoch slot : Nat} {g : Iroha.Isi.Game.Sig}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.challenge ctx id epoch slot g).run w = Except.ok ((), w') →\n    ∃ s p,\n      w.fam.sessions id = some s ∧\n        s.players[slot]? = some p ∧\n          p.dnf = none ∧\n            epoch = s.epoch ∧\n              s.phase = Iroha.Isi.Game.Phase.playing ∧\n                ctx.crypto.signed s.profile p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot) = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17007,7 +17008,7 @@
      "id": "Iroha.Isi.Game.claim_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.ClaimArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.claim ctx who a).run w = Except.ok (u, w') ↔\n    ∃ s m,\n      w.fam.sessions a.id = some s ∧\n        Iroha.Isi.Game.Passed (Iroha.Isi.Game.claimGuards s who a) ∧\n          Iroha.Isi.Game.Movement ctx (Iroha.Isi.Game.Purpose.claim a.slot) who s.id (Iroha.Isi.Game.claimLeg s a) w\n              true m ∧\n            Iroha.Isi.Game.Savable ctx m.fam (Iroha.Isi.Game.claimed s a) ∧\n              w' =\n                { ledger := m.ledger, authz := m.authz,\n                  fam := Iroha.Isi.Game.stored m.fam (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.claimed s a)) }",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.ClaimArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.claim ctx who a).run w = Except.ok (u, w') ↔\n    ∃ s m,\n      w.fam.sessions a.id = some s ∧\n        Iroha.Isi.Game.Passed (Iroha.Isi.Game.claimGuards ctx s who a) ∧\n          Iroha.Isi.Game.Movement ctx (Iroha.Isi.Game.Purpose.claim a.slot) who s.id (Iroha.Isi.Game.claimLeg s a) w\n              true m ∧\n            Iroha.Isi.Game.Savable ctx m.fam (Iroha.Isi.Game.claimed s a) ∧\n              w' =\n                { ledger := m.ledger, authz := m.authz,\n                  fam := Iroha.Isi.Game.stored m.fam (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.claimed s a)) }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17037,6 +17038,18 @@
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.claim_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (who : Iroha.AccountId)\n  (a : Iroha.Isi.Game.ClaimArgs) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.claim\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          who a).run\n      w =\n    (Iroha.Isi.Game.claim ctx who a).run w",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -17105,7 +17118,10 @@
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for CommitGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_checkpoint",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_frontier",
-    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint"
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_signature",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_checkpoint_message_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn validate_stock_checkpoint_v1"
    ],
    "obligations": [
     {
@@ -17137,7 +17153,7 @@
      "id": "Iroha.Isi.Game.commitCheckpoint_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.CheckpointArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitCheckpoint ctx a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        a.checkpoint.body.epoch = s.epoch ∧\n          s.nextTick ≤ a.checkpoint.body.tick ∧\n            ctx.crypto.joint s.players a.checkpoint.sigs (ctx.crypto.checkpointHash s.network a.checkpoint.body) = true",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.CheckpointArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitCheckpoint ctx a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        a.checkpoint.body.epoch = s.epoch ∧\n          s.nextTick ≤ a.checkpoint.body.tick ∧\n            ctx.crypto.joint s.profile s.players a.checkpoint.sigs\n                (Iroha.Isi.Game.checkpointMessage ctx.crypto s a.checkpoint) =\n              true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17151,6 +17167,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.CheckpointArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitCheckpoint ctx a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        ∀ (old : Iroha.Isi.Game.Frontier),\n          s.pending = some old → a.checkpoint.body.tick = old.start → a.frontier = some old",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.commitCheckpoint_stock",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.CheckpointArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitCheckpoint ctx a).run w = Except.ok ((), w') →\n    ∀ {s : Iroha.Isi.Game.Session},\n      w.fam.sessions a.id = some s →\n        s.profile = ctx.crypto.stockProfile →\n          s.pending = none ∧\n            List.isEmpty a.checkpoint.replay = false ∧\n              List.length a.checkpoint.replay ≤ 524288 ∧\n                ctx.crypto.validStockPrefix s a.checkpoint.body a.checkpoint.replay = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17210,7 +17239,7 @@
      "id": "Iroha.Isi.Game.commitInputs_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.InputCommit}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitInputs ctx a).run w = Except.ok ((), w') →\n    ∃ s p,\n      w.fam.sessions a.session = some s ∧\n        s.players[a.slot]? = some p ∧\n          p.dnf = none ∧\n            s.phase = Iroha.Isi.Game.Phase.commit ∧\n              ctx.height ≤ s.deadline ∧\n                a.epoch = s.epoch ∧\n                  a.start = s.nextTick ∧\n                    ctx.crypto.signed p.key a.sig\n                        (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment) =\n                      true",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {a : Iroha.Isi.Game.InputCommit}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.commitInputs ctx a).run w = Except.ok ((), w') →\n    ∃ s p,\n      w.fam.sessions a.session = some s ∧\n        s.players[a.slot]? = some p ∧\n          p.dnf = none ∧\n            s.phase = Iroha.Isi.Game.Phase.commit ∧\n              ctx.height ≤ s.deadline ∧\n                a.epoch = s.epoch ∧\n                  a.start = s.nextTick ∧\n                    ctx.crypto.signed s.profile p.key a.sig\n                        (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment) =\n                      true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17259,7 +17288,7 @@
      "id": "Iroha.Isi.Game.expire_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.expire ctx id).run w = Except.ok (u, w') ↔\n    ∃ s t m,\n      w.fam.sessions id = some s ∧\n        Iroha.Isi.Game.Passed (Iroha.Isi.Game.expireGuards ctx w.fam w.ledger s) ∧\n          Iroha.Isi.Game.Refunded ctx s w t m ∧\n            Iroha.Isi.Game.Admission.valid ctx.crypto.sizes (Iroha.Isi.Game.cancelledSession ctx t).admission = true ∧\n              Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.withReleases m.fam s [])\n                  (Iroha.Isi.Game.cancelledSession ctx t) ∧\n                w' =\n                  { ledger := m.ledger, authz := m.authz,\n                    fam :=\n                      Iroha.Isi.Game.stored (Iroha.Isi.Game.withReleases m.fam s [])\n                        (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.cancelledSession ctx t)) }",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.expire ctx id).run w = Except.ok (u, w') ↔\n    ∃ s t m,\n      w.fam.sessions id = some s ∧\n        Iroha.Isi.Game.Passed (Iroha.Isi.Game.expireGuards ctx w.fam w.ledger s) ∧\n          Iroha.Isi.Game.Refunded ctx s w t m ∧\n            ctx.crypto.admitted (Iroha.Isi.Game.cancelledSession ctx t) = true ∧\n              Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.withReleases m.fam s [])\n                  (Iroha.Isi.Game.cancelledSession ctx t) ∧\n                w' =\n                  { ledger := m.ledger, authz := m.authz,\n                    fam :=\n                      Iroha.Isi.Game.stored (Iroha.Isi.Game.withReleases m.fam s [])\n                        (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.cancelledSession ctx t)) }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17285,10 +17314,22 @@
      "id": "Iroha.Isi.Game.expire_permissionless",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (w m : Iroha.World (Iroha.Isi.Game.State A))\n  {s t : Iroha.Isi.Game.Session},\n  w.fam.sessions id = some s →\n    Iroha.Isi.Game.Passed (Iroha.Isi.Game.expireGuards ctx w.fam w.ledger s) →\n      Iroha.Isi.Game.Refunded ctx s w t m →\n        Iroha.Isi.Game.Admission.valid ctx.crypto.sizes (Iroha.Isi.Game.cancelledSession ctx t).admission = true →\n          Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.withReleases m.fam s []) (Iroha.Isi.Game.cancelledSession ctx t) →\n            ∃ w', (Iroha.Isi.Game.expire ctx id).run w = Except.ok ((), w')",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (id : Nat) (w m : Iroha.World (Iroha.Isi.Game.State A))\n  {s t : Iroha.Isi.Game.Session},\n  w.fam.sessions id = some s →\n    Iroha.Isi.Game.Passed (Iroha.Isi.Game.expireGuards ctx w.fam w.ledger s) →\n      Iroha.Isi.Game.Refunded ctx s w t m →\n        ctx.crypto.admitted (Iroha.Isi.Game.cancelledSession ctx t) = true →\n          Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.withReleases m.fam s []) (Iroha.Isi.Game.cancelledSession ctx t) →\n            ∃ w', (Iroha.Isi.Game.expire ctx id).run w = Except.ok ((), w')",
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.expire_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat)\n  (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.expire\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          id).run\n      w =\n    (Iroha.Isi.Game.expire ctx id).run w",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -17341,6 +17382,8 @@
    "model": "Iroha.Isi.Game.joinSession",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for JoinGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_admission",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_invitation",
     "crates/iroha_core/src/smartcontracts/isi/game_resources.rs::pub(super) fn prepare_admission",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_reservations_v1",
@@ -17377,7 +17420,20 @@
      "id": "Iroha.Isi.Game.joinSession_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        w.ledger.account who = true ∧\n          a.manifestHash = s.manifestHash ∧\n            a.asset = s.asset ∧\n              a.stake = s.stake ∧\n                s.phase = Iroha.Isi.Game.Phase.lobby ∧\n                  ctx.height ≤ s.deadline ∧\n                    who ≠ s.custody ∧\n                      (∀ (p : Iroha.Isi.Game.Participant), p ∈ s.players → p.account ≠ who ∧ p.key ≠ a.key) ∧\n                        (s.stake ≠ 0 → ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true)",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions a.id = some s ∧\n        w.ledger.account who = true ∧\n          a.manifestHash = s.manifestHash ∧\n            a.asset = s.asset ∧\n              a.stake = s.stake ∧\n                s.phase = Iroha.Isi.Game.Phase.lobby ∧\n                  ctx.height ≤ s.deadline ∧\n                    who ≠ s.custody ∧\n                      (∀ (p : Iroha.Isi.Game.Participant), p ∈ s.players → p.account ≠ who ∧ p.key ≠ a.key) ∧\n                        (s.stake ≠ 0 →\n                          s.profile = ctx.crypto.stockProfile ∧ Iroha.Isi.Game.stockEntry ctx s who a = true ∨\n                            s.profile ≠ ctx.crypto.stockProfile ∧\n                              ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.joinSession_stock",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.JoinArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {s : Iroha.Isi.Game.Session},\n  (Iroha.Isi.Game.joinSession ctx who a).run w = Except.ok ((), w') →\n    w.fam.sessions a.id = some s →\n      s.profile = ctx.crypto.stockProfile →\n        s.stake ≠ 0 →\n          ctx.entryAsset = some a.asset ∧\n            s.manifest.payout = Iroha.Isi.Game.PayoutPolicy.equalWinnersOrRefund ∧\n              s.liability = s.stake * s.players.length ∧ ctx.crypto.admitted (Iroha.Isi.Game.joined ctx s who a) = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -17433,6 +17489,7 @@
    "model": "Iroha.Isi.Game.openSession",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for OpenGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"
@@ -17471,6 +17528,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.OpenArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.openSession ctx who a).run w = Except.ok ((), w') →\n    w.ledger.account who = true ∧\n      Iroha.Isi.Game.rulesOk ctx a = true ∧\n        (a.stake ≠ 0 → ∃ scale, Iroha.Isi.Game.payoutCapacity a.stake a.manifest.maxPlayers scale = true)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.openSession_stock",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.OpenArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.openSession ctx who a).run w = Except.ok ((), w') →\n    a.manifest.profile = ctx.crypto.stockProfile →\n      a.stake ≠ 0 → a.manifest.payout = Iroha.Isi.Game.PayoutPolicy.equalWinnersOrRefund ∧ ctx.entryAsset = some a.asset",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -17675,6 +17746,16 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
+    "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
+    "crates/iroha_data_model/src/game.rs::fn validate_for_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn gameplay_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn game_custody_account_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
     "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
@@ -17711,10 +17792,35 @@
      "id": "Iroha.Isi.Game.settle_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions id = some s ∧\n        (s.phase = Iroha.Isi.Game.Phase.proof ∨\n            s.phase = Iroha.Isi.Game.Phase.commit ∨ s.phase = Iroha.Isi.Game.Phase.reveal) ∧\n          p.statement.session = s.id ∧\n            p.statement.network = s.network ∧\n              p.statement.dispute = s.disputeRoot ∧\n                p.statement.roster = s.rosterHash ∧\n                  p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧\n                    ctx.crypto.verifyHistory p s.manifest o (Iroha.Isi.Game.historyOf s) = true",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') →\n    ∃ s,\n      w.fam.sessions id = some s ∧\n        (s.phase = Iroha.Isi.Game.Phase.proof ∨\n            s.phase = Iroha.Isi.Game.Phase.commit ∨ s.phase = Iroha.Isi.Game.Phase.reveal) ∧\n          p.statement.session = s.id ∧\n            p.statement.network = s.network ∧\n              p.statement.dispute = s.disputeRoot ∧\n                p.statement.roster = s.rosterHash ∧\n                  p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧\n                    Iroha.Isi.Game.verifiedHistory ctx.crypto s p o = true",
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settle_stock",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {id : Nat} {p : Iroha.Isi.Game.Proof} {o : Iroha.Isi.Game.Outcome}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)},\n  (Iroha.Isi.Game.settle ctx id p o).run w = Except.ok ((), w') →\n    ∀ {s : Iroha.Isi.Game.Session},\n      w.fam.sessions id = some s →\n        s.profile = ctx.crypto.stockProfile →\n          ctx.crypto.stockWallet ctx.relayer = true ∧ s.pending = none ∧ ctx.crypto.verifyStockReplay p s o = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Game.settle_entry_asset",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.Game.Ctx A) (asset : Option Iroha.AssetDefId) (id : Nat) (p : Iroha.Isi.Game.Proof)\n  (o : Iroha.Isi.Game.Outcome) (w : Iroha.World (Iroha.Isi.Game.State A)),\n  (Iroha.Isi.Game.settle\n          { height := ctx.height, network := ctx.network, crypto := ctx.crypto, kernel := ctx.kernel,\n            relayer := ctx.relayer, entryAsset := asset }\n          id p o).run\n      w =\n    (Iroha.Isi.Game.settle ctx id p o).run w",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -17762,7 +17868,7 @@
      "id": "Iroha.Isi.Game.stakeItem_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.ItemArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.stakeItem ctx who a).run w = Except.ok (u, w') ↔\n    ∃ s slot i,\n      w.fam.sessions a.id = some s ∧\n        Iroha.Isi.Game.seatOf s who = some slot ∧\n          Iroha.Isi.Game.Passed (Iroha.Isi.Game.itemGuards ctx w.ledger s slot a) ∧\n            w.fam.nft.items a.nft = some i ∧\n              Iroha.Isi.Game.Passed\n                  (Iroha.Isi.Game.reserveGuards ctx w.ledger w.fam.nft who s.id Iroha.Isi.Game.NftPurpose.gameWager\n                    [(a.nft, ctx.crypto.metadataHash i.content)]) ∧\n                Iroha.Isi.Game.Admission.valid ctx.crypto.sizes (Iroha.Isi.Game.wagered ctx s slot a i).admission =\n                    true ∧\n                  Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.wagerWorld ctx s who a i w).fam\n                      (Iroha.Isi.Game.wagered ctx s slot a i) ∧\n                    w' =\n                      have __src := Iroha.Isi.Game.wagerWorld ctx s who a i w;\n                      { ledger := __src.ledger, authz := __src.authz,\n                        fam :=\n                          Iroha.Isi.Game.stored (Iroha.Isi.Game.wagerWorld ctx s who a i w).fam\n                            (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.wagered ctx s slot a i)) }",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.Game.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Game.ItemArgs}\n  {w w' : Iroha.World (Iroha.Isi.Game.State A)} {u : Unit},\n  (Iroha.Isi.Game.stakeItem ctx who a).run w = Except.ok (u, w') ↔\n    ∃ s slot i,\n      w.fam.sessions a.id = some s ∧\n        Iroha.Isi.Game.seatOf s who = some slot ∧\n          Iroha.Isi.Game.Passed (Iroha.Isi.Game.itemGuards ctx w.ledger s slot a) ∧\n            w.fam.nft.items a.nft = some i ∧\n              Iroha.Isi.Game.Passed\n                  (Iroha.Isi.Game.reserveGuards ctx w.ledger w.fam.nft who s.id Iroha.Isi.Game.NftPurpose.gameWager\n                    [(a.nft, ctx.crypto.metadataHash i.content)]) ∧\n                ctx.crypto.admitted (Iroha.Isi.Game.wagered ctx s slot a i) = true ∧\n                  Iroha.Isi.Game.Savable ctx (Iroha.Isi.Game.wagerWorld ctx s who a i w).fam\n                      (Iroha.Isi.Game.wagered ctx s slot a i) ∧\n                    w' =\n                      have __src := Iroha.Isi.Game.wagerWorld ctx s who a i w;\n                      { ledger := __src.ledger, authz := __src.authz,\n                        fam :=\n                          Iroha.Isi.Game.stored (Iroha.Isi.Game.wagerWorld ctx s who a i w).fam\n                            (Iroha.Isi.Game.sealed ctx (Iroha.Isi.Game.wagered ctx s slot a i)) }",
      "location": null,
      "axioms": [
       "Quot.sound",

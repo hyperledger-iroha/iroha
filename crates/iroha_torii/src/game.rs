@@ -1,4 +1,6 @@
 //! Public bounded discovery of application-independent deterministic game sessions.
+pub(crate) mod proof;
+
 use crate::{Error, SharedAppState};
 use axum::{
     http::StatusCode,
@@ -81,6 +83,16 @@ fn execution_transport_ready(app: &SharedAppState) -> bool {
 /// Compiled application profiles and generic lifecycle limits bound to this network.
 pub fn capabilities(app: &SharedAppState) -> Response {
     let transport_ready = execution_transport_ready(app);
+    // Public sizing hints only. Never project sessions, subscription limits,
+    // live traffic counters or per-user data from the operator status API.
+    #[cfg(all(feature = "app_api", feature = "connect"))]
+    let (enabled, (frame, buffer)) = (app.connect_enabled, app.connect_bus.frame_limits());
+    #[cfg(not(all(feature = "app_api", feature = "connect")))]
+    let (enabled, (frame, buffer)) = (false, (0usize, 0usize));
+    let connect_transport = norito::json!({
+        "enabled": enabled,
+        "policy": {"frame_max_bytes":frame,"session_buffer_max_bytes":buffer}
+    });
     let view = app.state.view();
     let profiles = iroha_core_privacy::execution_proofs::compiled_execution_profiles_v1();
     crate::utils::JsonBody(norito::json!({
@@ -88,6 +100,7 @@ pub fn capabilities(app: &SharedAppState) -> Response {
         "fee_asset_id":(view.nexus().fees.fee_asset_id),
         "enabled":true,"native_game_sessions":true,"profiles":profiles,
         "execution_transport_ready":transport_ready,
+        "connect_transport":connect_transport,
         "max_participants":32,"max_input_bytes":4096,"max_participant_data_bytes":4096,
         "max_application_parameter_bytes":65536,"max_batch_ticks":256,"max_ticks":1_000_000,"max_batches":4096,"max_retained_input_bytes":4_194_304,
         "wallet_funds_required_only_for_entry":true,"stake_balance_scope":"Global","payout_claims":true,"max_item_stakes_per_slot":1,"item_tie_policy":"return_to_original_owners",

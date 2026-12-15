@@ -3,6 +3,7 @@ import Iroha.Isi.Game.SoundPlay
 /-! Entry funding, awards, refunds and claims preserve the family invariant. -/
 
 namespace Iroha.Isi.Game
+variable {caller : AccountId} {entryAsset : Option AssetDefId}
 variable {A : Type} {c : Crypto} {net : Nat} {k : Kernel A}
 
 theorem Sound.key {w : World (State A)} (h : Sound c net w) {i : Nat} {s : Session}
@@ -39,7 +40,7 @@ theorem Sound.safe_source {w : World (State A)} (h : Sound c net w) {i : Nat} {s
 /-- Entry funding adds exactly the stake to the session's custody and touches no other custody. -/
 theorem Funded.sound {h : Nat} {s : Session} {who : AccountId} {w m : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w) (hs : w.fam.sessions s.id = some s)
-    (hne : who ≠ s.custody) (hf : Funded ⟨h, net, c, k⟩ s who w m) :
+    (hne : who ≠ s.custody) (hf : Funded ⟨h, net, c, k, caller, entryAsset⟩ s who w m) :
     m.fam.sessions = w.fam.sessions ∧ m.fam.custodyOf = w.fam.custodyOf ∧
     m.ledger.amount (custodyKey s) = s.liability + s.stake ∧
     ∀ j u, w.fam.sessions j = some u → j ≠ s.id →
@@ -72,7 +73,7 @@ theorem Funded.sound {h : Nat} {s : Session} {who : AccountId} {w m : World (Sta
 
 theorem joinSession_sound {h : Nat} {who : AccountId} {a : JoinArgs} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (joinSession ⟨h, net, c, k⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (joinSession ⟨h, net, c, k, caller, entryAsset⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, m, hs, hg, hf, _, rfl⟩ := joinSession_ok.1 hr
   have hs' := rooted_lookup hS hs
   simp only [joinGuards, List.cons_append, passed_cons, beq_iff_eq, bne_iff_ne] at hg
@@ -89,7 +90,7 @@ theorem joinSession_sound {h : Nat} {who : AccountId} {a : JoinArgs} {w w' : Wor
 theorem PaidOut.sound {h : Nat} {s t : Session} {rs : List Nat} {rf : Bool}
     {w m : World (State A)} (hk : k.Clean c net) (hS : Sound c net w)
     (hs : w.fam.sessions s.id = some s) (hph : s.phase.closed = false)
-    (hp : PaidOut ⟨h, net, c, k⟩ s rs rf w t m) :
+    (hp : PaidOut ⟨h, net, c, k, caller, entryAsset⟩ s rs rf w t m) :
     m.fam.sessions = w.fam.sessions ∧ m.fam.custodyOf = w.fam.custodyOf ∧
     t.id = s.id ∧ t.custody = s.custody ∧ t.asset = s.asset ∧ t.stake = s.stake ∧
     t.players = s.players ∧

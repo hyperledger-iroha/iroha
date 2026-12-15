@@ -333,6 +333,15 @@ read returns a public book head and configuration. The `bundle` read is restrict
 to the sponsor. These reads report local committed observations. Independently
 verify the certified block history, transaction inclusion and receipt certificates.
 
+`Client::private_swap_committee_v1` validates four distinct endpoints before
+dispatch, encodes the request once and signs each POST with its own nonce.
+Supply only the authenticated roster for the local leg. The call joins all
+workers and returns replies in roster order. The caller verifies signer
+identities and certificates. A failed call can leave votes at some members.
+Neither API replays a failed POST. An HTTP refusal carries a redacted
+`PrivateSwapHttpError`. HTTP 429 indicates pressure and cannot count as a
+protocol refusal.
+
 The coordinator reconstructs the manifest from the signed availability addresses,
 expected delta digests and shared proof. Each committee receives only its own
 restricted leg. Each local auditor checks its exact payload before approval. A
@@ -395,6 +404,25 @@ The checks cover 24 timed fees and 32 signed transactions including the eight
 book registrations from setup. Each `BCK26_DLMM_MEMBER_V1` time uses the same
 start. Orders finalized at one height share the check of that height. No
 shared-book contention or atomicity across orders is implied.
+
+`priced_dlmm_pipelined_eight` dispatches the same eight orders but permits two
+concurrent proof sets. A worker releases its slot before custody requests.
+Queueing counts in both measurements. The driver checks that all eight orders
+were dispatched before the first set finished and that the requested peak of
+eight or two overlapping proof intervals actually occurred.
+`BCK26_DLMM_WORK_V1` gives slot entry and completion of both audit approvals
+on the batch clock. On macOS, `BCK26_DLMM_DRIVER_V1` gives cumulative driver CPU
+time and peak resident bytes at dispatch, Prepare and completion. Peak memory
+includes setup. Both resources exclude the validator processes.
+
+`priced::contention::priced_dlmm_shared_predecessor` instead sends two funded
+orders sharing the book and payment predecessors. In each committee three
+members receive A first and the fourth receives B first. It checks individual
+signatures, conflicting and stale Prepare refusals, Commit eligibility and
+the single winner's receipt and ledger effects. The test requires HTTP 400 and the public code
+`private_settlement_phase_rejected`. This uniform refusal cannot
+identify which shared resource caused rejection. The test measures ordered
+conflict handling.
 
 The live finality check allows up to five seconds per peer for an incomplete
 stdout prefix to acquire the application line. This time stays inside the

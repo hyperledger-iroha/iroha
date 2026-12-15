@@ -88,8 +88,8 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
     # The prepare filter against the current view instead of the resumed one.
     (MAIN, "_73 = &_31;", "_73 = &_42;"),
     # The re-sign gated on the proposal signature.
-    (MAIN, "_74 = copy (_2.8: std::option::Option<types::Signature>);",
-     "_74 = copy (_2.6: std::option::Option<types::Signature>);"),
+    (MAIN, "_75 = &(_2.8: std::option::Option<types::signatures::IndividualWire>);",
+     "_75 = &(_2.6: std::option::Option<types::signatures::IndividualWire>);"),
     # The kept Prepare read from another record field.
     (MAIN, "_71 = copy (_2.7: std::option::Option<safety::RecordedVote>);",
      "_71 = copy (_2.5: std::option::Option<safety::RecordedVote>);"),
@@ -98,7 +98,7 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
     # A mutable borrow of the record.
     (MAIN, "_40 = &_2;", "_40 = &mut _2;"),
     # The record copied instead of moved into `safety`.
-    (MAIN, "_81 = move _2;", "_81 = copy _2;"),
+    (MAIN, "_82 = move _2;", "_82 = copy _2;"),
     # An unknown callee for `timeout_view`.
     (MAIN, "_39 = SafetyRecord::timeout_view(move _40)", "_39 = SafetyRecord::frob(move _40)"),
     # A raw pointer to a Core field.
@@ -108,8 +108,8 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
     (closure(5), "_9 = machine::sync::<impl Core>::want(copy _16, move _10, move _11, move _12)",
      "_9 = propose::<impl Core>::propose(copy _16)"),
     # A call after the restoration writes that reaches the signer state.
-    (MAIN, "_96 = machine::sync::<impl Core>::want(copy _1, move _97, move _98, copy _93)",
-     "_96 = votes::<impl Core>::try_prepare(copy _1, move _97, move _98, copy _93)"),
+    (MAIN, "_97 = machine::sync::<impl Core>::want(copy _1, move _98, move _99, copy _94)",
+     "_97 = votes::<impl Core>::try_prepare(copy _1, move _98, move _99, copy _94)"),
     # The rebuilt timeout's view replaced by a constant.
     (closure(2), "_4 = copy (_2.0: u64);", "_4 = const 0_u64;"),
 ])

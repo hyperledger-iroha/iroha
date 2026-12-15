@@ -62,85 +62,11 @@ pub const PUBLIC_KEY_LEN: usize = 48;
 /// Length of a compressed consensus signature or aggregate signature (G2).
 pub const SIGNATURE_LEN: usize = 96;
 
-/// `TAG_SIG` of `specs/sumeragi.md` §3.1.
-const TAG_SIG: &[u8] = b"sumeragi/sig";
-/// Statement tag of the RS16 availability manifest and rows (`specs/sumeragi.md` §12.8).
-const TAG_AVAILABILITY_SIGN: &[u8] = b"sumeragi/availability/sign";
-/// `TAG_SIG ‖ kind ‖ I ‖ be64(epoch) ‖ epoch_context`.
-const SIG_PREFIX_LEN: usize = TAG_SIG.len() + 1 + 32 + 8 + 32;
-/// Offset of the `enc(hq)` discriminant in a timeout preimage.
-const TIMEOUT_HQ_OFFSET: usize = SIG_PREFIX_LEN + 8 + 8;
-
-/// One row of the consensus allowlist (`specs/sumeragi.md` §1 item 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ConsensusContext {
-    /// `prop_preimage`: `TAG_SIG ‖ 0x01`, 165 bytes.
-    Proposal,
-    /// `vote_preimage(0x02, …)`: `TAG_SIG ‖ 0x02`, 165 bytes.
-    Prepare,
-    /// `vote_preimage(0x03, …)`: `TAG_SIG ‖ 0x03`, 165 bytes (frozen, `specs/sumeragi.md` §3.3.1).
-    Commit,
-    /// `tmo_preimage(…, None)`: `TAG_SIG ‖ 0x04`, 102 bytes with byte 101 = `0x00`.
-    TimeoutWithoutHighQc,
-    /// `tmo_preimage(…, Some(hq))`: `TAG_SIG ‖ 0x04`, 110 bytes with byte 101 = `0x01`.
-    TimeoutWithHighQc,
-    /// `echo_preimage`: `TAG_SIG ‖ 0x05`, 101 bytes.
-    Echo,
-    /// RS16 `statement(0)`: `"sumeragi/availability/sign" ‖ 0x00`, 179 bytes.
-    AvailabilityManifest,
-    /// RS16 `statement(1) ‖ be32(i) ‖ be32(len) ‖ row_hash`: `… ‖ 0x01`, 219 bytes.
-    AvailabilityRow,
-}
-
-impl ConsensusContext {
-    /// Every allowlist row, in table order.
-    pub const ALL: [Self; 8] = [
-        Self::Proposal,
-        Self::Prepare,
-        Self::Commit,
-        Self::TimeoutWithoutHighQc,
-        Self::TimeoutWithHighQc,
-        Self::Echo,
-        Self::AvailabilityManifest,
-        Self::AvailabilityRow,
-    ];
-
-    /// The row that `preimage` matches exactly, or `None` if it is not allowlisted.
-    #[must_use]
-    pub fn of_preimage(preimage: &[u8]) -> Option<Self> {
-        if let Some(rest) = preimage.strip_prefix(TAG_SIG) {
-            let context = match (rest.first().copied()?, preimage.len()) {
-                (0x01, 165) => Self::Proposal,
-                (0x02, 165) => Self::Prepare,
-                (0x03, 165) => Self::Commit,
-                (0x04, 102) if preimage[TIMEOUT_HQ_OFFSET] == 0x00 => Self::TimeoutWithoutHighQc,
-                (0x04, 110) if preimage[TIMEOUT_HQ_OFFSET] == 0x01 => Self::TimeoutWithHighQc,
-                (0x05, 101) => Self::Echo,
-                _ => return None,
-            };
-            return Some(context);
-        }
-        let rest = preimage.strip_prefix(TAG_AVAILABILITY_SIGN)?;
-        match (rest.first().copied()?, preimage.len()) {
-            (0x00, 179) => Some(Self::AvailabilityManifest),
-            (0x01, 219) => Some(Self::AvailabilityRow),
-            _ => None,
-        }
-    }
-
-    /// The exact preimage length of this row.
-    #[must_use]
-    pub const fn preimage_len(self) -> usize {
-        match self {
-            Self::Proposal | Self::Prepare | Self::Commit => 165,
-            Self::TimeoutWithoutHighQc => 102,
-            Self::TimeoutWithHighQc => 110,
-            Self::Echo => 101,
-            Self::AvailabilityManifest => 179,
-            Self::AvailabilityRow => 219,
-        }
-    }
-}
+pub use crate::consensus_signatures::ConsensusContext;
+#[cfg(test)]
+use crate::consensus_signatures::{
+    SIG_PREFIX_LEN, TAG_AVAILABILITY_SIGN, TAG_SIG, TIMEOUT_HQ_OFFSET,
+};
 
 /// `m = SHA-256(P)` of an allowlisted consensus preimage `P`.
 ///

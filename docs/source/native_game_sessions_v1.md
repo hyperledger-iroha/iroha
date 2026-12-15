@@ -56,6 +56,14 @@ TODO: Before activation, publish and select new governed definitions for the var
 
 `GameSessionEventV1` carries session id, revision, phase, selected dispute root and exact per-slot payout claims. Full records retain the manifest, participants, checkpoint, forced history, liability, payout claims and terminal outcome; public summaries expose the outstanding liability and claims too. Invitation sessions are omitted from discovery; their direct ledger records remain publicly verifiable.
 
+### Proving a single session
+
+On a Global chain with the keyed State commitment, `GET /v1/games/sessions/{session_id}/proof` returns the original session at the current certified execution. Use the same hexadecimal session hash as the direct read. The route accepts no query parameters. It follows the same by-id visibility for public and invitation sessions, including any deployment API-token requirement. It requires no account signature or ledger-wide read grant. All other State rows remain subject to their existing permissions.
+
+Use `Accept: application/x-norito` for a canonical `KeyedStateRowsV1` frame or `Accept: application/json` for its JSON representation. Torii applies heavy-query admission, memory and egress limits and returns `Cache-Control: private, no-store`. An unknown session returns 404. An unsupported commitment profile such as LtHash16, a missing original execution, or a changed cut during proof acquisition returns 503. A direct record cannot substitute for an unavailable proof.
+
+The client independently authenticates the block at the returned height and selects its pinned State schema. For PQ settlement the client must first verify the complete PQ finality prefix for that decision. Call `KeyedStateRowsV1::verify` with exactly one `StateKeyV1` whose table is `world.game_sessions` and whose key is the bare Norito encoding of the requested `Hash` (32 bytes). Require a present value, decode the exact bare `GameSessionRecordV1`, and check its network and session id. This establishes the record at that decision. The client must separately enforce any freshness or settlement conditions.
+
 Private admission uses `GameAccessV1::Invite(PublicKey)`. The invitation key signs a digest of session id, paying wallet, input key and participant data. The wallet separately signs its stake transaction. A disclosed invitation signature cannot be reused by another wallet or with substituted input authority. Applications may distribute the invitation key in a URL fragment; it has no wallet-spending power.
 
 ## Explicit indivisible item stakes

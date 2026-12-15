@@ -67,8 +67,10 @@ impl PreparedStartup {
         genesis: Option<GenesisBlock>,
     ) -> ReportResult<Self, StartError> {
         // Before any process-wide reservation, so a refused build leaves nothing to clean up.
-        let pairing = iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry();
-        refuse_unsupported_consensus_pairing(pairing)?;
+        if config.common.key_pair.algorithm() == iroha_crypto::Algorithm::BlsNormal {
+            let pairing = iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry();
+            refuse_unsupported_consensus_pairing(pairing)?;
+        }
         let nts_reservation = iroha_core::time::reserve(iroha_core::time::Params::from(
             &config.nts,
         ))

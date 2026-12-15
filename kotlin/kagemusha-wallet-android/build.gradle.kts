@@ -127,6 +127,7 @@ dependencies {
     implementation(libs.serialization.json) // Fold telemetry reading only.
     coreLibraryDesugaring(libs.desugar.jdk.libs)
     testImplementation(kotlin("test"))
+    testImplementation(libs.bcprov) // Verify ML-DSA enrollment and exchange vectors on the JVM.
     testImplementation(libs.coroutines.core.jvm)
     testImplementation(libs.junit.params)
     testRuntimeOnly(libs.junit.jupiter.engine)

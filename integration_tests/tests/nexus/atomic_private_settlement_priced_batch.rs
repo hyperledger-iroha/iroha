@@ -1,7 +1,10 @@
 //! Eight concurrent two-leg swaps on one ledger. Each uses a separate book,
 //! note pools, two real APZ1 payment proofs and one linked APX1 price proof.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use super::{
     fixtures::{BATCH_SIZE, Case},
@@ -93,7 +96,9 @@ struct Prepared {
     barrier: PricedPrepareBarrierV1,
     successor: SwapPoolHeadV1,
     dispatched: Duration,
+    started: Duration,
     proved: Duration,
+    approved: Duration,
     prepared: Duration,
 }
 
@@ -102,6 +107,7 @@ fn certify(
     sponsor: &Client,
     committees: &[CommitteeEndpoints],
     start: Instant,
+    slot: &Mutex<()>,
 ) -> Result<Prepared> {
     let dispatched = start.elapsed();
     let Case {
@@ -118,10 +124,16 @@ fn certify(
         committees[0].authority.digest()?,
         committees[1].authority.digest()?,
     ];
-    let evidence = prove_exchange(&terms, &intent, &legs, authority, market)?;
-    let proved = start.elapsed();
+    // The shared clock includes queueing. Release the proving slot before
+    // any committee I/O so the next order can progress during certification.
+    let (started, evidence, proved) = {
+        let _permit = slot.lock().map_err(|_| eyre!("prover worker panicked"))?;
+        let started = start.elapsed();
+        let evidence = prove_exchange(&terms, &intent, &legs, authority, market)?;
+        (started, evidence, start.elapsed())
+    };
     ensure!(evidence.pending.root() == evidence.successor.root.into_bytes());
-    let barrier = prepare(
+    let requests = prepare_requests(
         sponsor,
         committees,
         &legs,
@@ -130,6 +142,8 @@ fn certify(
         &registration.config,
         &evidence,
     )?;
+    let approved = start.elapsed();
+    let barrier = certify_requests(sponsor, committees, &requests)?;
     Ok(Prepared {
         proofs: [
             Hash::new(&evidence.local[0].apz_proof),
@@ -146,7 +160,9 @@ fn certify(
         barrier,
         successor: evidence.successor,
         dispatched,
+        started,
         proved,
+        approved,
         prepared: start.elapsed(),
     })
 }
@@ -284,7 +300,41 @@ fn authenticate(
     Ok(checks)
 }
 
-fn execute(
+/// Half-open proving intervals must fit the assigned slots. The unconstrained
+/// run also requires eight actual overlapping proof constructions.
+fn check_schedule<const WIDTH: usize>(times: &[(Duration, Duration, Duration)]) -> Result<()> {
+    ensure!(WIDTH > 0 && WIDTH <= BATCH_SIZE && times.len() == BATCH_SIZE);
+    for (i, &(dispatch, begin, end)) in times.iter().enumerate() {
+        ensure!(dispatch <= begin && begin < end, "invalid proof clock");
+        for &(_, other_begin, other_end) in times.iter().skip(i + WIDTH).step_by(WIDTH) {
+            ensure!(
+                end <= other_begin || other_end <= begin,
+                "concurrent work in one slot"
+            );
+        }
+    }
+    let first_end = times.iter().map(|t| t.2).min();
+    ensure!(
+        times.iter().map(|t| t.0).max() < first_end,
+        "the eight requests did not overlap"
+    );
+    let peak = times
+        .iter()
+        .map(|&(_, instant, _)| {
+            times
+                .iter()
+                .filter(|&&(_, begin, end)| begin <= instant && instant < end)
+                .count()
+        })
+        .max();
+    ensure!(
+        peak == Some(WIDTH),
+        "requested proof concurrency was not observed"
+    );
+    Ok(())
+}
+
+fn execute<const WIDTH: usize>(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     shape: TopologyShape,
@@ -331,15 +381,24 @@ fn execute(
     let opening = sponsor_nexus_fee_balance(&sponsor)?;
     // Keep sealed evidence on its own worker. All eight Prepare operations
     // use the same committed cut, before the first registration advances it.
+    let slots = [const { Mutex::new(()) }; WIDTH];
+    #[cfg(target_os = "macos")]
+    let initial = component_process_usage_v1()?;
     let start = Instant::now();
-    let swaps = wave(cases, |case| certify(case, &sponsor, &committees, start))
-        .wrap_err("prove and prepare eight swaps")?;
+    let swaps = wave(cases.into_iter().enumerate().collect(), |(index, case)| {
+        certify(case, &sponsor, &committees, start, &slots[index % WIDTH])
+    })
+    .wrap_err("prove and prepare eight swaps")?;
     require_distinct_proofs(swaps.iter().map(|swap| swap.proofs))?;
     let prepared = start.elapsed();
-    ensure!(
-        swaps.iter().map(|s| s.dispatched).max() < swaps.iter().map(|s| s.proved).min(),
-        "the eight proof requests did not overlap"
-    );
+    #[cfg(target_os = "macos")]
+    let at_prepare = component_process_usage_v1()?;
+    check_schedule::<WIDTH>(
+        &swaps
+            .iter()
+            .map(|s| (s.dispatched, s.started, s.proved))
+            .collect::<Vec<_>>(),
+    )?;
     eprintln!("DLMM batch prepared in {prepared:?}");
     let registrations = apply_wave(
         &sponsor,
@@ -417,6 +476,8 @@ fn execute(
         start,
     )?;
     let verified = start.elapsed();
+    #[cfg(target_os = "macos")]
+    let finished = component_process_usage_v1()?;
     for (i, (swap, receipt)) in swaps.iter().zip(&receipts).enumerate() {
         let (anchor, checked) = checks
             .get(&receipt.finalized_at.height)
@@ -439,6 +500,26 @@ fn execute(
             checked.as_micros()
         );
     }
+    for (i, swap) in swaps.iter().enumerate() {
+        ensure!(swap.proved < swap.approved && swap.approved < swap.prepared);
+        eprintln!(
+            "BCK26_DLMM_WORK_V1 index={i} slots={WIDTH} entered_us={} approved_us={}",
+            swap.started.as_micros(),
+            swap.approved.as_micros()
+        );
+    }
+    // RUSAGE_SELF covers all driver threads, excluding validator processes.
+    // The RSS high-water marks include setup, so report the initial reading.
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "BCK26_DLMM_DRIVER_V1 cpu_start_ns={} cpu_prepared_ns={} cpu_end_ns={} rss_start_bytes={} rss_prepared_bytes={} rss_end_bytes={}",
+        initial.cpu_ns()?,
+        at_prepare.cpu_ns()?,
+        finished.cpu_ns()?,
+        initial.max_rss_bytes,
+        at_prepare.max_rss_bytes,
+        finished.max_rss_bytes
+    );
     eprintln!(
         "BCK26_DLMM_BATCH_V1 swaps={BATCH_SIZE} peers=12 visits=4 apz=16 apx=8 carriers=32 fees=24 locks=144 roots=16 nullifiers=32 outputs=48 prepared_us={} registered_us={} voted_us={} locked_us={} observed_us={} verified_us={}",
         prepared.as_micros(),
@@ -513,13 +594,43 @@ fn eight_swaps_require_the_whole_payment_transition() -> Result<()> {
 #[test]
 #[ignore = "eight simultaneous swaps, 24 real STARKs and 12 validator processes"]
 fn priced_dlmm_concurrent_eight() -> Result<()> {
+    priced_batch::<BATCH_SIZE>()
+}
+
+#[test]
+#[ignore = "eight dispatched swaps sharing two proving slots and twelve validators"]
+fn priced_dlmm_pipelined_eight() -> Result<()> {
+    priced_batch::<2>()
+}
+
+#[test]
+fn proving_slots_require_actual_overlap_without_overbooking() -> Result<()> {
+    let tick = Duration::from_micros;
+    let mut intervals = (0..8)
+        .map(|i| (tick(0), tick(i / 2), tick(i / 2 + 1)))
+        .collect::<Vec<_>>();
+    check_schedule::<2>(&intervals)?;
+    ensure!(check_schedule::<8>(&intervals).is_err());
+    ensure!(check_schedule::<2>(&intervals[..7]).is_err());
+    intervals.swap(0, 6);
+    check_schedule::<2>(&intervals)?;
+    intervals[0].0 = tick(1);
+    ensure!(check_schedule::<2>(&intervals).is_err());
+    intervals.fill((tick(0), tick(1), tick(2)));
+    ensure!(check_schedule::<2>(&intervals).is_err());
+    check_schedule::<8>(&intervals)?;
+    Ok(())
+}
+
+fn priced_batch<const WIDTH: usize>() -> Result<()> {
+    const { assert!(WIDTH > 0 && WIDTH <= BATCH_SIZE) };
     std::thread::Builder::new()
         .name("priced-eight".into())
         .stack_size(TEST_STACK_BYTES)
         // Twelve local validators share the host with the client prover pool.
         // Budget one global Rayon worker per node without changing the policy,
         // proof profile, committee sizes, cadence or settlement limits.
-        .spawn(|| priced_network("bck26-priced-eight".into(), 1, execute))?
+        .spawn(|| priced_network("bck26-priced-eight".into(), 1, execute::<WIDTH>))?
         .join()
         .map_err(|_| eyre!("priced batch worker panicked"))?
 }

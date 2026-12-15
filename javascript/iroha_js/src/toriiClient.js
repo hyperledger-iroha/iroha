@@ -10987,7 +10987,8 @@ export class ToriiClient {
     return ToriiClient._requireNonEmptyString(assetDefinitionId, "assetDefinitionId");
   }
 
-  static _validateFeeQuoteForDraft(
+  /** Validate a detached quote against the locally selected draft, including the debit source. */
+  static validateFeeQuoteForDraft(
     payloadOrDraft,
     quote,
     context = "fee quote response",

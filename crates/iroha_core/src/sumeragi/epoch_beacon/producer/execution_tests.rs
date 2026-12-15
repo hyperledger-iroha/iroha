@@ -556,14 +556,7 @@ fn assert_no_demand_at_next_height(chain: &CertifiedTestChain) {
     }
     let context = context(chain);
     let applied = (chain.height(), context.parent_hash);
-    let key: [u8; 48] = chain.validators()[0]
-        .0
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&chain.validators()[0].0).unwrap();
     let mut producer = NativeBeaconProducer::new(chain.instance(), Some(key), None);
     assert!(
         producer

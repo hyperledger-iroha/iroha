@@ -654,6 +654,12 @@ Lane observations do not confer finality.
 
 ### KAGEMUSHA wallet peer transports
 
+The experimental [Spartan ML-DSA exchange](../specs/kagemusha_spartan_pq.md)
+uses `KagemushaSpartanPqWalletV1` with an installed Spartan owner and
+hardware-backed Android endorsement key. Both endpoints must explicitly
+select its bounded Norito records. It does not change the ordinary wallet
+transport or the cryptographic assumptions of the monetary proof.
+
 `KagemushaWalletWorkerMetricsV1.snapshot()` exposes an immutable, oldest-first
 32-record diagnostic ring with cumulative completion and eviction counts. Its
 process-local monotonic microseconds separate permit waiting, worker startup,

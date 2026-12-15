@@ -65,54 +65,54 @@ theorem step_final {w v : World (State A)} (h : Step c net k w v) {i : Nat} {o :
     (ho : w.fam.sessions i = some o) (hc : o.phase.closed = true) :
     ∃ s, v.fam.sessions i = some s ∧ Final o s := by
   cases h with
-  | openS h who a hr =>
+  | openS h who _ a hr =>
     obtain ⟨_, sc, _, _, _, hv, rfl⟩ := openSession_ok.1 hr
     exact stored_final hv (by exact ho) hc
-  | join h who a hr =>
+  | join h who _ a hr =>
     obtain ⟨s, m, _, _, hf, hv, rfl⟩ := joinSession_ok.1 hr
     exact stored_final hv (by rw [← ho, ← funded_sessions hf]; rfl) hc
-  | item h who a hr =>
+  | item h who _ a hr =>
     obtain ⟨s, sl, it, _, _, _, _, _, _, hv, rfl⟩ := stakeItem_ok.1 hr
     exact stored_final hv (by exact ho) hc
-  | start h id hr =>
+  | start h who _ id hr =>
     obtain ⟨s, r, d, _, _, _, _, hv, rfl⟩ := start_ok.1 hr
     exact stored_final hv ho hc
-  | checkpoint h a hr =>
+  | checkpoint h who _ a hr =>
     obtain ⟨s, d, _, _, _, hv, rfl⟩ := commitCheckpoint_ok.1 hr
     exact stored_final hv ho hc
-  | challenge h id e s g hr =>
+  | challenge h who _ id e s g hr =>
     obtain ⟨s, d, _, _, _, hv, rfl⟩ := challenge_ok.1 hr
     exact stored_final hv ho hc
-  | commit h a hr =>
+  | commit h who _ a hr =>
     obtain ⟨s, d, _, _, _, hv, rfl⟩ := commitInputs_ok.1 hr
     exact stored_final hv ho hc
-  | reveal h a hr =>
+  | reveal h who _ a hr =>
     obtain ⟨s, t, _, _, _, hv, rfl⟩ := reveal_ok.1 hr
     exact stored_final hv ho hc
-  | deadline h id hr =>
+  | deadline h who _ id hr =>
     obtain ⟨s, t, _, _, _, hv, rfl⟩ := advanceDeadline_ok.1 hr
     exact stored_final hv ho hc
-  | settle h id p oc hr =>
+  | settle h who _ id p oc hr =>
     obtain ⟨s, t, m, _, _, hp, hv, rfl⟩ := settle_ok.1 hr
     refine stored_final hv ?_ hc
     show m.fam.sessions i = some o
     rw [paidOut_sessions hp]
     show (withReceipt _ w.fam p).sessions i = some o
     rw [(withReceipt_tables ..).1]; exact ho
-  | expire h id hr =>
+  | expire h who _ id hr =>
     obtain ⟨s, t, m, _, _, hp, _, hv, rfl⟩ := expire_ok.1 hr
     refine stored_final hv ?_ hc
     show m.fam.sessions i = some o
     rcases hp with ⟨_, _, rfl⟩ | ⟨_, hp⟩
     · exact ho
     · rw [paidOut_sessions hp]; exact ho
-  | claim h who a hr =>
+  | claim h who _ a hr =>
     obtain ⟨s, m, _, _, hm, hv, rfl⟩ := claim_ok.1 hr
     exact stored_final hv (by rw [movement_sessions hm]; exact ho) hc
-  | profile h id hr =>
+  | profile h who _ id hr =>
     obtain ⟨_, rfl⟩ := registerProfile_ok.1 hr
     exact ⟨o, ho, .refl o⟩
-  | verify h p hr =>
+  | verify h who _ p hr =>
     obtain ⟨_, _, _, rfl⟩ := verifyProof_ok.1 hr
     refine ⟨o, ?_, .refl o⟩
     show (withReceipt _ _ p).sessions i = some o

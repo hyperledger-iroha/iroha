@@ -16,6 +16,9 @@ pub(super) fn prepare_admission(
     participant: &GameParticipantV1,
     clauses: &[GameResourceReservationClauseV1],
 ) -> Result<PreparedGameResources, Error> {
+    if session.profile_id == stock_replay_profile_id_v1() && !clauses.is_empty() {
+        return Err(invalid("Stock does not accept equipment"));
+    }
     let requirements = crate::execution_proofs::game_resource_requirements_v1(
         &session.manifest,
         &participant.application_data,
@@ -53,7 +56,7 @@ pub(super) fn prepare_admission(
     projected.participants.push(participant.clone());
     projected.resources.extend(records.iter().cloned());
     GameAdmissionBodyV1::from_session(&projected)
-        .validate()
+        .validate_for_manifest(&projected.manifest)
         .map_err(invalid)?;
     validate_record_geometry(&projected).map_err(invalid)?;
     // Returning every resource adds terminal option payloads. Reserve their worst
@@ -112,7 +115,7 @@ pub fn validate_restored_resources(
     crate::execution_proofs::validate_game_manifest_v1(&session.manifest)
         .map_err(|error| format!("restored game manifest rejected: {error}"))?;
     validate_record_geometry(session)?;
-    GameAdmissionBodyV1::from_session(session).validate()?;
+    GameAdmissionBodyV1::from_session(session).validate_for_manifest(&session.manifest)?;
     let closed = matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled);
     if closed != session.terminal_at_height.is_some() || session.terminal_at_height == Some(0) {
         return Err("game terminal phase and height differ".into());

@@ -249,7 +249,7 @@ theorem exactCacheWins {c : Config α σ} (b : Service c) {r : Snapshot σ} {sig
 def retainedRust := "let sig = if kind == VoteKind::Prepare {
   let retained = self.safety.as_ref().filter(|record| {
     record.prepare.is_some_and(|vote| { " ++ String.intercalate " && " (retainedFields.map SignedField.rust) ++ " })
-  }).and_then(|record| record.prepare_signature);
+  }).and_then(|record| record.prepare_signature.clone());
   if let Some(signature) = retained { signature } else {
     let super::ExecState::Valid { admission } = self.exec.get(&bh)?.clone() else { return None; };
     if admission.result() != result { return None; }
@@ -264,7 +264,7 @@ def retainedRust := "let sig = if kind == VoteKind::Prepare {
           kind: signing_kind, height: self.height, view: self.view, error, });
         #[cfg(sumeragi_mutation = \"MS54\")] { crate::types::Signature([0; crate::types::SIGNATURE_LEN]) }
         #[cfg(not(sumeragi_mutation = \"MS54\"))] return None; } };
-    self.safety.as_mut()?.prepare_signature = Some(signature);
+    self.safety.as_mut()?.prepare_signature = Some(signature.clone());
     #[cfg(not(sumeragi_mutation = \"MS23\"))] self.persist(); signature } }"
 
 def defaultSignerRust := "fn sign_prepare(&self,
@@ -283,10 +283,10 @@ def prepareRules := [
     self.0.check(request) }"),
   ("verifyPrepareSignature", "pub fn prepare_signature_verifies(&self, crypto: &dyn Crypto) -> bool {
     if cfg!(sumeragi_mutation = \"MS73\") { return true; }
-    match (self.prepare, self.prepare_signature) {
+    match (self.prepare, self.prepare_signature.as_ref()) {
       (_,None) => true, (None,Some(_)) => false,
       (Some(vote), Some(signature)) => crypto.verify(&self.key,
         &crate::preimage::vote_preimage(VoteKind::Prepare, &self.instance, &self.epoch, self.height,
-          vote.view, &vote.block_hash, &vote.result, ), &signature, ), } }")]
+          vote.view, &vote.block_hash, &vote.result, ), signature, ), } }")]
 
 end Sumeragi.DriverPrepare

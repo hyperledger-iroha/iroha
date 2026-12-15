@@ -853,7 +853,7 @@ difficulty 1..=256) are refused before solving.
 ### External wallet signers
 
 `transactionPayloadSigningHash(payloadBytes)` returns the exact 32 bytes an
-external wallet Ed25519-signs (`HashOf<TransactionPayload>`), and
+external wallet signs (`HashOf<TransactionPayload>`), and
 `finalizeSignedTransaction({ networkId, payloadBytes, signature, publicKey, authority })`
 attaches that signature, returning the canonical signed wire and the same hash
 as `hashSignedTransaction`.
@@ -886,6 +886,9 @@ NetworkId or authority differs from the session or the payload has more than
 `TRANSACTION_REVIEW_MAX_INSTRUCTIONS` (64) instructions. All rendered text goes
 through `sanitizeReviewText`, which escapes control, format (bidirectional) and
 line-separator characters as `\u{...}` and bounds the length.
+The generic review rejects `SettleGameSessionV1` and `ClaimGamePayoutV1`
+even in mixed instruction lists.
+Use the dedicated wallet review described under [Stock settlement](#stock-settlement).
 
 `ToriiClient.submitTransactionAndWait` treats an HTTP 409 `already_committed`
 or `already_enqueued` rejection of the same signed bytes as success of the
@@ -5775,6 +5778,28 @@ consensus recovery and proof-derived outcomes are application-independent. The
 closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
+Stock requires a dedicated ML-DSA-65 gameplay key, distinct from the ML-DSA-65
+spending authority. Every `SignedGameCheckpointV1` includes a final `replay`
+field. Stock signs the length-delimited network, manifest, admission, checkpoint
+and replay with `stockCheckpointDigestV1`. Replay controls are in tick order and
+then slot order, with zero for removed slots. Other profiles supply an empty
+array. All signatures in a certificate must use one suite.
+
+For browser game transactions, include the approval's opaque `nativeIdentity`
+and the inspected Torii `baseUrl` with `networkId`, `networkPrefix` and
+`authority` when building and validating a signable. Pass the validated
+signable to finalization. The SDK checks the inspected account against the
+transaction and the signing key.
+
+A direct browser `ClaimGamePayoutV1` also requires a separate `payoutIdentity`
+from `await torii.inspectAccountIdentity(destination)` on the same network
+and HTTPS endpoint. Use the raw typed claim as the only instruction, and
+supply the two opaque identities on both input and signable. Both accounts
+must use ML-DSA-65. The destination inspection must be less than two minutes
+old and the transaction TTL at most two minutes. An expired request requires
+a fresh inspection and draft. This only checks the wire data. Core checks
+ownership, authorization and the remaining claim at execution.
+
 The same value codecs support the separate Arena payloads `ArenaTermsV1`,
 `ArenaParticipantV1`, `GamePayoutAllocationV1` and `ArenaResultV1`. Allocation
 slots must increase strictly and amounts must be positive exact quantities.
@@ -5792,7 +5817,8 @@ const instruction = buildJoinGameSessionV1({
   session_id: reviewedSession.session_id,
   input_key: inputPublicKey,
   application_data: applicationData,
-  invitation_signature: null,
+  resources: [],
+  invitation: null,
   expected_manifest_hash: reviewedSession.manifest_hash,
   expected_asset_definition: reviewedSession.asset_definition,
   expected_stake: reviewedSession.stake,
@@ -5807,6 +5833,154 @@ preconditions and the original undeployed four-field encoding are rejected.
 When a transaction also deposits an NFT, its `StakeGameItemV1` must identify the
 same session and expected manifest. The transaction's explicit wallet fee limit
 is separate from the stake and item deposit.
+
+### Stock settlement
+
+Any ML-DSA-65 account can submit a Stock settlement, including a fee payer
+outside the roster. A native builder can derive the entire instruction value
+from the canonical finalized record with
+`deriveStockSettlementV1(sessionRecordBytes, networkPrefix)` from
+`@iroha/iroha-js/stock-settlement`. Wrap the value with
+`buildGameInstructionV1("SettleGameSessionV1", value)`. The Stock profile
+supports free play or equal stakes in the globally scoped network fee
+asset. Paid sessions split the pool among winners or refund the entrants.
+It excludes item stakes and equipment. A relayer may submit without a seat.
+Check the verified remaining balance before requesting a separate claim.
+
+The requesting app supplies **only** the unsigned transaction bytes to this
+wallet path. The wallet owns all pins and callbacks, including the exact
+session ID, XOR asset, Nexus fee cap and authority key. Read the current
+canonical `GameSessionRecordV1` from the wallet's independently authenticated
+finalized ledger view. An endpoint response or an app-provided record alone
+cannot establish finality.
+
+```js
+import {
+  approveStockSettlementV1,
+  verifyNativeStockSettlementV1,
+} from "@iroha/iroha-js/stock-settlement";
+
+const approved = await approveStockSettlementV1(payloadBytes, walletPins, {
+  readFinalizedSession: ({ networkId, sessionId }) =>
+    wallet.finalizedSessionBytes(networkId, sessionId),
+  verifySettlement: verifyNativeStockSettlementV1,
+  isCurrent: () => wallet.isCurrentRequest(requestId),
+  confirm: review => wallet.confirmStockSettlement(review),
+  signTransactionHash: ({ review }) =>
+    wallet.approvePendingStockHash(requestId, review.payloadHashHex),
+});
+```
+
+Use `verifyNativeStockFinalityV1` in the wallet's read method. Supply
+wallet-provisioned `policyBytes`, the selected `networkId`, `networkPrefix`,
+`sessionId`, and the wallet's last authenticated `previous` position.
+Only `evidenceBytes` can come from a mirror. Enforce a local freshness
+window on `creationTimeMs` and atomically retain `position` before exposing
+`sessionRecordBytes`. Keep the evidence used at approval. After submission,
+use `verifyNativeStockReceiptV1` with the same policy and selection,
+`previous` set to that approval position, `approvedEvidenceBytes`, the
+locally calculated `transactionHashHex` and new `evidenceBytes` ending
+at execution. A rejected transaction, different owner, changed award
+history or conflicting prefix cannot produce an execution receipt.
+See [the proof format](../../docs/source/stock_replay.md#sumeragi-execution-certificates)
+for the deployment and frame size limits.
+
+The pending-request method belongs to the wallet. It must match the request,
+replay the current authenticated row, check consent and consume the request
+once. The [native wallet signing API](../../crates/iroha_wallet/src/stock_signing.rs)
+rebuilds and signs the exact approved transaction. Return only the signature
+on success. No raw-digest signer should be exposed to the renderer.
+
+The Node bridge requires a matching native build. Browser wallets must bind
+their own authenticated native verifier and supply a trusted account inspection
+and its HTTPS origin. The verifier replays the selected session with the
+exact proof and outcome. The SDK independently checks the commitments,
+entrants, wager, pool, ordered awards and fee. Display the complete review,
+including signer, network, session, expiry and transaction digest. Use
+`isCurrent` to bind the request to its original connection, network and
+selected account. The SDK refreshes the source before signing and before
+returning the locally verified `approved.signature` and
+`approved.signedTransaction`. A refusal or error ends the request. Never retry
+it through a generic signing prompt.
+
+This path accepts one direct settlement with an authority-paid Nexus limit,
+no metadata, nonce, gas or attachments, a maximum 120-second lifetime and
+a maximum 524,288-byte Connect frame. `reviewStockSettlementV1` runs a
+read-only check and returns no signing capability.
+
+The [Connect requester](recipes/stock_connect.mjs) returns signed bytes
+to the submitting app. A requested fee limit is a proposal. The desktop
+wallet also authenticates its own fee quote after consent. Wallets using
+a detached ML-DSA-65 signer can send a canonical request with a single-key
+authority witness, then call `ToriiClient.validateFeeQuoteForDraft(draft, response)`
+on the bounded, strictly decoded response. That check establishes the
+quote's structure, payment terms and debit source. Authenticate the
+endpoint separately. Rebuild the transaction with the returned intent
+and compare the bytes with the reviewed payload before signing.
+
+#### Paid Stock entry and checkpoint publication
+
+Use `inspectStockEntryPayloadV1` on a validated signable with the locally
+selected operation, XOR definition and quoted cap. Confirm all fields of
+the returned body in the wallet. Before Join, Start or cooperative checkpoint
+publication, authenticate the source with `verifyNativeStockFinalityV1` and
+inspect its rules, participants and phase with `inspectNativeStockLobbyV1`.
+The latter performs local validation only. The checkpoint additionally
+requires `verifyNativeStockCheckpointV1` on the initial playing record
+and the entire signed checkpoint. Refresh the source before signing and
+before releasing a signature.
+
+Open creates a new lobby without moving stake. Its execution is bound by
+`verifyNativeStockOpenReceiptV1`. For all subsequent actions retain the
+approval frame, position and locally computed transaction hash for
+`verifyNativeStockReceiptV1`. Keep the trust policy under wallet control.
+Stock requires native ML-DSA-65 consensus from genesis and independent
+ML-DSA-65 execution and State witness keys.
+
+#### Collecting a finalized Stock award
+
+A claim is a separate transaction with its own approval and fee. The signer
+can be any ML-DSA-65 fee payer. The wallet sends the **entire unpaid balance**
+to the account at the original slot. It refuses partial payments and redirects,
+including a redirect requested by the owner. Only a settled Stock record is
+eligible in this flow.
+
+Use `reviewStockClaimV1` for inspection, `approveStockClaimV1` for a custom
+wallet confirmation or `approveStockClaimInWalletV1` for the desktop dialog.
+In addition to the network, signer, session and fee pins, supply the independently
+selected `slot`, `owner`, exact decimal `amount` and finalized `revision` as
+a decimal string. A browser also needs a separate, fresh `payoutIdentity`
+inspection for the owner. Bind `verifyClaim` to `verifyNativeStockClaimV1`
+or its native wallet equivalent. The verifier reads the original award and
+remaining balance from the settled session. Any change of revision or source
+before the signature leaves the wallet invalidates the approval.
+`ClaimGamePayoutV1` signs the session, slot, owner destination and amount.
+Revision is a wallet freshness check. Once the signature is released, payment
+of a different slot can advance the session revision without invalidating
+this claim. The ledger checks the original owner and unpaid balance at execution.
+
+#### Desktop wallet integration
+
+[The source checkout's desktop renderer example](recipes/stock_settlement_wallet.mjs) uses
+`approveStockSettlementInWalletV1` to display the verified review in an
+isolated modal with the fee cap, pool, original slots, awards, full identifiers,
+commitments and expiry. It uses built-in browser APIs. Run this module only
+in a trusted, secure, top-level wallet renderer. Keep requester content and
+scripts in a separate process. The closed shadow root isolates styles and
+cannot protect against scripts running in the same renderer.
+
+Keep the original pending bytes, request ID, authenticated Connect origin,
+network, account, independent fee limit and finality checks in the native
+wallet. Expose narrowly scoped methods for that request. Return the canonical
+record from the wallet's finalized view, and use the native Stock verifier for
+the receipt. `canonicalStockSessionV1(recordJson, networkPrefix)` converts raw
+Torii text without rounding large integers. It does not authenticate the
+record. Recheck the exact pending digest and request lifetime in the native
+signer and consume its authorization once. Never expose private key bytes or a
+general-purpose signer to the renderer. A closed dialog, hidden page, expired
+request or lost connection must end the request without returning a signature.
+
+### Game proof workers and execution limits
 
 `@iroha/iroha-js/game-proof-worker` connects to an independently operated
 `iroha-game-worker-v1` HTTP service. `encodeGameVerificationRequestV1` takes

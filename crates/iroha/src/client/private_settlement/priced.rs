@@ -1,7 +1,33 @@
-//! Binary priced settlement transport. Each call signs exactly one request.
+//! Binary priced settlement transport. Every destination gets its own signed POST.
 
 use super::*;
 use iroha_torii_shared::private_swap::{PRICED_RESPONSE_MAX_BYTES_V1, PrivateSwapRequestV1};
+
+/// Redacted status of a non-successful priced settlement POST.
+///
+/// This identifies an HTTP response without exposing the endpoint, signed
+/// request or response body. The status alone cannot identify the cause of
+/// a uniform phase refusal or establish whether a prior request took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSwapHttpError {
+    /// HTTP status returned by the endpoint.
+    pub status: u16,
+    /// True only for HTTP 400 with the recognized uniform phase refusal code.
+    /// This distinguishes a refused vote from a malformed request or overload.
+    pub phase_rejected: bool,
+}
+
+impl std::fmt::Display for PrivateSwapHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "priced settlement request failed with HTTP {}",
+            self.status
+        )
+    }
+}
+
+impl std::error::Error for PrivateSwapHttpError {}
 
 impl Client {
     /// Send a priced private settlement request to one explicit committee endpoint.
@@ -14,17 +40,65 @@ impl Client {
     /// # Errors
     /// Rejects invalid endpoints, oversized messages, signing or transport
     /// failures, non-success statuses and ambiguous or noncanonical responses.
+    /// A non-200 response carries a downcastable [`PrivateSwapHttpError`].
     pub fn private_swap_request_v1<R: PrivateSwapRequestV1>(
         &self,
         endpoint: &Url,
         request: &R,
     ) -> Result<R::Response> {
         validate_private_settlement_endpoint_v1(endpoint)?;
+        let body = Self::encode_private_swap_v1(request)?;
+        self.send_private_swap_v1::<R>(endpoint, body)
+    }
+
+    /// Encode one priced operation and send it to exactly four distinct members.
+    ///
+    /// Supply the endpoints of the receiving committee in authenticated roster
+    /// order. The canonical body is shared only within this call. Each POST has
+    /// an independent nonce and account signature. No failed POST is replayed.
+    /// The roster must belong to the local leg. Never send a different leg's
+    /// restricted material to these endpoints.
+    /// The caller must check returned signer identities, votes and quorum.
+    ///
+    /// # Errors
+    /// Invalid endpoints or an invalid body prevent dispatch. After dispatch all
+    /// started workers are joined. Any failure fails the call, even if the other
+    /// members replied successfully. A failure does not undo a member's vote.
+    pub fn private_swap_committee_v1<R: PrivateSwapRequestV1>(
+        &self,
+        endpoints: &[Url],
+        request: &R,
+    ) -> Result<Vec<R::Response>>
+    where
+        R::Response: Send,
+    {
+        validate_private_settlement_committee_endpoints_v1(endpoints)?;
+        let body = Self::encode_private_swap_v1(request)?;
+        collect_private_settlement_committee_responses_v1(|index| {
+            self.send_private_swap_v1::<R>(&endpoints[index], body.clone())
+        })?
+        .into_iter()
+        .enumerate()
+        .map(|(index, response)| {
+            response.wrap_err_with(|| format!("priced operation {:?} member {index}", R::ROUTE))
+        })
+        .collect()
+    }
+
+    fn encode_private_swap_v1<R: PrivateSwapRequestV1>(request: &R) -> Result<Vec<u8>> {
         let body = norito::encode_canonical(request)
             .map_err(|_| eyre!("priced settlement request encoding failed"))?;
         if body.len() > R::ROUTE.request_limit() {
             return Err(eyre!("priced settlement request exceeds its route limit"));
         }
+        Ok(body)
+    }
+
+    fn send_private_swap_v1<R: PrivateSwapRequestV1>(
+        &self,
+        endpoint: &Url,
+        body: Vec<u8>,
+    ) -> Result<R::Response> {
         let url = join_torii_url(endpoint, R::ROUTE.path());
         let request = self
             .account_signed_request(HttpMethod::POST, url, body)?
@@ -33,10 +107,11 @@ impl Client {
             .max_response_bytes(PRICED_RESPONSE_MAX_BYTES_V1);
         let response = self.send_builder(request)?;
         if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "priced settlement request failed with HTTP {}",
-                response.status()
-            ));
+            return Err(PrivateSwapHttpError {
+                status: response.status().as_u16(),
+                phase_rejected: private_settlement_phase_rejected_v1(&response),
+            }
+            .into());
         }
         if response.headers().get_all("Content-Type").iter().count() != 1
             || !Self::is_norito_content_type(Self::response_content_type(&response))
@@ -88,6 +163,144 @@ mod tests {
     }
 
     #[test]
+    fn priced_committee_signs_one_canonical_body_independently_for_every_member() {
+        let client = client_with_base_url(base_url());
+        let endpoints = (0..4)
+            .map(|i| base_url().join(&format!("member{i}/")).unwrap())
+            .collect::<Vec<_>>();
+        let payload = Selector(vec![21; 32]);
+        let expected = norito::encode_canonical(&payload).unwrap();
+        let response = Response::builder()
+            .header("content-type", APPLICATION_NORITO)
+            .body(norito::encode_canonical(&42_u64).unwrap())
+            .unwrap();
+        let (result, sent) = capture_requests(response, |transport| {
+            client
+                .clone()
+                .with_test_http_transport(transport)
+                .private_swap_committee_v1(&endpoints, &payload)
+        });
+        assert_eq!(result.unwrap(), vec![42; 4]);
+        assert_eq!(sent.len(), 4);
+        let mut targets = BTreeSet::new();
+        let mut nonces = BTreeSet::new();
+        for request in &sent {
+            assert!(targets.insert(request.url.clone()));
+            assert_eq!(request.body, expected);
+            assert_eq!(request.max_response_bytes, PRICED_RESPONSE_MAX_BYTES_V1);
+            assert_canonical_account_signed_request(&client, request);
+            let nonce = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == HEADER_NONCE)
+                .unwrap();
+            assert!(nonces.insert(nonce.1.clone()));
+        }
+        assert_eq!(
+            targets,
+            endpoints
+                .iter()
+                .map(|endpoint| { join_torii_url(endpoint, PrivateSwapRouteV1::Pool.path()) })
+                .collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn priced_committee_validates_all_destinations_and_refuses_partial_success() {
+        use crate::client::evidence_http_tests::with_mock_http;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&count);
+        let endpoints = (0..4)
+            .map(|i| base_url().join(&format!("member{i}/")).unwrap())
+            .collect::<Vec<_>>();
+        with_mock_http(
+            move |snapshot| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let i = (0_u64..4)
+                    .find(|i| snapshot.url.path().starts_with(&format!("/member{i}/")))
+                    .unwrap();
+                Ok(Response::builder()
+                    .status(if i == 1 { 429 } else { 200 })
+                    .header("content-type", APPLICATION_NORITO)
+                    .body(norito::encode_canonical(&i).unwrap())
+                    .unwrap())
+            },
+            |transport| {
+                let client = client_with_base_url(base_url()).with_test_http_transport(transport);
+                let payload = Selector(vec![7; 32]);
+                let mut duplicate = endpoints.clone();
+                duplicate[3] = duplicate[1].clone();
+                assert!(
+                    client
+                        .private_swap_committee_v1(&duplicate, &payload)
+                        .is_err()
+                );
+                assert!(
+                    client
+                        .private_swap_committee_v1(&endpoints[..3], &payload)
+                        .is_err()
+                );
+                assert!(
+                    client
+                        .private_swap_committee_v1(&endpoints, &Selector(vec![0; 257]))
+                        .is_err()
+                );
+                assert_eq!(count.load(Ordering::Relaxed), 0);
+                let err = client
+                    .private_swap_committee_v1(&endpoints, &payload)
+                    .unwrap_err();
+                assert!(err.to_string().contains("member 1"));
+                assert!(format!("{err:#}").contains("HTTP 429"));
+                assert_eq!(
+                    err.downcast_ref::<PrivateSwapHttpError>(),
+                    Some(&PrivateSwapHttpError {
+                        status: 429,
+                        phase_rejected: false
+                    })
+                );
+                assert_eq!(count.load(Ordering::Relaxed), 4);
+            },
+        );
+    }
+
+    #[test]
+    fn priced_refusal_requires_the_uniform_public_code_and_bad_request_status() {
+        for (status, code, rejected) in [
+            (400, "private_settlement_phase_rejected", true),
+            (400, "private_swap_invalid_request", false),
+            (400, "bad_request", false),
+            (429, "private_settlement_phase_rejected", false),
+            (503, "private_settlement_phase_rejected", false),
+        ] {
+            let response = Response::builder()
+                .status(status)
+                .header("content-type", APPLICATION_JSON)
+                .body(format!(r#"{{"code":"{code}","message":"sensitive detail"}}"#).into_bytes())
+                .unwrap();
+            let (result, sent) = capture_requests(response, |transport| {
+                client_with_base_url(base_url())
+                    .with_test_http_transport(transport)
+                    .private_swap_request_v1(&base_url(), &Selector(vec![7; 32]))
+            });
+            let err = result.unwrap_err();
+            assert_eq!(sent.len(), 1);
+            assert!(!format!("{err:?}").contains("sensitive detail"));
+            assert_eq!(
+                err.downcast_ref::<PrivateSwapHttpError>(),
+                Some(&PrivateSwapHttpError {
+                    status,
+                    phase_rejected: rejected
+                })
+            );
+        }
+    }
+
+    #[test]
     fn priced_transport_refuses_invalid_inputs_and_never_replays_a_refusal() {
         let valid = norito::encode_canonical(&42_u64).unwrap();
         for (code, kind, extra) in [
@@ -118,7 +331,13 @@ mod tests {
                 );
                 client.private_swap_request_v1(&base_url(), &Selector(vec![0; 32]))
             });
-            assert!(result.is_err());
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<PrivateSwapHttpError>()
+                    .map(|e| e.status),
+                (code == 429).then_some(429)
+            );
             assert_eq!(sent.len(), 1);
         }
     }

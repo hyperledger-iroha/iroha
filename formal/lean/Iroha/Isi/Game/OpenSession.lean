@@ -41,12 +41,18 @@ def openScale (f : State A) (l : Ledger) (a : OpenArgs) : Option Nat :=
 def openCustody (ctx : Ctx A) (a : OpenArgs) : AccountId :=
   ctx.crypto.custody ctx.network a.id a.asset
 
+/-- Only entry checks the fee asset. Existing claims and refunds retain their original asset. -/
+def stockAssetOk (ctx : Ctx A) (m : Manifest) (asset : AssetDefId) (stake : Nat) : Bool :=
+  stake == 0 || m.profile != ctx.crypto.stockProfile ||
+    (m.payout == .equalWinnersOrRefund && ctx.entryAsset == some asset)
+
 def openGuards (ctx : Ctx A) (f : State A) (l : Ledger) (who : AccountId) (a : OpenArgs) : Guards :=
   [ (rulesOk ctx a, .policy),
     ((f.sessions a.id).isNone, .alreadyExists),
-    ((match a.manifest.access with | .anyone => true | .invite k => k.ed25519), .malformed),
+    (ctx.crypto.authority a.manifest.profile who && ctx.crypto.accessOk a.manifest, .malformed),
     (l.account who, .notFound),
     (ctx.crypto.validManifest a.manifest, .policy),
+    (stockAssetOk ctx a.manifest a.asset a.stake, .policy),
     ((openScale f l a).isSome, .policy) ]
 
 /-- `assets_in_account_iter(custody)` is empty. -/
@@ -173,15 +179,25 @@ theorem openSession_authority {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
     · exact ⟨_, by rename_i hc; exact hc.2.2⟩
     · cases hs
 
+/-- A successful paid Stock open pins the original root asset and payout rule. -/
+theorem openSession_stock {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
+    {w w' : World (State A)} (h : (openSession ctx who a).run w = .ok ((), w'))
+    (hp : a.manifest.profile = ctx.crypto.stockProfile) (hn : a.stake ≠ 0) :
+    a.manifest.payout = .equalWinnersOrRefund ∧ ctx.entryAsset = some a.asset := by
+  obtain ⟨hg, _⟩ := openSession_ok.1 h
+  simp only [openGuards, passed_cons] at hg
+  simpa [stockAssetOk, hp, hn] using hg.2.2.2.2.2.1
+
 isi "iroha.instruction.v1::game::OpenGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for OpenGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_payout_capacity",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"]
   model := openSession
   characterization := [openSession_ok]
   effects := [openSession_within]
-  authority := [openSession_authority]
+  authority := [openSession_authority, openSession_stock]
   conservation := [openSession_value]
   invariant := [openSession_once]
 

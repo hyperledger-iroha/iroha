@@ -134,7 +134,10 @@ impl FundedHeightConfig {
                 .public_key()
                 .borrowed_parts()
                 .map_err(|error| CommitteeAdmissionError::Envelope { index, error })?;
-            if algorithm != iroha_crypto::Algorithm::BlsNormal {
+            if !matches!(
+                algorithm,
+                iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+            ) {
                 return Err(CommitteeAdmissionError::Algorithm { index, algorithm });
             }
             let mut copy_key = || ChargedBuffer::<u8>::from_reservation(payload.len(), original);
@@ -272,10 +275,14 @@ impl<'a> FundedExecutionAuthority<'a> {
             .try_reserve_bytes(demand)
             .map_err(|original| VerificationReadError::Deferred(original.into()))?;
         #[cfg(not(all(test, sumeragi_core_mutation = "HC13")))]
-        state_certificate::query_scratch_admission(
-            iroha_crypto::bls::consensus::ConsensusAggregateScratch::<()>::backing_bytes(),
-        )
-        .map_err(VerificationReadError::Deferred)?;
+        if scheduled.epoch.committee.first().is_some_and(|member| {
+            member.validator.public_key().try_algorithm() == Ok(iroha_crypto::Algorithm::BlsNormal)
+        }) {
+            state_certificate::query_scratch_admission(
+                iroha_crypto::bls::consensus::ConsensusAggregateScratch::<()>::backing_bytes(),
+            )
+            .map_err(VerificationReadError::Deferred)?;
+        }
         let config = FundedHeightConfig::from_reservation(scheduled, epoch, params, &mut original)
             .map_err(|error| admission_error(height, error))?;
         let crypto =
@@ -366,7 +373,8 @@ fn admission_error(height: u64, error: CommitteeAdmissionError) -> VerificationR
                 | ChargedBufferFromChargeError::LayoutMismatch { .. },
             ),
         ) => invariant(),
-        error @ (E::Envelope { .. } | E::Algorithm { .. } | E::Proof { .. }) => {
+        error
+        @ (E::Envelope { .. } | E::Algorithm { .. } | E::Proof { .. } | E::PqProof { .. }) => {
             VerificationReadError::Source(ChainReadError::Committee {
                 height,
                 reason: error.to_string(),

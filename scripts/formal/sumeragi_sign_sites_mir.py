@@ -210,10 +210,10 @@ def _definitions(mir):
             require(re.fullmatch(r"machine::<impl at " + re.escape(SRC) + r"machine/mod\.rs:\d+:\d+: \d+:\d+>::sign",
                                  name), "Core::sign owner")
             require(params == "_1: &mut Core, _2: usize, _3: SigningKind, _4: u64, _5: u64, _6: &[u8]"
-                    and ret == "std::option::Option<Signature>", "Core::sign signature")
+                    and ret == "std::option::Option<IndividualWire>", "Core::sign signature")
         else:
             require(params.startswith("_1: &Self, ")
-                    and ret == "std::result::Result<Signature, SigningError>", f"{caller} signature")
+                    and ret == "std::result::Result<IndividualWire, SigningError>", f"{caller} signature")
 
 
 # ---------------------------------------------------------------------------
@@ -630,11 +630,11 @@ CORE_SIGN_BODY = """
 3 _14 = discriminant(_10); | switchInt(move _14) -> [0: bb5, 1: bb6, otherwise: bb4];
 4 unreachable;
 5 _15 = copy ((_10 as Continue).0: &machine::LocalKey); | _9 = &((*_15).1: std::option::Option<std::sync::Arc<dyn crypto::Signer>>); | _8 = std::option::Option::<Arc<dyn Signer>>::as_ref(move _9) -> [return: bb7, unwind continue];
-6 _0 = <std::option::Option<Signature> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
+6 _0 = <std::option::Option<IndividualWire> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
 7 _7 = <std::option::Option<&Arc<dyn Signer>> as Try>::branch(move _8) -> [return: bb8, unwind continue];
 8 _16 = discriminant(_7); | switchInt(move _16) -> [0: bb9, 1: bb10, otherwise: bb4];
 9 _17 = copy ((_7 as Continue).0: &std::sync::Arc<dyn crypto::Signer>); | _19 = <Arc<dyn Signer> as Deref>::deref(copy _17) -> [return: bb11, unwind continue];
-10 _0 = <std::option::Option<Signature> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
+10 _0 = <std::option::Option<IndividualWire> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
 11 _18 = <dyn Signer as Signer>::sign(copy _19, copy _6) -> [return: bb12, unwind continue];
 12 _0 = Core::signing_outcome(copy _1, copy _3, copy _4, copy _5, copy _18) -> [return: bb13, unwind continue];
 13 return;

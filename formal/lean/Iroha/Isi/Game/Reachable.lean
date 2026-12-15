@@ -4,19 +4,20 @@ import Iroha.Isi.Game.SoundMoney
 wager included), at arbitrary block heights. -/
 
 namespace Iroha.Isi.Game
+variable {caller : AccountId} {entryAsset : Option AssetDefId}
 variable {A : Type} {c : Crypto} {net : Nat} {k : Kernel A}
 
 theorem settle_sound {h id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (settle ⟨h, net, c, k⟩ id p o).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (settle ⟨h, net, c, k, caller, entryAsset⟩ id p o).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, t, m, hs, hg, hp, _, rfl⟩ := settle_ok.1 hr
   have hs' := rooted_lookup hS hs
   have hph : s.phase.closed = false := by
     simp only [settleGuards, List.cons_append, List.nil_append, passed_cons, Bool.or_eq_true,
       beq_iff_eq] at hg
     rcases hg.1 with (x | x) | x <;> rw [x] <;> rfl
-  have tb := withReceipt_tables ⟨h, net, c, k⟩ w.fam p
-  have hS' : Sound c net { w with fam := withReceipt ⟨h, net, c, k⟩ w.fam p } :=
+  have tb := withReceipt_tables ⟨h, net, c, k, caller, entryAsset⟩ w.fam p
+  have hS' : Sound c net { w with fam := withReceipt ⟨h, net, c, k, caller, entryAsset⟩ w.fam p } :=
     hS.same_tables tb.1 tb.2.1 rfl
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ :=
     hp.sound hk hS' (by show (withReceipt _ w.fam p).sessions s.id = _; rw [tb.1]; exact hs') hph
@@ -32,7 +33,7 @@ theorem settle_sound {h id : Nat} {p : Proof} {o : Outcome} {w w' : World (State
 
 theorem expire_sound {h id : Nat} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (expire ⟨h, net, c, k⟩ id).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (expire ⟨h, net, c, k, caller, entryAsset⟩ id).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, t, m, hs, hg, hp, _, _, rfl⟩ := expire_ok.1 hr
   have hs' := rooted_lookup hS hs
   have hph : s.phase.closed = false := by
@@ -62,7 +63,7 @@ theorem expire_sound {h id : Nat} {w w' : World (State A)}
 
 theorem claim_sound {h : Nat} {who : AccountId} {a : ClaimArgs} {w w' : World (State A)}
     (hk : k.Clean c net) (hS : Sound c net w)
-    (hr : (claim ⟨h, net, c, k⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
+    (hr : (claim ⟨h, net, c, k, caller, entryAsset⟩ who a).run w = .ok ((), w')) : Sound c net w' := by
   obtain ⟨s, p, cl, hs, _, hcl, hph, _, hcust, _, hq, hle⟩ := claim_authority hr
   obtain ⟨s', m, hs', _, hm, _, rfl⟩ := claim_ok.1 hr
   rw [hs] at hs'; cases hs'
@@ -103,26 +104,26 @@ theorem claim_sound {h : Nat} {who : AccountId} {a : ClaimArgs} {w w' : World (S
     subst hy
     exact fun e => hj (hS.custody_distinct hu hs' e.symm)
 
-/-- One successful instruction of the family, at any block height. -/
+/-- One successful instruction of the family, at any height and original fee policy. -/
 inductive Step (c : Crypto) (net : Nat) (k : Kernel A) : World (State A) → World (State A) → Prop
-  | openS {w v} (h who a) : (openSession ⟨h, net, c, k⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | join {w v} (h who a) : (joinSession ⟨h, net, c, k⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | item {w v} (h who a) : (stakeItem ⟨h, net, c, k⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | start {w v} (h id) : (start ⟨h, net, c, k⟩ id).run w = .ok ((), v) → Step c net k w v
-  | checkpoint {w v} (h a) :
-      (commitCheckpoint ⟨h, net, c, k⟩ a).run w = .ok ((), v) → Step c net k w v
-  | challenge {w v} (h id e s g) :
-      (challenge ⟨h, net, c, k⟩ id e s g).run w = .ok ((), v) → Step c net k w v
-  | commit {w v} (h a) : (commitInputs ⟨h, net, c, k⟩ a).run w = .ok ((), v) → Step c net k w v
-  | reveal {w v} (h a) : (reveal ⟨h, net, c, k⟩ a).run w = .ok ((), v) → Step c net k w v
-  | deadline {w v} (h id) :
-      (advanceDeadline ⟨h, net, c, k⟩ id).run w = .ok ((), v) → Step c net k w v
-  | settle {w v} (h id p o) : (settle ⟨h, net, c, k⟩ id p o).run w = .ok ((), v) → Step c net k w v
-  | expire {w v} (h id) : (expire ⟨h, net, c, k⟩ id).run w = .ok ((), v) → Step c net k w v
-  | claim {w v} (h who a) : (claim ⟨h, net, c, k⟩ who a).run w = .ok ((), v) → Step c net k w v
-  | profile {w v} (h id) :
-      (registerProfile ⟨h, net, c, k⟩ id).run w = .ok ((), v) → Step c net k w v
-  | verify {w v} (h p) : (verifyProof ⟨h, net, c, k⟩ p).run w = .ok ((), v) → Step c net k w v
+  | openS {w v} (h who policy a) : (openSession ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | join {w v} (h who policy a) : (joinSession ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | item {w v} (h who policy a) : (stakeItem ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | start {w v} (h who policy id) : (start ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | checkpoint {w v} (h who policy a) :
+      (commitCheckpoint ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | challenge {w v} (h who policy id e s g) :
+      (challenge ⟨h, net, c, k, who, policy⟩ id e s g).run w = .ok ((), v) → Step c net k w v
+  | commit {w v} (h who policy a) : (commitInputs ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | reveal {w v} (h who policy a) : (reveal ⟨h, net, c, k, who, policy⟩ a).run w = .ok ((), v) → Step c net k w v
+  | deadline {w v} (h who policy id) :
+      (advanceDeadline ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | settle {w v} (h who policy id p o) : (settle ⟨h, net, c, k, who, policy⟩ id p o).run w = .ok ((), v) → Step c net k w v
+  | expire {w v} (h who policy id) : (expire ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | claim {w v} (h who policy a) : (claim ⟨h, net, c, k, who, policy⟩ who a).run w = .ok ((), v) → Step c net k w v
+  | profile {w v} (h who policy id) :
+      (registerProfile ⟨h, net, c, k, who, policy⟩ id).run w = .ok ((), v) → Step c net k w v
+  | verify {w v} (h who policy p) : (verifyProof ⟨h, net, c, k, who, policy⟩ p).run w = .ok ((), v) → Step c net k w v
 
 inductive Reachable (c : Crypto) (net : Nat) (k : Kernel A) (w : World (State A)) :
     World (State A) → Prop
@@ -132,20 +133,20 @@ inductive Reachable (c : Crypto) (net : Nat) (k : Kernel A) (w : World (State A)
 theorem step_sound (hk : k.Clean c net) {w v : World (State A)} (hS : Sound c net w)
     (h : Step c net k w v) : Sound c net v := by
   cases h with
-  | openS h who a hr => exact openSession_sound rfl rfl hS hr
-  | join h who a hr => exact joinSession_sound hk hS hr
-  | item h who a hr => exact stakeItem_sound hS hr
-  | start h id hr => exact start_sound hS hr
-  | checkpoint h a hr => exact commitCheckpoint_sound hS hr
-  | challenge h id e s g hr => exact challenge_sound hS hr
-  | commit h a hr => exact commitInputs_sound hS hr
-  | reveal h a hr => exact reveal_sound hS hr
-  | deadline h id hr => exact advanceDeadline_sound hS hr
-  | settle h id p o hr => exact settle_sound hk hS hr
-  | expire h id hr => exact expire_sound hk hS hr
-  | claim h who a hr => exact claim_sound hk hS hr
-  | profile h id hr => exact registerProfile_sound hS hr
-  | verify h p hr => exact verifyProof_keeps hS hr
+  | openS h who _ a hr => exact openSession_sound rfl rfl hS hr
+  | join h who _ a hr => exact joinSession_sound hk hS hr
+  | item h who _ a hr => exact stakeItem_sound hS hr
+  | start h who _ id hr => exact start_sound hS hr
+  | checkpoint h who _ a hr => exact commitCheckpoint_sound hS hr
+  | challenge h who _ id e s g hr => exact challenge_sound hS hr
+  | commit h who _ a hr => exact commitInputs_sound hS hr
+  | reveal h who _ a hr => exact reveal_sound hS hr
+  | deadline h who _ id hr => exact advanceDeadline_sound hS hr
+  | settle h who _ id p o hr => exact settle_sound hk hS hr
+  | expire h who _ id hr => exact expire_sound hk hS hr
+  | claim h who _ a hr => exact claim_sound hk hS hr
+  | profile h who _ id hr => exact registerProfile_sound hS hr
+  | verify h who _ p hr => exact verifyProof_keeps hS hr
 
 theorem reachable_sound (hk : k.Clean c net) {w v : World (State A)} (hS : Sound c net w)
     (h : Reachable c net k w v) : Sound c net v := by

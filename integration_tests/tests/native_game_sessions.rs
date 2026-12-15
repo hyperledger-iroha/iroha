@@ -1,8 +1,8 @@
-//! Four-validator generic game-session release gate, using `RaceV1` only as an application adapter.
+//! Four-validator game-session release gates for generic `RaceV1` and native Stock replay.
 //!
 //! This starts real peers and never substitutes a verifier or marks a profile qualified.
-//! Zero-stake sessions exercise retained inputs, disputes, restart, and genuine native proof
-//! settlement while qualification is pending. Every convergence check authenticates the
+//! Stock sessions deposit two real test stakes and check direct or deferred delivery.
+//! Generic RaceV1 uses free play. Every convergence check authenticates the
 //! complete original native carrier prefix from the locally signed genesis, including exact
 //! quorum certificates, application attestations and witnessed execution commitments. Complete
 //! game records are compared independently across every live peer. Consensus fault scenarios
@@ -45,6 +45,9 @@ use norito::codec::Encode;
 use tokio::time::{sleep, timeout};
 use toml::Table;
 
+#[path = "native_game_sessions/stock.rs"]
+mod stock_gate;
+
 fn input_key(slot: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![slot + 41; 32], Algorithm::Ed25519).unwrap()
 }
@@ -53,11 +56,11 @@ fn fees() -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), None)
 }
 
-fn manifest() -> GameManifestV1 {
+fn manifest(application_id: Hash, profile_id: Hash) -> GameManifestV1 {
     GameManifestV1 {
         version: 1,
-        application_id: Hash::new(b"native-game-four-validator-release-gate"),
-        profile_id: race_profile_id_v1(),
+        application_id,
+        profile_id,
         application_parameters: RaceTrackV1::NeonTokyo.encode(),
         min_participants: 2,
         max_participants: 2,
@@ -172,6 +175,7 @@ fn signed_checkpoint(
 ) -> SignedGameCheckpointV1 {
     let digest = game_message_hash_v1(&session.network_id, "checkpoint", &checkpoint);
     SignedGameCheckpointV1 {
+        replay: Vec::new(),
         checkpoint,
         signatures: (0..2)
             .map(|slot| GameSlotSignatureV1 {
@@ -285,6 +289,7 @@ async fn finalized_state_observation(
     peer: &NetworkPeer,
     height: u64,
     network: &Network,
+    approved_settlement: Option<&SignedTransaction>,
 ) -> Result<Option<(HashOf<BlockHeader>, Hash)>> {
     let client = peer.client();
     // The account-authorized block stream is the admitted full-history API.
@@ -429,6 +434,9 @@ async fn finalized_state_observation(
                     == Some(&member.proof_of_possession)),
         "native proof committee differs from the four independently signed genesis voters"
     );
+    if let Some(approved) = approved_settlement {
+        stock_gate::assert_paid_game_transaction(committed.block(), approved)?;
+    }
     // Retain the bounded source response only after verifying its complete native prefix.
     let store = peer.kura_store_dir();
     let evidence_dir = store
@@ -456,6 +464,15 @@ async fn assert_finalized_state_convergence(
     .into_iter()
     .max()
     .ok_or_else(|| eyre!("no running validators"))?;
+    Box::pin(assert_finalized_state_at(network, peers, height, None)).await
+}
+
+async fn assert_finalized_state_at(
+    network: &Network,
+    peers: &[&NetworkPeer],
+    height: u64,
+    approved_settlement: Option<&SignedTransaction>,
+) -> Result<()> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -464,7 +481,9 @@ async fn assert_finalized_state_convergence(
         loop {
             let mut roots = Vec::new();
             for peer in peers {
-                roots.push(Box::pin(finalized_state_observation(&http, peer, height, network)).await?);
+                roots.push(Box::pin(finalized_state_observation(
+                    &http, peer, height, network, approved_settlement,
+                )).await?);
             }
             if roots.iter().all(Option::is_some) {
                 let expected = roots[0].expect("all roots present");
@@ -508,6 +527,10 @@ impl AsRef<Table> for ConfigLayer {
 #[test]
 #[ignore = "explicit release gate: requires four current native validator binaries"]
 fn generic_game_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> {
+    run_game_gate(run_pending_inputs_forfeit_and_restart_four_validators)
+}
+
+fn run_game_gate<F: Future<Output = Result<()>> + 'static>(scenario: fn() -> F) -> Result<()> {
     // Native genesis/configuration construction and unoptimized AIR verification need
     // the same bounded stack used by the existing blocking network-test runtime.
     // Reserve it for both the test entry and Tokio workers without an ambient env knob.
@@ -515,25 +538,22 @@ fn generic_game_pending_inputs_forfeit_and_restart_four_validators() -> Result<(
     std::thread::Builder::new()
         .name("native-game-release".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .thread_stack_size(TEST_STACK_BYTES)
                 .enable_all()
                 .build()?
-                .block_on(run_pending_inputs_forfeit_and_restart_four_validators())
+                .block_on(scenario())
         })?
         .join()
         .map_err(|_| eyre!("native game release-gate thread panicked"))?
 }
 
-async fn run_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> {
-    init_instruction_registry();
-    let second_key = input_key(30);
-    let second_account = AccountId::new(second_key.public_key().clone());
+fn game_network_builder(accounts: &[AccountId]) -> Result<NetworkBuilder> {
     let fee_asset: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
-    let builder = NetworkBuilder::new()
+    let mut builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_permissioned_consensus()
@@ -550,18 +570,29 @@ async fn run_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> 
                     ["nexus", "storage", "local_budget_bytes"],
                     1_073_741_824_i64,
                 );
-        })
-        .with_genesis_instruction(Register::account(Account::new(second_account.clone())))
-        // Zero stake does not waive transaction fees. The generated bootstrap funds
-        // only its standard accounts; fund this custom entrant after the bootstrap
-        // registers the fee asset, preserving authority-paid admission throughout.
-        .with_genesis_post_bootstrap_isi(vec![
+        });
+    // The generated bootstrap registers the fee asset. Give custom accounts
+    // standard balances to pay fees and any signed entry. No game privileges.
+    let mut balances = Vec::new();
+    for account in accounts {
+        builder =
+            builder.with_genesis_instruction(Register::account(Account::new(account.clone())));
+        balances.push(
             Mint::asset_quantity(
                 1_000_000_u32,
-                AssetId::new(fee_asset, second_account.clone()),
+                AssetId::new(fee_asset.clone(), account.clone()),
             )
             .into(),
-        ]);
+        );
+    }
+    Ok(builder.with_genesis_post_bootstrap_isi(balances))
+}
+
+async fn run_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> {
+    init_instruction_registry();
+    let second_key = input_key(30);
+    let second_account = AccountId::new(second_key.public_key().clone());
+    let builder = game_network_builder(std::slice::from_ref(&second_account))?;
     let network = sandbox::start_network_async_or_skip(
         builder,
         stringify!(generic_game_pending_inputs_forfeit_and_restart_four_validators),
@@ -589,7 +620,10 @@ async fn run_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> 
         submit_instruction(&client,
             OpenGameSessionV1 {
                 session_id,
-                manifest: manifest(),
+                manifest: manifest(
+                    Hash::new(b"native-game-four-validator-release-gate"),
+                    race_profile_id_v1(),
+                ),
                 asset_definition,
                 stake: Quantity::zero(),
                 join_deadline_height: height(&client).await? + 100,

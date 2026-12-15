@@ -525,21 +525,31 @@ fn rank(incarnation: &[u8; 32], peer: &PeerId) -> [u8; 32] {
 /// Check the policy's pinned lane parameters and every fixed member's proof of possession.
 ///
 /// # Errors
-/// The lane parameters fail chain parameter validation, or a member's key is not BLS-normal
-/// or its proof of possession does not verify.
+/// The lane parameters are invalid, a fixed committee does not use one supported
+/// consensus suite, or a member's proof of possession fails to verify.
 pub fn validate_policy(policy: &SumeragiLanePolicy) -> Result<(), String> {
     policy.validate().map_err(|error| error.to_string())?;
     validate_lane_params(&policy.lane_params)?;
     for fixed in &policy.fixed {
+        let mut suite = None;
         for member in &fixed.committee {
             let key = member.peer.public_key();
-            if key.algorithm() != Algorithm::BlsNormal {
+            if suite
+                .replace(key.algorithm())
+                .is_some_and(|seen| seen != key.algorithm())
+            {
                 return Err(format!(
-                    "lane {} member {} is not BLS-normal",
+                    "lane {} mixes consensus key algorithms",
+                    fixed.lane
+                ));
+            }
+            if !matches!(key.algorithm(), Algorithm::BlsNormal | Algorithm::MlDsa) {
+                return Err(format!(
+                    "lane {} member {} has an unsupported consensus key",
                     fixed.lane, member.peer
                 ));
             }
-            iroha_crypto::bls_normal_pop_verify(key, &member.pop).map_err(|error| {
+            iroha_crypto::consensus_pop_verify(key, &member.pop).map_err(|error| {
                 format!(
                     "lane {} member {}: proof of possession: {error}",
                     fixed.lane, member.peer
@@ -813,7 +823,7 @@ mod tests {
                 _ => unreachable!(),
             }
             for member in &invalid.fixed[0].committee {
-                iroha_crypto::bls_normal_pop_verify(member.peer.public_key(), &member.pop).unwrap();
+                iroha_crypto::consensus_pop_verify(member.peer.public_key(), &member.pop).unwrap();
             }
             assert!(validate_policy(&invalid).is_err());
         }

@@ -127,7 +127,10 @@ fn genuine_certificate_retains_raw_result_signature_and_outgoing_rotation_genera
         let qc: Qc = norito::decode_canonical(&raw.commit_qc).unwrap();
         let data = answer.data();
         assert_eq!(&data.header[..], &raw.result_preimage[..X_LEN]);
-        assert_eq!(data.aggregate_signature, qc.agg_sig.0);
+        assert_eq!(
+            data.aggregate_signature,
+            *qc.agg_sig.bls().expect("SCCP V1 BLS fixture")
+        );
         let fixed = QcFixedV1::parse(&data.qc).unwrap();
         assert_eq!(
             fixed.result_body,
@@ -929,14 +932,15 @@ fn check_original_signature_substitution(chain: &CertifiedTestChain) {
     let original_block = chain.committed(2);
     let original_certificate = original_block.block().commit_certificate().unwrap();
     let mut qc: Qc = norito::decode_canonical(&raw.commit_qc).unwrap();
-    let original_signature = qc.agg_sig.0;
+    let original_signature = *qc.agg_sig.bls().expect("SCCP V1 BLS fixture");
     let valid = finality(&view, Some(height), &budget, control(&stop)).unwrap();
     assert_eq!(valid.data().aggregate_signature, original_signature);
     drop(valid);
     let occupied = budget.reserved_bytes();
     // An identity signature retains the canonical QC layout, signer set, all hashes,
     // source height and response shape. Only the required cryptographic relation rejects it.
-    qc.agg_sig.0 = iroha_sccp::v1::committee::IDENTITY_SIGNATURE;
+    qc.agg_sig =
+        iroha_sumeragi::types::AggregateSignature(iroha_sccp::v1::committee::IDENTITY_SIGNATURE);
     let changed_qc = norito::encode_canonical(&qc).unwrap();
     chain.kura().replace_native_certificate_for_test(
         NonZeroUsize::new(2).unwrap(),
@@ -1194,7 +1198,10 @@ fn check_late_outgoing_native_finality(chain: &CertifiedTestChain, deadline: u64
     let data = latest.data();
     assert_eq!(data.height, 2);
     assert_eq!(&data.header[..], &raw.result_preimage[..X_LEN]);
-    assert_eq!(data.aggregate_signature, qc.agg_sig.0);
+    assert_eq!(
+        data.aggregate_signature,
+        *qc.agg_sig.bls().expect("SCCP V1 BLS fixture")
+    );
     let verified = verify_certificate(
         &chain.instance().0,
         &data.qc,
@@ -1234,7 +1241,10 @@ fn check_late_outgoing_native_finality(chain: &CertifiedTestChain, deadline: u64
     ));
     assert_eq!(budget.reserved_bytes(), 0);
     let retry = finality(&view, NonZeroU64::new(2), &budget, control(&stop)).unwrap();
-    assert_eq!(retry.data().aggregate_signature, qc.agg_sig.0);
+    assert_eq!(
+        retry.data().aggregate_signature,
+        *qc.agg_sig.bls().expect("SCCP V1 BLS fixture")
+    );
     drop(retry);
     assert_eq!(budget.reserved_bytes(), 0);
 }

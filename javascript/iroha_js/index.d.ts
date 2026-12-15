@@ -10762,6 +10762,12 @@ export interface ValidationFeePolicyProofCatchUpV1
 }
 
 export declare class ToriiClient {
+  /** Verify a detached response against the local fee draft. Transport authentication is separate. */
+  static validateFeeQuoteForDraft(
+    payload: Record<string, unknown> | TransactionPayloadDraftResult,
+    quote: unknown,
+    context?: string,
+  ): FeeQuoteResponse;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */
   getKagemushaWalletLoadIssuanceOriginalV1(selection: KagemushaWalletLoadSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLoadSelectionV1>>;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */

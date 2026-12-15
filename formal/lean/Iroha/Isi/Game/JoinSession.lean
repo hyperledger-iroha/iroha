@@ -45,28 +45,33 @@ theorem joinSession_conserves {ctx : Ctx A} {who : AccountId} {a : JoinArgs} {w 
   conserves (joinSession_within ctx who a) h
 
 /-- The joining wallet signed exactly the retained terms, has not joined before, is not the custody
-account and used a fresh key; a funded seat needs a qualified proof profile. -/
+account and used a fresh key. Paid entries require either full Stock replay
+admission or a separately qualified compiled proof profile. -/
 theorem joinSession_authority {ctx : Ctx A} {who : AccountId} {a : JoinArgs} {w w' : World (State A)}
     (h : (joinSession ctx who a).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions a.id = some s ∧ w.ledger.account who = true ∧
       a.manifestHash = s.manifestHash ∧ a.asset = s.asset ∧ a.stake = s.stake ∧
       s.phase = .lobby ∧ ctx.height ≤ s.deadline ∧ who ≠ s.custody ∧
       (∀ p ∈ s.players, p.account ≠ who ∧ p.key ≠ a.key) ∧
-      (s.stake ≠ 0 → ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true) := by
+      (s.stake ≠ 0 →
+        (s.profile = ctx.crypto.stockProfile ∧ stockEntry ctx s who a = true) ∨
+        (s.profile ≠ ctx.crypto.stockProfile ∧
+          ∃ p, ctx.crypto.compiled s.profile = some p ∧ p.qualified = true)) := by
   obtain ⟨s, m, hs, hg, _⟩ := joinSession_ok.1 h
   refine ⟨s, hs, ?_⟩
   simp only [joinGuards, List.cons_append, passed_cons, Bool.and_eq_true, beq_iff_eq, bne_iff_ne,
-    decide_eq_true_eq, Bool.not_eq_true', Bool.or_eq_true, List.isEmpty_iff,
-    Option.any_eq_true] at hg
+    decide_eq_true_eq, Bool.not_eq_true', Bool.or_eq_true, Option.any_eq_true] at hg
   obtain ⟨⟨⟨h1, h2⟩, h3⟩, _, _, hq, hph, hc, hd, _, _, _, hp, ha, _⟩ := hg
   refine ⟨ha, h1, h2, h3, hph, hd, hc, ?_, ?_⟩
   · intro p hp'
     have := List.any_eq_false.1 hp p hp'
     simpa [not_or] using this
   · intro hne
-    rcases hq with ⟨h0, _⟩ | ⟨p, hp, hq⟩
-    · exact absurd h0 hne
-    · exact ⟨p, hp, hq⟩
+    unfold joinFunding at hq
+    split at hq
+    · exact Or.inl ⟨by assumption, hq⟩
+    · rename_i hother
+      exact Or.inr ⟨hother, by simpa [hne, Option.any_eq_true] using hq⟩
 
 /-- The seat limit of the manifest. -/
 theorem joinSession_bounded {ctx : Ctx A} {who : AccountId} {a : JoinArgs} {w w' : World (State A)}
@@ -77,8 +82,31 @@ theorem joinSession_bounded {ctx : Ctx A} {who : AccountId} {a : JoinArgs} {w w'
   simp only [joinGuards, List.cons_append, passed_cons, decide_eq_true_eq] at hg
   exact hg.2.2.2.2.2.2.2.1
 
+/-- On paid Stock entry the original policy selects the signed stake asset.
+    All preceding stakes are accounted for and the prospective roster is admissible. -/
+theorem joinSession_stock {ctx : Ctx A} {who : AccountId} {a : JoinArgs}
+    {w w' : World (State A)} {s : Session}
+    (h : (joinSession ctx who a).run w = .ok ((), w'))
+    (hs : w.fam.sessions a.id = some s) (hp : s.profile = ctx.crypto.stockProfile)
+    (hn : s.stake ≠ 0) :
+    ctx.entryAsset = some a.asset ∧ s.manifest.payout = .equalWinnersOrRefund ∧
+      s.liability = s.stake * s.players.length ∧ ctx.crypto.admitted (joined ctx s who a) = true := by
+  obtain ⟨t, ht, _, _, ha, _, _, _, _, _, hpaid⟩ := joinSession_authority h
+  rw [hs] at ht
+  cases ht
+  rcases hpaid hn with ⟨_, he⟩ | ⟨hne, _⟩
+  · simp only [stockEntry, Bool.and_eq_true, beq_iff_eq, and_assoc] at he
+    obtain ⟨_, hm, _, hasset, _, _, _, _, hpool, hadmit, _⟩ := he
+    have hprofile := hm.symm.trans hp
+    have terms : s.manifest.payout = .equalWinnersOrRefund ∧ ctx.entryAsset = some s.asset := by
+      simpa [stockAssetOk, hprofile, hn] using hasset
+    exact ⟨ha.symm ▸ terms.2, terms.1, hpool, hadmit⟩
+  · exact False.elim (hne hp)
+
 isi "iroha.instruction.v1::game::JoinGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for JoinGameSessionV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_asset",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_stock_admission",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_invitation",
     "crates/iroha_core/src/smartcontracts/isi/game_resources.rs::pub(super) fn prepare_admission",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(in crate::smartcontracts::isi) fn prepare_nft_reservations_v1",
@@ -86,7 +114,7 @@ isi "iroha.instruction.v1::game::JoinGameSessionV1" where
   model := joinSession
   characterization := [joinSession_ok]
   effects := [joinSession_within]
-  authority := [joinSession_authority]
+  authority := [joinSession_authority, joinSession_stock]
   conservation := [joinSession_conserves]
   invariant := [joinSession_bounded]
 
@@ -119,7 +147,8 @@ def itemGuards (ctx : Ctx A) (l : Ledger) (s : Session) (slot : Nat) (a : ItemAr
       decide (s.items.length < 32) && !s.items.any (fun i => i.slot == slot), .policy),
     (decide (slot ≤ 255), .arithmetic),
     (s.players.all (fun p => l.account p.account), .notFound),
-    ((ctx.crypto.compiled s.profile).any (·.qualified), .policy) ]
+    ((ctx.crypto.compiled s.profile).any (·.qualified), .policy),
+    (s.profile != ctx.crypto.stockProfile, .policy) ]
 
 def stakeItem (ctx : Ctx A) (who : AccountId) (a : ItemArgs) : Prog (State A) Unit := do
   let s ← load a.id
@@ -129,7 +158,7 @@ def stakeItem (ctx : Ctx A) (who : AccountId) (a : ItemArgs) : Prog (State A) Un
   let i ← expect (w.fam.nft.items a.nft) .notFound
   checkAll (reserveGuards ctx w.ledger w.fam.nft who s.id .gameWager
     [(a.nft, ctx.crypto.metadataHash i.content)])
-  require ((wagered ctx s slot a i).admission.valid ctx.crypto.sizes) .policy
+  require (ctx.crypto.admitted (wagered ctx s slot a i)) .policy
   reserveNfts [wagerRecord ctx s who a i]
   save ctx (wagered ctx s slot a i)
 
@@ -145,7 +174,7 @@ theorem stakeItem_ok {ctx : Ctx A} {who : AccountId} {a : ItemArgs} {w w' : Worl
         Passed (itemGuards ctx w.ledger s slot a) ∧ w.fam.nft.items a.nft = some i ∧
         Passed (reserveGuards ctx w.ledger w.fam.nft who s.id .gameWager
           [(a.nft, ctx.crypto.metadataHash i.content)]) ∧
-        (wagered ctx s slot a i).admission.valid ctx.crypto.sizes = true ∧
+        ctx.crypto.admitted (wagered ctx s slot a i) = true ∧
         Savable ctx (wagerWorld ctx s who a i w).fam (wagered ctx s slot a i) ∧
         w' = { wagerWorld ctx s who a i w with
           fam := stored (wagerWorld ctx s who a i w).fam

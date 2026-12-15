@@ -125,6 +125,10 @@ What exists so far:
   providers, their network services and the `dev.universal` publication namespace. On a new
   storage network, each of the four validators gets one quarter of the available host CPUs
   (rounded down, from one to eight workers per pool) for its IVM scheduler, Rayon pool and pipeline.
+  `localnet::generate_localnet_with_validators` accepts `Algorithm::MlDsa` for fixed
+  Global committees. The [Kagami guide](../iroha_kagami/README.md) covers the
+  equivalent `--validator-algorithm ml-dsa` option and separately held keys.
+  External rosters must use one native suite. NPoS requires BLS-normal validators.
   Kagami owns CLI parsing. The generator and process manager run independently of the CLI and GUI.
   Retained private-root fee policies decode under the validated child's account
   profile; verification restores the parent caller's profile on success and failure.

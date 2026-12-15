@@ -339,7 +339,7 @@ impl Core {
             }
             record
         };
-        let signed_prepare = record.prepare_signature;
+        let signed_prepare = record.prepare_signature.clone();
         let proposal = (record.proposal.clone())
             .filter(|p| p.view == view && !cfg!(sumeragi_mutation = "MS1"));
         self.safety = Some(record);

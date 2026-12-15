@@ -2217,6 +2217,7 @@ mod model {
     // Keep the established eight padding bytes after the 40-byte Norito frame header
     // on targets where the largest query variant naturally aligns to eight bytes.
     #[repr(align(16))]
+    #[cfg_attr(target_pointer_width = "32", allow(variant_size_differences))]
     pub enum QueryResponse {
         /// Singular query output.
         Singular(SingularQueryOutputBox),

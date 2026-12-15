@@ -13,6 +13,7 @@ pub mod finality_custody;
 mod leg_fanout;
 mod operation;
 mod priced;
+pub use priced::PrivateSwapHttpError;
 mod verified;
 mod verified_abort;
 mod verified_outcome;

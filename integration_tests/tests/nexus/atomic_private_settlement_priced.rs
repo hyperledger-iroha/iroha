@@ -51,6 +51,8 @@ use iroha_data_model::{
 
 #[path = "atomic_private_settlement_priced_batch.rs"]
 mod batch;
+#[path = "atomic_private_settlement_priced_contention.rs"]
+mod contention;
 #[path = "atomic_private_settlement_priced_fixtures.rs"]
 mod fixtures;
 
@@ -458,25 +460,9 @@ where
     R: iroha_torii_shared::private_swap::PrivateSwapRequestV1 + Sync,
     R::Response: Send,
 {
-    ensure!(committee.endpoints.len() == VALIDATORS_PER_LANE);
-    std::thread::scope(|scope| {
-        let handles = committee
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                scope.spawn(move || sponsor.client().private_swap_request_v1(endpoint, request))
-            })
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(index, h)| {
-                h.join()
-                    .map_err(|_| eyre!("validator request panicked"))?
-                    .wrap_err_with(|| format!("priced operation {:?} member {index}", R::ROUTE))
-            })
-            .collect()
-    })
+    sponsor
+        .client()
+        .private_swap_committee_v1(&committee.endpoints, request)
 }
 
 fn phase(
@@ -599,6 +585,24 @@ fn prepare(
     config: &SwapPoolConfigV1,
     evidence: &Evidence,
 ) -> Result<PricedPrepareBarrierV1> {
+    let requests = prepare_requests(
+        sponsor, committees, legs, payments, intent, config, evidence,
+    )?;
+    certify_requests(sponsor, committees, &requests)
+}
+
+/// Collect the two independent custody certificates and auditor approvals
+/// before either committee is asked to lock the payment predecessors.
+fn prepare_requests(
+    sponsor: &Client,
+    committees: &[CommitteeEndpoints],
+    legs: &[GovernedLeg],
+    payments: &[PrivateSettlementLegPrivateData; 2],
+    intent: &PricedSettlementIntentV1,
+    config: &SwapPoolConfigV1,
+    evidence: &Evidence,
+) -> Result<[PricedPrepareV1; 2]> {
+    ensure!(committees.len() == 2 && legs.len() == 2);
     let authorities = priced_authority_catalog_from_leg_authorities_v1(
         &[legs[0].route, legs[1].route],
         &[
@@ -632,8 +636,10 @@ fn prepare(
         Ok(cert)
     };
     let availability = both_legs(upload)?;
-    let deltas = evidence.local.each_ref().map(|local| local.delta.clone());
-    let digests = [deltas[0].digest()?, deltas[1].digest()?];
+    let digests = [
+        evidence.local[0].delta.digest()?,
+        evidence.local[1].delta.digest()?,
+    ];
     let manifest = priced_manifest_v1(
         intent,
         config,
@@ -697,10 +703,35 @@ fn prepare(
                 availability: availability[i].clone(),
             },
         };
-        phase(committee, &members(sponsor, committee, &request)?)
+        Ok(request)
     };
-    let prepares = both_legs(attest)?;
-    let barrier = PricedPrepareBarrierV1::new(manifest, authorities, deltas, prepares)?;
+    both_legs(attest)
+}
+
+/// Keep both requests tied to the same manifest and committee catalog. The
+/// independently verified aggregate is required even for a successful POST.
+fn certify_requests(
+    sponsor: &Client,
+    committees: &[CommitteeEndpoints],
+    requests: &[PricedPrepareV1; 2],
+) -> Result<PricedPrepareBarrierV1> {
+    let [a, b] = requests.each_ref().map(|r| &r.request);
+    ensure!(
+        committees.len() == 2
+            && a.leg_ordinal == 0
+            && b.leg_ordinal == 1
+            && a.manifest == b.manifest
+            && a.authorities == b.authorities
+            && a.shared == b.shared,
+        "inconsistent Prepare request pair"
+    );
+    let prepares = both_legs(|i| {
+        let committee = &committees[i];
+        phase(committee, &members(sponsor, committee, &requests[i])?)
+    })?;
+    let deltas = requests.each_ref().map(|r| r.request.local.delta.clone());
+    let barrier =
+        PricedPrepareBarrierV1::new(a.manifest.clone(), a.authorities.clone(), deltas, prepares)?;
     verify_priced_prepare_barrier_v1(&barrier)?;
     Ok(barrier)
 }

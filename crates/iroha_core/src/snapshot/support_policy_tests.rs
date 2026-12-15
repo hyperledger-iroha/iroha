@@ -154,11 +154,19 @@ fn snapshot_evidence_fixture_preserves_original_signed_bytes() {
         BlsNormalPopVerifiedKey::from_owned_uncached(key.public_key().clone(), &pop).unwrap();
     for vote in [&first, &second] {
         let digest = consensus::ConsensusDigest::from_preimage(&vote.preimage()).unwrap();
-        assert!(consensus::verify(&admitted, &digest, &vote.sig.0));
+        assert!(consensus::verify(
+            &admitted,
+            &digest,
+            vote.sig.bls().expect("BLS snapshot vote")
+        ));
     }
     second.epoch.context.0[0] ^= 1;
     let changed = consensus::ConsensusDigest::from_preimage(&second.preimage()).unwrap();
-    assert!(!consensus::verify(&admitted, &changed, &second.sig.0));
+    assert!(!consensus::verify(
+        &admitted,
+        &changed,
+        second.sig.bls().expect("BLS snapshot vote")
+    ));
 }
 fn current_generation_name(store_dir: &Path) -> String {
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);

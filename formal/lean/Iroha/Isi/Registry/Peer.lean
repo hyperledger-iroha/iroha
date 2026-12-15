@@ -48,8 +48,19 @@ structure State where
 structure Crypto where
   algorithm : PeerId → Option Nat
   blsNormal : Nat
+  mlDsa : Nat
   verify : PeerId → Pop → Bool
   validatorKey : PeerId → KeyId
+
+/-- A PQ validator needs no pairing pipeline. The PoP oracle dispatches by key suite. -/
+def Crypto.batchOk (c : Crypto) (p : PeerId) (cap : Nat) : Bool :=
+  c.algorithm p != some c.blsNormal || decide (0 < cap)
+
+def Crypto.validatorSuite (c : Crypto) (p : PeerId) : Bool :=
+  c.algorithm p == some c.blsNormal || c.algorithm p == some c.mlDsa
+
+def Crypto.allowed (c : Crypto) (p : PeerId) (s : State) : Bool :=
+  (c.algorithm p).any s.allowedAlgorithms.contains
 
 structure Registration where
   peer : PeerId
@@ -105,14 +116,14 @@ def freshKeyChecks (c : Crypto) (k : Key) (s : State) : Prog State Unit := do
   require (earliest s ≤ k.activation || (s.height == 1 && k.activation == s.height)) .policy
   require (k.expiry.all (k.activation < ·)) .policy
   -- This helper is called with a fresh validator record, hence replaces = none,
-  -- an already decoded BLS-normal algorithm, a present PoP, and active/pending status.
-  require (s.allowedAlgorithms.contains c.blsNormal) .policy
+  -- an already decoded validator algorithm, a present PoP, and active/pending status.
+  require (c.allowed k.peer s) .policy
   require (k.pop.any (c.verify k.peer)) .verification
 
 def Fresh (c : Crypto) (k : Key) (s : State) : Prop :=
   (ids s k.peer).all (· == k.id) = true ∧ (s.keys k.id).all (·.peer == k.peer) = true ∧
   s.height ≤ k.activation ∧ (earliest s ≤ k.activation ∨ (s.height = 1 ∧ k.activation = s.height)) ∧
-  k.expiry.all (k.activation < ·) = true ∧ c.blsNormal ∈ s.allowedAlgorithms ∧
+  k.expiry.all (k.activation < ·) = true ∧ c.allowed k.peer s = true ∧
   k.pop.any (c.verify k.peer) = true
 
 theorem fresh_ok (c : Crypto) (k : Key) (s : State) (w w' : World State) {u : Unit} :
@@ -129,8 +140,8 @@ def register (c : Crypto) (a : AccountId) (r : Registration) : Prog State Unit :
   admit a
   let w ← view
   let s := w.fam
-  require (0 < s.batchCap) .policy
-  require (c.algorithm r.peer == some c.blsNormal) .policy
+  require (c.batchOk r.peer s.batchCap) .policy
+  require (c.validatorSuite r.peer) .policy
   require (c.verify r.peer r.pop) .verification
   let k := record c r s
   require (s.height ≤ k.activation) .policy
@@ -145,7 +156,7 @@ def register (c : Crypto) (a : AccountId) (r : Registration) : Prog State Unit :
 def RegisterGuards (c : Crypto) (a : AccountId) (r : Registration) (w : World State) : Prop :=
   let s := w.fam
   let k := record c r s
-  Admitted a w ∧ 0 < s.batchCap ∧ c.algorithm r.peer = some c.blsNormal ∧
+  Admitted a w ∧ c.batchOk r.peer s.batchCap = true ∧ c.validatorSuite r.peer = true ∧
   c.verify r.peer r.pop = true ∧ s.height ≤ k.activation ∧
   (k.activation = expected s ∨ (s.height = 1 ∧ k.activation = s.height)) ∧
   (if r.peer ∈ s.peers then s.height = 1 ∧ exactDuplicate k s = true else Fresh c k s)

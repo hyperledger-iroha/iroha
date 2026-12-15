@@ -36585,6 +36585,8 @@ pub struct ToriiRuntimeDeps {
     build_identity: iroha_core::release_identity::BuildIdentity,
     telemetry: routing::MaybeTelemetry,
     #[cfg(feature = "app_api")]
+    ml_dsa_consensus: bool,
+    #[cfg(feature = "app_api")]
     private_settlement_availability_signer:
         Option<Arc<iroha_core::private_settlement::PrivateSettlementAvailabilitySignerV1>>,
     #[cfg(feature = "app_api")]
@@ -36718,6 +36720,8 @@ impl ToriiRuntimeDeps {
             build_identity,
             telemetry,
             #[cfg(feature = "app_api")]
+            ml_dsa_consensus: false,
+            #[cfg(feature = "app_api")]
             private_settlement_availability_signer: None,
             #[cfg(feature = "app_api")]
             private_settlement_phase_signer: None,
@@ -36816,6 +36820,16 @@ impl ToriiRuntimeDeps {
     fn into_emergency_fast(self) -> Self {
         Self::new(self.build_identity, self.telemetry)
     }
+    /// Select native ML-DSA consensus. BLS-only atomic private sidecars
+    /// are unavailable in this profile. The strict store and signer checks
+    /// for deployments of the private sidecar protocol are unchanged.
+    #[cfg(feature = "app_api")]
+    #[must_use]
+    pub fn with_ml_dsa_consensus(mut self) -> Self {
+        self.ml_dsa_consensus = true;
+        self
+    }
+
     /// Attach the node-owned bounded BLS signer for private-settlement DA shares.
     ///
     /// The capability exposes only fsync-after-store availability signing and
@@ -38758,6 +38772,7 @@ impl Torii {
             GAME_CAPABILITIES => public_get(handler_game_capabilities);
             GAME_SESSION_LIST => public_get(handler_game_list);
             GAME_SESSION_GET => public_get(handler_game_get);
+            GAME_SESSION_PROOF => public_get(game::proof::handler);
             GAME_VERIFICATION_GET => public_get(handler_game_verification);
             VPN_PROFILE => public_get(handler_get_vpn_profile);
             VPN_QUOTE_CREATE => limited_canonical_signature_post(handler_create_vpn_quote, vpn::VPN_MUTATION_REQUEST_MAX_BYTES_V1);
@@ -41728,7 +41743,7 @@ ingress,
         let private_settlement_runtime = private_settlement::PrivateSettlementToriiRuntimeV1::open(
             state.as_ref(),
             &(kura.store_root()),
-            emergency_fast,
+            emergency_fast || runtime_deps.ml_dsa_consensus,
             runtime_deps.private_settlement_availability_signer.clone(),
             runtime_deps.private_settlement_phase_signer.clone(),
         )

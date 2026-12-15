@@ -3,14 +3,14 @@ import Iroha.Isi.Game.Closed
 /-! Counterexample. `StakeGameItemV1` refuses an item while an earlier free-lobby wallet no longer
 exists; `JoinGameSessionV1` has no such check for equipment. With a compiled adapter that requires
 equipment, a join in a free lobby retains a reference to a removed wallet. The restore routine
-`rebuild_game_session_indexes` then refuses the state. The only adapter of this release requires no
+`rebuild_game_session_indexes` then refuses the state. The shipped adapters require no
 equipment, so the state is not reachable with the shipped catalog. -/
 
 namespace Iroha.Isi.Game.JoinGap
 
 def gone : AccountId := ⟨1⟩
 def host : AccountId := ⟨2⟩
-def key (i : Nat) : Key := ⟨i, true⟩
+def key (i : Nat) : Key := ⟨i, .ed25519⟩
 def nft : NftId := ⟨7, 7⟩
 def clause : Clause := ⟨nft, 5, 1⟩
 
@@ -23,6 +23,12 @@ def crypto : Crypto where
   emptyHash := 0
   initialTranscript _ := 0
   checkpointHash _ _ := 0
+  stockProfile := 1
+  stockWallet _ := false
+  inputAccount _ := gone
+  stockCheckpointHash _ _ _ _ _ := 0
+  validStockPrefix _ _ _ := false
+  verifyStockReplay _ _ _ := false
   frontierHash _ _ _ _ _ _ := 0
   challengeHash _ _ _ _ := 0
   inputHash _ _ _ _ _ _ := 0
@@ -47,7 +53,7 @@ def crypto : Crypto where
 
 def kernel : Kernel Unit := ⟨fun _ _ _ => ([], ()), fun _ _ _ _ => true, fun _ _ _ => (),
   fun _ _ _ => true⟩
-def ctx : Ctx Unit := ⟨10, 0, crypto, kernel⟩
+def ctx : Ctx Unit := ⟨10, 0, crypto, kernel, host, none⟩
 
 def manifest : Manifest :=
   ⟨1, 0, 0, [], 2, 4, 1, 1, 1, 1, .anyone, .noPayout⟩
