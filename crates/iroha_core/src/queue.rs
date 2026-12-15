@@ -1823,6 +1823,23 @@ impl Queue {
         self.remove_committed_hashes(hashes, None)
     }
 
+    /// Retire committed inputs and refresh the affected lane and data space
+    /// gauges even if the node receives no further transactions.
+    pub(crate) fn remove_committed_hashes_with_state(
+        &self,
+        hashes: impl IntoIterator<Item = EntrypointHash>,
+        state: &State,
+    ) -> usize {
+        #[cfg(feature = "telemetry")]
+        let telemetry = Some(&state.telemetry);
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = {
+            let _ = state;
+            None
+        };
+        self.remove_committed_hashes(hashes, telemetry)
+    }
+
     /// Retire exact transaction identities after the authenticated G block is applied.
     ///
     /// Each identity is removed by key from every queue index; unrelated queued inputs are
