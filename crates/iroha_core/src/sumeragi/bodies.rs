@@ -26,13 +26,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use iroha_allocation::AllocationBudget;
-use iroha_fs::OwnerDirectory;
+use iroha_fs::{FileIdentity, OwnerDirectory};
 use iroha_sumeragi::{
     availability::{AvailabilitySource, AvailableBody},
     types::Hash32,
@@ -123,8 +123,39 @@ fn parse_height(name: &str) -> Option<u64> {
 pub(super) struct BodyReadCustody {
     pub(super) directory: OwnerDirectory,
     lock: File,
+    // Only open, unfinished physical reads participate. No hash or height tombstones
+    // survive a read, so a new publication never inherits a prior release.
+    readers: Arc<Mutex<Vec<(FileIdentity, Weak<AtomicBool>)>>>,
 }
 impl BodyReadCustody {
+    /// Called under the operation lock, before open hands the descriptor to the worker.
+    pub(super) fn track(&self, identity: FileIdentity) -> io::Result<Arc<AtomicBool>> {
+        let mut readers = self.readers.lock();
+        readers.retain(|(_, flag)| flag.strong_count() != 0);
+        readers.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let released = Arc::new(AtomicBool::new(false));
+        readers.push((identity, Arc::downgrade(&released)));
+        Ok(released)
+    }
+
+    /// Cancel only readers of the file actually removed by a durable-record release.
+    /// The operation lock serializes this notification with both open and completion.
+    fn released(&self, identity: FileIdentity) {
+        if cfg!(all(test, sumeragi_core_mutation = "HC828")) {
+            return;
+        }
+        self.readers.lock().retain(|(file, flag)| {
+            let Some(flag) = flag.upgrade() else {
+                return false;
+            };
+            if *file != identity {
+                return true;
+            }
+            flag.store(true, Ordering::Release);
+            false
+        });
+    }
+
     pub(super) fn revalidate(&self) -> io::Result<()> {
         self.directory.require_same_lock(LOCK_NAME, &self.lock)
     }
@@ -133,6 +164,7 @@ impl BodyReadCustody {
         let original = Self {
             directory: self.directory.retain()?,
             lock: self.lock.try_clone()?,
+            readers: Arc::clone(&self.readers),
         };
         original.revalidate()?;
         Ok(original)
@@ -223,7 +255,11 @@ impl FileBodyStore {
         durable_artifact::establish_dir(&*faults, &dir)?;
         let directory = OwnerDirectory::open(&dir)?;
         let lock = directory.open_lock(LOCK_NAME)?;
-        let custody = BodyReadCustody { directory, lock };
+        let custody = BodyReadCustody {
+            directory,
+            lock,
+            readers: Arc::default(),
+        };
         // This pin stays unlocked. The distinct operation descriptor owns initialization.
         let _guard = custody.lock()?;
         scan(&custody, true)?;
@@ -486,7 +522,15 @@ impl BodyStore for FileBodyStore {
         self.faults.before(FsStep::Remove, &display)?;
         for hash in hashes {
             self.custody.revalidate()?;
-            directory.remove_regular(hex::encode(hash.0))?;
+            let name = hex::encode(hash.0);
+            let Some(original) = directory.open_regular_optional(&name)? else {
+                continue;
+            };
+            let identity = FileIdentity::of(&original)?;
+            directory.require_same_regular_file(&name, &original)?;
+            if directory.remove_regular(&name)? {
+                self.custody.released(identity);
+            }
         }
         self.faults.before(FsStep::SyncDir, &display)?;
         self.custody.revalidate()?;
