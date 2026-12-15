@@ -164,7 +164,11 @@ fn wallet_authorizes_the_debit_principal_and_only_the_designated_fee_note() -> R
     let network = iroha_data_model::NetworkId::from_genesis_hash(
         HashOf::<BlockHeader>::from_untyped_unchecked(hash(0xF8)),
     );
-    let governed = governed_legs(&measurement_routes_v1(3)?, 301, 401)?;
+    // Match the live account fixture. Every pool binds the entire route and asset cohort.
+    let routes = measurement_routes_v1(3)?;
+    let assets = [0, 1, 2].map(cbdc_asset_definition_id);
+    let pools = private_settlement_account_pools_v1(network, &routes, &assets)?;
+    let governed = governed_legs_for_pools(&routes, 301, 401, Some(&assets), Some(&pools))?;
     let data: Vec<_> = (0..3).map(default_private_settlement_leg_data).collect();
     let plan = Payment::new(network, &governed, &data)?;
     let intent = proof_manifest(network, 302, 400, &governed)?.proof_intent();
@@ -201,6 +205,24 @@ fn wallet_authorizes_the_debit_principal_and_only_the_designated_fee_note() -> R
         );
         assert!(!terms.outputs[1].note.active);
     }
+    Ok(())
+}
+
+#[test]
+fn account_payment_rejects_generic_note_pools() -> Result<()> {
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(hash(0xF8)),
+    );
+    let governed = governed_legs(&measurement_routes_v1(3)?, 301, 401)?;
+    let data: Vec<_> = (0..3).map(default_private_settlement_leg_data).collect();
+    let Err(error) = Payment::new(network, &governed, &data) else {
+        return Err(eyre!("account payment accepted pools outside the cohort"));
+    };
+    assert!(
+        error
+            .downcast_ref::<PrivateSettlementAccountTicketErrorV1>()
+            .is_some()
+    );
     Ok(())
 }
 

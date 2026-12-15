@@ -341,7 +341,10 @@ workers and returns replies in roster order. The caller verifies signer
 identities and certificates. A failed call can leave votes at some members.
 Neither API replays a failed POST. An HTTP refusal carries a redacted
 `PrivateSwapHttpError`. HTTP 429 indicates pressure and cannot count as a
-protocol refusal.
+protocol refusal. Priced callers recognize a rejected vote only from a bounded
+HTTP 400 error envelope carrying `private_settlement_phase_rejected`. The
+declared content type selects canonical Norito or JSON. Missing or ambiguous
+media types, conflicting rejection headers or a bare status are insufficient.
 
 The coordinator reconstructs the manifest from the signed availability addresses,
 expected delta digests and shared proof. Each committee receives only its own
@@ -399,9 +402,12 @@ binds the two APZ1 payment outputs. It does not recursively verify APZ1 proofs.
 until all 12 signed histories and the final receipts have been checked. The SDK
 submits eight independently signed transactions together per phase. Every
 transaction must be acknowledged and applied at its certified height. The first
-Commit leaves all 128 replicated resource locks in place. The second advances
-all eight books, releases all locks and adds 16 roots, 32 nullifiers and 48
-encrypted outputs.
+Commit leaves all 128 replicated note-resource locks in place. For each
+of 16 legs the count covers two nullifiers, three outputs and three
+recipients. The eight book heads are checked separately. A payment proof
+binds a retained anchor. The second Commit appends to the current note pools,
+advances the books, releases the locks and adds 16 roots, 32 nullifiers and
+48 encrypted outputs.
 The checks cover 24 timed fees and 32 signed transactions including the eight
 book registrations from setup. Each `BCK26_DLMM_MEMBER_V1` time uses the same
 start. Orders finalized at one height share the check of that height. No
@@ -419,6 +425,13 @@ repeated wires without access to the private openings. It cannot verify a
 proof from its hash. On macOS, `BCK26_DLMM_DRIVER_V1` gives cumulative driver CPU
 time and peak resident bytes at dispatch, Prepare and completion. Peak memory
 includes setup. Both resources exclude the validator processes.
+
+For the paired comparison, keep the release binaries and worker settings fixed.
+Start a fresh signed network per batch and run the slot counts in the order
+`8, 2, 2, 8, 2, 8, 8, 2`. Each schedule runs first in two pairs. Measure the
+30-second target against `verified_us < 30_000_000` for the whole batch.
+Keep failures in the denominator and report times only for completed batches.
+Record diagnostic status polls separately from settlement requests.
 
 `priced::contention::priced_dlmm_shared_predecessor` instead sends two funded
 orders sharing a book predecessor and spending the same notes at the same anchors.
