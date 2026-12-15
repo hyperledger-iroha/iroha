@@ -411,7 +411,10 @@ Queueing counts in both measurements. The driver checks that all eight orders
 were dispatched before the first set finished and that the requested peak of
 eight or two overlapping proof intervals actually occurred.
 `BCK26_DLMM_WORK_V1` gives slot entry and completion of both audit approvals
-on the batch clock. On macOS, `BCK26_DLMM_DRIVER_V1` gives cumulative driver CPU
+on the batch clock. The work and contention records include the Iroha
+hashes of the three proof wires per order. A public replay can check for
+repeated wires without access to the private openings. It cannot verify a
+proof from its hash. On macOS, `BCK26_DLMM_DRIVER_V1` gives cumulative driver CPU
 time and peak resident bytes at dispatch, Prepare and completion. Peak memory
 includes setup. Both resources exclude the validator processes.
 

@@ -503,9 +503,12 @@ fn execute<const WIDTH: usize>(
     for (i, swap) in swaps.iter().enumerate() {
         ensure!(swap.proved < swap.approved && swap.approved < swap.prepared);
         eprintln!(
-            "BCK26_DLMM_WORK_V1 index={i} slots={WIDTH} entered_us={} approved_us={}",
+            "BCK26_DLMM_WORK_V1 index={i} slots={WIDTH} entered_us={} approved_us={} apz0_hash={} apz1_hash={} apx_hash={}",
             swap.started.as_micros(),
-            swap.approved.as_micros()
+            swap.approved.as_micros(),
+            swap.proofs[0],
+            swap.proofs[1],
+            swap.proofs[2]
         );
     }
     // RUSAGE_SELF covers all driver threads, excluding validator processes.
@@ -565,6 +568,9 @@ fn eight_swaps_require_distinct_payment_and_price_proofs() -> Result<()> {
         .collect::<Vec<_>>();
     require_distinct_proofs(wires.iter().copied())?;
     ensure!(require_distinct_proofs(wires.iter().copied().skip(1)).is_err());
+    let mut cross_role = wires.clone();
+    cross_role[BATCH_SIZE - 1][2] = cross_role[0][0];
+    ensure!(require_distinct_proofs(cross_role.into_iter()).is_err());
     wires[BATCH_SIZE - 1][2] = wires[0][2];
     ensure!(require_distinct_proofs(wires.into_iter()).is_err());
     Ok(())

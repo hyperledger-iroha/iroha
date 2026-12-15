@@ -248,7 +248,14 @@ fn execute(
         "proof intervals did not overlap"
     );
     ensure!(successor != other && successor.epoch == other.epoch);
-    let mut proofs = BTreeSet::new();
+    let proofs = [&a, &b].map(|pair| {
+        [
+            Hash::new(&pair[0].request.local.apz_proof),
+            Hash::new(&pair[1].request.local.apz_proof),
+            Hash::new(&pair[0].request.shared.apx_proof),
+        ]
+    });
+    ensure!(proofs.iter().flatten().collect::<BTreeSet<_>>().len() == 6);
     for pair in [&a, &b] {
         ensure!(
             pair[0].request.manifest == pair[1].request.manifest
@@ -256,10 +263,6 @@ fn execute(
                 && pair[0].request.shared == pair[1].request.shared
                 && pair[0].request.manifest.intent.swap.predecessor == old
         );
-        ensure!(proofs.insert(Hash::new(&pair[0].request.shared.apx_proof)));
-        for request in pair {
-            ensure!(proofs.insert(Hash::new(&request.request.local.apz_proof)));
-        }
     }
     for i in 0..2 {
         let left = &a[i].request.local.statement;
@@ -403,12 +406,18 @@ fn execute(
     )?;
     ensure!(finality.observations == 12);
     eprintln!(
-        "BCK26_DLMM_CONTENTION_V1 orders=2 peers=12 books=1 visits=4 apz=4 apx=2 winner_prepares=6 other_prepares=2 prepare_refusals=8 commit_votes=6 commit_refusals=2 stale_refusals=8 winners=1 carriers=4 fees=3 roots=2 nullifiers=4 outputs=6 winner={} other={} receipt={} height={at} block={} verified_us={}",
+        "BCK26_DLMM_CONTENTION_V1 orders=2 peers=12 books=1 visits=4 apz=4 apx=2 winner_prepares=6 other_prepares=2 prepare_refusals=8 commit_votes=6 commit_refusals=2 stale_refusals=8 winners=1 carriers=4 fees=3 roots=2 nullifiers=4 outputs=6 winner={} other={} receipt={} height={at} block={} verified_us={} apz0_hash={} apz1_hash={} apx_hash={} other_apz0_hash={} other_apz1_hash={} other_apx_hash={}",
         barrier.manifest.intent.bundle_id.as_hash(),
         b[0].request.manifest.intent.bundle_id.as_hash(),
         receipt.digest()?,
         finality.anchor.block_hash,
-        start.elapsed().as_micros()
+        start.elapsed().as_micros(),
+        proofs[0][0],
+        proofs[0][1],
+        proofs[0][2],
+        proofs[1][0],
+        proofs[1][1],
+        proofs[1][2]
     );
     Ok(())
 }
