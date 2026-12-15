@@ -1,7 +1,7 @@
 //! End-to-end stream simulation: a screen animating Petal frames, a phone
 //! camera watching it (frame blending and rolling-shutter tearing included).
 //!
-//! `cargo run --release -p iroha_petal --example stream_sim -- [trials] [payload bytes] [display fps] [cameras]
+//! `cargo run --release -p iroha_petal --example stream_sim -- [trials] [payload bytes] [display fps or auto] [cameras]
 //! [--camera-fps N] [--exposure-ms N] [--readout-ms N] [--any-rotation] [--hide-bands] [--hide-rings] [--first-frame N] [--threads N]`
 //!
 //! `cameras` is a comma-separated list of camera names (default: all). `--camera-fps` models a
@@ -145,16 +145,19 @@ fn main() {
         .next()
         .and_then(|a| a.parse().ok())
         .unwrap_or(2048);
-    let fps: f64 = positional
-        .next()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(12.0);
+    let fps = positional.next().filter(|s| s != "auto").map(|s| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .expect("positive display rate or auto")
+    });
+    let display = fps.map_or_else(|| "automatic".to_owned(), |value| format!("{value} fps"));
     let filter = positional.next();
     if let Some(last) = trials.checked_sub(1) {
         trial_seeds(last).expect("requested trial range exceeds deterministic seed arithmetic");
     }
     println!(
-        "payload {payload_len} B, display {fps} fps, camera {} fps, exposure {:.1} ms, readout {} ms, {}{}",
+        "payload {payload_len} B, display {display}, camera {} fps, exposure {:.1} ms, readout {} ms, {}{}",
         camera_fps.unwrap_or(30.0),
         exposure_ms.unwrap_or(1000.0 / 60.0),
         readout_ms.unwrap_or(0.0),

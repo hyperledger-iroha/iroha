@@ -73,17 +73,28 @@ public enum PetalCoreGraphicsRenderer {
 
         // 4. lit petals: the notched ellipse along each petal's axis (its outward
         //    direction plus its turn), one path per colour
+        // Assemble short runs first so appending an outline never copies a frame-sized path.
         let light = CGMutablePath()
         let pink = CGMutablePath()
-        for petal in drawList.petals {
+        var lightRun = CGMutablePath()
+        var pinkRun = CGMutablePath()
+        for (index, petal) in drawList.petals.enumerated() {
             let cosine = CGFloat(cos(petal.angle))
             let sine = CGFloat(sin(petal.angle))
             let placement = CGAffineTransform(
                 a: cosine, b: sine, c: -sine, d: cosine,
                 tx: CGFloat(petal.center.x), ty: CGFloat(petal.center.y)
             )
-            (petal.light ? light : pink).addPath(petalOutline, transform: placement)
+            (petal.light ? lightRun : pinkRun).addPath(petalOutline, transform: placement)
+            if (index + 1).isMultiple(of: 64) {
+                light.addPath(lightRun)
+                pink.addPath(pinkRun)
+                lightRun = CGMutablePath()
+                pinkRun = CGMutablePath()
+            }
         }
+        light.addPath(lightRun)
+        pink.addPath(pinkRun)
         fill(light, color(palette.light), in: context)
         fill(pink, color(palette.pink), in: context)
 

@@ -28,6 +28,10 @@ def inObligation (e : PEntry) (o : Outcome) (b : Block) : Bool :=
   decide (b.height ≤ if o = .commit then e.deadline else e.deadline + 1) &&
   decide (e.begunTime ≤ b.time) && !(o == .commit && decide (e.expires ≤ b.time))
 
+/-- Only a decision for a missing Prepare needs a slot. Use its authenticated height. -/
+def holdSpace (p : Participant) (height : Nat) : Bool :=
+  decide (p.held.length ≤ maxPending ∧ (p.observe height).held.length < maxPending)
+
 def settleGuards (ctx : PCtx A) (f : PState A) (p : Participant) (a : SettleArgs) (d : Decision) :
     Guards :=
   [ (!(p.escrow d.tx).any (fun s => s.settled.isNone) ||
@@ -35,7 +39,7 @@ def settleGuards (ctx : PCtx A) (f : PState A) (p : Participant) (a : SettleArgs
     (p.tracker.verifyRecord ctx.crypto (keptFor p d.tx) a.proof, .verification),
     ((p.entry d.tx).all (fun e => inObligation e d.outcome a.proof.block), .policy),
     ((p.entry d.tx).all (fun e => e.settled.isNone), .alreadyExists),
-    ((p.entry d.tx).isSome || ((p.heldFor d.tx).isNone && decide (p.held.length < maxPending)),
+    ((p.entry d.tx).isSome || ((p.heldFor d.tx).isNone && holdSpace p a.proof.block.height),
       .policy) ]
 
 /-- The entry holds an escrow that this decision closes. -/

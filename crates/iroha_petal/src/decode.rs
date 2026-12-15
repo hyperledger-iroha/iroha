@@ -13,7 +13,7 @@
 //! their pitch at the edge of a 480p frame, while the finders that fix the
 //! homography sit far outside the field.
 //!
-//! A camera sees each shown frame two to four times. [`field_evidence`] keeps
+//! A camera can capture a recovery card several times. [`field_evidence`] keeps
 //! what one capture shows of the petal field, and [`merge_fields`] reads the
 //! field lanes from the average of several captures of one shown frame, which
 //! recovers lanes that noise, display banding or hand shake cost each capture
@@ -148,12 +148,14 @@ impl DecodedFrame {
     }
 
     /// Offers everything this frame carries to `assembler`.
-    pub fn feed(&self, assembler: &mut StreamAssembler) {
+    /// Returns false if a checked identity was declined. In that case
+    /// the capture's turn and kana atoms must also be skipped.
+    pub fn feed(&self, assembler: &mut StreamAssembler) -> bool {
         let ring = match self.d_lane() {
             Some(DLane::Beacon(beacon)) => Some(beacon),
             _ => None,
         };
-        assembler.push_packets(ring, &self.atom_packets());
+        assembler.push_packets(ring, &self.atom_packets())
     }
 }
 
@@ -452,27 +454,14 @@ fn read_lane_d(image: &Luma, pose: &Pose, reference: &Reference) -> Option<LaneR
 /// step leaves so few spare ones that it accepts wrong codewords (at 7 erasures about 0.4 % of
 /// random words).
 fn decode_with_erasures(lane: Lane, word: &[u8], confidence: &[f64]) -> Option<LaneResult> {
-    let nsym = lane.parity_len();
-    let mut order: Vec<usize> = (0..word.len()).collect();
-    order.sort_by(|&a, &b| confidence[a].total_cmp(&confidence[b]));
-    let mut schedule = vec![0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
-    schedule.dedup();
-    for erasures in schedule {
-        let positions: Vec<usize> = order.iter().copied().take(erasures).collect();
-        let mut trial = word.to_vec();
-        // zero the erased bytes so stale values cannot leak through
-        for &p in &positions {
-            trial[p] = 0;
-        }
-        if let Ok((data, corrected)) = decode_lane_counted(lane, &trial, &positions) {
-            return Some(LaneResult {
-                data,
-                corrected,
-                erasures: positions.len(),
-            });
-        }
-    }
-    None
+    crate::rs::retry_erasures(word, confidence, lane.parity_len(), |trial, positions| {
+        let (data, corrected) = decode_lane_counted(lane, trial, positions).ok()?;
+        Some(LaneResult {
+            data,
+            corrected,
+            erasures: positions.len(),
+        })
+    })
 }
 
 /// The two-means threshold of a set of values: start at their mean, then move to the midpoint

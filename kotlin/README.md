@@ -926,7 +926,8 @@ ice blue towards the edges of the card. On top of each field lane, the first
 360 of its lit petals (in a fixed shuffled order) are turned by 0°, 45°, 90° or
 135° about their centres: two more bits each, one turn lane per sector
 (`T0`–`T3`) carrying four atoms whose check binds them to their field lane's
-header. Eight tiles of each band are pilots; each of the other 298 shows one bit
+header. Up to 64 more lit petals carry extra parity in groups of four. Eight
+tiles of each band are pilots. Each of the other 298 shows one bit
 in its polarity (light or dark tiles, lanes `P0`, `P1`, one atom each)
 and four in its katakana (one of
 イロハニヘトワカレムノケアヒスン: lanes `K0`, `K1`, seven atoms each), bound by a
@@ -946,17 +947,30 @@ crate `crates/iroha_petal`. Encoding and rendering are bit-identical to it.
 ```kotlin
 // Sender: frame n of the endless stream, drawn natively or in software.
 val encoder = PetalStreamEncoder(payload, kind)
-petalStreamView.setStream(encoder)           // client-android View, 12 fps by default
+petalStreamView.setStream(encoder)           // client-android View with automatic playback
 petalStreamView.start()
 val list = PetalDrawList.of(encoder.cells(n)) // vector shapes for other canvases
 val rgb = PetalRenderer.render(encoder.cells(n), PetalRenderOptions(1024, 3)) // the card, 1668 px tall
 
 // Receiver: camera luma planes into one session; the payload arrives once.
 val session = PetalScanSession()
-val luma = PetalLumaAdapter.fromYPlane(y.buffer, y.rowStride, y.pixelStride, width, height)
-val outcome = session.push(luma, SystemClock.elapsedRealtime())
+val outcome = session.pushPlane(
+    y.buffer, width, height, y.rowStride, y.pixelStride, SystemClock.elapsedRealtime(),
+)
 outcome.completed?.let { deliver(it.payload) }
 ```
+
+`PetalStreamView` shows the first `encoder.systematicFrames` cards at up
+to 12 fps. For 12,182 bytes this takes 39 cards and 204 display ticks at
+60 Hz (3.4 s). The view then sends fresh cards at up to 10 fps to give
+slower cameras time to combine captures. Throughout playback every fourth
+card lasts an extra 1/60 s. This helps a camera avoid repeatedly exposing
+across card changes. The opening pass runs once, even when the 16-bit
+counter wraps.
+Assign `framesPerSecond` to select a fixed rate. Call
+`useAutomaticPlayback()` to return to automatic pacing. Custom players can
+use `encoder.playback.secondsAt(index)` and `encoder.playback.frameAt(seconds)`
+to schedule frames against a monotonic clock.
 
 Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
 out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
@@ -990,37 +1004,54 @@ frame counter share evidence; a recovered lane must name that same shown frame.
 `stats().fieldLanes` count single-capture reads). A frame only gains missing
 lanes. Reset and accepted stream metadata replacement drop held evidence;
 learning the first beacon preserves pre-beacon captures.
-Every field lane a capture decodes on its own also lets the session read the
-turn lane on top of it (`PetalTurns.readTurns`): each carrier petal is sampled
-in its own outward frame along a cubic correction of the pose fitted to the
-carriers' centroids, the reader fits the blur that best explains the carriers
-and their lit neighbours (and stops when the camera is too soft to show turns),
-and every carrier takes the turn whose template matches best once its
-neighbours, at their own turns, are subtracted. A turn lane is tried once per
-shown frame: the session remembers the last 24 it tried, and after tries that
-read nothing (a camera too soft or too shaky for the turns) it passes over up
-to eight captures before it tries again, because reading turns costs a slow
-phone core several times a frame's decode. `outcome.turned` names the turn
+Each decoded field lane lets the session read the turn lane on top of it
+(`PetalTurns.readTurns`). The reader samples each carrier petal
+in its own outward frame using a cubic correction fitted to the carriers'
+centroids. It fits the blur against the carriers and their lit neighbours
+and stops when the camera is too soft to show turns. The reader subtracts
+neighbours at their latest turns in carrier order. It computes initial turns
+when needed and ends correction at the last requested sector.
+The session tries a turn lane once per shown frame and remembers the last
+24 attempts. When turns are unreadable it skips up to eight captures before
+trying again, because reading turns costs a slow phone core several times
+a frame's decode. `outcome.turned` names the turn
 lanes of a capture by the digits of their field lanes, and `stats().turnTries`
 and `stats().turnLanes` count the tries and the lanes read. `PetalTurns.observedTurns` reports the fitted
-blur and every carrier's decided turn for diagnostics, and
-`PetalFrameCells.turn`, `withTurns` and `turnWord` expose the turns of a frame.
-The bands are read from every capture whose square decoded
-(`PetalKana.readKana`): the square's pose, extended beyond the square, places
-every tile; each band's pilots are found by a small search around their places,
-an affine correction fitted to their offsets moves every tile, and the pilots
-pick the blur of the glyph templates and the levels that tell light tiles from
-dark ones. Each data tile then takes the polarity its level shows and the
+blur and every carrier's decided turn for diagnostics.
+`PetalTurns.carriers` lists the 360 core cells. `PetalTurns.physicalCarriers`
+also includes the complete extra parity bytes. `PetalFrameCells.withTurns`
+places the core and computes this parity, while `turnWord` returns the
+90-byte core. The reader tries the core first. If it fails and extra parity
+is available, the reader retries with up to 38 parity bytes, treating any
+missing suffix as erasures. Both reads require the field-bound CRC-32C.
+The band reader (`PetalKana.readKana`) extends the square's pose to place
+every tile. It searches near each pilot and fits an affine correction
+to the measured offsets. The pilots also determine the blur of the glyph
+templates and the levels that tell light tiles from dark ones. Each data tile then takes the polarity its level shows and the
 katakana whose template correlates best, and a lane passes when its check
 matches the square's frame or the frame before or after it (a rolling shutter
-can show a band of a neighbouring frame). The session reads each band once per
-shown frame, with its own back-off, and the bands go first: a capture whose
-bands read a kana lane tries the turn lanes too only when its work and the
-session's last turn try fit a 30 fps camera's frame time
-(`PetalScanSession.CAPTURE_BUDGET_MILLIS`); otherwise that shown frame's turn
-lanes wait for its next capture. The session times its work on the monotonic
-clock, and a `PetalWorkCost` given to its constructor puts a model's costs in
-place of the measured times (tests do). `outcome.kana` names the kana lanes of
+can show a band of a neighbouring frame). The polarity lane gets a final
+attempt with 13 erasures. If the glyph lane fails, a verified polarity lane
+selects the light or dark template scores for each tile. All 16 glyph scores
+contribute to a confidence estimate. The reader can retry up to four times,
+erasing uncertain bytes and accepting only the verified polarity frame's
+CRC-32C. The session reads each band once per shown frame, with its own back-off.
+
+After merging, the scanner reads bands first and tries turns whenever no
+kana lane reads. Verification ends any remaining auxiliary work. If the
+bands succeed, the scanner estimates the extra cost from the last turn read
+or twice the work so far on the first attempt. Its baseline budget is
+`PetalScanSession.CAPTURE_BUDGET_MILLIS` (33⅓ ms). On a tracked capture,
+it can use 90% of the shorter of the last two intervals. Three steady
+intervals can raise this to 95% of the shortest of the three minus the
+difference between the longest and shortest. Each interval counts for
+at most 200 ms and the budget stays capped at 180 ms. A pause over
+500 ms or a repeated or reversed timestamp clears the estimate. When
+the budget rises, a turn read can use up to 1.5 budgets if the previous
+capture skipped turns and two base reads plus the turn read fit two budgets.
+
+The session measures work on a monotonic clock. Tests can pass a
+`PetalWorkCost` to substitute modeled costs. `outcome.kana` names the kana lanes of
 a capture (`P0K0P1K1` for all four), `stats().kanaTries` and
 `stats().kanaLanes` count the tries and the lanes read, `stats().spareTurns`
 the captures that had time for the turn lanes too, and `PetalKana.observeBand`
@@ -1047,6 +1078,15 @@ rounded and their katakana stroked with round caps) and the dependency-free
 `PetalLumaAdapter` (CameraX
 `ImageAnalysis`, Camera2 `ImageReader` and Camera1 NV21 previews); they use
 API 19 or older platform calls.
+
+Use a single background analyzer and keep the same session across captures.
+With CameraX select `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST`. With Camera2
+use `acquireLatestImage()`. A slow phone can skip stale frames and still
+collect independent atoms from later cards. `pushPlane` copies the Y plane
+into reusable storage, saving a 921,600-byte allocation per 720p frame after
+the first. It leaves the buffer position unchanged. Close the camera image in
+`finally` after the synchronous call. Use `PetalLumaAdapter` when you need an
+independently owned image.
 
 The tests check every section of `../fixtures/petal/petal_stream_v6.json`
 (carrier orders, the katakana tiles and glyphs, turn and kana whitening, atom
@@ -1257,8 +1297,10 @@ NativePaymentSession.open(
 ```
 
 Pass the complete SettleAtomic intent and fee policy as Norito JSON bytes.
-Use try-with-resources in Java. Cancelling the future signals observation and
-leaves accepted work with the executor until native teardown. `resume` keeps
+Use try-with-resources in Java. When cancellation wins, the future requests
+native observation cancellation once before running dependent callbacks.
+The executor retains accepted work until native teardown. A payment may already
+have reached the ledger, so check the original identity with `recover`. `resume` keeps
 the existing transaction identity and `recover` only observes it. Only `submit`
 with `retryRejectedStep` can authorize a replacement after authenticated rejection.
 Each submit can sign at most one new transaction. The payment retains up to

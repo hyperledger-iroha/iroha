@@ -56,9 +56,9 @@ class CliTest(unittest.TestCase):
             self.assertEqual(status, 0, err)
             self.assertEqual((root / "out.bin").read_bytes(), data)
             self.assertIn("kind 5", out)
-            # the frames are cards (512 x 834) sharing one pose, so every frame after the first
-            # follows it; frames read from files keep no camera waiting, so each one's bands and
-            # turn lanes are both read
+            self.assertIn("rank 125/125, complete — Transfer verified.", err)
+            # The third card's bands complete the transfer. The scanner
+            # stops before spending time on any more turn lanes.
             self.assertEqual(read_luma(frames[0]).height, 834)
             self.assertIn(
                 f"{frames[3].name}: D0123 (turn lanes 0123) (kana lanes P0K0P1K1); rank 52/125", err
@@ -68,7 +68,7 @@ class CliTest(unittest.TestCase):
             )
             self.assertIn("frames: 3 read, 3 located, 3 readable, 2 tracked", err)
             self.assertIn(
-                "lane D read in 3 frames, 12 field lanes, 12 turn lanes, 12 kana lanes; 0 merges",
+                "lane D read in 3 frames, 12 field lanes, 8 turn lanes, 12 kana lanes; 0 merges",
                 err,
             )
 
@@ -91,8 +91,24 @@ class CliTest(unittest.TestCase):
                 "decode", "--input-dir", str(root / "frames"), "--output", str(root / "out.bin")
             )
             self.assertEqual(status, 1)
-            self.assertIn("incomplete", err)
+            self.assertIn("incomplete after 1 frame, rank ", err)
+            self.assertEqual(err.count("receiving — Keep the card in view."), 2)
             self.assertFalse((root / "out.bin").exists())
+
+    def test_decode_guides_before_lock_without_an_empty_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blank = root / "blank.pgm"
+            write_image(blank, luma_of(captures_fixture()["negatives"][0]))
+            for flags in ([], ["--quiet"]):
+                status, _, err = run(
+                    "decode", "--input", str(blank), "--output", str(root / "out.bin"), *flags
+                )
+                self.assertEqual(status, 1)
+                self.assertNotIn("rank", err)
+                hint = "searching — Fit all four blossoms in view."
+                self.assertIn(f"incomplete after 1 frame, {hint}", err)
+                self.assertEqual(err.count(hint), 1 if flags else 2)
 
     def test_svg_frames_and_argument_errors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -102,10 +118,10 @@ class CliTest(unittest.TestCase):
                 "encode",
                 "--input", str(root / "payload.bin"),
                 "--output", str(root / "svg"),
-                "--frames", "2",
                 "--format", "svg",
             )  # fmt: skip
             self.assertEqual(status, 0)
+            self.assertEqual(len(list((root / "svg").glob("frame_*.svg"))), 1 + 16)
             text = (root / "svg" / "frame_0000.svg").read_text(encoding="utf-8")
             self.assertTrue(text.startswith("<svg"))
             # the card at the default width: 768 x 1251, square coordinates
@@ -118,6 +134,26 @@ class CliTest(unittest.TestCase):
             self.assertIn("empty", err)
             status, _, err = run("decode", "--output", str(root / "out.bin"))
             self.assertEqual(status, 2)
+
+    def test_default_export_includes_the_whole_recovery_loop_after_the_opening(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "payload.bin").write_bytes(payload(12_182, 9))
+            # Tiny thumbnails exercise the full file numbering path cheaply.
+            status, out, err = run(
+                "encode",
+                "--input", str(root / "payload.bin"),
+                "--output", str(root / "frames"),
+                "--size", "8",
+                "--supersample", "1",
+            )  # fmt: skip
+            self.assertEqual(status, 0, err)
+            self.assertIn("39 systematic frames", out)
+            self.assertIn("wrote 247 frames", out)
+            self.assertEqual(
+                sorted(f.name for f in (root / "frames").iterdir()),
+                [f"frame_{i:04d}.png" for i in range(39 + 208)],
+            )
 
     def test_inspect_reports_lanes_and_pose(self) -> None:
         capture = next(c for c in captures_fixture()["captures"] if c["name"] == "small-480p")
@@ -185,6 +221,7 @@ class CliTest(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertIn("lanes decoded: 0123; turn lanes: 0123; no kana lane", out)
             self.assertIn("lane D: not decoded", out)
+            self.assertIn(f"beacon: frame {shadow['frame']}, kind 2, length 3000", out)
             hidden = next(
                 c for c in captures_fixture()["captures"] if c["name"] == "hidden-corner-540p"
             )

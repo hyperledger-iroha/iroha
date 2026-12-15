@@ -1040,6 +1040,48 @@ fn abandoned_pruned_original_does_not_block_a_later_height() {
     assert_eq!(restored(&store, &third_source, &budget), third);
 }
 
+#[test]
+fn release_cancels_only_readers_of_the_original_file_after_republication() {
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let (body, source) = fixture_in(1025, 2, &budget);
+    let (other, sibling) = fixture_in(2048, 2, &budget);
+    let store = open(root.path(), &source, &budget);
+    store.put(&source.block_hash(), &body).unwrap();
+    store.put(&sibling.block_hash(), &other).unwrap();
+    let mut original = store.begin_read(source.clone()).unwrap();
+    let mut untouched = store.begin_read(sibling.clone()).unwrap();
+
+    // Suspend both physical reads before decoding. Only one file is released.
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(budget.reserved_bytes());
+    for read in [&mut original, &mut untouched] {
+        assert!(matches!(read.poll(&budget), Ok(BodyReadPoll::Pending(_))));
+    }
+    budget.set_limit_bytes(limit);
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    assert!(!store.retirement_authorized(source.height()));
+    store.put(&source.block_hash(), &body).unwrap();
+
+    // The pathname and signed bytes match again, but the held descriptor is old.
+    assert!(
+        matches!(original.poll(&budget), Ok(BodyReadPoll::Absent)),
+        "the released physical read stays absent after same-hash republication"
+    );
+    assert_eq!(original.source(), &source);
+    let BodyReadPoll::Ready(job) = untouched.poll(&budget).unwrap() else {
+        panic!("the other open file at this height stays readable")
+    };
+    assert_eq!(
+        job.complete(&budget, &BlsCrypto::new())
+            .unwrap_or_else(|_| panic!("restore the original sibling")),
+        other
+    );
+    assert_eq!(restored(&store, &source, &budget), body);
+}
+
 /// The lock-superseded release (§7.4 body durability) drops exactly the named bodies of one
 /// unapplied height: the other bodies stay readable, a released body reads as absent, and a
 /// repeated release or a release of an absent height succeeds.

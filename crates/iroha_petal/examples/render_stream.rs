@@ -3,7 +3,7 @@
 //! `cargo run --release -p iroha_petal --example render_stream -- <payload bytes> <frames> <size> <out dir> [first frame] [payload file]`
 use iroha_petal::png;
 use iroha_petal::prng::Xorshift32;
-use iroha_petal::render::{RenderOptions, render};
+use iroha_petal::render::{RenderOptions, StreamRenderer};
 use iroha_petal::stream::StreamEncoder;
 
 fn main() {
@@ -26,7 +26,10 @@ fn main() {
     std::fs::write(format!("{out}/payload.bin"), &payload).expect("payload");
     let encoder = StreamEncoder::new(&payload, 2).expect("stream");
     let frames = requested.filter(|&n| n != 0).unwrap_or_else(|| {
-        u16::try_from(encoder.recommended_loop_frames()).expect("loop exceeds one counter cycle")
+        u16::try_from(
+            encoder.recommended_loop_frames() + encoder.playback().opening_frames() as usize,
+        )
+        .expect("loop exceeds one counter cycle")
     });
     println!(
         "payload {} B, {} source atoms, {} systematic frames",
@@ -34,16 +37,13 @@ fn main() {
         encoder.meta().source_atoms(),
         encoder.systematic_frames()
     );
+    let renderer = StreamRenderer::new(&RenderOptions {
+        size,
+        ..RenderOptions::default()
+    });
     for index in 0..frames {
         let frame = first.wrapping_add(index);
-        let image = render(
-            &encoder.cells(frame),
-            &RenderOptions {
-                size,
-                supersample: 3,
-                ..RenderOptions::default()
-            },
-        );
+        let image = renderer.render(&encoder.cells(frame));
         std::fs::write(
             format!("{out}/frame_{index:04}.png"),
             png::encode(image.width, image.height, 3, &image.data),

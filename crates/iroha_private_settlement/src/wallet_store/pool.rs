@@ -512,6 +512,10 @@ impl FilePrivateSettlementWallet {
         {
             return Err(Error::Binding);
         }
+        // A false public declaration would prevent both preparation and
+        // preflight withdrawal. Refuse it before signing or taking custody.
+        cut.check_policy_padding(opening.policy.body.capsule_padding)
+            .map_err(|_| Error::Binding)?;
         let id = reservation_id(intent, ordinal)?;
         let input = Note::input_id_for(cut.network(), cut.key().pool_id, commitment)?;
         let reservations = &state.inputs.reservations;

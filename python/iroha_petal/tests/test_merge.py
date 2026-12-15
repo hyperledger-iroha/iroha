@@ -172,9 +172,10 @@ class MergeTest(unittest.TestCase):
                 )
         self.assertEqual(status, 1)  # these captures contain one shown frame, not a whole stream
         # the first capture reads the polarity lane of the band below the square; the second
-        # capture's merge recovers lane 0, the third's lane 1, the last's lanes 2 and 3 (as the
+        # capture's merge recovers lane 0, the third's lanes 1 and 3, the last's lane 2 (as the
         # reference session reads these captures)
-        self.assertIn("00.pgm: D (kana lanes P1);", err.getvalue())
+        self.assertIn("00.pgm: D (kana lanes P1); synchronizing — Hold the card steady", err.getvalue())
+        self.assertNotIn("0/0", err.getvalue())
         self.assertIn("01.pgm: D (tracked) (merged 0);", err.getvalue())
         self.assertIn("02.pgm: D (tracked) (merged 13); rank 16/188", err.getvalue())
         self.assertIn("03.pgm: D (tracked) (merged 2); rank 21/188", err.getvalue())

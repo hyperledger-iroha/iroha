@@ -245,7 +245,12 @@ public final class NativePaymentOperation: @unchecked Sendable {
         guard action == .submit || !options.retryRejectedStep,
               action != .recover || !options.retransmitIdenticalBytes else { throw NativePaymentBridgeError.invalidInput }
         let bytes = try NoritoJSON(options).data
-        let handle = try owner.withHandle { try owner.driver.start($0, action: action, options: bytes) }
+        let handle = try owner.withHandle { operation in
+            // Another caller may have held the operation lock through cancellation.
+            // Check again before reserving one of the session's native calls.
+            try Task.checkCancellation()
+            return try owner.driver.start(operation, action: action, options: bytes)
+        }
         let call = try NativePaymentOwner(handle, kind: .call, driver: owner.driver)
         // The closure retains the accepted call through actual native teardown.
         // Cancellation signals only; it cannot promise prompt completion.

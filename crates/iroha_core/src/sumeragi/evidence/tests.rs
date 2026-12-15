@@ -1144,6 +1144,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
         };
         let second = Vote {
             block_hash: Hash32([44; 32]),
+            sig: first.sig.clone(),
             ..first
         };
         let pair = NativeEvidence::VoteEquivocation(first, second);

@@ -580,8 +580,10 @@ def test_registered_core_rules_have_real_hooks_and_named_core_regressions():
     functions.update(re.findall(r"\bworld_test!\s*\(\s*(\w+)\s*\{", text))
     ids = [mutation.id for mutation in gate.CORE_MUTATIONS]
     assert len(ids) == len(set(ids))
+    # An unregistered switch would never be selected, even by a full strict run.
+    switches = set(re.findall(r'\bsumeragi_core_mutation = "([^"]+)"', text))
+    assert switches == set(ids)
     for mutation in gate.CORE_MUTATIONS:
-        assert gate.has_switch(mutation.id, core=True)
         assert not gate.has_switch(mutation.id)
         assert mutation.tests and not mutation.scenarios
         assert all(name.rsplit("::", 1)[-1] in functions for name in mutation.tests), mutation.id
@@ -3242,6 +3244,7 @@ MODEL_NAMES = {
     "DM58": "account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading",
     "DM59": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
     "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
+    "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3266,6 +3269,8 @@ def test_model_mutations_have_owning_source_hooks_named_controls_and_exact_spec_
             expected = (name,
                 "parameter::system::tests::sumeragi_npos_synthetic_identity_is_exact_and_validation_never_allocates",
                 "nexus::committee::tests::frozen_policy_validation_borrows_fixed_synthetic_identity_without_allocation")
+        if identifier == "DM61":
+            expected = (name, "sumeragi_amx::tests::sumeragi_amx_full_held_table_reclaims_only_expired_decisions")
         assert rule.tests == expected
         assert all(test.rsplit("::", 1)[-1] in functions for test in expected)
         assert not rule.scenarios
@@ -3527,6 +3532,7 @@ def model_build_script(tmp_path_factory):
     (True, "DM58", "", True, True), (False, "DM58", "", True, False),
     (True, "DM59", "", True, True), (False, "DM59", "", True, False),
     (True, "DM60", "", True, True), (False, "DM60", "", True, False),
+    (True, "DM61", "", True, True), (False, "DM61", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),
@@ -7062,6 +7068,54 @@ def test_terminal_verification_slot_kill_requires_complete_native_accounting(
         }
 
 
+def assert_original_native_decoder(acquisition):
+    """Both delivery paths must decode the same charged frame with the retained decoder."""
+    assert "decode_framed_signed_block(" not in acquisition
+    ordinary = named_rust_function(acquisition, "decode_original_body")
+    measured = named_rust_function(acquisition, "complete_measured")
+    assert "self.decode_into(|checked, shell| shell.initialize(checked.into_block()))" in ordinary
+    assert "self.decode_into(|checked, shell| checked.into_measured(shell))" in measured
+    decoder = named_rust_function(acquisition, "decode_into")
+    constructor = "PreparedSignedBlockSignaturesDecode::new(&self.budget)"
+    assert decoder.count(constructor) == 1
+    assert ".charged_source()" in decoder
+    assert decoder.index("self.decoder = Some(") < decoder.index(constructor) < decoder.index(".charged_source()")
+    assert decoder.index(".charged_source()") < decoder.index("let result = CheckedWire::decode_prepared(")
+    handoff = """
+        let source = self.bytes.as_ref().expect("original complete native frame").charged_source();
+        let result = CheckedWire::decode_prepared(
+            self.decoder.as_mut().expect("original retained model decoder"), source,
+        );
+    """
+    assert re.sub(r"\s+", "", handoff) in re.sub(r"\s+", "", decoder)
+    assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
+    wire = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs").read_text()
+    decode = named_rust_function(wire, "decode_prepared")
+    assert "let wire = input.as_slice();" in decode
+    full_span = """
+        let block = decoder.decode(
+            input, core::SequenceSpan { start: 0, end: wire.len(), },
+            norito::canonical_decode_limits(wire.len()),
+        )?;
+    """
+    assert re.sub(r"\s+", "", full_span) in re.sub(r"\s+", "", decode)
+    assert "Ok(Self { block, wire })" in decode
+
+
+@pytest.mark.parametrize("link", [
+    "shell.initialize(checked.into_block())",
+    "checked.into_measured(shell)",
+    "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
+    ".charged_source()",
+    "block.hash() != self.expected",
+])
+def test_original_native_decoder_rejects_broken_handoffs(link):
+    acquisition = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs").read_text()
+    assert_original_native_decoder(acquisition)
+    with pytest.raises(AssertionError):
+        assert_original_native_decoder(acquisition.replace(link, "different_source()"))
+
+
 @pytest.mark.parametrize("mid,name,retirement", [
     ("HC233", "native_cursor_genesis_result_slot_refusal_retains_original_source_until_release", "self.initializing = None;"),
     ("HC234", "native_cursor_successor_result_slot_refusal_retains_original_source_until_release", "original.acquiring = None;"),
@@ -7102,15 +7156,7 @@ def test_native_cursor_retention_mutations_have_original_owner_and_causal_contro
     handle = state.split("macro_rules! impl_state_ro", 1)[1].split("fn kura_handle(&self) -> Arc<Kura> {", 1)[1].split("}", 1)[0]
     assert "Arc::clone(self.kura)" in handle
     acquisition = (core / "sumeragi/certified_chain/native_acquisition.rs").read_text()
-    assert "decode_framed_signed_block(" not in acquisition
-    decoder = named_rust_function(acquisition, "decode_original_body")
-    assert decoder.count("PreparedSignedBlockSignaturesDecode::new(&self.budget)") == 1
-    compact_decoder = re.sub(r"\s+", "", decoder)
-    assert "self.decoder.as_mut().expect(\"originalretainedmodeldecoder\").decode(" in compact_decoder
-    assert decoder.index("self.decoder = Some(") < decoder.index("let result = self")
-    assert ".charged_source()" in decoder
-    assert "norito::canonical_decode_limits(source.as_slice().len())" in decoder
-    assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
+    assert_original_native_decoder(acquisition)
     assert "KuraOwner::Owned(kura)" in acquisition and "self.budget.same_pool(budget)" in acquisition
     storage = (core / "kura/native_execution_reads.rs").read_text()
     binding = storage.split("impl NativeFrameBinding {", 1)[1].split("impl Kura {", 1)[0]
@@ -11376,7 +11422,10 @@ def test_committed_root_fee_projection_mutation_binds_execution_policy_and_actua
     admission = named_rust_function(fee_source, "execution_policy")
     assert "captured_execution_policy(execution_parameters(transaction), &transaction.nexus.fees)" in admission
     executor = (root / "executor.rs").read_text()
-    for function in ("charge_nexus_fees", "validate_root_fee_policy"):
+    wrapper = named_rust_function(executor, "charge_nexus_fees")
+    assert ("Self::charge_nexus_fee_input(state_transaction,authority,&ExecutionFeeInput::new(transaction),"
+            "sponsor,tx_bytes_len,instruction_count,gas_used,)" in re.sub(r"\s+", "", wrapper))
+    for function in ("charge_nexus_fee_input", "validate_root_fee_policy"):
         body = named_rust_function(executor, function)
         assert "let original_parameters = root_fees::execution_parameters(state_transaction).clone();" in body
         assert "root_fees::captured_execution_policy(" in body
@@ -12573,9 +12622,7 @@ def test_native_block_continuation_rules_pin_original_physical_and_capacity_caus
         rows = re.findall(r"^\| " + mid + r" \|.*$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
         assert len(rows) == 1 and selector in rows[0]
     source = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs").read_text()
-    assert "decode_framed_signed_block(" not in source
-    assert "charged_source()" in source
-    assert source.index("PreparedSignedBlockSignaturesDecode::new") < source.index(".decode(")
+    assert_original_native_decoder(source)
 
 
 def test_raw_frame_continuation_rules_pin_original_charge_and_sidecar_image():

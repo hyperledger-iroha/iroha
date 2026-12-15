@@ -22,7 +22,7 @@ Features:
 - Collection queries for every Torii collection: typed filter builder with canonical text and JSON forms, cursor pages and on-demand iteration, typed `{code, message, details}` errors
 - Torii HTTP client (balances, transactions, explorer instructions/transactions/RWAs, subscriptions, VPN quote/session/receipt flows, pipeline recovery, time service, ZK attachments, contracts)
 - KAGEMUSHA wallet V1 wire helpers (`KagemushaWalletWireV1`) and the iPhone platform adapter of the Rust wallet Advance provider (`KagemushaWalletApplePlatformV1`)
-- Petal Stream animated optical transport (format 6): stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
+- Petal Stream format 6 with a stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
 - Health & metrics helpers (fetch `/v1/health` text probe and `/v1/metrics` Prometheus/JSON payloads)
 - Norito envelope encoder (header + CRC64-XZ) for the current layouts and the dense layout (`NoritoWireLayout`)
 - Required Native NoritoBridge integration (`dist/NoritoBridge.xcframework`) powering transfer/mint/burn builders and JSON inspection helpers
@@ -976,7 +976,7 @@ decoding and signature verification.
 ### Petal Stream optical transport
 
 Petal Stream is the animated "streaming QR" in the Sakura-storm look (format
-6). A frame is a portrait card: a square of four sakura-blossom finders, a
+6). Each portrait card shows a square of four sakura-blossom finders, a
 storm of 3,376 petals on 34 concentric bands (light inside a faint `天`, pink
 outside) and three dotted rings, with a band of 306 katakana tiles above and
 below it. Pink centres and five pink stamens mark each blossom. The ring dots
@@ -986,9 +986,10 @@ four quarter-turn sectors `0`–`3` of the petal field), each one whitened
 Reed–Solomon codeword of fountain-coded 16-byte atoms, and a turn lane on top
 of every field lane: once a field lane is read, the first 360 of its lit petals
 each show two more bits by being turned 0°, 45°, 90° or 135° about their
-centres. Each band carries two kana lanes: its 298 data tiles show one bit in
+centres. Up to 64 more lit petals carry extra parity in groups of four.
+Each band's 298 data tiles show one bit in
 their polarity (light or dark tiles, lanes `P0`, `P1`) and four in their
-katakana (one of イロハニヘトワカレムノケアヒスン:
+katakana (one of イロハニヘトワカレムノケアヒスン in
 lanes `K0`, `K1`).
 
 Every frame carries a checked stream beacon (`0x60`) in the final slot of
@@ -1013,8 +1014,8 @@ passes the shared fixtures `fixtures/petal/petal_stream_v6.json` and
 `fixtures/petal/petal_captures_v6.json`.
 
 ```swift
-// Sender: play an IPM1 message at the default 12 fps. Payloads may be up to
-// 16 MiB - 1; receivers accept 64 KiB by default. `kind` is application-defined.
+// Play an IPM1 message with automatic pacing. Payloads may be up to
+// 16 MiB - 1. Receivers accept 64 KiB by default.
 let encoder = try PetalStreamEncoder(payload: message.encoded, kind: 1)
 PetalStreamView(encoder: encoder)                    // IrohaSwiftTransferUI
 
@@ -1024,6 +1025,17 @@ let analyzer = PetalCameraAnalyzer { outcome in       // IrohaSwiftMobileTranspo
 }
 analyzer.attach(to: videoDataOutput)
 ```
+
+`PetalStreamView` shows the first `encoder.systematicFrames` cards at up
+to 12 fps. For 12,182 bytes this takes 39 cards and 204 display ticks at
+60 Hz (3.4 s). The view then sends fresh cards at up to 10 fps to give
+slower cameras time to combine captures. Throughout playback every fourth
+card lasts an extra 1/60 s. This helps a camera avoid repeatedly exposing
+across card changes. The opening pass runs once, even when the 16-bit
+counter wraps.
+Set `framesPerSecond` in the initializer for a fixed rate throughout playback.
+Custom players can use `encoder.playback.seconds(at:)` and
+`encoder.playback.frame(at:)` to schedule frames against a monotonic clock.
 
 Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
 out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
@@ -1049,16 +1061,23 @@ absolute timeouts.
   attempts and recoveries (`.laneD` and `.fieldLanes` the single-capture reads).
   `PetalDecoder.fieldEvidence(_:frame:)` and `.mergeFields(_:skip:)` expose the
   same averaging for custom camera pipelines.
-- `PetalTurns` holds the turn lanes: the carrier order, the codec (each turn
-  lane is one RS(90, 68) codeword of four repair atoms and a CRC-32C check
-  bound to the header of the field lane it rides on) and the reader.
-  `PetalTurns.readTurns(_:frame:skip:)` samples every carrier petal of a
-  decoded capture in its own frame along a smooth correction of the pose, fits
-  the camera's blur, and gives each carrier the turn whose template matches
-  best once its lit neighbours are subtracted. `PetalScanSession` tries each turn lane once per shown frame, backs
-  off after tries that read nothing (a camera too soft or too shaky for the
-  turns), and reports what it read in `PetalScanOutcome.turned` and
-  `PetalScanStats.turnTries`/`turnLanes`;
+- Each turn lane starts with an RS(90, 68) codeword containing four repair
+  atoms and a CRC-32C check bound to the field lane header.
+  `PetalTurns.carriers(_:sector:)` lists the 360 core cells.
+  `PetalTurns.physicalCarriers(_:sector:)` includes the extra parity cells.
+  `PetalFrameCells.setTurns(_:)` places the core and computes this parity.
+  `turnWord(sector:)` returns the 90-byte core. The reader tries the core
+  first. If it fails and extra parity is available, the reader retries with
+  up to 38 parity bytes, treating any missing suffix as erasures. Both
+  reads require the field-bound CRC-32C.
+  `PetalTurns.readTurns(_:frame:skip:)` fits pose offsets and camera blur
+  from a sample of the carrier petals and their neighbours. If the fitted
+  blur is too high the reader stops there. Otherwise it reuses the sampled
+  windows and initial decisions, reads the remaining petals, then subtracts
+  lit neighbours to refine each turn. `PetalScanSession` tries each
+  turn lane once per shown frame and backs off after failed reads. It reports
+  the results in `PetalScanOutcome.turned` and
+  `PetalScanStats.turnTries`/`turnLanes`.
   `PetalTurns.observedTurns(_:frame:)` exposes every carrier's decision for
   diagnostics. The reader builds its tables once and reuses its working memory
   across captures.
@@ -1069,16 +1088,27 @@ absolute timeouts.
   a decoded capture by the square's pose, finds each band's eight pilot tiles,
   fits an affine correction, the camera's blur and the light and dark levels to
   them, and gives each data tile the polarity its level shows and the katakana
-  whose template correlates best; the check also accepts the frames before and
-  after the square's, which a rolling shutter can show. `PetalScanSession`
-  reads each band once per shown frame, with its own back-off, and the bands go
-  first: a capture whose bands read a lane tries the turn lanes too only when
-  its work and the session's last turn try fit a 30 fps camera's frame time
-  (`PetalScanSession.captureBudgetMilliseconds`), and otherwise leaves them to
-  the shown frame's next capture, because both on one capture overran a 12 fps
-  frame on a slow phone core. The session times its work on the monotonic
-  clock; `init(limits:workCost:)` takes a model's costs in their place, and
-  `PetalScanStats.spareTurns` counts the captures that had the time.
+  whose template correlates best. The initial check also accepts the frames
+  before and after the square's, which a rolling shutter can show. Polarity
+  gets a final attempt with 13 erasures. If the glyph lane fails, a verified
+  polarity lane selects the light or dark template scores for each tile.
+  All 16 glyph scores contribute to a confidence estimate. The reader can
+  retry up to four times, erasing uncertain bytes and accepting only the
+  verified polarity frame's CRC-32C. `PetalScanSession` reads each band
+  once per shown frame with its own back-off. After merging,
+  the session skips optional reads as soon as the payload verifies. If no band
+  reads a lane it can try turns immediately. After a successful band read,
+  `PetalScanSession.captureBudgetMilliseconds` gives a 33.3 ms baseline for
+  the total work. While tracking, the reader can use 90% of the shorter of
+  the last two intervals. Three steady intervals can raise this to 95% of
+  the shortest of the three minus the difference between the longest and
+  shortest. Each interval counts for at most 200 ms and the budget stays
+  capped at 180 ms. A pause over 500 ms or a repeated or reversed timestamp
+  clears the estimate. When the budget rises, a turn read can use up to
+  1.5 budgets if the previous capture skipped turns and two base reads
+  plus the turn read fit two budgets. The session measures work
+  on a monotonic clock. `init(limits:workCost:)` accepts model costs instead.
+  `PetalScanStats.spareTurns` counts actual turn attempts after band success.
   `PetalScanOutcome.kana` and
   `PetalScanStats.kanaTries`/`kanaLanes` report the reads, and
   `PetalKana.observeBand(_:frame:band:)` exposes every tile's decision.

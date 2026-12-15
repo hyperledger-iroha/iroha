@@ -26,7 +26,7 @@ fn vote_pair(signer: u32) -> Evidence {
         signer,
         sig: VoteSignature([5; SIGNATURE_LEN]),
     };
-    let mut second = first;
+    let mut second = first.clone();
     second.block_hash = Hash32([6; 32]);
     Evidence::from_native(&NativeEvidence::VoteEquivocation(first, second)).unwrap()
 }

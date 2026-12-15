@@ -8,7 +8,7 @@
 //! |------|-------|----------|------|--------|
 //! | `D` dots | 240 ring slots × 1 bit | 30 B | 19 B | 11 B |
 //! | `F0`–`F3` petals | 840 field cells of one sector × 1 bit | 105 B | 83 B | 22 B |
-//! | `T0`–`T3` turns | 360 lit petals of one sector × 2 bits | 90 B | 68 B | 22 B |
+//! | `T0`–`T3` turns | 360–424 lit petals of one sector × 2 bits | 90–106 B | 68 B | 22–38 B |
 //!
 //! The katakana tiles of the bands above and below the square carry four more lanes (see
 //! [`crate::kana`]). Bit order is most-significant-bit first.
@@ -20,7 +20,10 @@ use crate::layout::{
 };
 use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError};
-use crate::turns::{TURN_WORD, carrier_order, carrier_position, carriers, turn_label};
+use crate::turns::{
+    TURN_WORD, carrier_order, carrier_position, carriers, extra_parity, physical_carriers,
+    turn_label,
+};
 
 /// Length of an atom in bytes.
 pub const ATOM_LEN: usize = 16;
@@ -256,16 +259,23 @@ impl FrameCells {
             for &cell in carrier_order(sector) {
                 self.turns[cell] = 0;
             }
-            let Some(chosen) = carriers(&self.petals, sector) else {
+            let Some(chosen) = physical_carriers(&self.petals, sector) else {
                 continue;
             };
-            for (index, cell) in chosen.into_iter().enumerate() {
+            let (core, extra) = chosen.split_at(crate::turns::TURN_CARRIERS);
+            for (index, &cell) in core.iter().enumerate() {
                 self.turns[cell] = carrier_position(word, index);
+            }
+            if !extra.is_empty() {
+                let parity = extra_parity(sector as u8, word);
+                for (index, &cell) in extra.iter().enumerate() {
+                    self.turns[cell] = carrier_position(&parity, index);
+                }
             }
         }
     }
 
-    /// Packs the turns of the carriers of sector `sector` into its turn codeword, or `None` when
+    /// Packs the turns of the carriers of sector `sector` into its core turn codeword, or `None` when
     /// the sector has too few lit petals to carry one.
     #[must_use]
     pub fn turn_word(&self, sector: usize) -> Option<[u8; TURN_WORD]> {

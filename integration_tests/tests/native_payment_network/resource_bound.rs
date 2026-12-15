@@ -341,7 +341,7 @@ async fn refuse_one_over_http(
 fn exact_payment(
     verified: &VerifiedSumeragiBlock,
     expected: HashOf<SignedTransaction>,
-) -> Result<&SignedTransaction> {
+) -> Result<usize> {
     let mut inputs = verified.block().network_entrypoints();
     let input = inputs.next().ok_or_else(|| eyre!("missing input"))?;
     let TransactionEntrypoint::External(signed) = input else {
@@ -392,7 +392,7 @@ fn exact_payment(
     );
     let payload = verified.block().resultless_proposal_wire_len()?;
     ensure!((SIGNED_FRAME_CAP - 40..=BLOCK_PAYLOAD_CAP).contains(&payload));
-    Ok(signed)
+    Ok(payload)
 }
 
 fn check_balances(
@@ -592,7 +592,7 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
         );
         bounded(&rt, deadline, network.ensure_blocks(3))??;
         bounded(&rt, deadline, wait_for_applied_height(&network, 3))??;
-        let mut contexts = [None; 2];
+        let mut decisions = [None; 2];
         let mut histories = Vec::with_capacity(network.validators().len());
         for (index, peer) in network.validators().iter().enumerate() {
             let client = peer.client().with_request_deadline(deadline)?;
@@ -610,17 +610,25 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
                 let Some(hash) = hash else {
                     continue;
                 };
-                exact_payment(&verified, hash)?;
-                let expected_context = &mut contexts[usize::try_from(height - 2)?];
+                let payload_len = exact_payment(&verified, hash)?;
+                let decision = (verified.context_id(), verified.header());
+                let expected = &mut decisions[usize::try_from(height - 2)?];
                 ensure!(
-                    expected_context.is_none_or(|expected| expected == verified.context_id()),
+                    expected.is_none_or(|previous| previous == decision),
                     "validators disagree on certified decision"
                 );
-                *expected_context = Some(verified.context_id());
+                *expected = Some(decision);
                 if height == 3 {
                     ensure!(verified.context_id() == success_context);
                 }
-                transport::verify_rows(&network, peer, original_pids[index], &verified, deadline)?;
+                transport::verify_rows(
+                    &network,
+                    peer,
+                    original_pids[index],
+                    &verified,
+                    payload_len,
+                    deadline,
+                )?;
             }
             histories.push(trusted);
         }
@@ -636,7 +644,7 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             &wire,
             &selected,
             [rejected_hash, success_hash],
-            contexts.map(|value| value.expect("each independently verified maximum block")),
+            decisions.map(|value| value.expect("each independently verified maximum block")),
             deadline,
         )?;
         let replay = || {

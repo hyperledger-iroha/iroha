@@ -7156,7 +7156,7 @@ export interface IsoPacs009SubmissionResponse
 export interface IsoMessageStatusResponse
   extends IsoMessageSubmissionResponseBase {
   detail: string | null;
-  updated_at_ms: number;
+  updated_at_ms: number | null;
 }
 
 export interface IsoStatusHistoryEntry {

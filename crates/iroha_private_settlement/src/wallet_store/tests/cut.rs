@@ -11,9 +11,11 @@ use iroha_crypto::Hash;
 use iroha_data_model::{
     NetworkId,
     nexus::{
-        PrivateSettlementNullifierKeyV1, PrivateSettlementPoolCutProofV1,
-        PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolGovernanceV1,
-        PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1,
+        PrivateSettlementCapsulePaddingV1, PrivateSettlementNullifierKeyV1,
+        PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1,
+        PrivateSettlementPoolCutProofV1, PrivateSettlementPoolGovernanceProjectionV1,
+        PrivateSettlementPoolGovernanceV1, PrivateSettlementPoolKeyV1,
+        PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1,
         VerifiedPrivateSettlementPoolCutV1,
     },
     privacy::{
@@ -97,6 +99,16 @@ pub(super) fn certify(
     pool: PrivateSettlementPoolStateV1,
     receipts: &[PrivateSettlementReceiptV1],
 ) -> CertifiedPool {
+    certify_with_padding(chain, governance, pool, receipts, None)
+}
+
+pub(super) fn certify_with_padding(
+    chain: &mut NativeFinalityFixture,
+    governance: &PrivateSettlementPoolGovernanceV1,
+    pool: PrivateSettlementPoolStateV1,
+    receipts: &[PrivateSettlementReceiptV1],
+    padding: Option<PrivateSettlementCapsulePaddingV1>,
+) -> CertifiedPool {
     let key = PrivateSettlementPoolKeyV1 {
         route: pool.route,
         pool_id: pool.pool_id,
@@ -117,6 +129,20 @@ pub(super) fn certify(
         row("world.private_settlement_governance", &key, &governance),
         row("world.private_settlement_pools", &key, &pool),
     ];
+    if let Some(capsule_padding) = padding {
+        let revision = governance.current_public_revision();
+        entries.push(row(
+            "world.private_settlement_padding",
+            &PrivateSettlementPaddingKeyV1 {
+                pool: key,
+                revision: revision.lifecycle.governance_revision,
+            },
+            &PrivateSettlementPaddingRevisionV1 {
+                governance: revision,
+                capsule_padding,
+            },
+        ));
+    }
     for receipt in receipts {
         let bundle = &receipt.manifest.bundle_id;
         entries.push(row("world.private_settlement_receipts", bundle, receipt));
@@ -138,7 +164,11 @@ pub(super) fn certify(
     entries
         .sort_by(|a, b| (&a.field_id, a.kind, a.key_hash).cmp(&(&b.field_id, b.kind, b.key_hash)));
     let world = WorldStateSnapshotV1 {
-        schema_hash: Hash::new(b"private wallet test schema"),
+        schema_hash: if padding.is_some() {
+            Hash::new(b"private wallet padded test schema")
+        } else {
+            Hash::new(b"private wallet test schema")
+        },
         entries,
     };
     let block = chain.block_with_submitted_work(chain.next_header());

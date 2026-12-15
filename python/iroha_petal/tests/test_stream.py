@@ -105,6 +105,16 @@ class StreamTest(unittest.TestCase):
                 {field_beacon_sector(f) for f in range(offset, 16, 4)}, {0, 1, 2, 3}
             )
 
+    def test_playback_ticks_shift_every_fourth_card_across_both_passes(self) -> None:
+        encoder = StreamEncoder(payload(12_182, 42), 2)
+        self.assertEqual(encoder.systematic_frames(), 39)
+        for index, ticks in [(0, 0), (3, 15), (4, 21), (16, 84), (39, 204), (40, 211), (247, 1504)]:
+            self.assertEqual(encoder.playback_ticks(index), ticks)
+        self.assertEqual(encoder.playback_ticks(65536), 6 * 65536 - 39 + 65536 // 4)
+        self.assertEqual(StreamEncoder(b"x", 2).playback_ticks(2), 11)
+        with self.assertRaises(ValueError):
+            encoder.playback_ticks(-1)
+
     def test_clean_stream_completes_after_one_systematic_pass(self) -> None:
         data = payload(1_000, 21)
         encoder = StreamEncoder(data, 2)

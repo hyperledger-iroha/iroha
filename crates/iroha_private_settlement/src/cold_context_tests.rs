@@ -2349,6 +2349,39 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
         let block = native.block_with_submitted_work(native.next_header());
         let finality =
             native.certify_with_world_root(block, proof.contexts[0].pool.world.root().unwrap());
+        // Reopened artifacts have no fresh wallet opening. Exercise the
+        // pre-cache class check independently on the very same certified cut.
+        let verified = genesis.clone().verify(&finality).unwrap();
+        for (index, (member, (_, policy))) in proof.contexts.iter().zip(&openings).enumerate() {
+            let leg = &original.intent().legs[index];
+            let selected = member
+                .verify(
+                    original.intent().network_id,
+                    original.0.schema,
+                    PrivateSettlementPoolKeyV1 {
+                        route: leg.route,
+                        pool_id: leg.pool_id,
+                    },
+                    &verified,
+                )
+                .unwrap();
+            assert_eq!(
+                policy.computed_policy_digest().unwrap(),
+                selected.pool_cut().governance().audit_policy_digest
+            );
+            let checked = preparation::check_policy_class(&selected, policy);
+            match (case, index) {
+                (ColdPolicyCase::ExcludedClass, _)
+                | (ColdPolicyCase::MissingClass, 0)
+                | (ColdPolicyCase::SubstitutedClass, 1) => {
+                    assert!(matches!(
+                        checked,
+                        Err(OneCallPrivateSettlementError::Binding)
+                    ));
+                }
+                _ => assert_eq!(checked.unwrap(), class),
+            }
+        }
         let client = client
             .to_builder()
             .http_transport(Arc::new(FinalityTransport(finality)))

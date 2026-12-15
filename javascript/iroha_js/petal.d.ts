@@ -7,8 +7,8 @@
  * frame carries independent lanes, each one Reed-Solomon codeword over
  * GF(256): the ring dots (lane `D`), the four sectors of a field of 3,376
  * petals, each lit or dark (lanes `F0`-`F3`), on top of each field lane the
- * turns of its first 360 lit petals, 0, 45, 90 or 135 degrees about their
- * centres (turn lanes `T0`-`T3`, named by the digit of their field lane), and
+ * turns of its first 360 lit petals and up to 64 extra petals for parity
+ * (turn lanes `T0`-`T3`, named by the digit of their field lane), and
  * in each band the polarity (light or dark, lanes `P0`, `P1`) and the
  * katakana (one of sixteen, lanes `K0`, `K1`) of its 298 data tiles. Lanes
  * carry fountain-coded 16-byte atoms. Every frame has a checked beacon in
@@ -190,8 +190,9 @@ export const PETAL_STREAM: {
 
 /**
  * The turn lanes `T0`-`T3`. The first `carriers` lit petals of a sector (in its carrier order)
- * each show `bits` bits as one of `positions` turns; the lane is one codeword of `wordLen` bytes
+ * each show `bits` bits as one of `positions` turns. The core codeword has `wordLen` bytes
  * (`parityLen` parity), whose `dataLen` data bytes are `atoms` atoms and a `checkLen`-byte check.
+ * Up to 16 additional parity bytes each use four more lit petals.
  */
 export const PETAL_TURNS: {
   readonly positions: 4;
@@ -325,8 +326,8 @@ export const PETAL_TRACK_WINDOW_MS: number;
 /** Milliseconds without rank growth after locking before the scan reports a stall. */
 export const PETAL_STALL_MS: 1500;
 /**
- * The time a scan session's capture may take in milliseconds, turn lanes included, for a capture
- * whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time (1000 / 30).
+ * Baseline budget in milliseconds for reading turns alongside the bands (1000 / 30).
+ * Tracking can raise it after two slow intervals and again after three steady intervals.
  */
 export const PETAL_CAPTURE_BUDGET_MS: number;
 
@@ -519,11 +520,11 @@ export class PetalFrameCells {
    */
   static fromWords(d: PetalBytes, fields: PetalSectors<PetalBytes>): PetalFrameCells;
   /**
-   * Turns the carriers of every sector to show its transmitted turn codeword (sector 0 first); a
+   * Places four core words in sector order, adding parity to spare lit petals. A
    * sector with too few lit petals stays unturned.
    */
   setTurns(words: PetalSectors<PetalBytes>): void;
-  /** Packs the turns of the carriers of sector `sector` into its turn codeword; `null` without carriers. */
+  /** Packs the 90-byte core word of sector `sector`, or `null` without enough carriers. */
   turnWord(sector: number): Uint8Array | null;
   /**
    * Shows the transmitted kana codewords (`P0`, `K0`, `P1`, `K1`) on the data tiles of both bands:
@@ -718,7 +719,7 @@ export function turnPosition(label: number): number;
  */
 export function carrierOrder(sector: number): number[];
 /**
- * The carriers of sector `sector` under the lit map `petals` (one flag per field cell): the first
+ * The core carriers of sector `sector` under the lit map `petals` (one flag per field cell): the first
  * 360 lit cells in {@link carrierOrder}, or `null` when fewer are lit.
  */
 export function carriers(petals: ArrayLike<number | boolean>, sector: number): number[] | null;
@@ -769,9 +770,9 @@ export interface PetalTurnFrame {
  * following a smooth correction of the pose fitted to the carriers' centroids; the blur is fitted
  * to the carriers and their lit neighbours (none is read from a fitted blur of 3.2 units on), and
  * each carrier takes the turn whose template matches best once its lit neighbours are
- * subtracted. A lane passes when its codeword decodes with 0, 2, 5, 7 or 11 of its least
- * confident bytes erased into data whose check matches its sector's field lane header. Returns
- * the lane data (atoms and check) per sector.
+ * subtracted. The reader tries the core first and on failure includes available supplementary
+ * parity. Both attempts require a check matching the sector's field lane header. Correction and
+ * erasure counts exclude omitted parity. Returns the lane data (atoms and check) per sector.
  */
 export function readTurns(
   image: PetalLumaLike,
@@ -853,9 +854,9 @@ export interface PetalKanaFrame {
  * under `header` (the stream tag and frame its lanes name). The square's pose, extended beyond the
  * square, places every tile; each band's pilots are found by a small search, pick the band's blur
  * and set the light and dark levels, and an affine shift fitted to their offsets moves every tile.
- * A lane passes when its codeword decodes, with 0, 1/8, 1/4, 1/3 or 1/2 of its parity bytes' worth of
- * its least confident bytes erased, into data whose check matches `header`'s frame, the frame after
- * it or the frame before it. Returns `P0`, `K0`, `P1`, `K1`.
+ * The Reed-Solomon word and CRC must both pass for the square's frame or a neighbouring frame.
+ * A failed glyph lane can use a verified polarity word to rank all glyph candidates. This retry
+ * must match the polarity frame exactly. Returns `P0`, `K0`, `P1`, `K1`.
  */
 export function readKana(
   image: PetalLumaLike,
@@ -1404,8 +1405,8 @@ export interface PetalScanOutcome {
 export class PetalScanSession {
   /**
    * `workCost` says what a part of a capture costs in milliseconds, given the milliseconds it took;
-   * by default the measured time (`performance.now()`). A model's costs in its place make the
-   * session's choices repeatable, as tests do.
+   * by default the measured time (`performance.now()`). Turn timing excludes
+   * the one-time table build. A fixed model makes these choices repeatable.
    */
   constructor(limits?: PetalScanLimits, workCost?: (work: PetalWork, measuredMs: number) => number);
   readonly limits: PetalResolvedScanLimits;
@@ -1416,10 +1417,12 @@ export class PetalScanSession {
   /**
    * Offers one camera luma plane captured at monotonic time `nowMs`. While the last decoded pose
    * is at most {@link PETAL_TRACK_WINDOW_MS} old, the code is first tracked from it. The katakana
-   * bands are read first, each once per shown frame; the turn lanes on top of the decoded field
-   * lanes are tried, each once per shown frame, when the bands read no kana lane or when the
-   * capture's work and the last turn try fit in {@link PETAL_CAPTURE_BUDGET_MS} (otherwise a
-   * capture whose bands read leaves its frame's turn lanes to the next capture). After tries that
+   * bands are tried before turns, once per shown frame. Verification skips any remaining layers.
+   * With no kana read, turns are tried immediately. Otherwise the baseline
+   * {@link PETAL_CAPTURE_BUDGET_MS} can grow to 90% of the shorter of two consecutive
+   * capture gaps when tracking succeeds. Three steady gaps can raise it to 95% of the
+   * shortest minus their spread, capped at 180 ms. A longer turn read can use
+   * spare time from an adjacent capture that skipped turns. After tries that
    * read nothing the session passes over up to eight captures before it tries again, with separate
    * counts for the bands and the turn lanes.
    */
@@ -1452,10 +1455,12 @@ export function petalScanSize(width: number, height: number, maxSide?: number): 
 /** Options of {@link PetalStreamPlayer}. */
 export interface PetalStreamPlayerOptions {
   /** Usually a {@link PetalStreamEncoder}. */
-  readonly encoder: { cells(frame: number): PetalFrameCells };
+  readonly encoder: { cells(frame: number): PetalFrameCells; systematicFrames?(): number };
   readonly context: PetalCanvasContext;
   /**
-   * Frames per second (default 12). Keep it at or below half the camera frame rate.
+   * Fixed frames per second. Omit for an opening pass at up to 12 fps
+   * followed by up to 10 fps, with one extra 60 Hz tick every fourth card.
+   * Encoders without `systematicFrames()` default to a fixed 12 fps.
    */
   readonly fps?: number;
   /** Drawn width of the card in pixels (default: the widest card the canvas holds). */
@@ -1528,8 +1533,9 @@ export interface PetalCameraScannerOptions {
 }
 
 /**
- * Reads a stream from a camera: frames come from `requestVideoFrameCallback`
- * (or `requestAnimationFrame`), are downsized on an offscreen canvas,
+ * Reads a ready camera frame on the first paint, then uses `requestVideoFrameCallback`
+ * (or `requestAnimationFrame` with playback counters to avoid redundant reads).
+ * Frames are downsized on an offscreen canvas,
  * converted to Rec. 601 luma and fed to a {@link PetalScanSession} (which tracks the code from
  * frame to frame and reads it with one corner blossom hidden).
  *

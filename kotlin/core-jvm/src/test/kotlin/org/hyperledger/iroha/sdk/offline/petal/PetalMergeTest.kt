@@ -196,6 +196,7 @@ class PetalMergeTest {
             if (counter == 1) {
                 assertNull(result)
                 assertEquals(before.progress, session.progress())
+                assertEquals(listOf(0), session.held.map { it.shown.frame })
             } else {
                 assertEquals("0123", result)
                 assertEquals(next.meta, session.progress().meta)

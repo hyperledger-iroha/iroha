@@ -5095,6 +5095,61 @@ fn authority_fee_asset_id(
         scope,
     ))
 }
+
+// The evaluator emits at most one Nexus and one PipelineGas component. Their
+// exact balance buckets can coincide, so there are at most two of those too.
+type FeeComponents<T> = arrayvec::ArrayVec<T, 2>;
+
+struct AuthorityFeeBucket {
+    asset: AssetId,
+    kinds: FeeComponents<FeeChargeKind>,
+    // The aggregate requirement during resolution, then the spendable balance
+    // after deducting reserves and checking in canonical AssetId order.
+    amount: Quantity,
+}
+
+/// Keep the funding check independent of the queue's reservation indexes.
+/// Execution checks the same limits and balances twice, but normally needs
+/// neither the exported quote nor any of its maps.
+struct ValidatedFeeAdmission {
+    charges: FeeComponents<FeeChargeBound>,
+    debit_source: FeeDebitSource,
+    program_revision: Option<u64>,
+    capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
+    authority_buckets: FeeComponents<AuthorityFeeBucket>,
+}
+
+impl ValidatedFeeAdmission {
+    fn into_quote(self) -> FeeAdmissionQuote {
+        let mut authority_balances = BTreeMap::new();
+        let mut authority_charge_assets = BTreeMap::new();
+        for bucket in self.authority_buckets {
+            for kind in bucket.kinds {
+                authority_charge_assets.insert(kind, bucket.asset.clone());
+            }
+            authority_balances.insert(bucket.asset, bucket.amount);
+        }
+        FeeAdmissionQuote {
+            charges: self.charges.into_iter().collect(),
+            debit_source: self.debit_source,
+            program_revision: self.program_revision,
+            relay_leases: BTreeMap::new(),
+            capacities: self.capacities,
+            authority_balances,
+            authority_charge_assets,
+        }
+    }
+
+    // The rejection tail includes pipeline gas transfers. Nexus burns never
+    // add a transfer to that tail. Ballot preflight still runs in either case.
+    fn into_rejection_tail_quote(self) -> Option<FeeAdmissionQuote> {
+        self.charges
+            .iter()
+            .any(|charge| charge.kind == FeeChargeKind::PipelineGas)
+            .then(|| self.into_quote())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_nexus_fee_admission_payload(
     world: &impl WorldReadOnly,
@@ -5108,7 +5163,7 @@ fn evaluate_nexus_fee_admission_payload(
     route_dataspace_id: Option<DataSpaceId>,
     validate_charge_limits: bool,
 ) -> Result<
-    FeeAdmissionQuote,
+    ValidatedFeeAdmission,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     let payload = subject.payload();
@@ -5130,7 +5185,7 @@ fn evaluate_nexus_fee_admission_payload(
         controller_record::quoted_controller_record_gas(world, subject, observation_time_ms)
             .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?;
     let gas_used = gas_used.saturating_add(record_gas);
-    let mut charges = Vec::with_capacity(2);
+    let mut charges = FeeComponents::new();
     let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
     let asset_definition_id = fees.currency()?;
@@ -5163,8 +5218,7 @@ fn evaluate_nexus_fee_admission_payload(
     }
     match intent.sponsor_program() {
         None => {
-            let mut required_by_asset = BTreeMap::<AssetId, Quantity>::new();
-            let mut authority_charge_assets = BTreeMap::new();
+            let mut authority_buckets = FeeComponents::<AuthorityFeeBucket>::new();
             for charge in &charges {
                 let payer_asset = authority_fee_asset_id(
                     world,
@@ -5173,23 +5227,33 @@ fn evaluate_nexus_fee_admission_payload(
                     private_fee_scope,
                     charge,
                 )?;
-                authority_charge_assets.insert(charge.kind, payer_asset.clone());
-                let current = required_by_asset
-                    .get(&payer_asset)
-                    .cloned()
-                    .unwrap_or_else(Quantity::zero);
-                required_by_asset.insert(
-                    payer_asset,
-                    checked_quantity_add(&current, &charge.max_bound, "authority charge")?,
-                );
+                if let Some(bucket) = authority_buckets
+                    .iter_mut()
+                    .find(|bucket| bucket.asset == payer_asset)
+                {
+                    bucket.amount = checked_quantity_add(
+                        &bucket.amount,
+                        &charge.max_bound,
+                        "authority charge",
+                    )?;
+                    bucket.kinds.push(charge.kind);
+                } else {
+                    authority_buckets.push(AuthorityFeeBucket {
+                        asset: payer_asset,
+                        kinds: FeeComponents::from_iter([charge.kind]),
+                        amount: charge.max_bound.clone(),
+                    });
+                }
             }
-            let mut authority_balances = BTreeMap::new();
-            for (payer_asset, required) in required_by_asset {
-                // Queue reservations share this capacity across transactions. The same
-                // principal and funded claims remain protected at the actual debit.
+            // Resolve every charge before reporting the least insufficient asset.
+            // Components sharing a balance also share one custody reserve.
+            authority_buckets.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+            for bucket in &mut authority_buckets {
+                let payer_asset = &bucket.asset;
+                let required = &bucket.amount;
                 let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
                     world,
-                    &payer_asset,
+                    payer_asset,
                 )
                 .map_err(|error| {
                     error.map_rejection(|reason| {
@@ -5198,7 +5262,7 @@ fn evaluate_nexus_fee_admission_payload(
                 })?;
                 let balance = world
                     .assets()
-                    .get(&payer_asset)
+                    .get(payer_asset)
                     .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
                 let available = if reserved.is_zero() {
                     balance
@@ -5209,7 +5273,7 @@ fn evaluate_nexus_fee_admission_payload(
                         ))
                     })?
                 };
-                if available < required {
+                if &available < required {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
                         format!(
@@ -5218,16 +5282,14 @@ fn evaluate_nexus_fee_admission_payload(
                         ),
                     ).into());
                 }
-                authority_balances.insert(payer_asset, available);
+                bucket.amount = available;
             }
-            Ok(FeeAdmissionQuote {
+            Ok(ValidatedFeeAdmission {
                 charges,
                 debit_source: FeeDebitSource::Account(payload.authority.clone()),
                 program_revision: None,
-                relay_leases: BTreeMap::new(),
                 capacities: BTreeMap::new(),
-                authority_balances,
-                authority_charge_assets,
+                authority_buckets,
             })
         }
         Some((program_id, program_revision)) => {
@@ -5247,14 +5309,12 @@ fn evaluate_nexus_fee_admission_payload(
                 next_block_height,
                 &charges,
             )?;
-            Ok(FeeAdmissionQuote {
+            Ok(ValidatedFeeAdmission {
                 charges,
                 debit_source: FeeDebitSource::SponsorProgram(program_id.clone()),
                 program_revision: Some(program_revision),
-                relay_leases: BTreeMap::new(),
                 capacities,
-                authority_balances: BTreeMap::new(),
-                authority_charge_assets: BTreeMap::new(),
+                authority_buckets: FeeComponents::new(),
             })
         }
     }
@@ -5346,6 +5406,7 @@ fn quote_nexus_fee_admission_subject(
         route_dataspace_id,
         true,
     )
+    .map(ValidatedFeeAdmission::into_quote)
 }
 fn fee_intent_with_exact_bounds(
     template: &FeePaymentIntent,
@@ -5480,7 +5541,7 @@ pub fn quote_nexus_fee_admission_draft(
                 true,
             )?;
             return Ok(FeeAdmissionDraftQuote {
-                quote,
+                quote: quote.into_quote(),
                 recommended_intent,
             });
         }
@@ -7918,30 +7979,29 @@ impl Executor {
         state_transaction.sccp_exempt_self_claim = (sccp_class
             == Some(crate::smartcontracts::isi::sccp::admission::SccpExemptClassV1::SelfClaim))
         .then(|| authority.clone());
-        // Quote the predecessor-frozen pipeline fee snapshot shared with block execution.
+        // Validate every non-exempt policy, retaining the quote for gas tails.
         let fee_quote = if skip_nexus_fee {
             None
         } else {
-            Some(
-                evaluate_nexus_fee_admission_payload(
-                    &state_transaction.world,
-                    &state_transaction.nexus,
-                    root_fees::execution_policy(state_transaction)
-                        .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
-                    &state_transaction.pipeline,
-                    &state_transaction.zk.gas,
-                    fee_subject,
-                    state_transaction.block_unix_timestamp_ms(),
-                    state_transaction.block_height(),
-                    state_transaction.current_dataspace_id,
-                    true,
-                )
-                .map_err(|error| {
-                    state_transaction.attempt_error_to_validation_fail(
-                        error.map_rejection(nexus_fee_admission_error_to_validation_fail),
-                    )
-                })?,
+            evaluate_nexus_fee_admission_payload(
+                &state_transaction.world,
+                &state_transaction.nexus,
+                root_fees::execution_policy(state_transaction)
+                    .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
+                &state_transaction.pipeline,
+                &state_transaction.zk.gas,
+                fee_subject,
+                state_transaction.block_unix_timestamp_ms(),
+                state_transaction.block_height(),
+                state_transaction.current_dataspace_id,
+                true,
             )
+            .map_err(|error| {
+                state_transaction.attempt_error_to_validation_fail(
+                    error.map_rejection(nexus_fee_admission_error_to_validation_fail),
+                )
+            })?
+            .into_rejection_tail_quote()
         };
         fastpq_rejection_tail::preflight(
             state_transaction,

@@ -130,3 +130,30 @@ fn default_loop_recovers_from_persistent_occlusion_and_periodic_sampling() {
         assert_eq!(receiver.take_completed(), None);
     }
 }
+
+/// A slow receiver that misses every opening card still gets a fresh full loop.
+/// Keep only one sector, with an additional burst lost inside the slower pass.
+#[test]
+fn recovery_pass_alone_survives_a_missing_opening_and_a_burst() {
+    let mut rng = Xorshift32::new(0x1234_5678);
+    let payload: Vec<_> = (0..12_182).map(|_| rng.next_byte()).collect();
+    let encoder = StreamEncoder::new(&payload, 2).unwrap();
+    let opening = encoder.playback().opening_frames() as u16;
+    let mut single = Lane::FIELDS.map(|_| StreamAssembler::new(AssemblerLimits::default()));
+    for index in 0..encoder.recommended_loop_frames() as u16 {
+        if (40..56).contains(&index) {
+            continue;
+        }
+        let words = encoder.words(opening + index);
+        for (receiver, lane) in single.iter_mut().zip(Lane::FIELDS) {
+            let data = decode_lane(lane, words.lane(lane), &[]).unwrap();
+            let packet = parse_atom_lane(lane, &data).unwrap();
+            receiver.push_atoms(&packet);
+            receiver.push_atoms(&packet);
+        }
+    }
+    for mut receiver in single {
+        assert_eq!(receiver.progress().integrity_failures, 0);
+        assert_eq!(receiver.take_completed().unwrap().payload, payload);
+    }
+}

@@ -938,7 +938,7 @@ fn live_sccp_distinguishes_a_missing_release_from_a_blocked_settlement() {
         let id = change.id().unwrap();
         let mut scheduled = record(change.clone());
         for key in &keys {
-            record_attestation(&mut scheduled, attest(&change, &committee, key));
+            record_attestation(&mut scheduled, attest(&change, key));
         }
         tx.world.runtime_change_sets.insert(id, scheduled);
 

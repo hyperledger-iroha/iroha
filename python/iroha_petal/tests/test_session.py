@@ -153,7 +153,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session._tried[-1], (LaneHeader(stream.meta.tag, 5), 3))
 
     def test_tries_that_read_nothing_back_off(self) -> None:
-        stream = encoder(payload(3000, 3), 2)
+        # Keep all 32 frames under test before completion.
+        stream = encoder(payload(12_182, 3), 2)
         session = ScanSession(ScanLimits())
         tried_at = []
         bands_tried_at = []

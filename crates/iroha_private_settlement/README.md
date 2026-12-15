@@ -90,8 +90,10 @@ and replay the missing suffix before spending. Keep the finality trust source,
 wallet key and any outstanding workflow records independently recoverable.
 
 `stage_received` selects one positive note by its public output commitment.
-Before invoking the signing callback it checks the original reservation,
-the amount including reimbursement and both nullifiers at the selected cut.
+Before invoking the signing callback it checks the policy opening against the
+selected pool's governance and any public padding revision, the original
+reservation, the amount including reimbursement and both nullifiers. A class
+mismatch leaves the received input available and the checkpoint unchanged.
 The callback receives derived audit openings and nullifiers and returns the
 signed terms and outputs. An exact retry reopens the original authorization
 without asking the controller to sign again. Membership paths and input
@@ -104,7 +106,9 @@ cleanup on the same wallet before scanning beyond that payment. Call
 `watch_outputs`. The scan verifies the actual append order and publishes
 the new checkpoint, removing spent notes and retaining positive change. See the [pool replay rules](../../specs/private_settlement.md#private-note-proof-profile).
 
-For initial funding, `stage_authorized` rejects a substituted pool or policy
+For initial funding, authenticate the opening with the selected context's
+`verify_openings` before signing. The local `stage_authorized` call receives
+the intent and opening without a certified cut. It rejects a substituted pool or policy
 opening before creating the wallet lock or reconciling any interrupted write.
 It stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never

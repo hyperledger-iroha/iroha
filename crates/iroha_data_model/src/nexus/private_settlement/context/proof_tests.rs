@@ -185,6 +185,9 @@ fn private_pool_padding_proof_binds_the_class_on_both_sides_of_rotation() {
             .verify_padding_revision(before.height(), &original)
             .is_err()
     );
+    digest_only
+        .check_policy_padding(original.capsule_padding)
+        .unwrap();
 
     // A separate root has the addition from this pool's first revision.
     let mut native = NativeFinalityFixture::start("private-selected-padding");
@@ -238,6 +241,8 @@ fn private_pool_padding_proof_binds_the_class_on_both_sides_of_rotation() {
     let cut = proof
         .verify(native.network_id(), proof.world.schema_hash, pool, &after)
         .unwrap();
+    cut.check_policy_padding(current.capsule_padding).unwrap();
+    assert!(cut.check_policy_padding(original.capsule_padding).is_err());
     for (height, expected, other) in [
         (activation - 1, original, current),
         (activation, current, original),

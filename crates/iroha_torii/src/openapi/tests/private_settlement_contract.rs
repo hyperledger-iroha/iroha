@@ -536,6 +536,48 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
 }
 
 #[test]
+fn private_settlement_proof_responses_require_bounded_canonical_base64() {
+    use iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1 as MAX_BYTES;
+
+    // Spelling out the quartet avoids a nested repetition that exhausts
+    // the JavaScript regex stack on a maximum-length proof.
+    let pattern = format!(
+        "^(?:{})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{{2}}[AEIMQUYcgkosw048]=)?$",
+        "[A-Za-z0-9+/]".repeat(4)
+    );
+    for document in [canonical_document(), generate_spec()] {
+        let schemas = component_schemas(&document);
+        for response in [
+            "PrivateSettlementCommitteeProofResponseV1",
+            "PrivateSettlementRetainedProofResponseV1",
+        ] {
+            assert_eq!(
+                property_ref(schemas, response, "proof"),
+                "#/components/schemas/PrivateSettlementProofBase64V1"
+            );
+        }
+        let proof = &schemas["PrivateSettlementProofBase64V1"];
+        assert_eq!(proof["type"].as_str(), Some("string"));
+        assert_eq!(proof["contentEncoding"].as_str(), Some("base64"));
+        assert_eq!(proof["pattern"].as_str(), Some(pattern.as_str()));
+        assert_eq!(proof["minLength"].as_u64(), Some(4));
+        assert_eq!(
+            proof["x-iroha-max-decoded-bytes"].as_u64(),
+            Some(MAX_BYTES as u64)
+        );
+        let max_length = (MAX_BYTES.div_ceil(3) * 4) as u64;
+        assert_eq!(proof["maxLength"].as_u64(), Some(max_length));
+        // MAX_BYTES and MAX_BYTES + 1 both fill the last quartet. Only
+        // the latter is unpadded, so it must fail the second constraint.
+        assert_eq!(max_length / 4 * 3, MAX_BYTES as u64 + 1);
+        assert_eq!(
+            proof["anyOf"],
+            norito::json!([{"maxLength": (max_length - 4)}, {"pattern": "=$"}])
+        );
+    }
+}
+
+#[test]
 fn private_settlement_top_level_v1_dtos_are_strict() {
     let document = canonical_document();
     let schemas = component_schemas(&document);

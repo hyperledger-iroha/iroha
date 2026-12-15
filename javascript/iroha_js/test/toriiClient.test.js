@@ -7174,6 +7174,40 @@ test("submitIsoPacs009 posts XML payload", async () => {
   assert.deepEqual(response, payload);
 });
 
+test("structured ISO submissions bind acknowledgements to the exact group-header identifier", async () => {
+  for (const kind of ["pacs.008", "pacs.009"]) {
+    const fields = {
+      ...ISO_SUBMISSION_FIELDS,
+      creationDateTime: "2026-02-01T00:00:00Z",
+      instructionId: "instr",
+      ...(kind === "pacs.008" ? { messageId: " transfer " } : {}),
+      amount: { currency: "USD", value: "1.50" },
+      instigatingAgent: { bic: "DEUTDEFF" },
+      instructedAgent: { bic: "MARKDEFF" },
+    };
+    const expected = kind === "pacs.008" ? "transfer" : "instr";
+    let id = "other";
+    let reads = 0;
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async (_url, { method, body }) => {
+        if (method === "GET") reads += 1;
+        else assert.ok(body.toString().includes(`<MsgId>${expected}</MsgId>`));
+        return createResponse({
+          status: method === "GET" ? 200 : 202,
+          jsonData: { message_id: id, status: "Accepted", pacs002_code: "ACSC" },
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    for (const wait of [undefined, { maxAttempts: 1 }]) {
+      await assert.rejects(client.submitIsoMessage(fields, { kind, wait }), /message_id.*match/u);
+    }
+    assert.equal(reads, 0);
+    id = expected;
+    assert.equal((await client.submitIsoMessage(fields, { kind })).message_id, id);
+  }
+});
+
 test("submitIsoMessage builds pacs.008 XML and posts with defaults", async () => {
   const calls = [];
   const payload = createIsoSubmissionPayload({ message_id: "built-iso" });

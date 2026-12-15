@@ -139,6 +139,65 @@ final class PetalStreamTests: XCTestCase {
 
     // MARK: - Stream
 
+    func testPlaybackUsesTheSystematicPassThenFreshCountersAtRecoveryRate() throws {
+        let automatic = try PetalStreamEncoder(payload: PetalTestSupport.payload(12_182, seed: 3), kind: 2).playback
+        let small = try PetalStreamEncoder(payload: [8], kind: 0).playback
+        XCTAssertEqual(automatic.openingFrames, 39)
+        XCTAssertEqual(PetalPlayback.openingFPS, 12)
+        XCTAssertEqual(PetalPlayback.recoveryFPS, 10)
+        XCTAssertEqual(automatic.seconds(at: 3), 15.0 / 60)
+        XCTAssertEqual(automatic.frame(at: 20.0 / 60), 3)
+        XCTAssertEqual(automatic.seconds(at: 4), 21.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 39), 204.0 / 60)
+        XCTAssertEqual(automatic.frame(at: 203.0 / 60), 38)
+        XCTAssertEqual(automatic.frame(at: 204.0 / 60), 39)
+        XCTAssertEqual(automatic.frame(at: 210.0 / 60), 39)
+        XCTAssertEqual(automatic.seconds(at: 40), 211.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 43), 229.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 247), 1504.0 / 60)
+        XCTAssertEqual(automatic.counter(at: 39, startFrame: 65_530), 33)
+        XCTAssertEqual(automatic.counter(at: 65_536), 0)
+        XCTAssertEqual(small.openingFrames, 1)
+        XCTAssertEqual(small.seconds(at: 1), 5.0 / 60)
+        XCTAssertEqual(small.seconds(at: 4), 24.0 / 60)
+        let group = try PetalStreamEncoder(payload: PetalTestSupport.payload(4_800, seed: 2), kind: 1).playback
+        XCTAssertEqual(group.openingFrames, 16)
+        XCTAssertEqual(group.seconds(at: 16), 84.0 / 60)
+        XCTAssertEqual(group.frame(at: 89.0 / 60), 16)
+        XCTAssertEqual(PetalPlayback.fixed(12).frame(at: 3), 36)
+        XCTAssertEqual(PetalPlayback.fixed(20).frame(at: 3), 60)
+        XCTAssertEqual(PetalPlayback.fixed(30).frame(at: 32.0 / 60), 16)
+        for plan in [automatic, small, group, PetalPlayback.fixed(30)] {
+            for index in 1...65_550 {
+                let boundary = plan.seconds(at: index)
+                XCTAssertEqual(plan.frame(at: boundary), index)
+                XCTAssertEqual(plan.frame(at: boundary.nextDown), index - 1)
+            }
+        }
+    }
+
+    func testWholeAtomEncodingMatchesBytewiseMasksAcrossPartialWords() throws {
+        for length in [1, 7, 8, 9, 15, 16, 17, 511, 512, 513, 1_031] {
+            let bytes = PetalTestSupport.payload(length, seed: 13)
+            let source = PetalFountain.splitPayload(bytes)
+            let encoder = try PetalStreamEncoder(payload: bytes, kind: 2)
+            let fields = encoder.laneData(frame: 0).fields
+            for id: UInt32 in [0, UInt32(source.count - 1), UInt32(source.count), 0x8000_0000, .max] {
+                let mask = PetalFountain.maskWords(sourceAtoms: source.count, crc: encoder.meta.crc, id: id)
+                var expected = [UInt8](repeating: 0, count: PetalLane.atomLength)
+                for (i, atom) in source.enumerated() where (mask[i / 32] >> (i % 32)) & 1 == 1 {
+                    for byte in atom.indices { expected[byte] ^= atom[byte] }
+                }
+                let actual = try PetalFountain.encodeAtom(source: source, crc: encoder.meta.crc, id: id)
+                XCTAssertEqual(actual, expected)
+                if id < 5 {
+                    let first = PetalLane.headerLength + Int(id) * PetalLane.atomLength
+                    XCTAssertEqual(Array(fields[0][first..<(first + PetalLane.atomLength)]), expected)
+                }
+            }
+        }
+    }
+
     func testAtomIDsAreContiguousAcrossFrames() {
         var expected: UInt32 = 0
         for frame in UInt16(0)...70 {

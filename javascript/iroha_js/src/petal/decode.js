@@ -17,7 +17,7 @@
 // veiling light do not disturb. A scan session follows a code from one frame
 // to the next by tracking its pose instead of searching again.
 //
-// A camera sees each shown frame two to four times. `fieldEvidence` keeps what
+// A camera can capture a recovery card several times. `fieldEvidence` keeps what
 // one capture shows of the petal field, and `mergeFields` reads the field
 // lanes from the average of several captures of one shown frame, which
 // recovers lanes that noise, display banding or hand shake cost each capture

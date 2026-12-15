@@ -393,7 +393,6 @@ mod tests {
     use iroha_data_model::runtime::definition::RestrictionV1;
     use iroha_data_model::runtime::lifecycle::{
         ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-        committee_digest,
     };
     use iroha_sccp::light_client::profile::ETHEREUM_MAINNET;
 
@@ -546,10 +545,11 @@ mod tests {
         .selection;
         assert!(selected(&lifecycle, network, profile));
         // The very same draft must wait for every validator at the activation boundary.
-        // A quorum of attestations is insufficient, and a rotated roster must attest again.
+        // A quorum is insufficient. Each incoming validator must also attest.
         let id = draft.id().unwrap();
         let mut record = ChangeSetRecordV1 {
             change_set: draft.clone(),
+            support_window_blocks: std::num::NonZeroU64::MIN,
             status: ChangeSetStatusV1::Scheduled,
             proposed_ms: 0,
             approved_height: 1,
@@ -561,6 +561,7 @@ mod tests {
             },
             attestations: Vec::new(),
         };
+        assert_eq!(record.support_window_end(), Some(43));
         let validators: Vec<_> = (1..=4)
             .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
             .collect();
@@ -578,7 +579,6 @@ mod tests {
                 change_set: id,
                 predecessor: draft.predecessor,
                 successor: draft.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 1,
                 valid_until: 43,

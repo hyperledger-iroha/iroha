@@ -21,9 +21,9 @@ A frame (format 6) is a black card of 1024 x 1668 design units: the square of
 * a **storm of 3,376 petals** on 34 concentric bands, each petal lit or dark,
   cut into four quarter-turn sectors; lit petals inside the SORA `天` are drawn
   white and the others pink, over a faint `天`, so the character shows through.
-  On top of each sector, the first 360 of its lit petals (in a fixed shuffled
-  order) are turned by 0°, 45°, 90° or 135° about their centres: two more bits
-  each;
+  Each sector with at least 360 lit petals uses a fixed shuffled order.
+  The first 360 rotations carry the core. Up to 64 more carry parity.
+  A turn of 0°, 45°, 90° or 135° conveys two bits.
 * **three dotted rings** (88/100/108 slots at radii 405/440/475) whose lit dots
   carry data, plus fixed gate dots at 3, 6 and 9 o'clock.
 
@@ -41,7 +41,7 @@ Eight tiles of each band are pilots with fixed symbols. Each of the other
 |------|---------|----------|------|--------|-------|
 | `D` | ring dots, 240 bits | 30 B | 19 B | 11 B | 1, or the beacon on every 4th frame |
 | `F0`-`F3` | the petals of one sector, 840 bits | 105 B | 83 B | 22 B | 5, or 4 and the rotating beacon |
-| `T0`-`T3` | the turns of 360 lit petals of one sector, 720 bits | 90 B | 68 B | 22 B | 4, then a 4-byte check |
+| `T0`-`T3` | turns of 360–424 lit petals in one sector | 90–106 B | 68 B | 22–38 B | 4, then a 4-byte check |
 | `P0`, `P1` | the polarity of 296 data tiles of one band | 37 B | 20 B | 17 B | 1, then a 4-byte check |
 | `K0`, `K1` | the katakana of 298 data tiles of one band, 4 bits each | 149 B | 116 B | 33 B | 7, then a 4-byte check |
 
@@ -69,8 +69,9 @@ and the low byte of the payload CRC as its tag. A failed check discards the lane
 `DecodedFrame.beacon()` prefers the ring and otherwise returns the first checked
 field beacon. `StreamAssembler.push_atoms` consumes a packet's beacon before its
 atoms. The receiver switches streams only after seeing a different identity on
-two consecutive beacons with distinct counters. A completed payload must pass
-its own CRC-32C check. Before the first beacon,
+two consecutive beacons with distinct counters. A rejected beacon also
+blocks further repairs from the capture, even if the short stream tags match.
+A completed payload must pass its own CRC-32C check. Before the first beacon,
 the assembler holds up to 512 distinct atoms by default. A repeat of the same
 tag, atom ID and 16 bytes leaves the queue and its eviction order unchanged.
 Reports name the lanes `D` and
@@ -89,17 +90,25 @@ python3 -m pip install ./python/iroha_petal
 from iroha_petal import RenderOptions, StreamEncoder, draw_list, render_frame
 
 encoder = StreamEncoder(payload, kind=1)
-for frame in range(encoder.recommended_loop_frames()):
+for frame in range(encoder.systematic_frames() + encoder.recommended_loop_frames()):
     cells = encoder.cells(frame)
     rgb = render_frame(cells, RenderOptions(size=768, supersample=2))  # Rgb, the card, 768x1251
     shapes = draw_list(cells)  # finders, backdrop, lit petals, lit dots, tiles for vector backends
     svg = shapes.to_svg(768)
 ```
 
-For a live display, advance the frame counter on each tick and wrap it at
-65,536. Each new counter supplies fresh atoms. For a finite animation, the
-example uses `recommended_loop_frames()`, which allows four atoms per frame
-from a single sector plus 16 extra equations, rounded up to a 16-frame cycle.
+For live playback, display card `i` at `start + encoder.playback_ticks(i) / 60`
+on a monotonic clock in seconds. Wrap the transmitted counter at 65,536 and
+keep the elapsed index `i` increasing. Opening cards run at up to 12 fps
+and recovery cards at up to 10 fps. Every fourth card across both passes
+lasts an extra 1/60 s to help slower cameras avoid repeated transitions.
+At 12,182 bytes the first 39 cards take 3.4 seconds. Keep an explicitly
+selected rate fixed.
+
+For finite exports, add a full recovery loop after the systematic pass.
+`recommended_loop_frames()` budgets four atoms per frame from a single
+sector plus 16 extra equations, rounded up to a 16-frame cycle. A 12,182-byte
+payload gets 39 opening frames and 208 recovery frames, 247 in total.
 Repeating a short loop cannot replace atoms that are never visible.
 
 `StreamEncoder.cells` returns the `FrameCells` of a frame, lit, turned and with
@@ -108,11 +117,12 @@ field cell; 0 for dark petals and for lit petals that carry no turn bits) and
 `kana` (a `KanaSymbol(glyph, light)` for every tile, in `kana_tiles` order).
 `FrameCells.from_words` builds unturned cells from the lane codewords, with only
 the pilots set among the tiles; `with_turns(words)` returns them with the
-carriers turned to show the four turn codewords and `with_kana(words)` with the
+carriers showing the four cores and extra parity. `with_kana(words)` sets the
 data tiles showing the four kana codewords (`P0`, `K0`, `P1`, `K1`), and
 `turn_word(sector)`, `polarity_word(cells.kana, band)` and
 `glyph_word(cells.kana, band)` pack them back. `lane_data` and `words` return a
-`LaneData` with `d`, `fields`, `turns` and `kana`.
+`LaneData` with `d`, `fields`, `turns` and `kana`. `turn_word` and `words`
+return just the 90-byte core for each turn lane.
 
 `render_frame` reproduces the reference software renderer pixel for pixel: the
 card, `size` pixels wide and `card_height_px(size)` (`size * 1668 / 1024`,
@@ -138,8 +148,9 @@ and every glyph once in `<defs>`, stroked over its tile with `<use>`; petals are
 small (12 x 7.5 units) and tiles 25 units, so draw them antialiased, at 768
 pixels or more. The default palette is background `(0, 0, 0)`, light
 `(255, 238, 255)`, pink `(255, 168, 216)`, ice `(136, 222, 255)`, backdrop
-`(38, 10, 78)` and ink `(17, 3, 32)`. Show the frames at the default display rate
-of 12 frames a second. On a phone, the card's width fills the screen's width.
+`(38, 10, 78)` and ink `(17, 3, 32)`. Pre-render frames or use a native canvas
+when the software renderer cannot sustain the playback rate. On a phone,
+the card's width fills the screen's width.
 
 ## Receiving
 
@@ -231,23 +242,21 @@ sector digits of their field lanes); `ScanStats.turn_tries` and `turn_lanes`
 count the turn lanes tried and read. Reset and a stream switch clear the turn
 lanes tried and the back-off.
 
-The session reads the katakana bands of every capture whose square decoded
-(`read_kana`), under the frame its lanes name: each band once per shown frame
-(it remembers the last 12 bands it tried, `KANA_MEMORY`), with its own back-off
-of at most `KANA_BACKOFF` (8) captures after tries that read no kana lane (a
-camera that does not see the bands, or too blurred for their glyphs). The bands
-go first: a capture whose bands read a kana lane tries the turn lanes too only
-when its work and the session's last turn try fit a 30 fps camera's frame time
-(`CAPTURE_BUDGET_MS`); otherwise the turn lanes of that shown frame wait for its
-next capture. On a slow phone core a turn try costs five tracked decodes and a
-band try one, so reading both on one capture overran the time a frame is shown
-at 12 fps; a fast decoder reads both, and a band try that reads nothing (bands
-out of view, too blurred, or a torn capture) leaves the turn lanes to the same
-capture. The session times its work with `time.perf_counter`; a `work_cost`
-given to `ScanSession` (a function of a `Work` and the measured milliseconds)
-puts a model's costs in their place, and `ScanStats.spare_turns` counts the
-captures that had the time. `python3 -m iroha_petal decode` reads files, which
-keep no camera waiting, so it reads every capture's turn lanes. `ScanOutcome.kana` names the kana lanes read from a
+The session tries each band once per shown frame. It remembers the last
+12 attempts (`KANA_MEMORY`) and backs off for at most eight eligible captures
+(`KANA_BACKOFF`) after misses. A capture with no readable band can try the
+turn lanes immediately. After a successful band read the session uses
+`CAPTURE_BUDGET_MS` as its baseline. Tracking two slow intervals lets it
+spend more time on turns, sometimes spreading a turn read over two intervals.
+Three steady intervals can raise the budget to 95% of the shortest interval
+minus their spread, up to 180 ms.
+Pass monotonic capture timestamps and drop stale frames while busy.
+The session stops reading repair lanes once the payload verifies.
+
+The session measures work with `time.perf_counter`. Tests can supply a
+`work_cost` function to `ScanSession` to model a device. `ScanStats.spare_turns`
+counts captures that tried turns after reading a band. File decoding has
+no camera deadline. `ScanOutcome.kana` names the kana lanes read from a
 capture (`P0K0P1K1` for all four), and `ScanStats.kana_tries` and `kana_lanes`
 count the bands tried and the kana lanes read.
 
@@ -255,10 +264,12 @@ The turn reader samples every carrier petal on a 13 x 13 window in its own
 outward frame, after correcting the pose by a cubic fitted to the carriers'
 centroids, fits the camera's blur (the Gaussian under which the carriers and their
 lit neighbours explain the windows best), and decides each turn against blurred
-petal templates with the lit neighbours subtracted at their own turns; a turn lane
-passes only when its Reed-Solomon codeword decodes (with 0, 2, 5, 7 or 11 of its
-least confident bytes erased) into data whose check matches the header of the
-field lane it rides on. From a fitted blur of 3.2 canvas units on (a soft or
+petal templates with the lit neighbours subtracted at their own turns.
+`carriers` returns the 360 core positions. `physical_carriers` includes up to
+16 extra groups of four, one per additional parity byte. The reader tries
+the RS(90, 68) core first. On failure it can use the extra parity to decode
+RS(106, 68) with all unsent bytes erased. Both attempts require the check
+bound to the field header and sector. From a fitted blur of 3.2 canvas units on (a soft or
 distant camera) it reads no turn lanes, and the field lanes and lane `D` carry
 the stream as before. `observed_turns` reports the fitted blur and every
 carrier's decision for diagnostics, and `turn_template` the reader's templates.
@@ -274,12 +285,14 @@ growing away from it), then refined on the tile's 12 x 12 grid; they pick the
 blur of the glyph templates (σ 1.0-4.8 units), an affine shift field fitted to
 their offsets moves every tile, and their levels give the threshold between
 light and dark tiles. Each data tile then takes the polarity its mean level
-shows and the katakana whose light or dark template correlates best, the
-margins become the bytes' confidences, and a lane passes when its Reed-Solomon
-codeword decodes (with 0, 1/8, 1/4, 1/3 or 1/2 of its parity bytes' worth of its
-least confident bytes erased) into data whose check matches the square's frame,
-the frame after it or the frame before it (a rolling shutter or a stale display
-can show a band of a neighbouring frame). It returns a `KanaResult` (the lane
+shows and the katakana whose light or dark template correlates best. The
+margins determine the byte confidences. The reader tries 0, 2, 4, 5, 8 and
+13 erasures for polarity and 0, 4, 8, 11 and 16 for glyphs. Each check
+binds the data to the square's frame or an adjacent frame. When polarity
+passes and glyphs fail, the reader reconstructs the polarity bits and
+scores each glyph using all sixteen correlations for that polarity. It
+can try 7, 15, 23 and 29 erasures under the verified polarity frame only.
+It returns a `KanaResult` (the lane
 data and the header the check matched) or `None` per lane, in the order `P0`,
 `K0`, `P1`, `K1`; `kana_packet(result.header, lane, result.result.data)` turns
 one into atoms. `observe_band` reports every tile's decision for diagnostics, and
@@ -301,11 +314,15 @@ python3 -m iroha_petal inspect frames/frame_0004.png
 ```
 
 `encode` writes cards `--size` pixels wide (768 x 1251 by default) as
-`frame_0000.png`, ... using `recommended_loop_frames()` by default. `decode` reads
+`frame_0000.png`, ... using `systematic_frames() + recommended_loop_frames()`
+by default. Use `--frames` to set the total explicitly. `decode` reads
 PNG (8-bit grey, grey + alpha, RGB, RGBA, palette; non-interlaced) and binary
 PGM/PPM frames, downscales frames larger than `--max-side` (default 1280),
-timestamps them `--frame-interval-ms` apart (default 83, the 12 fps display
-rate), reports the lanes each frame read (`D` and the sector digits `0`-`3`),
+timestamps the files `--frame-interval-ms` apart (default 83, the recovery
+cadence) and reports the phase and framing guidance after every capture. Rank
+appears once a beacon supplies the required number of atoms. Even with
+`--quiet`, an incomplete scan ends with the last phase and guidance.
+The per-frame report lists the lanes read (`D` and the sector digits `0`-`3`),
 marks frames read by tracking and frames with a hidden corner blossom, recovered
 field lanes, the turn lanes and the kana lanes read, prints the session counters
 (lane `D` frames, field lanes, turn lanes, kana lanes, merges and merged field
@@ -344,8 +361,8 @@ second with exactly the lanes and inferred corner the reference tracked
 (`reference_tracked`); every capture and both tracking pairs read exactly the
 turn lanes the reference read (`reference_turned`): all four on the sharp,
 rotated, mirrored, covered and cut-off captures, the sharp upright phone and both
-tracking pairs, all four on the shadow band with 3 to 9 corrections, three on
-the older upright phone, two on the over-exposed capture, and none on the soft,
+tracking pairs, all four on the shadow band with 1 to 6 corrections, three on
+the older upright phone, one on the overexposed capture, and none on the soft,
 blurred, veiled and distorted captures; every capture reads exactly the kana
 lanes the reference read (`reference_kana`, with their data and the
 corrections the reference makes): all four on the three upright 720p phones,
@@ -369,19 +386,28 @@ single-precision ring-slot centres and petal constants and Rust's `total_cmp`
 ordering, so it reads the same lanes from the same pixels, in the level read and
 in the local read alike, and the turn and band readers decide the same turns,
 polarities and katakana. The fast paths (box sums over rows, run-based component
-labelling, the bucketed neighbourhood table, the shape-by-shape renderer, the
-row-at-a-time glyph classification) are tested against literal ports of the
-reference.
+labelling, the bucketed neighbourhood table, the shape-by-shape renderer,
+integer row averaging and row-at-a-time glyph classification) are tested against
+literal ports of the reference.
 
-On CPython 3.9 and 3.14 (Apple Silicon, measured on a busy machine) a golden
-capture decodes in 0.15-1.0 s (1280x720 included; a hidden corner costs about
-0.35 s more for the ring search), a tracked frame takes 0.02-0.5 s (the longer
-with a hidden corner), and a 768-pixel card (2x2 supersampling) renders in
-about 0.4-0.6 s. Reading the turn lanes of a golden capture takes 0.4-1.0 s more
-(0.2 s when the camera is too soft and the blur fit stops the reader), and
-reading both bands 0.05-0.3 s; the turn reader's tables are built once, on first
-use, in about 0.3 s, and the band reader's templates in about 0.8 s, and a
-carrier's window is sampled only when the reader first needs it.
+The stream encoder packs the payload once in groups of eight 16-byte atoms.
+It reads systematic atoms directly. To form a repair atom, it selects source
+atoms with a shared table of 256 masks and combines them with XOR. This table
+contains no payload data. Each step handles one 32-bit mask word and four
+packed groups, even for large inputs.
+
+The renderer caches the most recent backdrop and finder grid up to 16 MiB.
+It also reuses the sample offsets for each petal orientation and the exact
+stroke spans of each glyph. These geometry caches contain no payload bytes.
+The kana reader builds its blur tables only at the raster coordinates that
+feed the fine and coarse sample grids.
+The order of floating-point operations at each sampled point stays unchanged.
+
+Most opening cards have 83 ms to render and display. The pure Python rasterizer
+can take longer, even with warm caches. For live playback, pre-render the first
+pass or use `draw_list` with a native canvas. On the receiver, measure the
+first capture separately from steady tracking. The turn and kana readers
+build their tables on first use and sample each carrier window on demand.
 
 ## Tests
 

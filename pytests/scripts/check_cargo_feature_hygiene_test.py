@@ -1261,10 +1261,34 @@ def test_crypto_dispatch_is_optional_and_macos_only() -> None:
     """Only parallel crypto needs the macOS synchronous work queue."""
     crypto = _guarded_document("iroha_crypto")
     assert _guarded_errors("iroha_crypto", crypto) == []
-    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch"]
+    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch", "soranet_pq/rayon"]
     assert "dispatch" not in crypto["dependencies"]
     macos = crypto["target"]['cfg(target_os = "macos")']["dependencies"]
     assert macos["dispatch"]["optional"] is True
+
+    crypto["features"]["rayon"].remove("soranet_pq/rayon")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("feature `rayon` must be" in error for error in errors), errors
+
+
+def test_mldsa_metal_requires_explicit_apple_silicon_acceleration() -> None:
+    """Keep the daemon's opt-in and all three target-specific dependencies explicit."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    daemon = _guarded_document("irohad_lib")
+    assert "iroha_crypto/mldsa-metal" in daemon["features"]["accel-metal"]
+    target = 'cfg(all(target_os = "macos", target_arch = "aarch64"))'
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert crypto["target"][target]["dependencies"][name]["optional"] is True
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(f"dep:{name}")
+        errors = _guarded_errors("iroha_crypto", changed)
+        assert any("feature `mldsa-metal` must be" in error for error in errors), errors
+
+    crypto["features"]["node-crypto"].append("mldsa-metal")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("explicit opt-in feature `mldsa-metal` is reachable" in error for error in errors), errors
 
 
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:

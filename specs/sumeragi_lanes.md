@@ -50,9 +50,10 @@ custody, durable validator relaying and whole-network qualification.
 
 **Autoscale** is a deterministic rule in `G`'s execution. From committed load samples it opens a
 new elastic lane (a fresh incarnation with a pinned committee, active two `G` heights later) or
-closes the highest one. Closing is one committed height `c`; the **freshness bound** `A` makes
-every lane block anchored before `c` unmergeable after `G` height `c + A`, so the lane's final
-frontier is fixed at `c + A` with no drain vote. The lane is due for retirement at `c + A + 1`.
+closes the highest one. The committed closing height `c` and **freshness bound** `A` make
+every lane block anchored before `c` stale by `G` height `c + A`. A stale merge can still
+advance the certified frontier without executing its inputs. The last eligible carrier
+is `c + A + 1`, when the lane is due for retirement.
 A registered private-settlement bundle can hold its incarnation beyond that height (§6.3).
 
 Why this shape:
@@ -249,8 +250,8 @@ component path and its focused checks do not establish the complete H3 or whole-
   that no longer lists a fixed lane or lists it with another committee or data space, or a chain
   without a policy). A fixed lane the policy still lists is recreated, as a new incarnation, once
   its closing incarnation retires.
-- **Retired** at `G` height `c + A + 1` (§6.3), or later while a registered private-settlement
-  bundle references the incarnation: the record is removed and the frontier is final.
+- **Retired** when `G` removes the record at `c + A + 1` (§6.3) or, if a registered
+  private-settlement bundle holds the incarnation, when the last hold ends.
 
 ### 2.3 The lane instance's configuration
 
@@ -846,12 +847,12 @@ transition never immediately reverses) and the cooldown has expired, execution s
 `closing = Some(h + 1)` on the highest active, non-closing elastic lane. From `c`:
 routing excludes the lane (§5.1), lane members refuse blocks anchored at or after `c` (§3.2
 step 3), and `G` merges only its blocks anchored before `c` (§4.3). At `G` height `c + A` every
-still-unmerged block of the lane is stale, so its frontier is final. At `c + A + 1` execution
+still-unmerged block of the lane is stale. At `c + A + 1` execution
 removes the record and the lane retires, unless a registered private-settlement bundle
 references the incarnation. Finalize continues on that exact incarnation
 (`private_settlement.md`), so the record stays until Finalize, Abort or expiry releases the
 last bundle. Expiry is at most `max_expiry_blocks` after registration. The carrier at
-`c + A + 1` may still reference a certified prefix subject to the ordinary staleness checks.
+`c + A + 1` may still advance the certified frontier, with zero inputs from stale blocks.
 A hold extends neither routing nor the merge window. Later carriers cannot propose or
 accept references to that incarnation. Its original custody remains live until the same
 Global step removes the record and sets `retired_at`. Historical readers verify this

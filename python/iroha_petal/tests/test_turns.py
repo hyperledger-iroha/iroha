@@ -48,6 +48,8 @@ from iroha_petal.turns import (
     TURN_POSITIONS,
     TURN_WORD,
     _decide,
+    _decode_turn_word,
+    _extra_parity,
     _neighbours,
     _sample_window,
     _tables,
@@ -57,6 +59,7 @@ from iroha_petal.turns import (
     decode_turn_lane_counted,
     encode_turn_lane,
     observed_turns,
+    physical_carriers,
     read_turns,
     turn_angle,
     turn_check,
@@ -190,6 +193,29 @@ class TurnLaneTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_turn_lane(1, bytes(67))
 
+    def test_supplementary_parity(self) -> None:
+        probe = encode_turn_lane(0, bytes(range(68)))
+        self.assertEqual(_extra_parity(0, probe).hex(), "61d402016991274bc76bd55e77e0b117")
+        data = turn_data(HEADER, 1, atoms(1))
+        core = encode_turn_lane(1, data)
+        full = core + _extra_parity(1, core)
+        for r in range(17):
+            word = bytearray(full[: TURN_WORD + r])
+            errors = (22 + r) // 2
+            for i in range(40, 40 + errors):
+                word[i] ^= 0x5A
+            confidence = [1.0] * len(word)
+            result = _decode_turn_word(1, HEADER, bytes(word), confidence)
+            self.assertEqual((result.data, result.corrected), (data, errors))
+            self.assertIsNone(_decode_turn_word(1, LaneHeader(1, 3), bytes(word), confidence))
+        damaged = bytearray(full[:100])
+        for i in range(30, 48):
+            damaged[i] ^= 0x87
+        confidence = [1.0] * 100
+        confidence[30:34] = [0.0] * 4
+        got = _decode_turn_word(1, HEADER, bytes(damaged), confidence)
+        self.assertEqual((got.data, got.corrected, got.erasures), (data, 18, 4))
+
     def test_carriers_show_the_codeword_two_bits_at_a_time(self) -> None:
         fields = [
             encode_lane(lane, bytes(((b * 13) & 0xFF) ^ s for b in range(FIELD_DATA)))
@@ -206,6 +232,7 @@ class TurnLaneTest(unittest.TestCase):
             chosen = carriers(turned_cells.petals, sector)
             for j, cell in enumerate(chosen):
                 self.assertEqual(turned_cells.turns[cell], carrier_position(word, j))
+            chosen = physical_carriers(turned_cells.petals, sector)
             carried += sum(1 for cell in chosen if turned_cells.turns[cell] != 0)
         # dark petals and lit petals beyond the carriers stay unturned
         turned = sum(1 for turn in turned_cells.turns if turn != 0)
@@ -343,9 +370,10 @@ class TurnReaderTest(unittest.TestCase):
         self.assertTrue(turns[2] is None and turns[3] is not None)
         # the diagnostics see every carrier of the four sectors, each at its drawn turn
         observed = observed_turns(image, decoded)
-        self.assertEqual(len(observed.carriers), SECTORS * TURN_CARRIERS)
-        self.assertIn(observed.blur, TURN_BLURS)
         drawn = encoder.cells(6)
+        expected = sum(len(physical_carriers(drawn.petals, s)) for s in range(SECTORS))
+        self.assertEqual(len(observed.carriers), expected)
+        self.assertIn(observed.blur, TURN_BLURS)
         for cell, position, lead in observed.carriers:
             self.assertEqual(drawn.turns[cell], position, f"cell {cell}")
             self.assertGreater(lead, 0.0)

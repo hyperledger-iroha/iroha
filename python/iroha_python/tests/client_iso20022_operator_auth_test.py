@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from typing import Any
 
@@ -248,7 +249,7 @@ def test_iso_wait_rejects_changed_or_missing_payload_hash_before_callback(
     submit: Any, pin_at_submit: bool, replacement: dict[str, Any]
 ) -> None:
     pending = {"message_id": "reused", "status": "Pending"}
-    original = {**pending, "payload_hash": "ab" * 32}
+    original = {**pending, "payload_hash": hashlib.sha256(b"<Document/>").hexdigest()}
     responses = []
     if submit:
         responses.append(response(202, original if pin_at_submit else pending))
@@ -256,9 +257,10 @@ def test_iso_wait_rejects_changed_or_missing_payload_hash_before_callback(
         responses.append(response(200, original))
     settled = {"message_id": "reused", "status": "Accepted", "pacs002_code": "ACSC"}
     responses.append(response(200, {**settled, **replacement}))
+    session = RecordingSession(responses)
     client = ToriiClient(
         "https://torii.example",
-        session=RecordingSession(responses),
+        session=session,
         operator_signing_context=context(),
         chain_discriminant=753,
     )
@@ -274,6 +276,129 @@ def test_iso_wait_rejects_changed_or_missing_payload_hash_before_callback(
         else:
             client.wait_for_iso_message_status("reused", **wait)
     assert observed == ([] if pin_at_submit else ["Pending"])
+    assert not session.responses
+
+
+@pytest.mark.parametrize("submit", [ToriiClient.submit_iso_pacs008, ToriiClient.submit_iso_pacs009])
+def test_iso_submit_preserves_xml_and_checks_acknowledgement_hash(submit: Any) -> None:
+    xml = "<Document>決済</Document>\n"
+    digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
+    receipt = {"message_id": "transfer", "status": "Pending", "payload_hash": digest}
+    session = RecordingSession(
+        [
+            response(202, receipt),
+            response(202, {**receipt, "payload_hash": "cd" * 32}),
+        ]
+    )
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    assert submit(client, xml) == receipt
+    assert session.calls[0]["data"] == xml.encode("utf-8")
+    with pytest.raises(RuntimeError, match="payload_hash"):
+        submit(client, xml.encode("utf-8"))
+    assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "submit", [ToriiClient.submit_iso_pacs008_and_wait, ToriiClient.submit_iso_pacs009_and_wait]
+)
+@pytest.mark.parametrize("valid", [False, True])
+def test_iso_first_poll_hash_must_match_original_xml(submit: Any, valid: bool) -> None:
+    xml = bytearray(b"<Document/>")
+    digest = hashlib.sha256(xml).hexdigest()
+    pending = {"message_id": "transfer", "status": "Pending"}
+    settled = {
+        "message_id": "transfer",
+        "status": "Accepted",
+        "pacs002_code": "ACSC",
+        "payload_hash": digest if valid else "cd" * 32,
+    }
+    session = RecordingSession(
+        [response(202, pending), response(200, pending), response(200, settled)]
+    )
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    observed: list[str] = []
+
+    def observe(record: IsoSubmissionRecord, _attempt: int) -> None:
+        observed.append(record.status)
+        xml.clear()
+
+    wait = {"max_attempts": 2, "poll_interval": 0, "on_poll": observe}
+    if valid:
+        assert submit(client, xml, wait=wait).payload_hash == digest
+        assert observed == ["Pending", "Accepted"]
+    else:
+        with pytest.raises(RuntimeError, match="payload_hash"):
+            submit(client, xml, wait=wait)
+        assert observed == ["Pending"]
+    assert len(session.calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "code"), [("Accepted", "RJCT"), ("Rejected", "ACSC"), ("Pending", "ACSC")]
+)
+def test_iso_status_rejects_contradictory_codes_before_callback(status: str, code: str) -> None:
+    record = {"message_id": "transfer", "status": status, "pacs002_code": code}
+    session = RecordingSession([response(200, record)])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    with pytest.raises(ValueError, match="pacs002_code"):
+        client.wait_for_iso_message_status(
+            "transfer",
+            max_attempts=1,
+            resolve_on_accepted=True,
+            on_poll=lambda *_: pytest.fail("observed contradictory status"),
+        )
+    with pytest.raises(ValueError, match="pacs002_code"):
+        IsoSubmissionRecord.from_payload(
+            {"message_id": "transfer", "status": "Pending", "status_history": [record]},
+            context="history",
+        )
+
+
+@pytest.mark.parametrize("message_id", ["other", " transfer "])
+def test_iso_raw_status_rejects_another_message(message_id: str) -> None:
+    session = RecordingSession([response(200, {"message_id": message_id, "status": "Accepted"})])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    with pytest.raises(RuntimeError, match="message_id"):
+        client.get_iso_message_status("transfer")
+
+
+def test_iso_raw_reads_reject_duplicate_fields_and_oversized_replies() -> None:
+    duplicate = response(200, {})
+    duplicate._content = b'{"message_id":"transfer","status":"Rejected","status":"Accepted"}'
+    oversized = response(202, {})
+    oversized.headers["Content-Length"] = str(64 * 1024 * 1024 + 1)
+    session = RecordingSession([duplicate, oversized])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    with pytest.raises(RuntimeError, match="duplicate"):
+        client.get_iso_message_status("transfer")
+    with pytest.raises(RuntimeError, match="size bound"):
+        client.submit_iso_pacs008(b"<Document/>")
+    assert [call["stream"] for call in session.calls] == [True, True]
 
 
 @pytest.mark.parametrize(

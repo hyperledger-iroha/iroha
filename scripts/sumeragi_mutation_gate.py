@@ -1289,6 +1289,10 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::tests::kernel::release_follows_its_lock_record"],
       causes=(ExpectedFailure("a release follows the durable record carrying its lock",
           "crates/iroha_core/src/sumeragi/driver/tests/kernel.rs"),)),
+    m("HC828", "Release omits notification to suspended readers of the removed body file",
+      ["sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication"],
+      causes=(ExpectedFailure("the released physical read stays absent after same-hash republication",
+          "crates/iroha_core/src/sumeragi/bodies/tests.rs"),)),
 
     m("HC334", "omit native final freshness after original encoding and admission waits",
       ["sumeragi::executor::prepare_admission_tests::ct5_post_encoding_clock_advance_rolls_back_actual_begin_and_fees_with_original_decode",
@@ -3245,6 +3249,13 @@ MODEL_MUTATIONS = [
           ExpectedFailure('epoch cache adds no heap graph beyond original context validation', 'crates/iroha_data_model/src/sumeragi_finality/epoch_graph/validation_tests.rs'),
       )),
 
+    m("DM61", "AMX admission: reject a full table before considering the certified height",
+      ["sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
+       "sumeragi_amx::tests::sumeragi_amx_full_held_table_reclaims_only_expired_decisions"],
+      causes=(ExpectedFailure("the certified Begin must admit the host attempt before reclaiming a closed row",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"),
+          ExpectedFailure("the certified Decision must reclaim the expired held row",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"))),
     m("DM35", "AMX decisions: discard authenticated authority while Yes escrow remains unresolved",
       ["sumeragi_amx::tests::sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart"]),
 

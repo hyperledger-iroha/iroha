@@ -70,7 +70,10 @@ source-bound process observations, not remote Byzantine transport proofs.
 
 After all peers stop, the existing read-only Kura owner loads both original canonical
 frames. A fresh independent verifier rechecks their certificates, original transaction
-identities, decision contexts and opposite execution outcomes. All four processes then
+identities, decision contexts and opposite execution outcomes. It compares the
+decoded header of each stored frame with the independently authenticated live
+header. The RS16 check compares the signed payload length with the exact
+resultless length already measured on that verified block. All four processes then
 restart from the same stores. Each restarted validator must sign a fresh
 challenge over its current tip. The fixture verifies that decision against
 the validator's previously authenticated prefix and checks the exact signed
@@ -93,7 +96,10 @@ Both replays share the original 120-second deadline.
 Successful `native_payment_audit` lines distinguish signed World reads
 (`source=world`) from the maximum case (`source=finality_cold_replay`).
 The latter has four peer observations and one independent reconstruction of
-their common decision per phase. A missing allowance prints `remaining=none`.
+their common decision per phase. The `original` and `reverse` fields identify
+the signed transactions. The `original_receipt` and `reverse_receipt` fields
+hash the complete verified settlement receipts. An absent transaction or
+receipt prints `none`. A missing allowance prints `remaining=none`.
 An exhausted allowance prints `remaining=0`.
 
 ## Return accounting at the idle tip

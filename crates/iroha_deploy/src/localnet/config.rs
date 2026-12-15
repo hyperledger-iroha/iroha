@@ -328,7 +328,7 @@ impl Layout<'_> {
             )])),
         );
         let queue_capacity = match opts.perf_profile {
-            Some(LocalnetPerfProfile::Transfer20k) => {
+            Some(profile) if profile.is_transfer() => {
                 i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY)
             }
             Some(_) => PERF_QUEUE_CAPACITY,
@@ -345,7 +345,10 @@ impl Layout<'_> {
                 Value::Integer(QUEUE_TTL_MS),
             ),
         ]);
-        if opts.perf_profile == Some(LocalnetPerfProfile::Transfer20k) {
+        if opts
+            .perf_profile
+            .is_some_and(LocalnetPerfProfile::is_transfer)
+        {
             queue.insert(
                 "max_retained_bytes".to_owned(),
                 Value::Integer(i64::from(
@@ -424,8 +427,11 @@ impl Layout<'_> {
             let horizon = network_defaults::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS;
             let (period, resend_ticks) =
                 request.opts.perf_profile.map_or((horizon, 1), |profile| {
-                    if profile == LocalnetPerfProfile::Transfer20k {
-                        network_defaults::benchmark_paid_transfer_gossip(request.block_cadence_ms)
+                    if profile.is_transfer() {
+                        network_defaults::benchmark_paid_transfer_gossip(
+                            request.block_cadence_ms,
+                            profile.inputs(),
+                        )
                     } else {
                         network_defaults::benchmark_transaction_gossip(
                             request.block_cadence_ms,

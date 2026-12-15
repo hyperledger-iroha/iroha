@@ -117,7 +117,7 @@ pub mod isi {
                 GovernanceEvent, GovernanceParliamentAttemptCreated,
                 GovernanceParliamentLifecycleTransitionApplied, GovernanceSlashReason,
             },
-            prelude::{AccountCreated, AccountEvent, AccountPermissionChanged, TriggerEvent},
+            prelude::{AccountEvent, AccountPermissionChanged, TriggerEvent},
             smart_contract::{
                 ContractCodeRegistered, ContractCodeRemoved, ContractEmergencyHoldPlaced,
                 ContractEmergencyHoldRetrospectiveCompleted, ContractInstanceActivated,

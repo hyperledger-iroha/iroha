@@ -713,32 +713,28 @@ fn lane_routed_transaction_is_admitted_and_selected_within_its_lane_budget() {
     );
 }
 
-/// The largest number of its own transactions a global proposer puts in one block is the
-/// smaller of `max_transactions` and the Network input cap of the committed FASTPQ source
-/// policy (eleven under the default policies, not 512). Merged lane transactions reserve
-/// their share of the same cap.
 #[test]
-fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
-    let (chain, clock) = chain();
-    let cap = {
-        let view = chain.state().view();
-        let block = view.world().parameters().block();
-        let cap = block
-            .fastpq_source()
-            .maximum_network_inputs(block.execution_output())
-            .expect("the committed policies are valid");
-        assert_eq!(cap, 11, "the default FASTPQ source policy");
-        assert_eq!(block.max_transactions().get(), 512);
-        usize::try_from(cap).unwrap()
-    };
+fn proposal_window_tracks_usable_slots_with_bounded_lookahead() {
+    for slots in [0, 1, 11, 2_048, 4_096] {
+        assert_eq!(queue_scan_limit(slots).get(), 4_096);
+    }
+    for slots in [4_097, 20_000, MAX_QUEUE_SCAN.get()] {
+        assert_eq!(queue_scan_limit(slots).get(), slots);
+    }
+    assert_eq!(queue_scan_limit(usize::MAX), MAX_QUEUE_SCAN);
+}
+
+fn populated_queue(
+    chain: &CertifiedTestChain,
+    clock: &KeyPair,
+    count: usize,
+    config: iroha_config::parameters::actual::Queue,
+) -> Arc<Queue> {
     let (_, time) = TimeSource::new_mock(Duration::from_millis(1_501));
-    let queue = Arc::new(Queue::test(
-        iroha_config::parameters::actual::Queue::default(),
-        &time,
-    ));
-    for index in 0..cap + 2 {
+    let queue = Arc::new(Queue::test(config, &time));
+    for index in 0..count {
         let transaction = chain.sign(
-            &clock,
+            clock,
             [InstructionBox::from(Log::new(
                 Level::DEBUG,
                 format!("network input {index}"),
@@ -762,7 +758,94 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
             .push(accepted, chain.state().view())
             .expect("a small transaction is admitted");
     }
-    assert_eq!(queue.queued_len(), cap + 2);
+    assert_eq!(queue.queued_len(), count);
+    queue
+}
+
+/// Verify that both the real FIFO traversal and the final lease can carry a full
+/// input window. The paid benchmark times assembly with preselected inputs.
+#[test]
+#[ignore = "signs and admits 20,000 individual queue entries"]
+fn one_second_proposer_selects_and_leases_a_full_window() {
+    use iroha_config::parameters::defaults::queue as defaults;
+    use iroha_data_model::parameter::system::BlockParameters;
+    let inputs = BlockParameters::TRANSFER_ONE_SECOND_INPUTS;
+    let count = inputs.get() as usize;
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.genesis_block_cadence_ms =
+        std::num::NonZeroU64::new(BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS).unwrap();
+    let block = BlockParameters::throughput_benchmark(inputs).unwrap();
+    config
+        .genesis_parameters
+        .extend(block.parameters().map(Parameter::Block));
+    let prepared = CertifiedTestChain::prepare(config).unwrap();
+    let clock = prepared.clock.clone();
+    let chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+    let capacity = NonZeroUsize::new(defaults::TRANSFER_BENCHMARK_CAPACITY as usize).unwrap();
+    let queue = populated_queue(
+        &chain,
+        &clock,
+        count,
+        iroha_config::parameters::actual::Queue {
+            capacity,
+            capacity_per_user: capacity,
+            max_retained_bytes: std::num::NonZeroU64::new(u64::from(
+                defaults::TRANSFER_BENCHMARK_RETAINED_BYTES,
+            ))
+            .unwrap(),
+            ..Default::default()
+        },
+    );
+    let state = chain.state();
+    let view = state.view();
+    let selection = queue
+        .begin_pending_payload_selection(state, state.state_view_generation())
+        .unwrap();
+    let bytes = view.world().parameters().sumeragi().max_block_bytes().get()
+        - BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+    let selected = select_with_input_limit(
+        &view,
+        &queue,
+        bytes as usize,
+        usize::MAX,
+        &MergeProposal::default(),
+        Duration::from_millis(2_000),
+    )
+    .unwrap();
+    assert_eq!(selected.len(), count);
+    let lease = queue
+        .capture_pending_payload_lease(
+            state,
+            selection,
+            &view,
+            &selected,
+            &state.ivm_execution_budget(),
+        )
+        .unwrap()
+        .expect("selected inputs retain their original admissions");
+    assert!(queue.pending_payload_lease_is_current(state, &view, &lease));
+    assert_eq!(queue.queued_len(), count);
+}
+
+/// The largest number of its own transactions a global proposer puts in one block is the
+/// smaller of `max_transactions` and the Network input cap of the committed FASTPQ source
+/// policy (eleven under the default policies, not 512). Merged lane transactions reserve
+/// their share of the same cap.
+#[test]
+fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
+    let (chain, clock) = chain();
+    let cap = {
+        let view = chain.state().view();
+        let block = view.world().parameters().block();
+        let cap = block
+            .fastpq_source()
+            .maximum_network_inputs(block.execution_output())
+            .expect("the committed policies are valid");
+        assert_eq!(cap, 11, "the default FASTPQ source policy");
+        assert_eq!(block.max_transactions().get(), 512);
+        usize::try_from(cap).unwrap()
+    };
+    let queue = populated_queue(&chain, &clock, cap + 2, Default::default());
     let budget = usize::try_from(INCLUDABLE).unwrap();
     let residents = queue
         .bounded_pending_inputs(&chain.state().view(), MAX_QUEUE_SCAN)

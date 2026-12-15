@@ -224,7 +224,15 @@ impl VerifiedPrivateSettlementPoolCutV1<'_> {
         )
     }
 
-    pub(super) fn check_policy_padding(
+    /// Check an opened policy's class against the current public revision, when selected.
+    ///
+    /// Callers must independently authenticate the policy digest. A digest-only
+    /// cut has no additional class constraint. Use [`Self::verify_padding_revision`]
+    /// when the caller requires positive evidence of a public row.
+    ///
+    /// # Errors
+    /// The selected padding table lacks this revision or commits a different class.
+    pub fn check_policy_padding(
         &self,
         capsule_padding: crate::nexus::PrivateSettlementCapsulePaddingV1,
     ) -> Result<(), FinalityError> {

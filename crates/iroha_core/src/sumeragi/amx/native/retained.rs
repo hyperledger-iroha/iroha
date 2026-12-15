@@ -14,7 +14,7 @@ use iroha_data_model::{
     sumeragi::epoch::{ValidatorCommitteeMemberV1, ValidatorEpochContextV1},
     sumeragi_amx::{
         AmxForeignInstanceV1, AmxHeldDecisionV1, AmxParticipantStateV1, AmxPreparedEntryV1,
-        AmxTransferEscrowV1, AmxTransferLegV1, NativeAmxParticipantStateV1,
+        AmxTransferEscrowV1, AmxTransferLegV1, MAX_AMX_PENDING, NativeAmxParticipantStateV1,
     },
 };
 use iroha_model_base::peer::PeerId;
@@ -779,18 +779,23 @@ impl Candidate {
         next_context: Option<&ValidatorEpochContextV1>,
     ) -> Result<Self, GraphError> {
         source.validate().map_err(GraphError::from)?;
+        // A full participant table can admit an entry only by reclaiming a
+        // certified obsolete row before insertion. Prepay the original rows
+        // for proof and host checks, without charging an unreachable extra slot.
         let prepared_count = source
             .participant
             .prepared
             .len()
             .checked_add(prepared_extra)
-            .ok_or(AllocationRefusal::DemandOverflow)?;
+            .ok_or(AllocationRefusal::DemandOverflow)?
+            .min(MAX_AMX_PENDING);
         let held_count = source
             .participant
             .held
             .len()
             .checked_add(held_extra)
-            .ok_or(AllocationRefusal::DemandOverflow)?;
+            .ok_or(AllocationRefusal::DemandOverflow)?
+            .min(MAX_AMX_PENDING);
         let escrow_count = source
             .escrows
             .len()

@@ -4,7 +4,7 @@
 // from its last pose, which skips the finder search; a full decode runs when
 // tracking fails or the last pose is older than `TRACK_WINDOW_MS`.
 //
-// A camera sees each shown frame two to four times, and noise, display banding
+// A camera can capture a recovery card several times, and noise, display banding
 // or hand shake can cost every one of those captures a field lane. When a
 // capture reads some lane but not every field lane, the session keeps its field
 // evidence under the shown frame its decoded lane headers name, for the last
@@ -27,18 +27,13 @@
 // after tries that read no kana lane (a camera that does not see the bands, or
 // too blurred for their glyphs and polarity).
 //
-// The bands go first. A capture whose bands read a kana lane tries the turn
-// lanes too only when it has time to spare: when the work it has done (finding
-// or following the code, a merge, the bands) and what the session's last turn
-// try took fit together in `CAPTURE_BUDGET_MS`, a 30 fps camera's frame time
-// (before the first turn try, twice the work done stands in for it). Otherwise
-// the turn lanes of that shown frame wait for its next capture. On a slow phone
-// core a turn try costs five tracked decodes and a band try one, so reading
-// both on one capture overran the time a frame is shown at 12 fps and the
-// session missed the next shown frames; a fast decoder reads both at once,
-// which matters when its camera gives it few frames a second. A band try that
-// reads nothing (bands out of view, too blurred, or a torn capture) leaves the
-// turn lanes to the same capture.
+// The bands go first. A capture that reads no kana lane can try turns right
+// away. Otherwise the session estimates the cost of a turn read and checks
+// whether it fits. A tracked camera that consistently supplies frames more
+// slowly than 30 fps has extra time for turns, sometimes on alternate captures.
+// Two consecutive gaps must agree there is time, so one long delay cannot
+// raise the budget. Three steady gaps can grant another 5% less their spread.
+// Once the payload verifies we skip remaining extra layers.
 //
 // The session times its work on the monotonic clock (`performance.now()`); a
 // `workCost` function given to the constructor puts a model's costs in place
@@ -62,7 +57,7 @@ import {
   parseAtomLane,
 } from "./stream.js";
 import { requireIndex } from "./support.js";
-import { readTurns, turnPacket } from "./turns.js";
+import { prepareTurnReader, readTurns, turnPacket } from "./turns.js";
 
 /** How long a decoded pose stays usable for tracking the next frames, in milliseconds. */
 export const TRACK_WINDOW_MS = 500;
@@ -95,12 +90,10 @@ export const TURN_BACKOFF = 8;
 export const KANA_MEMORY = MERGE_WINDOW * KANA_BANDS;
 /** Most captures passed over after band tries that read no kana lane. */
 export const KANA_BACKOFF = 8;
-/**
- * The time a capture's work may take in milliseconds, turn lanes included, for a capture whose
- * bands read a lane to try the turn lanes too: a 30 fps camera's frame time, so a decoder that
- * keeps to it misses no camera frame.
- */
+/** Baseline budget in milliseconds for reading turns alongside bands, a 30 fps frame time. */
 export const CAPTURE_BUDGET_MS = 1000 / 30;
+/** Limit the additional time granted to slow cameras to a 5 fps input interval. */
+const MAX_GAP_MS = 200;
 
 // The parts of a capture's work, as the session times them (see the module docs).
 const SEARCH = Object.freeze({ kind: "search" });
@@ -201,6 +194,10 @@ export class PetalScanSession {
     this._workCost = workCost ?? measured;
     /** What the last turn try cost, in milliseconds, or `null` before the first. */
     this._turnCostMs = null;
+    this._lastCaptureMs = null;
+    this._lastGapMs = 0;
+    this._olderGapMs = 0;
+    this._lastTriedTurns = false;
     this._assembler = new PetalStreamAssembler(this._limits.assembler);
     this._stats = {
       frames: 0, located: 0, readable: 0, laneD: 0, fieldLanes: 0,
@@ -263,6 +260,10 @@ export class PetalScanSession {
    */
   reset() {
     this._assembler.reset();
+    this._lastCaptureMs = null;
+    this._lastGapMs = 0;
+    this._olderGapMs = 0;
+    this._lastTriedTurns = false;
     this._startedMs = null;
     this._progressMs = 0;
     this._lastRank = 0;
@@ -315,6 +316,7 @@ export class PetalScanSession {
     ) {
       this.reset();
     }
+    const turnTries = this._stats.turnTries;
     this._stats.frames += 1;
     const pushStarted = performance.now();
     const pose = this._lastPose;
@@ -325,6 +327,7 @@ export class PetalScanSession {
     if (tracked !== null) {
       this._stats.tracked += 1;
     }
+    const budget = this._captureBudget(nowMs, tracked !== null);
     const result = tracked !== null ? { frame: tracked } : decodeFrameResult(image, limits.decode);
     let error = null;
     let lanes = "";
@@ -350,7 +353,7 @@ export class PetalScanSession {
       if (this._stats.merges > merges) {
         spent += this._cost(MERGE, partStarted);
       }
-      if (direct.accepted && merge.accepted) {
+      if (direct.accepted && merge.accepted && !this._assembler.progress().complete) {
         const kanaTries = this._stats.kanaTries;
         partStarted = performance.now();
         kana = this._kana(image, result.frame);
@@ -358,18 +361,13 @@ export class PetalScanSession {
         if (bands > 0) {
           spent += this._cost(Object.freeze({ kind: "bands", count: bands }), partStarted);
         }
-        // Read turn lanes alongside decoded bands only when time allows.
-        if (kana === "") {
+        if (!this._assembler.progress().complete && (kana === "" || this._turnsFit(spent, budget))) {
           turned = this._turn(image, result.frame);
-        } else if (spent + (this._turnCostMs ?? 2 * spent) <= CAPTURE_BUDGET_MS) {
-          const turnTries = this._stats.turnTries;
-          turned = this._turn(image, result.frame);
-          if (this._stats.turnTries > turnTries) {
-            this._stats.spareTurns += 1;
-          }
         }
       }
     }
+    this._lastTriedTurns = this._stats.turnTries > turnTries;
+    if (kana !== "" && this._lastTriedTurns) this._stats.spareTurns += 1;
     // A code that was found but could not be read (`no_orientation`) still
     // counts as located.
     const located = error !== "no_finders" && error !== "unsupported_image";
@@ -394,6 +392,29 @@ export class PetalScanSession {
   /** What `work` cost, given that it started at `startedMs` on the monotonic clock. */
   _cost(work, startedMs) {
     return this._workCost(work, performance.now() - startedMs);
+  }
+
+  /** Count every interval. Only a tracked frame can use additional time. */
+  _captureBudget(nowMs, tracked) {
+    const elapsed = this._lastCaptureMs === null ? 0 : nowMs - this._lastCaptureMs;
+    const gap = elapsed > 0 && elapsed <= TRACK_WINDOW_MS ? Math.min(elapsed, MAX_GAP_MS) : 0;
+    const shorter = Math.min(gap, this._lastGapMs);
+    const shortest = Math.min(shorter, this._olderGapMs);
+    const spread = Math.max(gap, this._lastGapMs, this._olderGapMs) - shortest;
+    this._lastCaptureMs = nowMs;
+    this._olderGapMs = this._lastGapMs;
+    this._lastGapMs = gap;
+    if (!tracked) return CAPTURE_BUDGET_MS;
+    return Math.max(CAPTURE_BUDGET_MS, 0.9 * shorter, Math.min(180, 0.95 * shortest - spread));
+  }
+
+  _turnsFit(spent, budget) {
+    const turns = this._turnCostMs ?? 2 * spent;
+    if (spent + turns <= budget) return true;
+    // A slow camera can afford an occasional longer read if two captures
+    // together stay on budget and this one overruns by at most half a frame.
+    return budget > CAPTURE_BUDGET_MS && !this._lastTriedTurns &&
+      spent + turns <= 1.5 * budget && 2 * spent + turns <= 2 * budget;
   }
 
   _absorb(frame) {
@@ -456,6 +477,9 @@ export class PetalScanSession {
       this._tried.push({ tag: header.tag, frame: header.frame, sector });
       this._stats.turnTries += 1;
     }
+    // A one-time table build can exceed the frame budget by itself. Including
+    // it in the estimate could prevent every subsequent turn read.
+    prepareTurnReader();
     const readStarted = performance.now();
     const results = readTurns(image, frame, skip);
     this._turnCostMs = this._cost(TURNS, readStarted);

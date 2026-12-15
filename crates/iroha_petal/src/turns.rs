@@ -7,12 +7,14 @@
 //! light toward its neighbours and the field lanes read as before; a camera that resolves the
 //! petals' shapes also reads the sector's turn lane.
 //!
-//! The turn lane of a sector is one Reed–Solomon codeword, RS(90, 68), XOR-whitened: four
+//! The core of each turn lane is an XOR-whitened RS(90, 68) word. It carries four
 //! fountain atoms from the repair range (ids from [`TURN_ID_BASE`], see [`turn_first_id`]) and a
 //! CRC-32C check that binds them to the stream tag, frame and sector of the field lane they ride
 //! on ([`turn_check`]). Carrier `j` shows bits `2j` and `2j + 1` of the transmitted codeword (most
 //! significant bit first) as a Gray-coded position ([`turn_position`]). A sector with fewer than
-//! [`TURN_CARRIERS`] lit petals turns none (about one sector in 60,000).
+//! [`TURN_CARRIERS`] lit petals turns none (about one sector in 60,000). Spare lit
+//! petals carry a punctured RS(106, 68) extension. Its first 90 symbols, after a
+//! fixed change of scale, coincide exactly with the core word.
 //!
 //! [`read_turns`] reads the turn lanes of a decoded capture: every carrier's neighbourhood is
 //! sampled in the petal's own outward frame, following a smooth correction of the pose fitted to
@@ -33,21 +35,25 @@ use crate::layout::{
     petal_lit, sector_cells,
 };
 use crate::prng::Xorshift32;
-use crate::rs::{ReedSolomon, RsError};
+use crate::rs::{ReedSolomon, RsError, gf_exp, gf_inv, gf_mul};
 use crate::stream::{AtomPacket, LaneHeader};
 
 /// Turn positions a carrier petal can take.
 pub const TURN_POSITIONS: usize = 4;
 /// Bits one carrier shows.
 pub const TURN_BITS: usize = 2;
-/// Carrier petals of a sector.
+/// Carrier petals of a sector needed for the core codeword.
 pub const TURN_CARRIERS: usize = 360;
-/// Codeword length of a turn lane in bytes.
+/// Core codeword length of a turn lane in bytes.
 pub const TURN_WORD: usize = TURN_CARRIERS * TURN_BITS / 8;
-/// Parity bytes of a turn lane.
+/// Parity bytes of the core turn word.
 pub const TURN_PARITY: usize = 22;
 /// Data bytes of a turn lane: the atoms, then their check.
 pub const TURN_DATA: usize = TURN_WORD - TURN_PARITY;
+/// Maximum additional parity bytes carried by spare lit petals.
+pub const TURN_EXTRA: usize = 16;
+const FULL_WORD: usize = TURN_WORD + TURN_EXTRA;
+const FULL_PARITY: usize = TURN_PARITY + TURN_EXTRA;
 /// Atoms carried by each turn lane.
 pub const TURN_ATOMS: usize = 4;
 /// Bytes of the check that closes a turn lane's data.
@@ -58,7 +64,7 @@ pub const TURN_ID_BASE: u32 = 1 << 31;
 
 const _: () = {
     assert!(TURN_DATA == TURN_ATOMS * ATOM_LEN + TURN_CHECK_LEN);
-    assert!(TURN_CARRIERS <= FIELD_WORD * 8);
+    assert!(FULL_WORD * 4 <= FIELD_WORD * 8);
     assert!(1 << TURN_BITS == TURN_POSITIONS);
     assert!((TURN_CARRIERS * TURN_BITS).is_multiple_of(8));
 };
@@ -117,13 +123,64 @@ pub fn carrier_order(sector: usize) -> &'static [usize] {
 /// flags.
 #[must_use]
 pub fn carriers(petals: &[bool], sector: usize) -> Option<Vec<usize>> {
-    let chosen: Vec<usize> = carrier_order(sector)
+    let mut cells = physical_carriers(petals, sector)?;
+    cells.truncate(TURN_CARRIERS);
+    Some(cells)
+}
+
+/// Carriers actually drawn, including only complete extra bytes in shuffle order.
+///
+/// # Panics
+/// Panics for a sector or petal map outside the bounds of [`carriers`].
+#[must_use]
+pub fn physical_carriers(petals: &[bool], sector: usize) -> Option<Vec<usize>> {
+    let mut cells: Vec<_> = carrier_order(sector)
         .iter()
         .copied()
         .filter(|&cell| petals[cell])
-        .take(TURN_CARRIERS)
+        .take(FULL_WORD * 4)
         .collect();
-    (chosen.len() == TURN_CARRIERS).then_some(chosen)
+    cells.truncate(cells.len() / 4 * 4);
+    (cells.len() >= TURN_CARRIERS).then_some(cells)
+}
+
+// The 38 zero syndromes of a full word include the 22 equations obtained
+// by multiplying x^k by D(x) = product(x + alpha^j, j=0..15). D vanishes
+// on the suffix. The surviving prefix multiplied by D therefore has the
+// core's 22 zero syndromes (its exponents are all shifted by 16).
+struct Extension {
+    scale: [u8; TURN_WORD],
+    inverse: [u8; TURN_WORD],
+}
+
+fn extension() -> &'static Extension {
+    static EXT: OnceLock<Extension> = OnceLock::new();
+    EXT.get_or_init(|| {
+        let scale = core::array::from_fn(|i| {
+            let x = gf_exp(FULL_WORD - 1 - i);
+            (0..TURN_EXTRA).fold(1, |v, j| gf_mul(v, x ^ gf_exp(j)))
+        });
+        Extension {
+            scale,
+            inverse: scale.map(gf_inv),
+        }
+    })
+}
+
+fn full_whitening(sector: u8) -> [u8; FULL_WORD] {
+    let mut rng = Xorshift32::new(0x5452_4E30 + u32::from(sector));
+    core::array::from_fn(|_| rng.next_byte())
+}
+
+/// Extend a whitened core without changing any of its bits. Only the
+/// available prefix of the returned suffix is transmitted.
+pub(crate) fn extra_parity(sector: u8, core: &[u8]) -> [u8; TURN_EXTRA] {
+    let masks = full_whitening(sector);
+    let ext = extension();
+    let data: [u8; TURN_DATA] =
+        core::array::from_fn(|i| gf_mul(core[i] ^ masks[i], ext.inverse[i]));
+    let full = ReedSolomon::new(FULL_PARITY).encode(&data);
+    core::array::from_fn(|i| full[TURN_WORD + i] ^ masks[TURN_WORD + i])
 }
 
 /// Fountain id of the first of the [`TURN_ATOMS`] atoms the turn lane of `sector` carries in
@@ -190,8 +247,7 @@ pub fn turn_packet(header: LaneHeader, sector: u8, data: &[u8]) -> Option<AtomPa
 /// [`Xorshift32`] seeded `0x5452_4E30 + sector` ("TRN0" … "TRN3").
 #[must_use]
 pub fn turn_whitening(sector: u8) -> Vec<u8> {
-    let mut rng = Xorshift32::new(0x5452_4E30 + u32::from(sector));
-    (0..TURN_WORD).map(|_| rng.next_byte()).collect()
+    full_whitening(sector)[..TURN_WORD].to_vec()
 }
 
 /// Encodes turn lane data into the transmitted (whitened) codeword.
@@ -202,7 +258,7 @@ pub fn turn_whitening(sector: u8) -> Vec<u8> {
 pub fn encode_turn_lane(sector: u8, data: &[u8]) -> Vec<u8> {
     assert_eq!(data.len(), TURN_DATA, "turn data length mismatch");
     let mut word = ReedSolomon::new(TURN_PARITY).encode(data);
-    for (byte, mask) in word.iter_mut().zip(turn_whitening(sector)) {
+    for (byte, mask) in word.iter_mut().zip(full_whitening(sector)) {
         *byte ^= mask;
     }
     word
@@ -223,7 +279,7 @@ pub fn decode_turn_lane_counted(
     }
     let mut word: Vec<u8> = transmitted
         .iter()
-        .zip(turn_whitening(sector))
+        .zip(full_whitening(sector))
         .map(|(byte, mask)| byte ^ mask)
         .collect();
     let corrected = ReedSolomon::new(TURN_PARITY).decode(&mut word, erasures)?;
@@ -706,7 +762,7 @@ fn decide_turns(
         if headers[sector].is_none() {
             continue;
         }
-        if let Some(cells) = carriers(&lit, sector) {
+        if let Some(cells) = physical_carriers(&lit, sector) {
             let start = carrier_cells.len();
             carrier_cells.extend(cells);
             ranges[sector] = Some(start..carrier_cells.len());
@@ -826,7 +882,7 @@ fn decide_turns(
 /// The carriers of every decoded sector are decided (so that each carrier's neighbours are
 /// modelled at their own turns), but only the lanes of the sectors not in `skip` are decoded, and
 /// none when the image is too blurred to show turns. A lane passes when its Reed–Solomon codeword
-/// decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's confidence is the
+/// decodes with confidence-ranked erasures (a byte's confidence is the
 /// smallest lead of its four carriers' turns), into data whose [`turn_check`] matches its sector's
 /// field lane header. Returns the lane data (atoms and check) per sector.
 #[must_use]
@@ -846,8 +902,8 @@ pub fn read_turns(
         if skip[sector] {
             continue;
         }
-        let mut word = vec![0u8; TURN_WORD];
-        let mut confidence = vec![f64::MAX; TURN_WORD];
+        let mut word = vec![0u8; range.len() / 4];
+        let mut confidence = vec![f64::MAX; word.len()];
         for (j, &(position, margin)) in reading.decided[range.clone()].iter().enumerate() {
             word[j / 4] |= turn_label(position) << (6 - 2 * (j % 4));
             let c = &mut confidence[j / 4];
@@ -885,36 +941,69 @@ pub fn observed_turns(image: &Luma, frame: &DecodedFrame) -> Option<ObservedTurn
 }
 
 /// Tries Reed–Solomon with 0, 2, 5, 7 and 11 of the least confident bytes erased (ties keep byte
-/// order) and accepts the first result whose check matches.
+/// order) on the core. If needed, include supplementary parity and retry
+/// using the effective parity count. Both paths require the same CRC.
 fn decode_turn_word(
     sector: u8,
     header: LaneHeader,
     word: &[u8],
     confidence: &[f64],
 ) -> Option<LaneResult> {
-    let mut order: Vec<usize> = (0..word.len()).collect();
-    order.sort_by(|&a, &b| confidence[a].total_cmp(&confidence[b]));
-    let nsym = TURN_PARITY;
-    let mut schedule = vec![0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
-    schedule.dedup();
-    for erasures in schedule {
-        let positions: Vec<usize> = order.iter().copied().take(erasures).collect();
-        let mut trial = word.to_vec();
-        for &p in &positions {
-            trial[p] = 0;
-        }
-        let Ok((data, corrected)) = decode_turn_lane_counted(sector, &trial, &positions) else {
-            continue;
-        };
-        if turn_packet(header, sector, &data).is_some() {
-            return Some(LaneResult {
+    let core = crate::rs::retry_erasures(
+        &word[..TURN_WORD],
+        &confidence[..TURN_WORD],
+        TURN_PARITY,
+        |trial, positions| {
+            let (data, corrected) = decode_turn_lane_counted(sector, trial, positions).ok()?;
+            turn_packet(header, sector, &data)?;
+            Some(LaneResult {
                 data,
                 corrected,
                 erasures: positions.len(),
-            });
+            })
+        },
+    );
+    if core.is_some() || word.len() == TURN_WORD {
+        return core;
+    }
+    // Only failed core reads pay for the larger code. Missing parity is
+    // always erased, never treated as an observed zero or ranked by confidence.
+    let ext = extension();
+    let mut observed = full_whitening(sector);
+    for (i, &byte) in word.iter().enumerate() {
+        observed[i] ^= byte;
+        if i < TURN_WORD {
+            observed[i] = gf_mul(observed[i], ext.inverse[i]);
         }
     }
-    None
+    let n = word.len();
+    let missing = FULL_WORD - n;
+    let mut erasures: Vec<_> = (n..FULL_WORD).collect();
+    crate::rs::retry_erasures(
+        &observed[..n],
+        confidence,
+        n - TURN_DATA,
+        |trial, positions| {
+            let mut full = [0; FULL_WORD];
+            full[..n].copy_from_slice(trial);
+            erasures.truncate(missing);
+            erasures.extend_from_slice(positions);
+            let corrected = ReedSolomon::new(FULL_PARITY)
+                .decode(&mut full, &erasures)
+                .ok()?;
+            let data = full[..TURN_DATA]
+                .iter()
+                .zip(&ext.scale)
+                .map(|(&b, &d)| gf_mul(b, d))
+                .collect::<Vec<_>>();
+            turn_packet(header, sector, &data)?;
+            Some(LaneResult {
+                data,
+                corrected: corrected.saturating_sub(missing),
+                erasures: positions.len(),
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -936,7 +1025,10 @@ mod tests {
         assert_eq!(turn_first_id(1, 3), (1 << 31) + 16 + 12);
         assert_eq!(turn_first_id(u16::MAX, 3) + 3, (1 << 31) + 16 * 65_535 + 15);
         // the base schedule stays far below the turn ids however long a stream runs
-        assert!(crate::stream::first_atom_id(u16::MAX) + (crate::lanes::ATOMS_PER_FRAME as u32) < TURN_ID_BASE);
+        assert!(
+            crate::stream::first_atom_id(u16::MAX) + (crate::lanes::ATOMS_PER_FRAME as u32)
+                < TURN_ID_BASE
+        );
     }
 
     #[test]
@@ -989,6 +1081,97 @@ mod tests {
     }
 
     #[test]
+    fn spare_petals_carry_only_whole_parity_bytes() {
+        let mut petals = [false; FIELD_CELLS];
+        for (i, &cell) in carrier_order(1).iter().enumerate() {
+            petals[cell] = true;
+            let physical = physical_carriers(&petals, 1);
+            if i + 1 < TURN_CARRIERS {
+                assert!(physical.is_none());
+            } else {
+                let n = ((i + 1) / 4).min(FULL_WORD) * 4;
+                assert_eq!(physical.unwrap(), &carrier_order(1)[..n]);
+            }
+        }
+        // Independently computed from the GF(256) generator polynomials.
+        let core = encode_turn_lane(0, &(0..TURN_DATA as u8).collect::<Vec<_>>());
+        assert_eq!(
+            extra_parity(0, &core),
+            [
+                0x61, 0xd4, 0x02, 0x01, 0x69, 0x91, 0x27, 0x4b, 0xc7, 0x6b, 0xd5, 0x5e, 0x77, 0xe0,
+                0xb1, 0x17,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_puncturing_recovers_up_to_its_error_bound_and_checks_identity() {
+        let header = LaneHeader {
+            tag: 71,
+            frame: 65535,
+        };
+        for sector in 0..SECTORS as u8 {
+            let data = turn_data(header, sector, &atoms(sector));
+            let mut full = encode_turn_lane(sector, &data);
+            full.extend(extra_parity(sector, &full));
+            let mask = full_whitening(sector);
+            let mut scaled: Vec<_> = full.iter().zip(mask).map(|(&x, y)| x ^ y).collect();
+            for (x, &m) in scaled.iter_mut().zip(&extension().inverse) {
+                *x = gf_mul(*x, m);
+            }
+            assert_eq!(
+                scaled,
+                ReedSolomon::new(FULL_PARITY).encode(&scaled[..TURN_DATA])
+            );
+            for r in 0..=TURN_EXTRA {
+                let mut word = full[..TURN_WORD + r].to_vec();
+                let errors = (TURN_PARITY + r) / 2;
+                for x in &mut word[40..40 + errors] {
+                    *x ^= 0x5a;
+                }
+                let confidence = vec![1.0; word.len()];
+                let got =
+                    decode_turn_word(sector, header, &word, &confidence).expect("at the bound");
+                assert_eq!(got.data, data);
+                assert_eq!((got.corrected, got.erasures), (errors, 0));
+                assert!(
+                    decode_turn_word(
+                        sector,
+                        LaneHeader { frame: 0, ..header },
+                        &word,
+                        &confidence
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extension_counts_only_observed_erasures_and_cannot_spoil_a_good_core() {
+        let header = LaneHeader { tag: 5, frame: 7 };
+        let data = turn_data(header, 0, &atoms(1));
+        let mut word = encode_turn_lane(0, &data);
+        word.extend(&extra_parity(0, &word)[..10]);
+        let mut damaged = word.clone();
+        // With ten extra symbols, 14 errors and four located erasures
+        // exhaust the 32-symbol budget. Six unsent bytes are punctures.
+        for x in &mut damaged[30..48] {
+            *x ^= 0x87;
+        }
+        let mut conf = vec![1.0; word.len()];
+        conf[30..34].fill(0.0);
+        let got = decode_turn_word(0, header, &damaged, &conf).unwrap();
+        assert_eq!(got.data, data);
+        assert_eq!((got.corrected, got.erasures), (18, 4));
+        word[TURN_WORD..].fill(0);
+        assert_eq!(
+            decode_turn_word(0, header, &word, &conf).unwrap().corrected,
+            0
+        );
+    }
+
+    #[test]
     fn turn_lanes_roundtrip_and_bind_their_header() {
         let header = LaneHeader { tag: 7, frame: 300 };
         let data = turn_data(header, 1, &atoms(3));
@@ -1037,7 +1220,7 @@ mod tests {
         // dark petals and lit petals beyond the carriers stay unturned
         let carried: usize = (0..SECTORS)
             .map(|s| {
-                carriers(&cells.petals, s)
+                physical_carriers(&cells.petals, s)
                     .unwrap()
                     .iter()
                     .filter(|&&c| cells.turns[c] != 0)

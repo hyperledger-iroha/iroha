@@ -1226,8 +1226,8 @@ fn verify_original_contexts(
 
 // A leg's capsule class is not a caller input: the governed audit policy revision fixes it, and
 // only a policy whose recomputed digest the selected cut commits supplies it. A class the
-// original cut's governed mask excludes is refused with the generic `Binding`.
-fn check_policy_class(
+// original cut excludes by mask or explicit revision is refused with `Binding`.
+pub(super) fn check_policy_class(
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
     policy: &PrivateSettlementAuditPolicyV1,
 ) -> std::result::Result<
@@ -1235,11 +1235,14 @@ fn check_policy_class(
     OneCallPrivateSettlementError,
 > {
     let class = policy.body.capsule_padding;
-    if context.admission_limits().permits_padding(class) {
-        Ok(class)
-    } else {
-        Err(OneCallPrivateSettlementError::Binding)
+    if !context.admission_limits().permits_padding(class) {
+        return Err(OneCallPrivateSettlementError::Binding);
     }
+    context
+        .pool_cut()
+        .check_policy_padding(class)
+        .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+    Ok(class)
 }
 
 // Only the authenticated selected cut supplies semantic bounds. The request may choose
@@ -1277,8 +1280,8 @@ fn validate_material_limits(
 // Bind `artifact` to the request and selected context, then verify its proof unless this
 // driver already verified these exact artifact bytes. `context` is the original verified
 // selected cut, never a successor: a reopened leg's policy must recompute to the digest that
-// cut commits, its capsule class must equal that policy's class, and the cut's mask must permit
-// it, all before any proof-cache shortcut.
+// cut commits, its capsule class must match the policy and any public revision,
+// and the cut's mask must permit it, all before any proof-cache shortcut.
 fn validate_artifact(
     request: &OneCallPrivateSettlementRequest,
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,

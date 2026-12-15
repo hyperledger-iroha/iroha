@@ -1,3 +1,6 @@
+// Default ceiling for Torii endpoints without a smaller response contract.
+export const JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
+
 // Hard transport ceiling for compact JSON rendering of a recovery sidecar.
 // Canonical source is independently limited to one MiB before persistence;
 // eight times that ceiling conservatively covers JSON escaping and structure.

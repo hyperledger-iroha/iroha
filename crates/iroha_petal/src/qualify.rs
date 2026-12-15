@@ -1,6 +1,6 @@
 //! End-to-end stream trials against the simulated camera.
 //!
-//! One trial plays a stream on a virtual screen at `display_fps`, films it with
+//! One trial plays a stream at automatic or fixed timing, films it with
 //! a virtual phone camera (frame blending and tearing whenever an exposure
 //! straddles a frame change, or a rolling shutter that exposes the rows one
 //! after another) and runs the frames through a [`ScanSession`] until the
@@ -13,10 +13,12 @@ use std::time::Instant;
 use crate::decode::DecodeError;
 use crate::image::{Luma, Rgb};
 use crate::layout::{CANVAS, SQUARE_TOP};
-use crate::render::{RenderOptions, render};
+#[cfg(test)]
+use crate::render::render;
+use crate::render::{RenderOptions, StreamRenderer};
 use crate::session::{ScanLimits, ScanSession, Work};
 use crate::sim::{CaptureConfig, blend, capture, fit_to_frame, tear};
-use crate::stream::StreamEncoder;
+use crate::stream::{Playback, StreamEncoder};
 
 /// A named camera model with the pose range it is exercised over.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,8 +63,8 @@ impl CameraModel {
 pub struct StreamTrial {
     /// Camera model.
     pub camera: CameraModel,
-    /// Frames the screen shows per second.
-    pub display_fps: f64,
+    /// Fixed display rate, or `None` for [`StreamEncoder::playback`].
+    pub display_fps: Option<f64>,
     /// Frames the camera delivers per second.
     pub camera_fps: f64,
     /// Exposure time of one camera frame in seconds.
@@ -149,13 +151,12 @@ impl DecoderCost {
 }
 
 impl StreamTrial {
-    /// A typical phone held upright: 30 fps camera, 1/60 s exposure, and the default 12 fps
-    /// animation.
+    /// A typical upright phone with a 30 fps camera, 1/60 s exposure and automatic playback.
     #[must_use]
     pub fn typical(camera: CameraModel, seed: u64) -> Self {
         Self {
             camera,
-            display_fps: 12.0,
+            display_fps: None,
             camera_fps: 30.0,
             exposure_s: 1.0 / 60.0,
             readout_s: 0.0,
@@ -243,7 +244,29 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
     config.tilt_y_deg = rng.range(-trial.camera.tilt_max_deg, trial.camera.tilt_max_deg);
     config.shift = (rng.range(-0.03, 0.03), rng.range(-0.03, 0.03));
     let config = fit_to_frame(&config, 4.0);
-    let phase = rng.range(0.0, 1.0 / trial.display_fps);
+    let playback = trial
+        .display_fps
+        .map_or_else(|| encoder.playback(), Playback::fixed);
+    // A late join samples the actual elapsed timeline, including a possible
+    // rate change during a rolling exposure.
+    let start = u32::from(trial.first_frame);
+    let phase = rng.range(playback.seconds_at(start), playback.seconds_at(start + 1));
+    let boundary = |slot: u16| playback.seconds_at(start + u32::from(slot)) - phase;
+    // All default trials can share one read-only set of sample tables.
+    static DEFAULT_RENDERER: std::sync::OnceLock<StreamRenderer> = std::sync::OnceLock::new();
+    let local = std::sync::OnceLock::new();
+    let cache = if trial.render_size == 768 {
+        &DEFAULT_RENDERER
+    } else {
+        &local
+    };
+    let renderer = cache.get_or_init(|| {
+        StreamRenderer::new(&RenderOptions {
+            size: trial.render_size,
+            supersample: 2,
+            ..RenderOptions::default()
+        })
+    });
     let mut sources: HashMap<u16, Rgb> = HashMap::new();
     let mut grab = |frame: u16, cfg: &CaptureConfig| -> Luma {
         // A long or failed trial must not retain every rendered card.
@@ -253,14 +276,7 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
             if trial.hide_rings {
                 cells.dots.fill(false);
             }
-            let mut card = render(
-                &cells,
-                &RenderOptions {
-                    size: trial.render_size,
-                    supersample: 2,
-                    ..RenderOptions::default()
-                },
-            );
+            let mut card = renderer.render(&cells);
             if trial.hide_bands {
                 black_out_bands(&mut card);
             }
@@ -292,7 +308,12 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
         if t > trial.horizon_s {
             break;
         }
-        let slot = |time: f64| -> u16 { ((time + phase) * trial.display_fps).floor() as u16 };
+        let slot = |time: f64| -> u16 {
+            playback
+                .frame_at(time + phase)
+                .saturating_sub(start)
+                .min(u32::from(u16::MAX)) as u16
+        };
         let (first, last) = (slot(t), slot(t + trial.exposure_s));
         let mut cfg = config;
         cfg.seed = config
@@ -315,7 +336,7 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
                 if a == b {
                     out.copy_from_slice(line(a));
                 } else {
-                    let boundary = f64::from(b) / trial.display_fps - phase;
+                    let boundary = boundary(b);
                     let share =
                         ((start + trial.exposure_s - boundary) / trial.exposure_s).clamp(0.0, 1.0);
                     for ((o, &x), &y) in out.iter_mut().zip(line(a)).zip(line(b)) {
@@ -331,7 +352,7 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
         } else if first == last {
             grab(first, &cfg)
         } else {
-            let boundary = (f64::from(last) / trial.display_fps - phase).max(t);
+            let boundary = boundary(last).max(t);
             let share = ((t + trial.exposure_s - boundary) / trial.exposure_s).clamp(0.0, 1.0);
             let (a, b) = (grab(first, &cfg), grab(last, &cfg));
             if index.is_multiple_of(2) {
@@ -418,9 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn slow_android_camera_recovers_during_the_opening_and_after_joining_late() {
+        let payload: Vec<_> = (0..2_048).map(|i| (i * 17) as u8).collect();
+        for (fps, first_frame) in [(10.0, 0), (6.0, 17)] {
+            let trial = StreamTrial {
+                first_frame,
+                camera_fps: fps,
+                exposure_s: 0.033,
+                readout_s: 0.020,
+                decoder: Some(DecoderCost::A55),
+                horizon_s: 6.0,
+                ..StreamTrial::typical(CameraModel::named("legacy").unwrap(), 3)
+            };
+            let outcome = run_stream_trial(&payload, 2, &trial);
+            assert!(outcome.payload_matches, "{fps} fps: {outcome:?}");
+        }
+    }
+
+    #[test]
     fn late_join_at_half_rate_without_rings_or_bands() {
         let trial = StreamTrial {
             first_frame: 17,
+            display_fps: Some(12.0),
             camera_fps: 6.0,
             hide_rings: true,
             hide_bands: true,
@@ -441,7 +481,7 @@ mod tests {
         camera.config.width = 480;
         camera.config.height = 360;
         let trial = StreamTrial {
-            display_fps: 12.0,
+            display_fps: Some(12.0),
             exposure_s: 0.008,
             readout_s: 0.03,
             horizon_s: 20.0,

@@ -15,7 +15,7 @@ use iroha_data_model::{
     asset::AssetValue,
     block::consensus::SumeragiRootScope,
     executor::SettlementReplayDispositionV1,
-    isi::{NativePaymentReturnLink, SettlementDetails},
+    isi::{NativePaymentReturnLink, SettlementDetails, SettlementReceipt},
     sumeragi_finality::{VerifiedSumeragiBlock, VerifiedWorldStateSnapshotV1},
     transaction::{SignedTransaction, TransactionEntrypoint, error::TransactionRejectionReason},
 };
@@ -170,7 +170,7 @@ pub(super) enum Phase {
     AfterRestart,
 }
 
-/// Only closed labels, verified quantities and public certificate or carrier hashes
+/// Only closed labels, verified quantities and public certificate, carrier or receipt hashes
 /// can enter a successful observation. No endpoint, account, request or diagnostic
 /// can be formatted here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,14 +184,20 @@ pub(super) enum Case {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReceiptIdentity {
+    pub transaction: HashOf<SignedTransaction>,
+    pub receipt: HashOf<SettlementReceipt>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CheckedCut {
     pub case: Case,
     pub height: u64,
     pub context: Hash,
     pub payer_fees: u32,
     pub receiver_fees: u32,
-    pub original: Option<HashOf<SignedTransaction>>,
-    pub reverse: Option<HashOf<SignedTransaction>>,
+    pub original: Option<ReceiptIdentity>,
+    pub reverse: Option<ReceiptIdentity>,
     pub remaining: u32,
 }
 
@@ -202,9 +208,14 @@ impl CheckedCut {
         } else {
             "world"
         };
-        let hash = |value: Option<HashOf<SignedTransaction>>| {
-            value.map_or_else(|| "none".to_owned(), |transaction| transaction.to_string())
+        let hashes = |value: Option<ReceiptIdentity>| {
+            value.map_or_else(
+                || ("none".to_owned(), "none".to_owned()),
+                |id| (id.transaction.to_string(), id.receipt.to_string()),
+            )
         };
+        let (original, original_receipt) = hashes(self.original);
+        let (reverse, reverse_receipt) = hashes(self.reverse);
         // A fully returned payment keeps an explicit zero. A rejection has no row.
         let remaining = self
             .original
@@ -215,7 +226,8 @@ impl CheckedCut {
             "native_payment_audit case={:?} phase={phase:?} peer={peer} source={source} \
              height={} context={} payer_principal={} receiver_principal={} principal_supply=1000000 \
              payer_fee={} receiver_fee={} sink_fee=100 fee_supply={} receipts={receipts} \
-             original={} reverse={} allowances={allowances} remaining={remaining}",
+             original={original} reverse={reverse} original_receipt={original_receipt} \
+             reverse_receipt={reverse_receipt} allowances={allowances} remaining={remaining}",
             self.case,
             self.height,
             self.context,
@@ -224,8 +236,6 @@ impl CheckedCut {
             self.payer_fees,
             self.receiver_fees,
             self.payer_fees + 100 + self.receiver_fees,
-            hash(self.original),
-            hash(self.reverse),
         )
     }
 
@@ -252,21 +262,33 @@ fn audit_lines_distinguish_absent_and_exhausted_limits_without_freeform_text() {
     };
     let no_receipt = rejected.line(Phase::BeforeRestart, 0);
     assert!(no_receipt.contains("phase=BeforeRestart peer=0 source=world"));
-    assert!(
-        no_receipt.ends_with("receipts=0 original=none reverse=none allowances=0 remaining=none")
-    );
+    assert!(no_receipt.ends_with(
+        "receipts=0 original=none reverse=none original_receipt=none reverse_receipt=none allowances=0 remaining=none"
+    ));
+    let original = ReceiptIdentity {
+        transaction: HashOf::from_untyped_unchecked(Hash::new(b"original")),
+        receipt: HashOf::from_untyped_unchecked(Hash::new(b"original receipt")),
+    };
+    let reverse = ReceiptIdentity {
+        transaction: HashOf::from_untyped_unchecked(Hash::new(b"reverse")),
+        receipt: HashOf::from_untyped_unchecked(Hash::new(b"reverse receipt")),
+    };
     let full = CheckedCut {
         case: Case::FullReturn,
         height: 3,
         context: Hash::new(b"returned"),
         receiver_fees: 99,
-        original: Some(HashOf::from_untyped_unchecked(Hash::new(b"original"))),
-        reverse: Some(HashOf::from_untyped_unchecked(Hash::new(b"reverse"))),
+        original: Some(original),
+        reverse: Some(reverse),
         ..rejected
     };
     let exhausted = full.line(Phase::AfterRestart, 3);
     assert!(exhausted.contains("phase=AfterRestart peer=3 source=world"));
     assert!(exhausted.contains("fee_supply=298 receipts=2"));
+    assert!(exhausted.contains(&format!(
+        "original={} reverse={} original_receipt={} reverse_receipt={}",
+        original.transaction, reverse.transaction, original.receipt, reverse.receipt
+    )));
     assert!(exhausted.ends_with("allowances=1 remaining=0"));
     let maximum = CheckedCut {
         case: Case::Maximum,
@@ -279,6 +301,10 @@ fn audit_lines_distinguish_absent_and_exhausted_limits_without_freeform_text() {
     .line(Phase::AfterRestart, 1);
     assert!(maximum.contains("source=finality_cold_replay"));
     assert!(maximum.contains("payer_principal=750000 receiver_principal=250000"));
+    assert!(maximum.contains(&format!(
+        "original_receipt={} reverse_receipt=none",
+        original.receipt
+    )));
     assert!(maximum.ends_with("allowances=1 remaining=250000"));
     for line in [no_receipt, exhausted, maximum] {
         assert!(line.starts_with("native_payment_audit "));
@@ -411,7 +437,10 @@ fn check_receipts(
         tip.verify_committed_transaction(&original.network(), reverse.evidence())?;
         world.verify_table_value(RECEIPTS, reverse.settlement_id(), reverse.settlement())?;
         ids.push(reverse.settlement_id().clone());
-        cut.reverse = Some(reverse.transaction_hash());
+        cut.reverse = Some(ReceiptIdentity {
+            transaction: reverse.transaction_hash(),
+            receipt: HashOf::try_new(reverse.settlement())?,
+        });
         let SettlementDetails::Atomic(returned) = &reverse.settlement().details else {
             return Err(eyre!("reverse payment must be atomic"));
         };
@@ -431,7 +460,10 @@ fn check_receipts(
         &NativePaymentReturnLink::allowance_path(details.intent_hash),
         &norito::encode_canonical(&(original.transaction_hash(), Quantity::from(remaining)))?,
     )?;
-    cut.original = Some(original.transaction_hash());
+    cut.original = Some(ReceiptIdentity {
+        transaction: original.transaction_hash(),
+        receipt: HashOf::try_new(original.settlement())?,
+    });
     cut.remaining = remaining;
     Ok(())
 }

@@ -6440,12 +6440,6 @@ fn parse_signed_transaction_schema_hash_hex(
         })
     }
 }
-fn parse_required_u64(value: Option<&JsonValue>, context: &str) -> Result<u64> {
-    let Some(raw) = value else {
-        return Err(eyre!("{context} is missing"));
-    };
-    parse_u64(raw, context)
-}
 fn parse_optional_u64(value: Option<&JsonValue>, context: &str) -> Result<Option<u64>> {
     match value {
         Some(JsonValue::Null) | None => Ok(None),
@@ -24430,7 +24424,7 @@ mod tests {
         },
         expected_prepared_transaction_metadata, eyre, faucet_claim_hash, fmt, join_torii_url,
         join_torii_url_with_path_segments, mk_response, parse_canonical_i105_account_id,
-        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_required_u64,
+        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_u64,
         sccp_route_governance_proposal_kind, signed_transaction_schema_hash_hex, status,
         test_network_id, to_bytes, torii_routes, transaction_batch_outcomes,
         tx_rejection_to_report, validate_account_faucet_claim,
@@ -33094,9 +33088,11 @@ mod tests {
                 .get_node_capabilities_json()
                 .expect("node capabilities should decode");
             assert_eq!(
-                parse_required_u64(
-                    capabilities.get("data_model_version"),
-                    "node capabilities data_model_version"
+                parse_u64(
+                    capabilities
+                        .get("data_model_version")
+                        .expect("node capabilities must include data_model_version"),
+                    "node capabilities data_model_version",
                 )
                 .expect("data model version field"),
                 u64::from(DATA_MODEL_VERSION)

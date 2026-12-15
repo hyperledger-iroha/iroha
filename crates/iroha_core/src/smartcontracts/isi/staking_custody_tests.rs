@@ -340,7 +340,9 @@ fn staking_queue_holds_only_the_free_xor_above_a_signed_incumbent_bond() {
 
 #[test]
 fn staking_same_account_bond_cannot_reuse_held_custody() {
-    use iroha_data_model::transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder};
+    use iroha_data_model::transaction::{
+        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder,
+    };
 
     let (chain, validator_key, asset) = signed_incumbent_custody(Metadata::default());
     let validator = asset.account().clone();
@@ -453,7 +455,10 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             .sign(validator_key.private_key());
             let require_free_fee = |stx: &mut StateTransaction<'_, '_>| {
                 assert!(matches!(
-                    crate::executor::validate_transaction_fee_admission(stx, &signed),
+                    crate::executor::validate_transaction_fee_admission(
+                        stx,
+                        &crate::executor::ExecutionFeeInput::new(&signed),
+                    ),
                     Err(iroha_data_model::executor::ValidationFail::NotPermitted(reason))
                         if reason.contains("is insufficient")
                 ));
@@ -462,8 +467,11 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             Mint::asset_quantity(1_u64, asset.clone())
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
-            crate::executor::validate_transaction_fee_admission(&mut stx, &signed)
-                .expect("independent fee funding meets the exact signed limit");
+            crate::executor::validate_transaction_fee_admission(
+                &mut stx,
+                &crate::executor::ExecutionFeeInput::new(&signed),
+            )
+            .expect("independent fee funding meets the exact signed limit");
             instruction
                 .execute(&validator, &mut stx)
                 .expect("same-account bonding may reserve newly supplied free funds");

@@ -8,7 +8,7 @@ its last pose (:func:`~iroha_petal.decode.track_frame`), which skips the finder
 search; a full :func:`~iroha_petal.decode.decode_frame` runs when tracking fails
 or the last pose is older than :data:`TRACK_WINDOW_MS`.
 
-A camera sees each shown frame two to four times, and noise, display banding or
+A camera can capture a recovery card several times, and noise, display banding or
 hand shake can cost every one of those captures a field lane. When a capture
 reads some lane but not every field lane, the session keeps its
 :class:`~iroha_petal.decode.FieldEvidence` under the shown frame its decoded
@@ -32,17 +32,12 @@ The katakana bands above and below the square are read the same way
 :data:`KANA_BACKOFF` captures after tries that read no kana lane (a camera that
 does not see the bands, or too blurred for their glyphs and polarity).
 
-The bands go first. A capture whose bands read a kana lane tries the turn lanes
-too only when it has time to spare: when the work it has done (finding or
-following the code, a merge, the bands) and what the session's last turn try
-took fit together in :data:`CAPTURE_BUDGET_MS`, a 30 fps camera's frame time
-(before the first turn try, twice the work done stands in for it). Otherwise the
-turn lanes of that shown frame wait for its next capture. On a slow phone core a
-turn try costs five tracked decodes and a band try one, so reading both on one
-capture overran the time a frame is shown at 12 fps and the session missed the
-next shown frames; a fast decoder reads both at once, which matters when its
-camera gives it few frames a second. A band try that reads nothing (bands out of
-view, too blurred, or a torn capture) leaves the turn lanes to the same capture.
+The bands go first. If no band reads, the session tries the turns on the
+same capture. A tracked camera uses 90% of its shorter recent interval
+above the :data:`CAPTURE_BUDGET_MS` baseline. Three steady intervals allow
+up to 95% minus their spread, capped at 180 ms. An occasional turn read
+can span two intervals if the next capture's base work still fits.
+Verified payloads need no more band or turn reads.
 
 The session times its work on the monotonic clock (:func:`time.perf_counter`); a
 ``work_cost`` given to :class:`ScanSession` puts a model's costs in place of the
@@ -116,9 +111,7 @@ TURN_BACKOFF = 8
 KANA_MEMORY = MERGE_WINDOW * KANA_BANDS
 #: Most captures passed over after tries that read no kana lane.
 KANA_BACKOFF = 8
-#: The time a capture's work may take in milliseconds, turn lanes included, for a capture
-#: whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time, so a
-#: decoder that keeps to it misses no camera frame.
+#: Baseline for optional turn reads after a band succeeds, in milliseconds.
 CAPTURE_BUDGET_MS = 1000 / 30
 
 
@@ -301,6 +294,10 @@ class ScanSession:
         self._work_cost = work_cost if work_cost is not None else _measured
         #: What the last turn try cost, in milliseconds.
         self._turn_cost_ms: Optional[float] = None
+        self._last_capture_ms: Optional[int] = None
+        self._last_gap_ms = 0
+        self._older_gap_ms = 0
+        self._tried_turns = False
         self._assembler = StreamAssembler(self._limits.assembler)
         self._stats = ScanStats()
         self._started_ms: Optional[int] = None
@@ -340,6 +337,10 @@ class ScanSession:
         turn lanes and bands tried and any back-off."""
         self._assembler.reset()
         self._last_pose = None
+        self._last_capture_ms = None
+        self._last_gap_ms = 0
+        self._older_gap_ms = 0
+        self._tried_turns = False
         self._forget_stream()
 
     def _forget_turns(self) -> None:
@@ -350,6 +351,17 @@ class ScanSession:
         self._kana_tried.clear()
         self._kana_misses = 0
         self._kana_wait = 0
+
+    def _capture_budget(self, now_ms: int) -> float:
+        """Record a gap. Allow a smaller jitter reserve only for steady captures."""
+        gap = 0 if self._last_capture_ms is None else now_ms - self._last_capture_ms
+        gap = min(200, gap) if 0 < gap <= TRACK_WINDOW_MS else 0
+        shorter = min(self._last_gap_ms, gap)
+        shortest = min(shorter, self._older_gap_ms)
+        spread = max(self._last_gap_ms, self._older_gap_ms, gap) - shortest
+        self._last_capture_ms = now_ms
+        self._older_gap_ms, self._last_gap_ms = self._last_gap_ms, gap
+        return max(CAPTURE_BUDGET_MS, 0.9 * shorter, min(180.0, 0.95 * shortest - spread))
 
     def push(self, image: Luma, now_ms: int) -> ScanOutcome:
         """Offer one camera luma plane captured at monotonic time ``now_ms``.
@@ -365,6 +377,8 @@ class ScanSession:
             or max(now_ms - start, 0) > self._limits.absolute_timeout_ms
         ):
             self.reset()
+        tracked_budget = self._capture_budget(now_ms)
+        turns_before = self._stats.turn_tries
         self._stats = replace(self._stats, frames=self._stats.frames + 1)
         push_started = time.perf_counter()
         error: Optional[DecodeErrorKind] = None
@@ -398,23 +412,29 @@ class ScanSession:
             if self._stats.merges > merges:
                 spent += self._cost(Work(WorkKind.MERGE), part_started)
             # A rejected identity can share the active stream's short tag.
-            if self._capture_accepted:
+            if self._capture_accepted and not self._assembler.progress().complete:
                 kana_tries = self._stats.kana_tries
                 part_started = time.perf_counter()
                 kana = self._kana(image, frame)
                 bands = self._stats.kana_tries - kana_tries
                 if bands > 0:
                     spent += self._cost(Work(WorkKind.BANDS, bands), part_started)
-                # a capture whose bands read a lane tries the turn lanes only with time to spare
-                # (see the module docs)
+                budget = tracked_budget if followed else CAPTURE_BUDGET_MS
                 turn_cost = self._turn_cost_ms if self._turn_cost_ms is not None else 2 * spent
-                if not kana:
+                # Reserve another capture's base work. Never borrow twice in a row.
+                fits_pair = (
+                    budget > CAPTURE_BUDGET_MS
+                    and not self._tried_turns
+                    and spent + turn_cost <= 1.5 * budget
+                    and 2 * spent + turn_cost <= 2 * budget
+                )
+                if not self._assembler.progress().complete and (
+                    not kana or spent + turn_cost <= budget or fits_pair
+                ):
                     turned = self._turn(image, frame)
-                elif spent + turn_cost <= CAPTURE_BUDGET_MS:
-                    turn_tries = self._stats.turn_tries
-                    turned = self._turn(image, frame)
-                    if self._stats.turn_tries > turn_tries:
+                    if kana and self._stats.turn_tries > turns_before:
                         self._stats = replace(self._stats, spare_turns=self._stats.spare_turns + 1)
+        self._tried_turns = self._stats.turn_tries > turns_before
         located = error not in (DecodeErrorKind.NO_FINDERS, DecodeErrorKind.UNSUPPORTED_IMAGE)
         if located:
             self._stats = replace(self._stats, located=self._stats.located + 1)

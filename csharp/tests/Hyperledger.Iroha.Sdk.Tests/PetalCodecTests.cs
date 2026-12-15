@@ -625,6 +625,55 @@ public sealed class PetalCodecTests
     }
 
     [Fact]
+    public void WholeAtomXorMatchesScalarEncodingAndRepairsEmptyTailMasks()
+    {
+        const uint crc = 0xCAFE_F00D;
+        foreach (var length in new[] { 1, 511, 512, 513, 12_182, 65_536 })
+        {
+            var source = PetalFountain.SplitPayload(PetalTestSupport.Payload(length, 19));
+            var k = (uint)source.Length;
+            foreach (var id in new[] { 0u, k - 1, k, 0x8000_0000u, uint.MaxValue })
+            {
+                var mask = PetalFountain.MaskWords(source.Length, crc, id);
+                var expected = new byte[PetalLanes.AtomLength];
+                for (var i = 0; i < source.Length; i++)
+                {
+                    if ((mask[i / 32] & (1u << (i % 32))) == 0)
+                        continue;
+                    for (var j = 0; j < expected.Length; j++)
+                        expected[j] ^= source[i][j];
+                }
+
+                Assert.Equal(expected, PetalFountain.EncodeAtom(source, crc, id));
+            }
+        }
+
+        // The initial mask for id 98, crc 0 has all five low bits clear.
+        var five = PetalFountain.SplitPayload(PetalTestSupport.Payload(5 * PetalLanes.AtomLength, 3));
+        Assert.Equal(five[3], PetalFountain.EncodeAtom(five, 0, 98));
+    }
+
+    [Fact]
+    public void DecoderOwnsItsPivotsAndLeavesCallerMasksAndSolvedRowsIndependent()
+    {
+        var decoder = new PetalFountainDecoder(2);
+        uint[] mask = [1];
+        var source = PetalTestSupport.Payload(PetalLanes.AtomLength, 45);
+        var atom = source.ToArray();
+        Assert.True(decoder.Add(mask, atom));
+        mask[0] = 3;
+        Array.Clear(atom);
+        Assert.True(decoder.Add(mask, atom));
+        Assert.Equal(3u, mask[0]);
+        Assert.All(atom, b => Assert.Equal(0, b));
+        var solved = decoder.Solve()!;
+        Assert.Equal(source, solved[0]);
+        Assert.Equal(source, solved[1]);
+        Array.Clear(solved[0]);
+        Assert.Equal(source, decoder.Solve()![0]);
+    }
+
+    [Fact]
     public void DuplicateAndDependentAtomsDoNotRaiseRank()
     {
         var source = PetalFountain.SplitPayload(PetalTestSupport.Payload(60, 3));

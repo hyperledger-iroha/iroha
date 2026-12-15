@@ -5,6 +5,7 @@ use crate::privacy_engines::{
     ivm_private_note::decrypt_profiled_wallet_note_v1,
     proof_managed_accumulator::{PrivateSettlementFundingPathV1, verify_proof_managed_path_v1},
 };
+use iroha_data_model::privacy::PrivacyRootV1;
 use sha3::digest::{ExtendableOutput as _, Update as _, XofReader as _};
 use shake::Shake256;
 

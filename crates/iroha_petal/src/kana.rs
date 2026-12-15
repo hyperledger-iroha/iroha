@@ -26,8 +26,9 @@
 //! square, places every tile; each band's pilots are found by a small search around their places,
 //! and an affine correction fitted to their offsets moves every tile of the band. The pilots also
 //! pick the blur of the glyph templates and the levels that tell light tiles from dark ones. Each
-//! data tile then takes the polarity its mean level shows and the glyph whose template correlates
-//! best with its samples.
+//! data tile initially takes the polarity its mean level shows and the glyph whose template
+//! correlates best with its samples. If a glyph word fails, a verified polarity word lets the
+//! reader reconsider all sixteen glyph scores for the correct polarity of each tile.
 
 use std::sync::OnceLock;
 
@@ -399,7 +400,9 @@ const COARSE_POINTS: usize = KANA_COARSE_GRID * KANA_COARSE_GRID;
 /// less ink), with the lengths of the dark and light templates and both as unit vectors.
 struct Templates {
     inside: [f64; POINTS],
-    ink: Vec<[f64; POINTS]>,
+    // Point-major order lets the compiler vectorize the 16 independent
+    // glyph sums without regrouping any floating-point additions.
+    ink: Vec<[f64; GLYPH_COUNT]>,
     light_norm: [f64; GLYPH_COUNT],
     dark_norm: [f64; GLYPH_COUNT],
     light: Vec<[f64; POINTS]>,
@@ -442,7 +445,7 @@ fn raster(covered: impl Fn(f64, f64) -> bool) -> Vec<f64> {
 
 /// Separable Gaussian blur of a raster: taps every [`RASTER_STEP`] out to `⌈3σ / step⌉`, weights
 /// `exp(−d² / (2σ²))` normalised by their sum, points outside counting as zero; rows first.
-fn blur_raster(table: &[f64], sigma: f64) -> Vec<f64> {
+fn blur_raster(table: &[f64], sigma: f64, coarse: bool) -> Vec<f64> {
     let reach = (3.0 * sigma / RASTER_STEP).ceil() as i32;
     let weights: Vec<f64> = (-reach..=reach)
         .map(|k| {
@@ -452,28 +455,51 @@ fn blur_raster(table: &[f64], sigma: f64) -> Vec<f64> {
         .collect();
     let sum: f64 = weights.iter().sum();
     let weights: Vec<f64> = weights.iter().map(|w| w / sum).collect();
-    let pass = |source: &[f64], along_rows: bool| -> Vec<f64> {
-        let mut out = vec![0.0; RASTER_SIDE * RASTER_SIDE];
-        for b in 0..RASTER_SIDE {
-            for a in 0..RASTER_SIDE {
-                let mut acc = 0.0;
-                for (k, &w) in (-reach..=reach).zip(&weights) {
-                    let (aa, bb) = if along_rows {
-                        (a as i32 + k, b as i32)
-                    } else {
-                        (a as i32, b as i32 + k)
-                    };
-                    if aa < 0 || bb < 0 || aa >= RASTER_SIDE as i32 || bb >= RASTER_SIDE as i32 {
-                        continue;
-                    }
-                    acc += w * source[bb as usize * RASTER_SIDE + aa as usize];
-                }
-                out[b * RASTER_SIDE + a] = acc;
+    // Each bilinear sample touches only two columns and two rows. Compute
+    // those columns on every source row, then just the requested output rows.
+    // Keep each pixel's tap order fixed even when processing a row at once.
+    let mut needed = [false; RASTER_SIDE];
+    for side in std::iter::once(KANA_GRID).chain(coarse.then_some(KANA_COARSE_GRID)) {
+        for i in 0..side {
+            let low = ((grid_point(i, side) + RASTER_MARGIN) / RASTER_STEP) as usize;
+            needed[low] = true;
+            needed[low + 1] = true;
+        }
+    }
+    let radius = reach as usize;
+    let taps: Vec<_> = (0..RASTER_SIDE)
+        .filter(|&i| needed[i])
+        .map(|i| {
+            let start = i.saturating_sub(radius);
+            let end = (i + radius + 1).min(RASTER_SIDE);
+            (i, start, &weights[start + radius - i..end + radius - i])
+        })
+        .collect();
+    let mut rows = vec![0.0; RASTER_SIDE * RASTER_SIDE];
+    for (source, dst) in table
+        .chunks_exact(RASTER_SIDE)
+        .zip(rows.chunks_exact_mut(RASTER_SIDE))
+    {
+        for &(i, start, kernel) in &taps {
+            dst[i] = kernel
+                .iter()
+                .zip(&source[start..])
+                .fold(0.0, |sum, (w, value)| sum + w * value);
+        }
+    }
+    let mut out = vec![0.0; RASTER_SIDE * RASTER_SIDE];
+    for &(i, start, kernel) in &taps {
+        let dst = &mut out[i * RASTER_SIDE..(i + 1) * RASTER_SIDE];
+        for (&w, source) in kernel
+            .iter()
+            .zip(rows[start * RASTER_SIDE..].chunks_exact(RASTER_SIDE))
+        {
+            for (pixel, &value) in dst.iter_mut().zip(source) {
+                *pixel += w * value;
             }
         }
-        out
-    };
-    pass(&pass(table, true), false)
+    }
+    out
 }
 
 /// Tile-local coordinate of grid index `i` on either axis of a grid of `side` points.
@@ -534,31 +560,33 @@ fn templates() -> &'static (Vec<Templates>, CoarseTemplates) {
             .iter()
             .enumerate()
             .map(|(index, &sigma)| {
-                let inside_blurred = blur_raster(&inside, sigma);
+                let inside_blurred = blur_raster(&inside, sigma, index == COARSE_BLUR);
                 let inside_points: [f64; POINTS] = sample_raster(&inside_blurred, KANA_GRID);
+                let coarse_inside = (index == COARSE_BLUR)
+                    .then(|| sample_raster::<COARSE_POINTS>(&inside_blurred, KANA_COARSE_GRID));
                 let mut t = Templates {
                     inside: inside_points,
-                    ink: Vec::new(),
+                    ink: vec![[0.0; GLYPH_COUNT]; POINTS],
                     light_norm: [0.0; GLYPH_COUNT],
                     dark_norm: [0.0; GLYPH_COUNT],
                     light: Vec::new(),
                     dark: Vec::new(),
                 };
                 for (g, ink) in inks.iter().enumerate() {
-                    let ink_blurred = blur_raster(ink, sigma);
+                    let ink_blurred = blur_raster(ink, sigma, index == COARSE_BLUR);
                     let ink_points: [f64; POINTS] = sample_raster(&ink_blurred, KANA_GRID);
                     let light = less(&inside_points, &ink_points);
                     t.light_norm[g] = norm(&light);
                     t.dark_norm[g] = norm(&ink_points);
                     t.light.push(scaled(&light, t.light_norm[g]));
                     t.dark.push(scaled(&ink_points, t.dark_norm[g]));
-                    t.ink.push(ink_points);
-                    if index == COARSE_BLUR {
-                        let coarse_inside: [f64; COARSE_POINTS] =
-                            sample_raster(&inside_blurred, KANA_COARSE_GRID);
+                    for (row, ink) in t.ink.iter_mut().zip(ink_points) {
+                        row[g] = ink;
+                    }
+                    if let Some(inside) = &coarse_inside {
                         let coarse_ink: [f64; COARSE_POINTS] =
                             sample_raster(&ink_blurred, KANA_COARSE_GRID);
-                        let light = less(&coarse_inside, &coarse_ink);
+                        let light = less(inside, &coarse_ink);
                         coarse.light.push(scaled(&light, norm(&light)));
                         coarse.dark.push(scaled(&coarse_ink, norm(&coarse_ink)));
                     }
@@ -668,30 +696,6 @@ fn pilot_reach(y: f64) -> f64 {
     4.0 + 10.0 * (beyond.max(0.0) / 290.0).min(1.2)
 }
 
-/// The correlation of a pilot tile's samples, moved by `shift`, with its template under `blur`.
-fn pilot_score(
-    image: &Luma,
-    frame: &DecodedFrame,
-    tile: usize,
-    blur: usize,
-    shift: (f64, f64),
-) -> f64 {
-    let t = kana_tiles()[tile];
-    let Some(pilot) = t.pilot else {
-        return f64::MIN;
-    };
-    let (glyph, light) = KANA_PILOT_SYMBOLS[usize::from(pilot)];
-    let mut samples = [0.0; POINTS];
-    let (_, energy) = sample_tile(image, frame, t.x, t.y, shift, KANA_GRID, &mut samples);
-    let templates = &templates().0[blur];
-    let template = if light {
-        &templates.light[usize::from(glyph)]
-    } else {
-        &templates.dark[usize::from(glyph)]
-    };
-    correlate(&samples, energy, template)
-}
-
 /// Coarse search of a pilot: shifts on a [`COARSE_STEP`] grid within its [`pilot_reach`],
 /// sampled on the coarse grid under the coarse template; returns the best shift and its
 /// correlation.
@@ -732,32 +736,64 @@ fn coarse_pilot(image: &Luma, frame: &DecodedFrame, tile: usize) -> ((f64, f64),
     best
 }
 
-/// Refines a pilot's shift under `blur`: the best of the shifts one step around it, for steps of
-/// `steps` in turn (ties keep the earlier).
-fn refine_pilot(
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PilotFit {
+    shift: (f64, f64),
+    score: f64,
+    level: f64,
+}
+
+/// Score each position once against every requested blur. The first search
+/// shares the same nine sample grids across all five templates. Preserve
+/// centre-first tie breaking and the exact order of the correlation sums.
+fn refine_pilot<const N: usize>(
     image: &Luma,
     frame: &DecodedFrame,
     tile: usize,
-    blur: usize,
+    blurs: [usize; N],
     start: (f64, f64),
-    steps: &[f64],
-) -> ((f64, f64), f64) {
-    let mut best = (start, pilot_score(image, frame, tile, blur, start));
-    for &step in steps {
-        let centre = best.0;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let shift = (
-                    centre.0 + step * f64::from(dx),
-                    centre.1 + step * f64::from(dy),
-                );
-                let score = pilot_score(image, frame, tile, blur, shift);
-                if score > best.1 {
-                    best = (shift, score);
-                }
+    step: f64,
+) -> [PilotFit; N] {
+    let t = kana_tiles()[tile];
+    let mut best = [PilotFit {
+        shift: start,
+        score: f64::MIN,
+        level: 0.0,
+    }; N];
+    let Some(pilot) = t.pilot else {
+        return best;
+    };
+    let (glyph, light) = KANA_PILOT_SYMBOLS[usize::from(pilot)];
+    let models = blurs.map(|blur| {
+        let filters = &templates().0[blur];
+        if light {
+            &filters.light[usize::from(glyph)]
+        } else {
+            &filters.dark[usize::from(glyph)]
+        }
+    });
+    let mut samples = [0.0; POINTS];
+    let mut consider = |shift| {
+        let (level, energy) = sample_tile(image, frame, t.x, t.y, shift, KANA_GRID, &mut samples);
+        for (fit, model) in best.iter_mut().zip(&models) {
+            let score = correlate(&samples, energy, *model);
+            if score > fit.score {
+                *fit = PilotFit {
+                    shift,
+                    score,
+                    level,
+                };
+            }
+        }
+    };
+    consider(start);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx != 0 || dy != 0 {
+                consider((
+                    start.0 + step * f64::from(dx),
+                    start.1 + step * f64::from(dy),
+                ));
             }
         }
     }
@@ -897,6 +933,22 @@ pub struct BandReading {
 /// contrast between light and dark tiles.
 #[must_use]
 pub fn observe_band(image: &Luma, frame: &DecodedFrame, band: u8) -> Option<BandReading> {
+    observe_band_scored(image, frame, band, None)
+}
+
+/// The two sets of glyph correlations already computed by the initial classifier.
+#[derive(Clone, Copy, Default)]
+struct GlyphScores {
+    light: [f64; GLYPH_COUNT],
+    dark: [f64; GLYPH_COUNT],
+}
+
+fn observe_band_scored(
+    image: &Luma,
+    frame: &DecodedFrame,
+    band: u8,
+    mut evidence: Option<&mut Vec<GlyphScores>>,
+) -> Option<BandReading> {
     let tiles = kana_tiles();
     // coarse search of every pilot in view
     let coarse: Vec<(usize, (f64, f64))> = kana_pilot_tiles(band)
@@ -911,27 +963,31 @@ pub fn observe_band(image: &Luma, frame: &DecodedFrame, band: u8) -> Option<Band
         return None;
     }
     // the blur under which the pilots, each at its best shift within a unit, correlate best
+    let blurs: [_; KANA_BLURS.len()] = core::array::from_fn(|i| i);
+    let fits: Vec<_> = coarse
+        .iter()
+        .map(|&(tile, shift)| refine_pilot(image, frame, tile, blurs, shift, 1.0))
+        .collect();
     let mut blur = 0;
     let mut best = f64::MIN;
-    for index in 0..KANA_BLURS.len() {
-        let sum: f64 = coarse
-            .iter()
-            .map(|&(tile, shift)| refine_pilot(image, frame, tile, index, shift, &[1.0]).1)
-            .sum();
+    for index in blurs {
+        let sum: f64 = fits.iter().map(|f| f[index].score).sum();
         if sum > best {
             best = sum;
             blur = index;
         }
     }
     let mut found = Vec::new();
-    for &(tile, shift) in &coarse {
-        let (shift, score) = refine_pilot(image, frame, tile, blur, shift, &[1.0, 0.5, 0.25]);
-        if score < PILOT_MIN {
+    for (&(tile, _), candidates) in coarse.iter().zip(fits) {
+        let mut fit = candidates[blur];
+        for step in [0.5, 0.25] {
+            [fit] = refine_pilot(image, frame, tile, [blur], fit.shift, step);
+        }
+        if fit.score < PILOT_MIN {
             continue;
         }
+        let PilotFit { shift, level, .. } = fit;
         let t = tiles[tile];
-        let mut samples = [0.0; POINTS];
-        let (level, _) = sample_tile(image, frame, t.x, t.y, shift, KANA_GRID, &mut samples);
         let (_, light) = KANA_PILOT_SYMBOLS[usize::from(t.pilot?)];
         found.push((
             tile,
@@ -968,9 +1024,15 @@ pub fn observe_band(image: &Luma, frame: &DecodedFrame, band: u8) -> Option<Band
     };
     let templates = &templates().0[blur];
     let mut samples = [0.0; POINTS];
+    // Reuse this scratch space across bands. Missing tiles are skipped by the
+    // soft reader, so they never consult stale correlations.
+    if let Some(saved) = evidence.as_mut() {
+        saved.resize(KANA_DATA_TILES, GlyphScores::default());
+    }
     let readings = kana_data_tiles(band)
         .iter()
-        .map(|&tile| {
+        .enumerate()
+        .map(|(i, &tile)| {
             let t = tiles[tile];
             if !tile_in_image(image, frame, t.x, t.y) {
                 return None;
@@ -990,18 +1052,31 @@ pub fn observe_band(image: &Luma, frame: &DecodedFrame, band: u8) -> Option<Band
             // a light template is the inside less the ink, so one dot product with the inside
             // and one with each glyph's ink give both polarities' correlations
             let mut scores = [0.0f64; GLYPH_COUNT];
+            let mut both = GlyphScores::default();
             if energy > 1e-9 {
                 let root = energy.sqrt();
-                let dot = |template: &[f64; POINTS]| -> f64 {
-                    samples.iter().zip(template).map(|(x, t)| x * t).sum()
-                };
-                let inside = dot(&templates.inside);
+                let inside: f64 = samples
+                    .iter()
+                    .zip(&templates.inside)
+                    .map(|(x, t)| x * t)
+                    .sum();
+                let mut inks = [0.0; GLYPH_COUNT];
+                for (&sample, row) in samples.iter().zip(&templates.ink) {
+                    for (sum, &value) in inks.iter_mut().zip(row) {
+                        *sum += sample * value;
+                    }
+                }
                 for (g, score) in scores.iter_mut().enumerate() {
-                    let ink = dot(&templates.ink[g]);
+                    let ink = inks[g];
                     let light = (inside - ink) / templates.light_norm[g] / root;
                     let dark = ink / templates.dark_norm[g] / root;
+                    both.light[g] = light;
+                    both.dark[g] = dark;
                     *score = light.max(dark);
                 }
+            }
+            if let Some(saved) = evidence.as_mut() {
+                saved[i] = both;
             }
             let mut first = 0;
             for g in 1..GLYPH_COUNT {
@@ -1038,52 +1113,111 @@ pub struct KanaResult {
     pub header: LaneHeader,
 }
 
-/// Tries Reed–Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident bytes erased (n the
-/// parity bytes; ties keep byte order) and accepts the first result whose check matches the
-/// square's header or the frame before or after it.
+/// Require both zero syndromes and the valid check of a permitted frame.
+fn checked_kana(
+    lane: KanaLane,
+    tag: u8,
+    frames: &[u16],
+    trial: &[u8],
+    positions: &[usize],
+) -> Option<KanaResult> {
+    let (data, corrected) = decode_kana_lane_counted(lane, trial, positions).ok()?;
+    let header = frames
+        .iter()
+        .map(|&frame| LaneHeader { tag, frame })
+        .find(|&h| kana_packet(h, lane, &data).is_some())?;
+    Some(KanaResult {
+        result: LaneResult {
+            data,
+            corrected,
+            erasures: positions.len(),
+        },
+        header,
+    })
+}
+
+/// Initial read including the neighbouring frames. Polarity has a final
+/// trial at 13 erasures, leaving four parity symbols plus its CRC.
 fn decode_kana_word(
     lane: KanaLane,
     header: LaneHeader,
     word: &[u8],
     confidence: &[f64],
 ) -> Option<KanaResult> {
-    let mut order: Vec<usize> = (0..word.len()).collect();
-    order.sort_by(|&a, &b| confidence[a].total_cmp(&confidence[b]));
-    let nsym = lane.parity_len();
-    let mut schedule = vec![0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
-    schedule.dedup();
     let frames = [
         header.frame,
         header.frame.wrapping_add(1),
         header.frame.wrapping_sub(1),
     ];
-    for erasures in schedule {
-        let positions: Vec<usize> = order.iter().copied().take(erasures).collect();
-        let mut trial = word.to_vec();
-        for &p in &positions {
-            trial[p] = 0;
+    let attempt = |trial: &[u8], positions: &[usize]| {
+        checked_kana(lane, header.tag, &frames, trial, positions)
+    };
+    match lane.kind {
+        KanaKind::Polarity => {
+            crate::rs::retry_counts(word, confidence, &[0, 2, 4, 5, 8, 13], attempt)
         }
-        let Ok((data, corrected)) = decode_kana_lane_counted(lane, &trial, &positions) else {
-            continue;
-        };
-        for frame in frames {
-            let candidate = LaneHeader {
-                tag: header.tag,
-                frame,
-            };
-            if kana_packet(candidate, lane, &data).is_some() {
-                return Some(KanaResult {
-                    result: LaneResult {
-                        data,
-                        corrected,
-                        erasures: positions.len(),
-                    },
-                    header: candidate,
-                });
+        KanaKind::Glyph => crate::rs::retry_erasures(word, confidence, lane.parity_len(), attempt),
+    }
+}
+
+/// Estimate the best glyph's reliability from all sixteen correlations.
+/// The residual 1 − best widens the distribution on poorly matched tiles.
+/// The 0.01 floor and factor 8 are calibrated on simulated cameras.
+fn soft_glyph(scores: &[f64; GLYPH_COUNT]) -> (u8, f64) {
+    let mut first = 0;
+    for i in 1..GLYPH_COUNT {
+        if scores[i] > scores[first] {
+            first = i;
+        }
+    }
+    let best = scores[first];
+    let mass: f64 = scores
+        .iter()
+        .map(|&score| ((score - best) * 8.0 / (1.01 - best)).exp())
+        .sum();
+    (first as u8, mass.recip())
+}
+/// Recover a failed glyph word using the verified polarity of this band.
+/// Re-encoding restores even the tiles carrying parity. The last two tiles
+/// are always light. Only the polarity's exact frame may pass.
+fn recover_glyphs(
+    lane: KanaLane,
+    polarity: &KanaResult,
+    reading: &BandReading,
+    evidence: &[GlyphScores],
+) -> Option<KanaResult> {
+    let signs = encode_kana_lane(
+        KanaLane {
+            kind: KanaKind::Polarity,
+            ..lane
+        },
+        &polarity.result.data,
+    );
+    let mut word = [0u8; KANA_GLYPH_WORD];
+    let mut confidence = [1.0; KANA_GLYPH_WORD];
+    let mut uncertainty = 0.0;
+    for (i, (tile, scores)) in reading.tiles.iter().zip(evidence).enumerate() {
+        let byte = i / 2;
+        if tile.is_some() {
+            let light = i >= KANA_POLARITY_WORD * 8 || signs[i / 8] >> (7 - i % 8) & 1 != 0;
+            let (glyph, probability) = soft_glyph(if light { &scores.light } else { &scores.dark });
+            word[byte] |= if i % 2 == 0 { glyph << 4 } else { glyph };
+            confidence[byte] *= probability;
+        } else {
+            confidence[byte] = 0.0;
+        }
+        if i % 2 == 1 {
+            uncertainty += 1.0 - confidence[byte];
+            // Skip nearly random observations before sorting or running RS.
+            if uncertainty > 48.0 {
+                return None;
             }
         }
     }
-    None
+    let header = polarity.header;
+    crate::rs::retry_counts(&word, &confidence, &[7, 15, 23, 29], |trial, positions| {
+        checked_kana(lane, header.tag, &[header.frame], trial, positions)
+    })
 }
 
 /// Reads the kana lanes of the bands not in `skip`, for a capture whose square `frame` decoded
@@ -1096,11 +1230,12 @@ pub fn read_kana(
     skip: [bool; KANA_BANDS],
 ) -> [[Option<KanaResult>; 2]; KANA_BANDS] {
     let mut results: [[Option<KanaResult>; 2]; KANA_BANDS] = Default::default();
+    let mut evidence = Vec::new();
     for band in 0..KANA_BANDS as u8 {
         if skip[usize::from(band)] {
             continue;
         }
-        let Some(reading) = observe_band(image, frame, band) else {
+        let Some(reading) = observe_band_scored(image, frame, band, Some(&mut evidence)) else {
             continue;
         };
         let mut polarity = vec![0u8; KANA_POLARITY_WORD];
@@ -1132,10 +1267,10 @@ pub fn read_kana(
                 kind: KanaKind::Glyph,
             },
         ];
-        results[usize::from(band)] = [
-            decode_kana_word(lanes[0], header, &polarity, &polarity_confidence),
-            decode_kana_word(lanes[1], header, &glyphs, &glyph_confidence),
-        ];
+        let p = decode_kana_word(lanes[0], header, &polarity, &polarity_confidence);
+        let k = decode_kana_word(lanes[1], header, &glyphs, &glyph_confidence)
+            .or_else(|| recover_glyphs(lanes[1], p.as_ref()?, &reading, &evidence));
+        results[usize::from(band)] = [p, k];
     }
     results
 }
@@ -1143,6 +1278,35 @@ pub fn read_kana(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pilot_samples_match_independent_searches_and_keep_centre_on_ties() {
+        use crate::geometry::{Homography, Pose};
+        let frame = DecodedFrame {
+            pose: Pose::plain(Homography([1., 0., 0., 0., 1., 322., 0., 0., 1.])),
+            rotation: 0,
+            mirrored: false,
+            d: None,
+            fields: core::array::from_fn(|_| None),
+            inferred_corner: None,
+        };
+        let mut image = Luma::new(1024, 1668);
+        let blurs: [_; KANA_BLURS.len()] = core::array::from_fn(|i| i);
+        let tile = kana_pilot_tiles(0)[0];
+        let start = (0.25, -0.5);
+        let ties = refine_pilot(&image, &frame, tile, blurs, start, 1.);
+        assert!(ties.iter().all(|fit| fit.shift == start));
+        for (i, pixel) in image.data.iter_mut().enumerate() {
+            *pixel = (i ^ (i >> 10)) as u8;
+        }
+        for tile in kana_pilot_tiles(0) {
+            let joint = refine_pilot(&image, &frame, tile, blurs, start, 1.);
+            for i in blurs {
+                let [alone] = refine_pilot(&image, &frame, tile, [i], start, 1.);
+                assert_eq!(joint[i], alone);
+            }
+        }
+    }
 
     #[test]
     fn lane_sizes_and_ids_are_consistent() {
@@ -1237,6 +1401,51 @@ mod tests {
     }
 
     #[test]
+    fn sparse_blur_matches_dense_passes_at_every_grid_point() {
+        // Use an asymmetric field so swapped axes or skipped edge taps show up.
+        let side = RASTER_SIDE;
+        let input: Vec<_> = (0..side * side)
+            .map(|i| ((i * 29 + i / side) % 37) as f64)
+            .collect();
+        for (index, &sigma) in KANA_BLURS.iter().enumerate() {
+            let coarse = index == COARSE_BLUR;
+            let sparse = blur_raster(&input, sigma, coarse);
+            let reach = (3.0 * sigma / RASTER_STEP).ceil() as i32;
+            let weights: Vec<_> = (-reach..=reach)
+                .map(|k| {
+                    let d = f64::from(k) * RASTER_STEP;
+                    (-(d * d) / (2.0 * sigma * sigma)).exp()
+                })
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            let mut dense = input.clone();
+            for horizontal in [true, false] {
+                let source = dense.clone();
+                for (i, pixel) in dense.iter_mut().enumerate() {
+                    *pixel = 0.0;
+                    for (k, w) in (-reach..=reach).zip(&weights) {
+                        let x = (i % side) as i32 + if horizontal { k } else { 0 };
+                        let y = (i / side) as i32 + if horizontal { 0 } else { k };
+                        if (0..side as i32).contains(&x) && (0..side as i32).contains(&y) {
+                            *pixel += (w / sum) * source[y as usize * side + x as usize];
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                sample_raster::<POINTS>(&sparse, KANA_GRID).map(f64::to_bits),
+                sample_raster::<POINTS>(&dense, KANA_GRID).map(f64::to_bits)
+            );
+            if coarse {
+                assert_eq!(
+                    sample_raster::<COARSE_POINTS>(&sparse, KANA_COARSE_GRID).map(f64::to_bits),
+                    sample_raster::<COARSE_POINTS>(&dense, KANA_COARSE_GRID).map(f64::to_bits)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn templates_are_unit_and_tell_glyphs_apart() {
         for blur in 0..KANA_BLURS.len() {
             for g in 0..GLYPH_COUNT as u8 {
@@ -1258,5 +1467,117 @@ mod tests {
                 assert!(dot < 0.8, "glyphs {a} and {b}: {dot}");
             }
         }
+    }
+
+    #[test]
+    fn soft_glyph_uses_the_full_alphabet_and_keeps_first_on_ties() {
+        let mut scores = [0.5; GLYPH_COUNT];
+        assert_eq!(soft_glyph(&scores), (0, 1.0 / 16.0));
+        scores[7] = 0.9;
+        scores[11] = 0.9;
+        let (glyph, probability) = soft_glyph(&scores);
+        assert_eq!(glyph, 7);
+        assert!((0.49..0.5).contains(&probability));
+        scores[11] = 0.1;
+        assert!(soft_glyph(&scores).1 > 0.99);
+    }
+
+    #[test]
+    fn glyph_lane_survives_a_full_strength_burst_at_every_offset() {
+        // A strip of glare can invert adjacent tiles with high apparent
+        // confidence. The first pass must work without a polarity lane.
+        let lane = KanaLane::ALL[1];
+        let header = LaneHeader { tag: 81, frame: 37 };
+        let data = kana_data(header, lane, &[0x67; 112]);
+        let word = encode_kana_lane(lane, &data);
+        let burst = KANA_GLYPH_PARITY / 2;
+        for offset in 0..=word.len() - burst {
+            let mut damaged = word.clone();
+            for byte in &mut damaged[offset..offset + burst] {
+                *byte ^= 0xff;
+            }
+            let recovered = decode_kana_word(lane, header, &damaged, &[1.0; KANA_GLYPH_WORD])
+                .unwrap_or_else(|| panic!("glyph burst at byte {offset}"));
+            assert_eq!(recovered.header, header);
+            assert_eq!(recovered.result.data, data);
+            assert_eq!(recovered.result.corrected, burst);
+            assert_eq!(recovered.result.erasures, 0);
+        }
+    }
+
+    #[test]
+    fn extended_polarity_requires_a_matching_crc_even_at_wrap() {
+        let lane = KanaLane::ALL[0];
+        let header = LaneHeader { tag: 33, frame: 0 };
+        let data = kana_data(header, lane, &[11; 16]);
+        let mut word = encode_kana_lane(lane, &data);
+        let mut confidence = [1.0; KANA_POLARITY_WORD];
+        for i in 0..13 {
+            word[i] ^= 0x53;
+            confidence[i] = 0.0;
+        }
+        let previous = LaneHeader {
+            frame: u16::MAX,
+            ..header
+        };
+        let recovered = decode_kana_word(lane, previous, &word, &confidence).unwrap();
+        assert_eq!(recovered.header, header);
+        assert_eq!(recovered.result.data, data);
+        assert_eq!(recovered.result.erasures, 13);
+        let wrong = LaneHeader {
+            tag: 34,
+            ..previous
+        };
+        assert!(decode_kana_word(lane, wrong, &word, &confidence).is_none());
+    }
+
+    #[test]
+    fn soft_glyphs_recover_thirty_damaged_bytes_only_under_verified_polarity() {
+        let [p, k, ..] = KanaLane::ALL;
+        let header = LaneHeader { tag: 44, frame: 2 };
+        let signs = encode_kana_lane(p, &kana_data(header, p, &[42; 16]));
+        let mut polarity = decode_kana_word(p, header, &signs, &[]).unwrap();
+        let data = kana_data(header, k, &[7; 112]);
+        let mut word = encode_kana_lane(k, &data);
+        let mut symbols = pilot_symbols();
+        set_kana_symbols(&mut symbols, 0, &signs, &word);
+        let mut scores = vec![GlyphScores::default(); KANA_DATA_TILES];
+        let mut tiles = Vec::new();
+        for (i, &tile) in kana_data_tiles(0).iter().enumerate() {
+            let KanaSymbol { glyph, light } = symbols[tile];
+            let pair = &mut scores[i];
+            let correct = if light {
+                &mut pair.light
+            } else {
+                &mut pair.dark
+            };
+            correct[usize::from(glyph)] = 0.9;
+            if i < 60 && i % 2 == 0 {
+                correct[usize::from(glyph ^ 1)] = 0.9001;
+                word[i / 2] ^= 0x10;
+            }
+            tiles.push(Some(TileReading {
+                tile,
+                light,
+                glyph,
+                glyph_lead: 0.0,
+                light_margin: 1.0,
+            }));
+        }
+        tiles[0] = None;
+        let mut reading = BandReading {
+            blur: 2.4,
+            pilots: 8,
+            tiles,
+        };
+        assert!(decode_kana_word(k, header, &word, &[0.0; KANA_GLYPH_WORD]).is_none());
+        let result = recover_glyphs(k, &polarity, &reading, &scores).unwrap();
+        assert_eq!(result.result.data, data);
+        assert_eq!(result.result.erasures, 29);
+        polarity.header.frame += 1;
+        assert!(recover_glyphs(k, &polarity, &reading, &scores).is_none());
+        polarity.header = header;
+        reading.tiles.fill(None);
+        assert!(recover_glyphs(k, &polarity, &reading, &scores).is_none());
     }
 }

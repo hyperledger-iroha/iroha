@@ -2,13 +2,16 @@ package org.hyperledger.iroha.sdk.offline.petal
 
 import android.content.Context
 import android.graphics.Canvas
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
 
 /**
  * A portrait [View] that plays a Petal stream: frame `0, 1, 2, …` of a
- * [PetalStreamEncoder] at [framesPerSecond], wrapping after frame 65535. Each
- * frame is a card of 1024 × 1668 design units: the square code with a band of
+ * [PetalStreamEncoder], wrapping after frame 65535. The first systematic
+ * pass runs at up to 12 fps and recovery at up to 10 fps. Every fourth card
+ * lasts an extra 1/60 s unless the caller sets a fixed [framesPerSecond].
+ * Each frame is a card of 1024 × 1668 design units: the square code with a band of
  * katakana tiles above and below it, as large as the view's content area allows.
  * Each frame sends fresh atoms and a rotating field beacon. Lane `D` repeats
  * the beacon every fourth frame.
@@ -30,6 +33,9 @@ class PetalStreamView @JvmOverloads constructor(
     private var encoder: PetalStreamEncoder? = null
     private var drawList: PetalDrawList? = null
     private var running = false
+    private var index = 0L
+    private var deadline = 0L
+    private var fixedPlayback: PetalPlayback? = null
 
     /** Colours of the frames; changing them redraws the current frame. */
     var palette: PetalPalette = PetalPalette.DEFAULT
@@ -38,14 +44,20 @@ class PetalStreamView @JvmOverloads constructor(
             encoder?.let { showFrame(it, frame) }
         }
 
-    /**
-     * Display rate in frames per second (`0 < fps <= 60`, default [DEFAULT_FRAMES_PER_SECOND]).
-     */
-    var framesPerSecond: Double = DEFAULT_FRAMES_PER_SECOND
+    /** The current display rate. Setting it selects a fixed rate for the entire stream. */
+    var framesPerSecond: Double
+        get() = (fixedPlayback ?: encoder?.playback)?.framesPerSecond(index) ?: DEFAULT_FRAMES_PER_SECOND
         set(value) {
             require(value > 0.0 && value <= 60.0) { "frames per second must be in (0, 60]" }
-            field = value
+            fixedPlayback = PetalPlayback.fixed(value)
+            reschedule()
         }
+
+    /** Resume automatic pacing at the current counter. */
+    fun useAutomaticPlayback() {
+        fixedPlayback = null
+        reschedule()
+    }
 
     /** The frame number currently shown. */
     var frame: Int = 0
@@ -58,14 +70,16 @@ class PetalStreamView @JvmOverloads constructor(
         override fun run() {
             val current = encoder
             if (!running || current == null) return
-            showFrame(current, (frame + 1) and PetalStream.MAX_FRAME)
-            postOnAnimationDelayed(this, frameIntervalMillis())
+            index += 1
+            showFrame(current, current.playback.counterAt(index))
+            scheduleNext(current)
         }
     }
 
     /** Shows [encoder] from frame 0, or clears the view when `null`. */
     fun setStream(encoder: PetalStreamEncoder?) {
         this.encoder = encoder
+        index = 0L
         if (encoder == null) {
             frame = 0
             drawList = null
@@ -138,17 +152,24 @@ class PetalStreamView @JvmOverloads constructor(
 
     private fun reschedule() {
         removeCallbacks(advance)
-        if (running && encoder != null && isAttachedToWindow) postOnAnimationDelayed(advance, frameIntervalMillis())
+        deadline = SystemClock.uptimeMillis()
+        if (running && isAttachedToWindow) encoder?.let(::scheduleNext)
     }
 
-    private fun frameIntervalMillis(): Long = Math.max(1L, Math.round(1000.0 / framesPerSecond))
+    private fun scheduleNext(current: PetalStreamEncoder) {
+        val timing = fixedPlayback ?: current.playback
+        // Round cumulative deadlines to preserve the extra tick without drift.
+        val start = Math.round(timing.secondsAt(index) * 1000.0)
+        val end = Math.round(timing.secondsAt(index + 1) * 1000.0)
+        val interval = (end - start).coerceAtLeast(1L)
+        val now = SystemClock.uptimeMillis()
+        deadline = maxOf(now, deadline + minOf(interval, Long.MAX_VALUE - deadline))
+        postOnAnimationDelayed(advance, deadline - now)
+    }
 
     companion object {
-        /**
-         * Default display rate: 12 frames a second, of which a 30 fps camera reads practically
-         * every frame (`specs/petal_stream.md` §5.4).
-         */
-        const val DEFAULT_FRAMES_PER_SECOND = 12.0
+        /** Initial display rate before any stream is set. */
+        const val DEFAULT_FRAMES_PER_SECOND = PetalPlayback.OPENING_FPS
 
         /** Height over width of a card: 1668 / 1024. */
         const val CARD_ASPECT = (PetalDrawList.CARD_HEIGHT / PetalDrawList.CANVAS).toFloat()

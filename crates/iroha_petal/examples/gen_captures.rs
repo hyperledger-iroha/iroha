@@ -311,8 +311,10 @@ fn turned(
         if field.is_none() {
             continue;
         }
-        let carriers = &observed.carriers[start..start + 360];
-        start += 360;
+        let count =
+            iroha_petal::turns::physical_carriers(&cells.petals, sector).map_or(0, |c| c.len());
+        let carriers = &observed.carriers[start..start + count];
+        start += count;
         let errors = carriers
             .iter()
             .filter(|&&(cell, position, _)| cells.turns[cell] != position)

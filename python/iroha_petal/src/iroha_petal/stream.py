@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Deque, Optional, Sequence, Tuple, Union
 
 from .crc import crc32c
-from .fountain import FountainDecoder, encode_atom, split_payload
+from .fountain import FountainDecoder, _PackedSource
 from .lanes import (
     ATOM_LEN,
     ATOMS_PER_FRAME,
@@ -304,7 +304,7 @@ class StreamEncoder:
         if len(payload) > MAX_PAYLOAD_LEN:
             raise StreamError(StreamErrorKind.PAYLOAD_TOO_LARGE)
         self._meta = StreamMeta(kind=kind, length=len(payload), crc=crc32c(payload))
-        self._source = split_payload(payload)
+        self._source = _PackedSource(payload)
 
     @property
     def meta(self) -> StreamMeta:
@@ -313,24 +313,35 @@ class StreamEncoder:
 
     def systematic_frames(self) -> int:
         """Frames needed to send every source atom once (no losses, no repair)."""
-        frames = 0
-        atoms = 0
-        while atoms < len(self._source):
-            atoms += atoms_in_frame(frames & 0xFFFF)
-            frames += 1
-        return frames
+        cycle = BEACON_INTERVAL
+        capacity = cycle * ATOMS_PER_FRAME - D_ATOMS
+        return (len(self._source) * cycle + capacity - 1) // capacity
+
+    def playback_ticks(self, index: int) -> int:
+        """Start time of card *index* in 1/60-second ticks from playback start.
+
+        Opening cards last five ticks and recovery cards last six ticks.
+        Hold every fourth card an extra tick across both passes so slow
+        cameras can avoid sampling the same transition each time.
+        Pass the elapsed index before wrapping the transmitted counter.
+        """
+        if index < 0:
+            raise ValueError("playback index must be non-negative")
+        opening = min(index, self.systematic_frames())
+        return 5 * opening + 6 * (index - opening) + index // 4
 
     def recommended_loop_frames(self) -> int:
-        """Fresh frames for a finite export, rounded up to a whole beacon cycle.
+        """Recovery frames after the opening pass, rounded up to a whole beacon cycle.
 
         Allow four atoms per frame from one sector plus 16 repair equations.
+        For a finite export, add :meth:`systematic_frames` to this count.
         A live display should continue advancing its counter.
         """
         return ((len(self._source) + 16 + 63) // 64) * 16
 
     def _atoms(self, first_id: int, count: int) -> bytes:
         crc = self._meta.crc
-        return b"".join(encode_atom(self._source, crc, (first_id + i) & _U32) for i in range(count))
+        return b"".join(self._source.encode_atom(crc, (first_id + i) & _U32) for i in range(count))
 
     def lane_data(self, frame: int) -> LaneData:
         """The data bytes of every lane of ``frame``, turn and kana lanes included."""
@@ -373,7 +384,8 @@ class StreamEncoder:
         return LaneData(d=d, fields=fields, turns=turns, kana=kana)
 
     def words(self, frame: int) -> LaneData:
-        """The transmitted codewords of ``frame``, turn and kana lanes included."""
+        """The lane codewords of ``frame``. Turn words are 90-byte cores.
+        Placement by ``FrameCells.with_turns`` adds the available extra parity."""
         from .kana import KANA_LANES, encode_kana_lane
         from .turns import encode_turn_lane
 

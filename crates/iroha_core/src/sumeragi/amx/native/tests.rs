@@ -867,6 +867,55 @@ fn native_amx_certified_abort_returns_yes_escrow_and_held_decision_never_debits(
 }
 
 #[test]
+fn native_amx_full_tables_reuse_the_exact_original_graph_budget() {
+    use iroha_data_model::sumeragi_amx::{
+        AmxDecisionV1, AmxHeldDecisionV1, AmxPreparedEntryV1, MAX_AMX_PENDING,
+    };
+
+    let _retirement_pin = crossbeam_epoch::pin();
+    let roots = Roots::new();
+    let mut source = native(&roots.participants[0]);
+    let budget = roots.participants[0].state().ivm_execution_budget();
+    let limit = budget.limit_bytes();
+    let retained = budget.reserved_bytes();
+    source.participant.global_height = 3;
+    for index in 0..MAX_AMX_PENDING {
+        let mut tx = [0; 32];
+        tx[1..5].copy_from_slice(&u32::try_from(index).unwrap().to_be_bytes());
+        source.participant.prepared.push(AmxPreparedEntryV1 {
+            tx,
+            begun_at: 2,
+            begun_time_ms: 1,
+            deadline: 3,
+            expires_at_ms: 2,
+            vote: AmxVoteV1::No,
+            settled: None,
+        });
+        tx[0] = 1;
+        source.participant.held.push(AmxHeldDecisionV1 {
+            decision: AmxDecisionV1 {
+                tx,
+                outcome: AmxOutcomeV1::Abort,
+            },
+            height: 3,
+        });
+    }
+    let original = Candidate::copy(&source, &budget, 0, 0, None, None).unwrap();
+    let full = budget.reserved_bytes();
+    drop(original);
+    assert_eq!(budget.reserved_bytes(), retained);
+    budget.set_limit_bytes(full);
+    for (prepare, hold) in [(1, 0), (0, 1)] {
+        let next = Candidate::copy(&source, &budget, prepare, hold, None, None).unwrap();
+        assert_eq!(next.value.as_ref(), Some(&source));
+        assert_eq!(budget.reserved_bytes(), full);
+        drop(next);
+        assert_eq!(budget.reserved_bytes(), retained);
+    }
+    budget.set_limit_bytes(limit);
+}
+
+#[test]
 fn native_amx_original_graph_refusal_preserves_committed_owner_and_exact_retry_capacity() {
     // Keep fixture State generations in the exact pool baseline; unrelated epoch
     // reclamation must not appear to refund this operation's original custody.

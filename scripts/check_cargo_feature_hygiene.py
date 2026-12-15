@@ -90,13 +90,14 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "dep:crypto-bigint",
         ),
         "json": ("norito/json",),
+        "mldsa-metal": ("pqc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
         "p2p-accel": ("dep:aws-lc-rs",),
         # The batch API uses wire suites in every build. Only PQC builds enable the backend.
         "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
         # Random key generation includes the backend of the default ML-DSA-65 signer.
         "rand": ("pqc",),
-        "rayon": ("dep:rayon", "dep:dispatch"),
+        "rayon": ("dep:rayon", "dep:dispatch", "soranet_pq/rayon"),
         "sm": (
             "sm-ccm",
             "dep:sm2",
@@ -433,6 +434,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "bfv-test-fixtures",
         "crypto-parity-tests",
         "dev-tools",
+        "mldsa-metal",
         "sm-ffi-openssl",
         "sm-neon-force",
     ),
@@ -589,6 +591,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("irohad", "test-network-private-settlement-route-control", "irohad_lib/test-network-private-settlement-route-control"),
     ("irohad_lib", "accel-cuda", "iroha_core/cuda"),
     ("irohad_lib", "accel-cuda", "norito/codec-gpu-cuda"),
+    ("irohad_lib", "accel-metal", "iroha_crypto/mldsa-metal"),
     ("irohad_lib", "accel-metal", "norito/codec-gpu-metal"),
     ("irohad_lib", "beep", "ivm/beep"),
     ("irohad_lib", "dev-telemetry", "iroha_telemetry/dev-telemetry"),

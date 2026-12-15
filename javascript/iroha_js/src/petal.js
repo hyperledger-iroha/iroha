@@ -332,7 +332,7 @@ export const PETAL_LANES = deepFreeze({
 });
 
 /**
- * The turn lanes `T0`-`T3`: positions and bits per carrier, carriers per sector, codeword,
+ * The turn lanes `T0`-`T3`: positions and bits per carrier, core carriers per sector, core codeword,
  * parity and data sizes in bytes, atoms and check bytes per lane, the fountain id of the first
  * turn atom, the blurs the turn reader fits, and how many turn lanes a scan session remembers as
  * read.
@@ -397,7 +397,7 @@ export const PETAL_DEFAULT_SCAN_LIMITS = DEFAULT_SCAN_LIMITS;
 /** How long (in milliseconds) a scan session tracks a code from its last decoded pose. */
 export const PETAL_TRACK_WINDOW_MS = TRACK_WINDOW_MS;
 /**
- * The time a scan session's capture may take in milliseconds, turn lanes included, for a capture
- * whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time.
+ * Baseline budget in milliseconds for reading turns alongside the bands.
+ * Successful tracking can raise it when two consecutive capture gaps allow.
  */
 export const PETAL_CAPTURE_BUDGET_MS = CAPTURE_BUDGET_MS;

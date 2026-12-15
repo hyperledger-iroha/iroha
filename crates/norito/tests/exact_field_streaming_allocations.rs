@@ -9,6 +9,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
 };
+mod allocations;
 #[path = "fixed_frame.rs"]
 mod fixed_frame;
 struct TrackingAllocator;

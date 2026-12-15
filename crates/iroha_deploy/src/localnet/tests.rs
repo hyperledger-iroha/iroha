@@ -638,24 +638,34 @@ fn requested_assets_and_extra_accounts_belong_to_the_generated_client() {
 fn perf_profile_requires_its_consensus_mode_before_creating_output() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("perf");
-    for (profile, mode, wrong_mode, inputs) in [
+    for (profile, mode, wrong_mode, inputs, cadence_ms) in [
         (
             LocalnetPerfProfile::Transfer20k,
             SumeragiConsensusMode::Permissioned,
             SumeragiConsensusMode::Npos,
             2_048,
+            100,
+        ),
+        (
+            LocalnetPerfProfile::Transfer20kOneSecond,
+            SumeragiConsensusMode::Permissioned,
+            SumeragiConsensusMode::Npos,
+            20_000,
+            1_000,
         ),
         (
             LocalnetPerfProfile::Throughput10kPermissioned,
             SumeragiConsensusMode::Permissioned,
             SumeragiConsensusMode::Npos,
             1_024,
+            100,
         ),
         (
             LocalnetPerfProfile::Throughput10kNpos,
             SumeragiConsensusMode::Npos,
             SumeragiConsensusMode::Permissioned,
             1_024,
+            100,
         ),
     ] {
         let mut opts = options(out_dir.clone(), mode);
@@ -671,7 +681,7 @@ fn perf_profile_requires_its_consensus_mode_before_creating_output() {
             Request::new(&opts, None, None, Mode::Bundle)
                 .unwrap()
                 .block_cadence_ms,
-            100
+            cadence_ms
         );
         opts.block_cadence_ms = Some(250);
         assert_eq!(
@@ -688,6 +698,11 @@ fn perf_profile_requires_its_consensus_mode_before_creating_output() {
 
 #[test]
 fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
+    check_transfer_capacity(LocalnetPerfProfile::Transfer20k, 10, 10);
+    check_transfer_capacity(LocalnetPerfProfile::Transfer20kOneSecond, 12, 9);
+}
+
+fn check_transfer_capacity(profile: LocalnetPerfProfile, poll_ms: u64, resend_ticks: u32) {
     use crate::genesis::staging::{
         configured_initial_genesis_state, staged_genesis_chain_discriminant,
     };
@@ -701,19 +716,18 @@ fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("transfer");
     let mut opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
-    opts.perf_profile = Some(LocalnetPerfProfile::Transfer20k);
+    opts.perf_profile = Some(profile);
+    let inputs = profile.inputs();
+    let cadence_ms = profile.cadence_ms();
     generate_into(&opts);
     assert_genesis_applies(&out_dir);
     let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
     let parameters = manifest.effective_parameters().unwrap();
     assert_eq!(
         parameters.block,
-        BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS).unwrap()
+        BlockParameters::throughput_benchmark(inputs).unwrap()
     );
-    assert_eq!(
-        parameters.sumeragi.block_cadence_ms.get(),
-        BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
-    );
+    assert_eq!(parameters.sumeragi.block_cadence_ms.get(), cadence_ms);
     for index in 0..opts.peers.get() {
         let peer = out_dir.join(format!("peer{index}.toml"));
         let parsed = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
@@ -721,8 +735,11 @@ fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
         assert_eq!(parsed.queue.capacity_per_user.get(), 32_768);
         assert_eq!(parsed.queue.max_retained_bytes.get(), 256 * 1024 * 1024);
         let gossip = parsed.transaction_gossiper;
-        assert_eq!(gossip.gossip_period, std::time::Duration::from_millis(10));
-        assert_eq!(gossip.gossip_resend_ticks.get(), 10);
+        assert_eq!(
+            gossip.gossip_period,
+            std::time::Duration::from_millis(poll_ms)
+        );
+        assert_eq!(gossip.gossip_resend_ticks.get(), resend_ticks);
         assert_eq!(
             gossip.dataspace.public_target_reshuffle,
             std::time::Duration::from_millis(100),
@@ -764,8 +781,7 @@ fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
                 std::num::NonZeroU64::new(2).unwrap(),
                 Some(genesis.0.hash()),
                 None,
-                u64::try_from(genesis.0.header().creation_time().as_millis()).unwrap()
-                    + BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+                u64::try_from(genesis.0.header().creation_time().as_millis()).unwrap() + cadence_ms,
                 0,
             );
             apply_genesis(
@@ -786,13 +802,10 @@ fn transfer_benchmark_applies_its_capacity_in_signed_genesis() {
                     .unwrap()
                     .params
                     .block_time_ms,
-                BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
+                cadence_ms
             );
             let (source, output) = successor.fastpq_source_policy_at_block_start();
-            assert_eq!(
-                source.maximum_network_inputs(output).unwrap(),
-                BlockParameters::TRANSFER_BENCHMARK_INPUTS.get()
-            );
+            assert_eq!(source.maximum_network_inputs(output).unwrap(), inputs.get());
         })
         .unwrap()
         .join()

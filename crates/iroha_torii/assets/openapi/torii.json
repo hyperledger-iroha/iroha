@@ -36829,8 +36829,7 @@
             "description": "Exact public AtomicPrivateSettlementV1 manifest."
           },
           "proof": {
-            "$ref": "#/components/schemas/JsonValue",
-            "description": "Native fixed-profile proof bytes."
+            "$ref": "#/components/schemas/PrivateSettlementProofBase64V1"
           },
           "statement": {
             "$ref": "#/components/schemas/JsonValue",
@@ -37554,6 +37553,23 @@
           "plaintext_transaction_contents": "forbidden"
         }
       },
+      "PrivateSettlementProofBase64V1": {
+        "anyOf": [
+          {
+            "maxLength": 11184808
+          },
+          {
+            "pattern": "=$"
+          }
+        ],
+        "contentEncoding": "base64",
+        "description": "Canonical padded standard Base64 of 1 to 8388608 native proof bytes. At the maximum encoded length the last quartet must contain padding.",
+        "maxLength": 11184812,
+        "minLength": 4,
+        "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+        "type": "string",
+        "x-iroha-max-decoded-bytes": 8388608
+      },
       "PrivateSettlementProtocolClosureDrainV1": {
         "additionalProperties": false,
         "description": "Execution-captured original expiry span bound to one exact native protocol-limit closure. The protocol identity, schedule heights and hash of the canonical next-limits frame must match its pending row. Later private-policy changes cannot reinterpret this original horizon.",
@@ -37737,8 +37753,7 @@
             "description": "Exact final public AtomicPrivateSettlementV1 manifest."
           },
           "proof": {
-            "$ref": "#/components/schemas/JsonValue",
-            "description": "Native fixed-profile proof bytes."
+            "$ref": "#/components/schemas/PrivateSettlementProofBase64V1"
           },
           "statement": {
             "$ref": "#/components/schemas/JsonValue",

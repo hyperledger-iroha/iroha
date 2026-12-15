@@ -333,20 +333,6 @@ impl QueueLaneTransactions {
             .queue
             .begin_pending_payload_selection(&self.state, generation)
             .ok_or(LaneSelectionError::Changed)?;
-        // Inspect shared queue handles; only the selected inputs are copied below.
-        let scan = *self.scan.lock();
-        let (pending, next) = self
-            .queue
-            .bounded_pending_window(
-                &view,
-                max_scan.min(crate::sumeragi::payload::MAX_QUEUE_SCAN),
-                Some(scan.next),
-            )
-            .ok_or(LaneSelectionError::Changed)?;
-        let routing = RoutingSnapshot::of(&view)?;
-        let inputs = routing.inputs(view.world());
-        let mut selected = Vec::new();
-        let mut bytes = 0usize;
         // Each fresh frame merges whole. Reserve its input and executed-byte
         // slots against the next global block (§4.2), even on later FIFO pages.
         let next_height = u64::try_from(view.height())
@@ -355,6 +341,17 @@ impl QueueLaneTransactions {
         let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
             return Ok((Vec::new(), None));
         };
+        // Inspect shared queue handles; only the selected inputs are copied below.
+        let window = crate::sumeragi::payload::queue_scan_limit(merge_budget.capacity);
+        let scan = *self.scan.lock();
+        let (pending, next) = self
+            .queue
+            .bounded_pending_window(&view, max_scan.min(window), Some(scan.next))
+            .ok_or(LaneSelectionError::Changed)?;
+        let routing = RoutingSnapshot::of(&view)?;
+        let inputs = routing.inputs(view.world());
+        let mut selected = Vec::new();
+        let mut bytes = 0usize;
         let wall_time = self.time_source.now();
         let mut future = scan.saw_future;
         for transaction in pending {

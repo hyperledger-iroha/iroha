@@ -50,8 +50,9 @@ public sealed class PetalStreamEncoder
     public int SystematicFrames { get; }
 
     /// <summary>
-    /// Recommended number of fresh frames for a finite export. Allow four atoms per frame
-    /// from one sector plus 16 repair equations, rounded up to a full beacon cycle.
+    /// Recommended recovery cards for a finite export. For automatic playback, add
+    /// <see cref="SystematicFrames"/>. Allow four atoms per frame from one sector
+    /// plus 16 repair equations, rounded up to a full beacon cycle.
     /// A live display should continue advancing its counter.
     /// </summary>
     public int RecommendedLoopFrames => ((source.Length + 16 + 63) / 64) * 16;

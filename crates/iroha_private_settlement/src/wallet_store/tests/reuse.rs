@@ -39,6 +39,59 @@ fn opening(fixture: &Fixture, ordinal: usize) -> PrivateSettlementRestrictedOpen
     }
 }
 
+#[test]
+fn received_note_checks_public_class_before_signing_or_reserving() {
+    use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+
+    let first = test_fixture::complete_for(LABEL);
+    let funding = test_fixture::initial_commitments(&first.authorized[0]);
+    let governance = &first.openings[0].governance;
+    assert_eq!(first.openings[0].policy.body.capsule_padding, KiB16);
+    let receipts = std::slice::from_ref(first.receipt.receipt());
+    let pool = cut::pool(governance, &leaves(&funding, receipts), 2);
+    let mut terms = first.terms[0].clone();
+    std::mem::swap(&mut terms.payer, &mut terms.recipient);
+    terms.amount -= terms.reimbursement;
+    for class in [KiB64, KiB16] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = open_wallet(&root);
+        let certified = cut::certify_with_padding(
+            &mut test_fixture::genesis(LABEL),
+            governance,
+            pool.clone(),
+            receipts,
+            Some(class),
+        );
+        let head = certified.verified();
+        let cursor = wallet
+            .scan_pool(&head, &certified.block, &funding, receipts, &[receive(0)])
+            .unwrap();
+        assert_eq!(cursor.spendable, 1);
+        let mut intent = first.intent.clone();
+        intent.material.authority_context_height = head.height();
+        intent.material.expiry_height = head.height() + 2;
+        intent.bundle_id = intent.computed_bundle_id().unwrap();
+        let before = index(&wallet);
+        let mut called = false;
+        let result = wallet.stage_received(
+            &head,
+            &certified.block,
+            receipts[0].legs[0].delta.output_commitments[0],
+            &intent,
+            0,
+            &terms,
+            opening(&first, 0),
+            |_, _| {
+                called = true;
+                Err(eyre::eyre!("controller declined"))
+            },
+        );
+        assert!(matches!(result, Err(Error::Binding)));
+        assert_eq!(called, class == KiB16);
+        assert!(before == index(&wallet));
+    }
+}
+
 pub(super) fn reopen_and_spend() {
     let first = test_fixture::complete_for(LABEL);
     let funding = test_fixture::initial_commitments(&first.authorized[0]);

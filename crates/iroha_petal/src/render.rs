@@ -88,15 +88,43 @@ impl Default for RenderOptions {
     }
 }
 
-struct Shader<'a> {
-    cells: &'a FrameCells,
+mod prepared;
+pub use prepared::StreamRenderer;
+
+enum Mark {
+    Dot(usize, usize),
+    Petal(usize, f64, f64),
+}
+
+struct Shader {
     palette: Palette,
     rings: [[u8; 3]; RING_COUNT],
     rows: [[u8; 3]; KANA_ROWS],
     stamens: [(f64, f64); FINDER_PETALS],
 }
 
-impl Shader<'_> {
+impl Shader {
+    fn new(options: &RenderOptions) -> Self {
+        Self {
+            palette: options.palette,
+            rings: options.palette.accents(),
+            rows: options.palette.accents(),
+            stamens: std::array::from_fn(|k| {
+                use core::f64::consts::{FRAC_PI_2, TAU};
+                let angle = -FRAC_PI_2 + TAU * k as f64 / FINDER_PETALS as f64;
+                let d = f64::from(FINDER_STAMEN_DISTANCE);
+                (d * angle.cos(), d * angle.sin())
+            }),
+        }
+    }
+    fn petal_colour(&self, cell: usize) -> [u8; 3] {
+        if cell_light(cell) {
+            self.palette.light
+        } else {
+            self.palette.pink
+        }
+    }
+
     fn finder(&self, dx: f64, dy: f64) -> [u8; 3] {
         if !finder_lit(dx, dy) {
             return self.palette.background;
@@ -111,7 +139,14 @@ impl Shader<'_> {
         self.palette.light
     }
 
-    fn petal(&self, x: f64, y: f64, radius: f64, theta: f64) -> Option<[u8; 3]> {
+    fn petal(
+        &self,
+        x: f64,
+        y: f64,
+        radius: f64,
+        theta: f64,
+        mut visible: impl FnMut(Mark) -> bool,
+    ) -> Option<[u8; 3]> {
         let reach = f64::from(PETAL_HALF_LENGTH);
         let nearest = ((radius - f64::from(BAND_INNER)) / f64::from(BAND_SPACING)).round();
         for band in [nearest - 1.0, nearest, nearest + 1.0] {
@@ -126,24 +161,34 @@ impl Shader<'_> {
             let around = (theta / core::f64::consts::TAU * slots - band_phase(band)).round() as i64;
             for slot in [around - 1, around, around + 1] {
                 let cell = BAND_OFFSETS[band] + slot.rem_euclid(slots as i64) as usize;
-                if !self.cells.petals[cell] {
-                    continue;
-                }
-                let (cx, cy) = cell_center(cell);
-                let angle = cell_angle(cell) + turn_angle(self.cells.turns[cell]);
-                if petal_lit(x - cx, y - cy, angle) {
-                    return Some(if cell_light(cell) {
-                        self.palette.light
-                    } else {
-                        self.palette.pink
-                    });
+                if visible(Mark::Petal(cell, x, y)) {
+                    return Some(self.petal_colour(cell));
                 }
             }
         }
         None
     }
 
-    fn shade(&self, x: f64, y: f64) -> [u8; 3] {
+    fn sample(&self, cells: &FrameCells, x: f64, y: f64) -> [u8; 3] {
+        if !(0.0..f64::from(CANVAS)).contains(&y) {
+            return self.kana(cells, x, y);
+        }
+        self.shade(x, y, |mark| match mark {
+            Mark::Dot(slot, _) => cells.dots[slot],
+            Mark::Petal(cell, x, y) => {
+                cells.petals[cell] && {
+                    let (cx, cy) = cell_center(cell);
+                    petal_lit(
+                        x - cx,
+                        y - cy,
+                        cell_angle(cell) + turn_angle(cells.turns[cell]),
+                    )
+                }
+            }
+        })
+    }
+
+    fn shade(&self, x: f64, y: f64, mut visible: impl FnMut(Mark) -> bool) -> [u8; 3] {
         let p = &self.palette;
         for &(fx, fy) in &FINDER_CENTERS {
             let (dx, dy) = (x - f64::from(fx), y - f64::from(fy));
@@ -165,18 +210,17 @@ impl Shader<'_> {
             }
             let slots = RING_SLOTS[ring];
             let slot = ((theta / core::f64::consts::TAU * slots as f64).round() as usize) % slots;
-            if !self.cells.dots[ring_offset(ring) + slot] {
-                continue;
-            }
             let angle = core::f64::consts::TAU * slot as f64 / slots as f64;
             let (px, py) = (ring_radius * angle.cos(), ring_radius * angle.sin());
-            if ((dx - px).powi(2) + (dy - py).powi(2)).sqrt() <= f64::from(DOT_RADIUS) {
+            if ((dx - px).powi(2) + (dy - py).powi(2)).sqrt() <= f64::from(DOT_RADIUS)
+                && visible(Mark::Dot(ring_offset(ring) + slot, ring))
+            {
                 return self.rings[ring];
             }
         }
         // petals, then the faint 天 under them
         if radius <= f64::from(BACKDROP_RADIUS) {
-            if let Some(colour) = self.petal(x, y, radius, theta) {
+            if let Some(colour) = self.petal(x, y, radius, theta, visible) {
                 return colour;
             }
             if in_mask(x, y) {
@@ -188,7 +232,7 @@ impl Shader<'_> {
 
     /// The colour of a katakana tile at the square-coordinate point `(x, y)` outside the square,
     /// or the background between tiles.
-    fn kana(&self, x: f64, y: f64) -> [u8; 3] {
+    fn kana(&self, cells: &FrameCells, x: f64, y: f64) -> [u8; 3] {
         let p = &self.palette;
         let Some((tile, u, v)) = kana_tile_at(x, y) else {
             return p.background;
@@ -196,21 +240,23 @@ impl Shader<'_> {
         if !kana_inside(u, v) {
             return p.background;
         }
-        let symbol = self.cells.kana[tile];
+        let symbol = cells.kana[tile];
         match (kana_inked(symbol.glyph, u, v), symbol.light) {
             (true, true) => p.ink,
             (false, true) => p.light,
-            (true, false) => {
-                let tile = &kana_tiles()[tile];
-                let row = usize::from(tile.row);
-                self.rows[if tile.band == 0 {
-                    KANA_ROWS - 1 - row
-                } else {
-                    row
-                }]
-            }
+            (true, false) => self.rows[tile_row(tile)],
             (false, false) => p.background,
         }
+    }
+}
+
+fn tile_row(index: usize) -> usize {
+    let tile = &kana_tiles()[index];
+    let row = usize::from(tile.row);
+    if tile.band == 0 {
+        KANA_ROWS - 1 - row
+    } else {
+        row
     }
 }
 
@@ -243,48 +289,49 @@ pub(crate) fn render_square(cells: &FrameCells, options: &RenderOptions) -> Rgb 
     render_rows(cells, options, options.size, 0.0)
 }
 
+fn pixel_sum(
+    px: usize,
+    py: usize,
+    s: usize,
+    unit: f64,
+    top: f64,
+    mut sample: impl FnMut(f64, f64) -> [u8; 3],
+) -> [i16; 3] {
+    let mut acc = [0i16; 3];
+    for sy in 0..s {
+        for sx in 0..s {
+            let x = (px as f64 + (sx as f64 + 0.5) / s as f64) * unit;
+            let y = (py as f64 + (sy as f64 + 0.5) / s as f64) * unit - top;
+            let c = sample(x, y);
+            for k in 0..3 {
+                acc[k] += i16::from(c[k]);
+            }
+        }
+    }
+    acc
+}
+
+fn average(acc: [i16; 3], s: usize) -> [u8; 3] {
+    let n = (s * s) as i16;
+    acc.map(|v| ((v + n / 2) / n) as u8)
+}
+
 /// Renders `height` pixel rows of the card, the first `top` canvas units above the square's top
 /// edge.
 fn render_rows(cells: &FrameCells, options: &RenderOptions, height: usize, top: f64) -> Rgb {
     assert!(options.size > 0 && (1..=4).contains(&options.supersample));
-    let shader = Shader {
-        cells,
-        palette: options.palette,
-        rings: options.palette.accents(),
-        rows: options.palette.accents(),
-        stamens: std::array::from_fn(|k| {
-            use core::f64::consts::{FRAC_PI_2, TAU};
-            let angle = -FRAC_PI_2 + TAU * k as f64 / FINDER_PETALS as f64;
-            let d = f64::from(FINDER_STAMEN_DISTANCE);
-            (d * angle.cos(), d * angle.sin())
-        }),
-    };
+    let shader = Shader::new(options);
     let size = options.size;
     let s = options.supersample;
     let unit = f64::from(CANVAS) / size as f64;
     let mut data = vec![0u8; size * height * 3];
     for py in 0..height {
         for px in 0..size {
-            let mut acc = [0u32; 3];
-            for sy in 0..s {
-                for sx in 0..s {
-                    let x = (px as f64 + (sx as f64 + 0.5) / s as f64) * unit;
-                    let y = (py as f64 + (sy as f64 + 0.5) / s as f64) * unit - top;
-                    let c = if (0.0..f64::from(CANVAS)).contains(&y) {
-                        shader.shade(x, y)
-                    } else {
-                        shader.kana(x, y)
-                    };
-                    for k in 0..3 {
-                        acc[k] += u32::from(c[k]);
-                    }
-                }
-            }
-            let n = (s * s) as u32;
             let at = (py * size + px) * 3;
-            for k in 0..3 {
-                data[at + k] = ((acc[k] + n / 2) / n) as u8;
-            }
+            data[at..at + 3].copy_from_slice(&average(
+                pixel_sum(px, py, s, unit, top, |x, y| shader.sample(cells, x, y)),
+                s,
+            ));
         }
     }
     Rgb {

@@ -1008,7 +1008,12 @@ current row at availability admission, immediately before persistence and
 at Prepare. A missing row or a mismatched class refuses the request even
 when the network mask allows the class in the policy.
 Historical reads use the original class for each revision, independently of
-the current admission mask.
+the current admission mask. Ordinary and retained auditor reads both require
+the stored policy's row at the manifest's authority height and the access
+policy's row at the committed read height. Either missing or mismatched row
+makes the capsule unavailable. When spending a received note, the wallet
+checks the opened class at the selected tip before invoking the controller
+or reserving the input.
 
 The selected schema must be pinned independently. The addition does not expand
 the default set of qualified SDK schemas. The registered leakage comparison
@@ -1524,6 +1529,7 @@ padding, nonzero pad bits and decoded lengths outside 1 through 8,388,608
 bytes. It bounds both the encoded string and the decoded destination before
 allocation. A maximum-length proof and one extra byte both occupy 11,184,812
 Base64 characters, so the encoded length alone cannot enforce the raw limit.
+Both buffers count against the caller's cumulative Norito allocation budget.
 The complete SDK response still has a 32 MiB limit. Binary Norito fields,
 proof verification and digest inputs use the original bytes. A successful
 response binding check alone does not verify the STARK.
@@ -1808,9 +1814,10 @@ Before reserving any leg, fresh preparation sizes each leg lacking a durable
 prepared artifact and validates any retained artifact against its original cut. On
 the original round lease it verifies each leg's selected context. It reopens a
 durable prepared leg against its original verified selected cut, never a successor:
-the leg's capsule class must equal the class of its original policy, whose digest
-that cut commits, and that cut's mask must permit it, before any proof is reused or
-verified. It validates the leg and charges it once, as it is retained, against
+the leg's capsule class must match its original policy, the public revision
+when selected, and the mask at that cut. The driver checks all three before
+using a cached verification or verifying the proof. It validates the leg and
+charges it once, as it is retained, against
 the per-artifact and cumulative byte budgets. For every other leg it opens the
 governed policy and checks the openings against the selected cut; after every leg
 has passed, it asks the wallet, in leg order, for `preflight_authorized`: the
@@ -2486,7 +2493,7 @@ replay, terminal and
 expired cleanup, and retained access continue under their existing rules, and
 retained capsules keep their original class: no mask or class is applied
 retroactively to bytes sealed earlier. Committee Prepare checks the capsule's
-class against the leg's authenticated policy only, never against the mask.
+class against the leg's authenticated policy and any selected public revision.
 
 The original general privacy-policy layouts remain unchanged, and moving the
 protocol-policy key into Model preserves its sole nominal wire identity,

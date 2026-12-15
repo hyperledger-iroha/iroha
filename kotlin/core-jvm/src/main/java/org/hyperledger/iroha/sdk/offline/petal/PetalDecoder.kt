@@ -208,9 +208,6 @@ object PetalDecoder {
     /** Canonical finder centres `x0, y0, …` (clockwise from the top-left). */
     private val CANONICAL = DoubleArray(8)
 
-    /** No field lane read. */
-    private val NO_FIELDS: List<PetalLaneResult?> = java.util.Collections.unmodifiableList(listOf(null, null, null, null))
-
     init {
         for (k in 0 until 8) {
             val angle = PetalLayout.TAU * k.toDouble() / 8.0
@@ -414,13 +411,15 @@ object PetalDecoder {
             val candidate = scored[index]
             if (candidate.gate < 0.2) continue
             val d = readLaneD(image, candidate.pose!!, candidate.reference!!) ?: continue
-            val read = readFieldSearching(image, candidate.dst, 0.0, candidate.inferred, workspace)
+            val first = workspace.fieldReads[0]
+            readField(image, candidate.pose!!, candidate.reference!!, first, workspace)
+            val read = searchDistortion(image, candidate.dst, 0.0, candidate.inferred, workspace, first)
             return PetalDecodedFrame(
-                read?.pose ?: candidate.pose!!,
+                read.pose!!,
                 candidate.rotation,
                 candidate.mirrored,
                 d,
-                read?.fields?.toList() ?: NO_FIELDS,
+                read.fields.toList(),
                 candidate.inferredCorner(),
             )
         }
@@ -432,7 +431,7 @@ object PetalDecoder {
         for (index in scored.indices) {
             val candidate = scored[index]
             val plain = workspace.fieldReads[0]
-            if (!readFieldAt(image, candidate.dst, 0.0, candidate.inferred, plain, workspace)) continue
+            readField(image, candidate.pose!!, candidate.reference!!, plain, workspace)
             val confident = index == 0 && candidate.gate >= 0.2
             // the local read costs a sort per cell: only the best orientation gets it for free
             val read = when {
@@ -1067,13 +1066,24 @@ object PetalDecoder {
     ): Boolean {
         val pose = fitPose(image, dst, distortion) ?: return false
         val reference = referenceLevels(image, pose, inferred) ?: return false
+        readField(image, pose, reference, into, workspace)
+        return true
+    }
+
+    /** Reuse the pose and finder levels already measured when ranking an orientation. */
+    private fun readField(
+        image: PetalLuma,
+        pose: PetalPose,
+        reference: Reference,
+        into: FieldRead,
+        workspace: PetalWorkspace,
+    ) {
         fieldLevels(image, pose, reference, into.levels)
         into.pose = pose
         into.reference = reference
         Arrays.fill(into.fields, null)
         into.separation = readSectors(into.levels, 0, into.fields, workspace)
         into.decoded = into.fields.count { it != null }
-        return true
     }
 
     /** Reads the sectors [read]'s pose left unread again from their local levels. */

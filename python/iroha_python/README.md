@@ -2985,9 +2985,14 @@ rejected before dispatch.
 wait for rejection or settlement. Torii reports settlement as `Accepted` with
 `pacs002_code="ACSC"`. Set `resolve_on_accepted=True` to return earlier on
 acceptance. The submit helpers validate the `wait` options before sending a
-payment. Each wait checks the message ID and retains the first `payload_hash`
-from submission or polling. Once known, that hash must match on every subsequent
-status record before the poll callback runs. The transaction hash may change.
+payment. Both submission routes preserve the exact XML bytes, including
+whitespace in UTF-8 strings. If Torii reports a `payload_hash` on submission
+or during the attached wait, it must match the SHA-256 digest of those bytes.
+A standalone wait pins the first reported hash. Once reported, that hash must
+remain present and unchanged on every subsequent status record. The transaction
+hash may change. The SDK checks the message ID and rejects duplicate JSON keys
+or contradictory status and pacs.002 codes before calling the poll observer.
+Submission and status responses must use `application/json` and fit within 64 MiB.
 
 ## Configuration & overrides
 

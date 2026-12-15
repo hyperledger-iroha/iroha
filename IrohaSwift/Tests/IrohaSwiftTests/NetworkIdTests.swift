@@ -31,4 +31,22 @@ final class NetworkIdTests: XCTestCase {
         unmarked[unmarked.count - 1] &= 0xFE
         XCTAssertThrowsError(try NetworkId(bytes: unmarked))
     }
+
+    func testRawByteSliceChecksTheLastByteOfTheHash() throws {
+        // The byte before the marker has the opposite low bit in both vectors.
+        let invalid = Data([0xff] + Array(repeating: UInt8(3), count: 31) + [6]).dropFirst()
+        XCTAssertThrowsError(try NetworkId(bytes: invalid)) { error in
+            XCTAssertEqual(error as? NetworkIdError, .invalidRawBytes)
+        }
+
+        let hash = Data(repeating: 2, count: 31) + Data([7])
+        for offset in [1, 64] {
+            let valid = (Data(count: offset) + hash).dropFirst(offset)
+            XCTAssertEqual(valid.startIndex, offset)
+            let network = try NetworkId(bytes: valid)
+            XCTAssertEqual(network, try NetworkId(bytes: hash))
+            XCTAssertEqual(try NetworkId(literal: network.literal), network)
+            XCTAssertEqual(network.bytes.startIndex, 0)
+        }
+    }
 }

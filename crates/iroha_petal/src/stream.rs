@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 
 use crate::crc::crc32c;
-use crate::fountain::{Atom, FountainDecoder, encode_atom, split_payload};
+use crate::fountain::{Atom, FountainDecoder, RepairTable, split_payload};
 use crate::kana::{KanaKind, KanaLane, encode_kana_lane, kana_data, kana_first_id};
 use crate::lanes::{
     ATOM_LEN, ATOMS_PER_FRAME, D_ATOMS, D_DATA, FIELD_ATOMS, FIELD_DATA, FrameCells,
@@ -262,11 +262,97 @@ pub fn parse_d_lane(data: &[u8]) -> Option<DLane> {
     }
 }
 
+/// Automatic playback holds each opening card for at least five 60 Hz refreshes.
+pub const OPENING_FPS: u16 = 12;
+/// Recovery cards stay visible for at least six refreshes.
+pub const RECOVERY_FPS: u16 = 10;
+const CYCLE: usize = 16;
+const DISPLAY_HZ: u32 = 60;
+const OPENING_TICKS: u32 = DISPLAY_HZ / OPENING_FPS as u32;
+const RECOVERY_TICKS: u32 = DISPLAY_HZ / RECOVERY_FPS as u32;
+const HOLD_INTERVAL: u32 = 4;
+
+/// A sender's timing relative to the beginning of playback. Counter wrap does
+/// not restart the opening pass. The atom schedule is independent of timing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Playback {
+    opening: u32,
+    fixed_fps: Option<f64>,
+}
+
+impl Playback {
+    /// Constant-rate playback, for a transport with an explicit frame rate.
+    ///
+    /// # Panics
+    /// Panics if the rate is non-positive or non-finite.
+    #[must_use]
+    pub fn fixed(fps: f64) -> Self {
+        assert!(fps.is_finite() && fps > 0.0);
+        Self {
+            opening: 0,
+            fixed_fps: Some(fps),
+        }
+    }
+
+    /// Number of frames shown before switching to the recovery rate.
+    #[must_use]
+    pub const fn opening_frames(self) -> u32 {
+        self.opening
+    }
+
+    /// Time from playback start to the start of a frame, in seconds.
+    #[must_use]
+    pub fn seconds_at(self, index: u32) -> f64 {
+        if let Some(fps) = self.fixed_fps {
+            return f64::from(index) / fps;
+        }
+        // One extra refresh every fourth card shifts the sampling phase
+        // even for cameras capturing at a divisor of the display rate.
+        let n = index.min(self.opening);
+        let ticks = f64::from(OPENING_TICKS) * f64::from(n)
+            + f64::from(RECOVERY_TICKS) * f64::from(index - n)
+            + f64::from(index / HOLD_INTERVAL);
+        ticks / f64::from(DISPLAY_HZ)
+    }
+
+    /// Zero-based frame index at the specified elapsed time. Select a card
+    /// using `start_frame.wrapping_add(index as u16)`.
+    #[must_use]
+    pub fn frame_at(self, seconds: f64) -> u32 {
+        let index = if let Some(fps) = self.fixed_fps {
+            (seconds * fps) as u32
+        } else {
+            // Undo the change in base duration at the pass boundary.
+            // Counting the longer holds at their average cost estimates
+            // the index within one card. Check the precise deadlines below.
+            let ticks = seconds * f64::from(DISPLAY_HZ);
+            let (elapsed, duration) = if seconds < self.seconds_at(self.opening) {
+                (ticks, OPENING_TICKS)
+            } else {
+                (
+                    ticks + f64::from(self.opening * (RECOVERY_TICKS - OPENING_TICKS)),
+                    RECOVERY_TICKS,
+                )
+            };
+            (elapsed * f64::from(HOLD_INTERVAL) / f64::from(duration * HOLD_INTERVAL + 1)) as u32
+        };
+        // Use exact deadlines to resolve partial groups and floating-point ties.
+        if self.seconds_at(index) > seconds {
+            index.saturating_sub(1)
+        } else if self.seconds_at(index.saturating_add(1)) <= seconds {
+            index.saturating_add(1)
+        } else {
+            index
+        }
+    }
+}
+
 /// Sender side: turns one payload into an endless sequence of frames.
 #[derive(Debug, Clone)]
 pub struct StreamEncoder {
     meta: StreamMeta,
     source: Vec<Atom>,
+    repairs: RepairTable,
 }
 
 impl StreamEncoder {
@@ -281,13 +367,15 @@ impl StreamEncoder {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(StreamError::PayloadTooLarge);
         }
+        let source = split_payload(payload);
         Ok(Self {
             meta: StreamMeta {
                 kind,
                 len: payload.len() as u32,
                 crc: crc32c(payload),
             },
-            source: split_payload(payload),
+            repairs: RepairTable::new(&source),
+            source,
         })
     }
 
@@ -300,29 +388,36 @@ impl StreamEncoder {
     /// Frames needed to send every source atom once (no losses, no repair).
     #[must_use]
     pub fn systematic_frames(&self) -> usize {
-        let mut frames = 0usize;
-        let mut atoms = 0usize;
-        while atoms < self.source.len() {
-            atoms += atoms_in_frame(frames as u16);
-            frames += 1;
-        }
-        frames
+        // A prefix of n cards carries floor(79*n/4) source slots because
+        // the ring beacon occupies the first slot in each four-card cycle.
+        let cycle = usize::from(BEACON_INTERVAL);
+        (self.source.len() * cycle).div_ceil(ATOMS_PER_FRAME * cycle - D_ATOMS)
     }
 
-    /// Number of fresh frames recommended for a finite, repeating export.
+    /// Give cameras at least five 60 Hz refreshes per opening card and
+    /// six per recovery card, plus an extra refresh every fourth card.
+    #[must_use]
+    pub fn playback(&self) -> Playback {
+        Playback {
+            opening: self.systematic_frames() as u32,
+            fixed_fps: None,
+        }
+    }
+
+    /// Recovery frames for a finite export. For automatic playback add
+    /// [`Playback::opening_frames`] to this budget.
     ///
     /// Each sector supplies at least four atoms per frame. Budget 16 extra
     /// equations for fountain overhead and round up to a whole beacon cycle.
     /// A live display should continue advancing its counter instead of looping.
     #[must_use]
     pub fn recommended_loop_frames(&self) -> usize {
-        const CYCLE: usize = 16;
         (self.source.len() + 16).div_ceil(CYCLE * (FIELD_ATOMS - 1)) * CYCLE
     }
 
     fn atoms(&self, first_id: u32, count: usize) -> Vec<u8> {
         (0..count as u32)
-            .flat_map(|i| encode_atom(&self.source, self.meta.crc, first_id + i))
+            .flat_map(|i| self.repairs.atom(&self.source, self.meta.crc, first_id + i))
             .collect()
     }
 
@@ -389,7 +484,8 @@ impl StreamEncoder {
         }
     }
 
-    /// The transmitted codewords of `frame`.
+    /// The lane codewords of `frame`. Turn words are the 90-byte cores.
+    /// [`FrameCells::set_turns`] adds parity according to each sector's lit cells.
     #[must_use]
     pub fn words(&self, frame: u16) -> LaneData {
         let data = self.lane_data(frame);
@@ -621,11 +717,11 @@ impl StreamAssembler {
     /// Process one capture's identity before its atoms even with a zero pending limit.
     /// A torn capture may contain several counters. Give the rings precedence
     /// and never mix a conflicting checked identity into the current stream.
-    pub(crate) fn push_packets(&mut self, ring: Option<Beacon>, packets: &[AtomPacket]) {
+    pub(crate) fn push_packets(&mut self, ring: Option<Beacon>, packets: &[AtomPacket]) -> bool {
         if let Some(beacon) = ring.or_else(|| packets.iter().find_map(|p| p.beacon)) {
             self.push_beacon(&beacon);
             if self.progress().meta != Some(beacon.meta) {
-                return;
+                return false;
             }
         }
         for packet in packets {
@@ -637,6 +733,7 @@ impl StreamAssembler {
             }
             self.push_packet_atoms(packet);
         }
+        true
     }
 
     fn push_packet_atoms(&mut self, packet: &AtomPacket) {
@@ -778,6 +875,80 @@ mod tests {
                 wrong.copy_from_slice(field);
                 wrong[FIELD_DATA - ATOM_LEN..].copy_from_slice(&card.d[LANE_HEADER_LEN..]);
                 assert!(parse_atom_lane(lane, &wrong).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn systematic_pass_ends_on_the_first_card_with_enough_source_slots() {
+        for atoms in [1, 19, 20, 39, 40, 59, 60, 79, 80, 762, 4096] {
+            let encoder = StreamEncoder::new(&vec![0; atoms * ATOM_LEN - 1], 0).unwrap();
+            let frames = encoder.systematic_frames() as u16;
+            assert!((first_atom_id(frames - 1) as usize) < atoms);
+            assert!(first_atom_id(frames) as usize >= atoms);
+        }
+    }
+
+    #[test]
+    fn playback_preserves_every_deadline_through_transition_and_wrap() {
+        let encoder = StreamEncoder::new(&payload(12_182, 3), 2).unwrap();
+        let auto = encoder.playback();
+        assert_eq!(auto.opening_frames(), 39);
+        for (i, ticks) in [
+            (0, 0),
+            (3, 15),
+            (4, 21),
+            (16, 84),
+            (38, 199),
+            (39, 204),
+            (40, 211),
+            (43, 229),
+            (247, 1504),
+        ] {
+            assert!((auto.seconds_at(i) - f64::from(ticks) / 60.0).abs() < 1e-12);
+        }
+        assert_eq!(auto.frame_at(0.349), 3);
+        assert_eq!(auto.frame_at(0.35), 4);
+        assert_eq!(auto.frame_at(3.399), 38);
+        assert_eq!(auto.frame_at(3.4), 39);
+        assert_eq!(auto.frame_at(3.516), 39);
+        assert_eq!(auto.frame_at(3.517), 40);
+        assert_eq!(Playback::fixed(30.0).frame_at(1.0), 30);
+        assert_eq!(Playback::fixed(12.0).frame_at(1.0), 12);
+        for plan in [
+            auto,
+            Playback::fixed(15.0),
+            Playback::fixed(30.0),
+            StreamEncoder::new(&[7; 65_536], 0).unwrap().playback(),
+            StreamEncoder::new(&[8], 0).unwrap().playback(),
+        ] {
+            for index in 1..=65_550 {
+                let boundary = plan.seconds_at(index);
+                assert_eq!(plan.frame_at(boundary), index);
+                assert_eq!(plan.frame_at(boundary - 0.000_001), index - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_cameras_get_clean_exposures_during_both_passes() {
+        let playback = StreamEncoder::new(&payload(12_182, 3), 2)
+            .unwrap()
+            .playback();
+        // A full 33 ms exposure plus 20 ms of rolling readout must fit
+        // inside a single card. Sweep one camera period in 100 steps.
+        for fps in [6, 8, 10, 12, 15, 20, 24, 30] {
+            for pass in [0, playback.opening_frames()] {
+                for phase in 0..100 {
+                    let clean = (0..2 * fps)
+                        .filter(|&i| {
+                            let start = playback.seconds_at(pass)
+                                + (f64::from(i) + f64::from(phase) / 100.0) / f64::from(fps);
+                            playback.frame_at(start) == playback.frame_at(start + 0.053)
+                        })
+                        .count();
+                    assert!(clean >= 2, "{fps} fps, pass {pass}, phase {phase}: {clean}");
+                }
             }
         }
     }

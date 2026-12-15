@@ -265,7 +265,7 @@ public sealed class PetalFieldEvidence
 /// </para>
 /// <para>
 /// <see cref="Track"/> reads the next camera frame by following the pose of the previous one,
-/// which skips the finder search. A camera sees each shown frame two to four times:
+/// which skips the finder search. A camera can capture a recovery card several times:
 /// <see cref="FieldEvidence"/> keeps what one capture shows of the petal field, and
 /// <see cref="MergeFields"/> reads the field lanes from the average of several captures of one
 /// shown frame.

@@ -127,7 +127,7 @@ import {
 import { completeTriple, strongFinders } from "../src/petal/locate.js";
 import { renderPetalSquare } from "../src/petal/render.js";
 import { KANA_MEMORY, TURN_MEMORY } from "../src/petal/session.js";
-import { decideWindow, neighbours, turnKernels } from "../src/petal/turns.js";
+import { decideWindow, decodeTurnWord, extendTurnWord, neighbours, prepareTurnReader, turnKernels } from "../src/petal/turns.js";
 
 const STREAM_FIXTURE = new URL("../../../fixtures/petal/petal_stream_v6.json", import.meta.url);
 const CAPTURE_FIXTURE = new URL("../../../fixtures/petal/petal_captures_v6.json", import.meta.url);
@@ -720,6 +720,26 @@ test("fountain decoding tolerates loss and arbitrary reordering", () => {
 
 // ---------------------------------------------------------------- stream
 
+test("packed frame encoding matches individual atoms across word boundaries and padded tails", () => {
+  for (const length of [1, 16, 17, 63, 511, 512, 513, 12182, 65536]) {
+    const bytes = payload(length, 7);
+    const source = splitPayload(bytes);
+    const encoder = new PetalStreamEncoder(bytes, 1);
+    const crc = encoder.meta.crc;
+    bytes.fill(0);
+    const frames = [0, encoder.systematicFrames() - 1, 65535];
+    for (const frame of frames) {
+      const { fields, d } = encoder.laneData(frame);
+      const packets = fields.map((data, i) => parseAtomLane(fieldLane(i), data));
+      const rings = parseDLane(d);
+      if (rings.type === "atoms") packets.push(rings.packet);
+      for (const packet of packets) {
+        packet.atoms.forEach((atom, i) => assert.deepEqual(atom, encodeAtom(source, crc, packet.firstId + i)));
+      }
+    }
+  }
+});
+
 test("atom ids are contiguous across frames", () => {
   let expected = 0;
   for (let frame = 0; frame <= 70; frame += 1) {
@@ -1134,6 +1154,50 @@ test("turn lanes roundtrip and bind their header", () => {
   assert.throws(() => turnPacket({ tag: 7 }, 1, decoded.data), TypeError);
 });
 
+/** All physical carriers, including complete groups used for supplementary parity. */
+function physicalCarriers(petals, sector) {
+  const lit = carrierOrder(sector).filter((cell) => petals[cell]);
+  return lit.length < 360 ? [] : lit.slice(0, Math.min(424, lit.length & ~3));
+}
+
+test("turn extensions preserve the core and correct errors up to every punctured bound", () => {
+  const data = Uint8Array.from({ length: 68 }, (_, i) => i);
+  // The reference's full 16-byte suffix for each sector's whitening stream.
+  for (const [sector, suffix] of [[0, "61d402016991274bc76bd55e77e0b117"], [1, "05cadade05cb5f0b6b630849ec1e3cab"]]) {
+    const word = extendTurnWord(sector, encodeTurnLane(sector, data), 106);
+    assert.equal(hex(word.slice(90)), suffix);
+  }
+  const header = { tag: 71, frame: 65535 };
+  for (let sector = 0; sector < 4; sector += 1) {
+    const expected = turnData(header, sector, turnAtoms(sector));
+    const core = encodeTurnLane(sector, expected);
+    for (let r = 0; r <= 16; r += 1) {
+      const word = extendTurnWord(sector, core, 90 + r).slice();
+      assert.deepEqual(word.slice(0, 90), core);
+      const errors = (22 + r) >> 1;
+      const confidence = new Float64Array(word.length).fill(1);
+      for (let i = 40; i < 40 + errors; i += 1) word[i] ^= 0x5a;
+      const result = decodeTurnWord(sector, header, word, confidence);
+      assert.deepEqual(result, { data: expected, corrected: errors, erasures: 0 });
+      assert.equal(decodeTurnWord(sector, { ...header, frame: 0 }, word, confidence), null);
+    }
+  }
+});
+
+test("punctures are never counted as observations and bad parity cannot spoil a good core", () => {
+  const header = { tag: 5, frame: 7 };
+  const data = turnData(header, 0, turnAtoms(1));
+  const core = encodeTurnLane(0, data);
+  const word = extendTurnWord(0, core, 100);
+  const damaged = word.slice();
+  for (let i = 30; i < 48; i += 1) damaged[i] ^= 0x87;
+  const confidence = new Float64Array(word.length).fill(1);
+  confidence.fill(0, 30, 34);
+  assert.deepEqual(decodeTurnWord(0, header, damaged, confidence), { data, corrected: 18, erasures: 4 });
+  word.fill(0, 90);
+  assert.deepEqual(decodeTurnWord(0, header, word, confidence), { data, corrected: 0, erasures: 0 });
+});
+
 test("carriers show the codeword two bits at a time", () => {
   const fields = [0, 1, 2, 3].map((sector) =>
     encodeLane(fieldLane(sector), Uint8Array.from({ length: PETAL_LANES.F0.dataLen }, (_, b) => ((b * 13) & 0xff) ^ sector)),
@@ -1147,7 +1211,10 @@ test("carriers show the codeword two bits at a time", () => {
     assert.deepEqual(cells.turnWord(sector), word);
     const chosen = carriers(cells.petals, sector);
     chosen.forEach((cell, j) => assert.equal(cells.turns[cell], carrierPosition(word, j), `sector ${sector} carrier ${j}`));
-    carried += chosen.filter((cell) => cells.turns[cell] !== 0).length;
+    const physical = physicalCarriers(cells.petals, sector);
+    const full = extendTurnWord(sector, word, physical.length / 4);
+    physical.forEach((cell, j) => assert.equal(cells.turns[cell], carrierPosition(full, j)));
+    carried += physical.filter((cell) => cells.turns[cell] !== 0).length;
   });
   // dark petals and lit petals beyond the carriers stay unturned
   const turned = cells.turns.reduce((count, turn) => count + (turn !== 0 ? 1 : 0), 0);
@@ -1203,6 +1270,15 @@ test("neighbours hold every cell within 19 units in index order, in the cell's o
   }
 });
 
+test("turn reader setup reuses the same geometry and kernels across captures", () => {
+  prepareTurnReader();
+  const geometry = neighbours();
+  const kernels = turnKernels(0);
+  prepareTurnReader();
+  assert.equal(geometry, neighbours());
+  assert.equal(kernels, turnKernels(0));
+});
+
 test("templates hold a unit petal and kernels tell the turns apart", () => {
   assert.ok(turnTemplate(0, 0, 0) > 0.99);
   assert.ok(turnTemplate(0, 0, 6) < 0.05 && turnTemplate(0, 8.5, 0) < 0.01);
@@ -1233,6 +1309,10 @@ test("bilinear sampling interpolates between pixel centres", () => {
   assert.ok(Math.abs(image.sample(1.5, 0.5) - 100) < 1e-9);
   assert.ok(Math.abs(image.sample(1.0, 0.5) - 50) < 1e-9);
   assert.ok(Math.abs(image.sample(-5, 9)) < 1e-9);
+  const column = new PetalLuma(1, 2, Uint8Array.of(30, 50));
+  assert.equal(column.sample(3, 1.25), 45);
+  assert.equal(column.sample(0, 2), 50);
+  assert.ok(Number.isNaN(column.sample(Number.NaN, 1)));
 });
 
 test("strided planes drop the padding", () => {
@@ -1409,9 +1489,9 @@ test("the software renderer matches the reference renderer bit for bit", () => {
   // 700-byte stream (xorshift32 seed 2, kind 2): turned petals and katakana tiles included
   const stream = new PetalStreamEncoder(payload(700, 2), 2);
   for (const [frame, size, supersample, expected] of [
-    [0, 512, 2, 0xce046763],
-    [1, 300, 3, 0x45eed0f5],
-    [6, 777, 4, 0xe0e9e9d9],
+    [0, 512, 2, 0xa5fcb896],
+    [1, 300, 3, 0xc9c5e549],
+    [6, 777, 4, 0xb717f523],
   ]) {
     const image = renderPetalFrame(stream.cells(frame), { size, supersample });
     assert.deepEqual([image.width, image.height], [size, petalCardHeight(size)]);
@@ -1433,7 +1513,40 @@ test("the software renderer matches the reference renderer bit for bit", () => {
     return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
   };
   const square = renderPetalSquare(decodeSetupEncoder().cells(3), { size: 1024, supersample: 1 });
-  assert.equal(fnv(rgbOf(square)), "adb0106717c7be3c");
+  assert.equal(fnv(rgbOf(square)), "95c0c34395db902d");
+});
+
+test("scanline rasterization preserves every supersampling level at odd widths", () => {
+  const cells = new PetalFrameCells();
+  cells.petals.fill(1);
+  cells.dots.fill(1);
+  for (let i = 0; i < cells.turns.length; i += 1) cells.turns[i] = i % 4;
+  for (let i = 0; i < cells.kanaGlyphs.length; i += 1) {
+    cells.kanaGlyphs[i] = i % 16;
+    cells.kanaLight[i] = i % 2;
+  }
+  const palette = { background: [43, 37, 2], pink: [223, 115, 28], ice: [128, 223, 247] };
+  // RGBA checksums of the point-by-point format 6 renderer with every petal and dot lit.
+  const pins = [[1, 1, 0xe1776ba2], [87, 4, 0x4730f2b0], [251, 3, 0xe70a2c84], [273, 2, 0x390a2f54], [365, 1, 0xfbe10ac8]];
+  for (const [size, supersample, expected] of pins) {
+    assert.equal(crc32c(renderPetalFrame(cells, { size, supersample, palette }).data), expected);
+  }
+});
+
+test("cached vector marks keep the original turn and never share custom colours", () => {
+  const cells = new PetalFrameCells();
+  cells.petals[0] = 1;
+  cells.dots[0] = 1;
+  const first = petalDrawList(cells);
+  assert.ok(Object.isFrozen(first.petals[0]) && Object.isFrozen(first.dots[0]));
+  assert.equal(petalDrawList(cells).petals[0], first.petals[0]);
+  cells.turns[0] = 1;
+  const turned = petalDrawList(cells);
+  assert.equal(turned.dots[0], first.dots[0]);
+  assert.equal(turned.petals[0].angle - first.petals[0].angle, turnAngle(1));
+  const custom = petalDrawList(cells, { palette: { pink: [22, 33, 44] } });
+  assert.deepEqual(custom.dots[0].fill, [22, 33, 44]);
+  assert.equal(petalDrawList(cells).dots[0].fill, PETAL_PALETTE.pink);
 });
 
 test("the draw list reproduces the software renderer's geometry", () => {
@@ -1572,6 +1685,12 @@ test("components are labelled with the correct geometry", () => {
   assert.deepEqual([big.minX, big.maxX, big.minY, big.maxY], [2, 5, 1, 3]);
   assert.ok(Math.abs(big.sumX / big.area - 4) < 1e-9 && Math.abs(big.sumY / big.area - 2.5) < 1e-9);
   assert.deepEqual(blossoms(components), []);
+});
+
+test("bridged components retain raster order and combine all earlier labels", () => {
+  const mask = ["1010101", "1011101", "1111101", "0000000", "1110000"].join("");
+  const components = labelComponents(Array.from(mask, Number), 7, 5);
+  assert.deepEqual(components.map((entry) => [entry.minX, entry.minY, entry.area]), [[0, 0, 12], [6, 0, 3], [0, 4, 3]]);
 });
 
 test("finder quads are ordered clockwise from the top left", () => {
@@ -2402,9 +2521,10 @@ test("a clean render reads every turn lane and skips what it is told", () => {
   assert.ok(turns[2] === null && turns[3] !== null);
   // the diagnostics see every carrier of the four sectors, each at its drawn turn
   const observed = observedTurns(image, decoded);
-  assert.equal(observed.carriers.length, 4 * PETAL_TURNS.carriers);
-  assert.ok(PETAL_TURNS.blurs.includes(observed.blur));
   const drawn = encoder.cells(6);
+  const expected = [0, 1, 2, 3].flatMap((sector) => physicalCarriers(drawn.petals, sector));
+  assert.deepEqual(observed.carriers.map(({ cell }) => cell), expected);
+  assert.ok(PETAL_TURNS.blurs.includes(observed.blur));
   assert.ok(observed.carriers.every(({ cell, position, lead }) => drawn.turns[cell] === position && lead > 0));
   const none = new PetalDecodedFrame(decoded.pose, decoded.rotation, decoded.mirrored, decoded.d, [null, null, null, null], null);
   assert.equal(observedTurns(image, none), null);
@@ -2451,8 +2571,8 @@ test("turned cards render exactly as the reference renders them", () => {
   const encoder = turnStream();
   const plain = encoder.cells(3);
   for (const [cells, expected] of [
-    [encoder.cells(6), 0x1294bbac],
-    [encoder.cells(9), 0x21417a77],
+    [encoder.cells(6), 0x1481a48f],
+    [encoder.cells(9), 0xa0364fa1],
     [new PetalFrameCells(plain.dots, plain.petals), 0x86a15df2],
   ]) {
     assert.equal(crc32c(rgbOf(renderPetalFrame(cells, { size: 768, supersample: 2 }))), expected);
@@ -2552,7 +2672,8 @@ test("a turn lane is tried once per shown frame", () => {
 });
 
 test("tries that read nothing back off", () => {
-  const encoder = new PetalStreamEncoder(payload(3000, 3), 2);
+  // Keep the receive in progress for the whole back-off sequence.
+  const encoder = new PetalStreamEncoder(payload(24000, 3), 2);
   const camera = (source, seed) => cameraCapture(source, { width: 640, height: 480, rotationDeg: 12, seed });
   // unturned petals: every field lane reads, no turn lane ever does
   const unturned = (frame) => {
@@ -2627,6 +2748,83 @@ test("a slow decoder leaves the turn lanes to the next capture", () => {
   assert.equal(session.stats().spareTurns, 0);
 });
 
+test("three steady capture intervals grant spare time only while tracking", () => {
+  const session = new PetalScanSession();
+  const budgets = (times) => times.map((ms) => session._captureBudget(ms, true));
+  const base = 1000 / 30;
+  assert.deepEqual(budgets([0, 100, 200, 300]), [base, base, 90, 95]);
+  assert.deepEqual(budgets([402, 512, 612]), [93, 91.8, 90]);
+  assert.equal(session._captureBudget(712, false), base);
+  assert.equal(session._captureBudget(812, true), 95);
+  session.reset();
+  assert.deepEqual(budgets([912, 1012, 1112, 1212]), [base, base, 90, 95]);
+  assert.deepEqual(budgets([1212, 1312, 1412, 1512]), [base, base, 90, 95]);
+  assert.deepEqual(budgets([2013, 2213, 2413, 2613]), [base, base, 180, 180]);
+});
+
+test("tracked slow cameras use consecutive gaps and can read turns on alternate captures", () => {
+  const encoder = new PetalStreamEncoder(payload(12182, 3), 2);
+  const images = Array.from({ length: 8 }, (_, i) => cardLuma(encoder.cells(i), 512, 2));
+  const read = (session, times) => times.map((ms, i) => {
+    const outcome = session.push(images[i], ms);
+    assert.equal(outcome.kana, "P0K0P1K1");
+    return outcome.turned;
+  });
+  const slow = costed(a55Cost);
+  assert.deepEqual(read(slow, [0, 200, 400, 600, 800, 833, 1033, 1233]),
+    ["", "", "0123", "0123", "0123", "", "", "0123"]);
+  assert.equal(slow.stats().spareTurns, 4);
+  slow.reset();
+  assert.deepEqual(read(slow, [1433, 1633, 1833]), ["", "", "0123"]);
+  const alternate = costed(a55Cost);
+  assert.deepEqual(read(alternate, [0, 100, 200, 300, 400, 500, 600, 700]),
+    ["", "", "0123", "", "0123", "", "0123", ""]);
+  assert.equal(alternate.stats().spareTurns, 3);
+  // A 47.5 ms base read leaves room for supplementary parity only after
+  // the third steady gap. The first turn estimate is twice the base cost.
+  const loaded = { ...a55, bands: 16.5, turns: 90 };
+  const steady = costed((work) => loaded[work.kind] * (work.count ?? 1));
+  assert.deepEqual(read(steady, [0, 100, 200, 300, 400, 500]),
+    ["", "", "", "0123", "", "0123"]);
+  // A long pause or backwards timestamp requires two fresh gaps.
+  assert.deepEqual(read(costed(a55Cost), [0, 200, 701, 901, 1101, 1000, 1200, 1400]),
+    ["", "", "", "", "0123", "", "", "0123"]);
+  // A 400 ms gap grants no more time than 200 ms. The initial 273 ms
+  // estimate exceeds even the 1.5x limit when the budget is 180 ms.
+  const capped = costed((work) => work.kind === "bands" ? 0 : 91);
+  assert.deepEqual(read(capped, [0, 400, 800]), ["", "", ""]);
+  // Each bound on occasional reads applies independently at a 90 ms budget.
+  for (const [track, turns, expected] of [[40, 100, ""], [50, 85, ""], [45, 90, "0123"]]) {
+    const costs = { search: 10, bands: 0, track, turns };
+    const model = costed((work) => costs[work.kind]);
+    assert.deepEqual(read(model, [0, 100, 200]), ["0123", "", expected]);
+  }
+  // A full search gets the baseline even after two long gaps.
+  const lost = costed((work) => work.kind === "bands" ? 0 : 30);
+  assert.deepEqual(read(lost, [0, 200]), ["", ""]);
+  const reacquired = lost.push(cardLuma(encoder.cells(2), 768, 2), 400);
+  assert.equal(lost.stats().tracked, 1);
+  assert.deepEqual([reacquired.kana, reacquired.turned], ["P0K0P1K1", ""]);
+});
+
+test("verification skips remaining layers but preserves merge and completion checks", () => {
+  for (const length of [160, 400]) {
+    const data = payload(length, 3);
+    const encoder = new PetalStreamEncoder(data, 2);
+    const image = cardLuma(encoder.cells(0), 512, 2);
+    const session = costed(() => 0);
+    const outcome = session.push(image, 0);
+    assert.deepEqual(outcome.completed?.payload, data);
+    assert.equal(outcome.phase, "complete");
+    assert.equal(outcome.kana, length === 160 ? "" : "P0K0P1K1");
+    assert.equal(outcome.turned, "");
+    assert.equal(session._held.length, 1, "field merge state is still updated");
+    assert.equal(session.push(image, 100).completed, null);
+    assert.equal(session.stats().kanaTries, length === 160 ? 0 : 2);
+    assert.equal(session.stats().turnTries, 0);
+  }
+});
+
 test("the last turn try tells whether a capture has time to spare", () => {
   const encoder = new PetalStreamEncoder(payload(3000, 3), 2);
   const costs = { search: 4, track: 4, merge: 0, bands: 3, turns: 30 };
@@ -2649,7 +2847,8 @@ test("the last turn try tells whether a capture has time to spare", () => {
 });
 
 test("band tries that read nothing back off and leave the capture to the turn lanes", () => {
-  const encoder = new PetalStreamEncoder(payload(3000, 3), 2);
+  // Keep the receive in progress for the whole back-off sequence.
+  const encoder = new PetalStreamEncoder(payload(24000, 3), 2);
   // bare squares: every field lane reads, no band is in view
   const session = new PetalScanSession();
   const triedAt = [];
@@ -3260,9 +3459,9 @@ test("golden tracks follow the pose into the next frame", (t) => {
     const kana = readKanaLanes(pair.name, next, followed, pair);
     t.diagnostic(`${pair.name}: tracked lanes ${lanes} in ${elapsed.toFixed(1)} ms, turn lanes ${turned || "-"}, kana lanes ${kana || "-"}`);
     // a scan session that saw the first frame reads the second by tracking, turn lanes included
-    // (the two frames show different shown frames)
+    // The fast decoder has time to attempt turns alongside the new kana recoveries.
     assert.notEqual(pair.from_frame, pair.to_frame);
-    const session = new PetalScanSession();
+    const session = costed(() => 0);
     session.push(captureLuma(pair, "from_luma_zlib_base64"), 0);
     const outcome = session.push(next, 125);
     assert.equal(outcome.lanes, pair.reference_tracked, pair.name);
@@ -3357,9 +3556,8 @@ test("a scan session reads the recorded lanes of every golden capture", () => {
 
 test("the golden turn lanes cover the cameras the spec names", () => {
   const turned = Object.fromEntries(captureFixture.captures.map((capture) => [capture.name, capture.reference_turned]));
-  // the sharp cameras, the mirrored, covered and cut-off captures read every turn lane; the
-  // over-exposed capture and the older upright camera read some; the soft, blurred, veiled and
-  // distorted captures read none
+  // The older upright camera recovers all four turn lanes. Glare and veiling
+  // leave some sectors readable, while extreme blur hides the rotations.
   for (const name of [
     "clean-512",
     "modern-720p-rotated",
@@ -3371,9 +3569,10 @@ test("the golden turn lanes cover the cameras the spec names", () => {
   ]) {
     assert.equal(turned[name], "0123", name);
   }
-  assert.equal(turned["overexposed-540p"], "2");
-  assert.equal(turned["upright-legacy-720p"], "123");
-  for (const name of ["legacy-540p-tilted", "soft-480p-blur1.9", "small-480p", "veiled-720p", "barrel-480p", "upright-soft-720p", "upright-480p"]) {
+  assert.equal(turned["overexposed-540p"], "023");
+  assert.equal(turned["veiled-720p"], "2");
+  assert.equal(turned["upright-legacy-720p"], "0123");
+  for (const name of ["legacy-540p-tilted", "soft-480p-blur1.9", "small-480p", "barrel-480p", "upright-soft-720p", "upright-480p"]) {
     assert.equal(turned[name], "", name);
   }
   for (const pair of captureFixture.tracks) assert.equal(pair.reference_turned, "0123", pair.name);
@@ -3381,7 +3580,7 @@ test("the golden turn lanes cover the cameras the spec names", () => {
   const capture = namedCapture("shadow-band-540p");
   const image = captureLuma(capture);
   const corrected = readTurns(image, decodePetalFrame(image)).map((result) => result.corrected);
-  assert.deepEqual(corrected, [6, 6, 1, 6]);
+  assert.deepEqual(corrected, [7, 5, 1, 8]);
 });
 
 test("the golden kana lanes cover the cameras the spec names", () => {
@@ -3393,7 +3592,7 @@ test("the golden kana lanes cover the cameras the spec names", () => {
     assert.equal(kana[name], "P0K0P1K1", name);
   }
   assert.equal(kana["upright-480p"], "P0P1K1");
-  assert.equal(kana["soft-480p-blur1.9"], "P0");
+  assert.equal(kana["soft-480p-blur1.9"], "P0P1");
   assert.deepEqual(
     captureFixture.captures.filter((capture) => capture.must_kana !== "").map((capture) => [capture.name, capture.must_kana]),
     [
@@ -3405,7 +3604,7 @@ test("the golden kana lanes cover the cameras the spec names", () => {
   for (const name of ["modern-720p-rotated", "legacy-540p-tilted", "overexposed-540p", "cut-corner-720p"]) {
     assert.ok(kana[name] !== "" && kana[name] !== "P0K0P1K1", name);
   }
-  for (const pair of captureFixture.tracks) assert.equal(pair.reference_kana, "", pair.name);
+  assert.deepEqual(captureFixture.tracks.map((pair) => pair.reference_kana), ["P0P1K1", "P1"]);
 });
 
 test("negative captures are rejected", () => {
@@ -3554,6 +3753,50 @@ test("the canvas shares one colour per ring and mirrored pair of dark glyph rows
   assert.equal(strokes[9], "rgb(255, 180, 200)");
 });
 
+test("native path batches preserve every canvas command and keep one fill per colour", () => {
+  const list = petalDrawList(new PetalStreamEncoder(payload(300, 8), 1).cells(3));
+  const expected = recordingContext();
+  drawPetalFrame(expected, list);
+  let batches = 0;
+  class Path {
+    constructor() {
+      Object.assign(this, recordingContext());
+    }
+    addPath(path) {
+      const marks = path.calls.filter(([name]) => name === "closePath").length;
+      assert.ok(marks > 0 && marks <= 8);
+      batches += 1;
+      this.calls.push(...path.calls);
+    }
+  }
+  class CanvasContext {
+    constructor() {
+      Object.assign(this, recordingContext());
+      this.fill = (path) => {
+        if (path) this.calls.push(["beginPath"], ...path.calls);
+        this.calls.push(["fill"]);
+      };
+    }
+  }
+  const saved = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    globalThis.Path2D = Path;
+    globalThis.CanvasRenderingContext2D = CanvasContext;
+    globalThis.OffscreenCanvasRenderingContext2D = class extends CanvasContext {};
+    for (const context of [new CanvasContext(), new globalThis.OffscreenCanvasRenderingContext2D(), recordingContext()]) {
+      batches = 0;
+      drawPetalFrame(context, list);
+      assert.equal(batches > 0, context instanceof CanvasContext);
+      assert.deepEqual(context.calls, expected.calls);
+    }
+  } finally {
+    for (const name of ["Path2D", "CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"]) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+  }
+});
+
 test("the stream player draws frames on animation ticks", () => {
   const encoder = new PetalStreamEncoder(payload(300, 9), 1);
   const context = recordingContext();
@@ -3581,18 +3824,126 @@ test("the stream player draws frames on animation ticks", () => {
   player.drawFrame(70000);
   assert.equal(player.frame, 70000 % 65536);
   assert.throws(() => new PetalStreamPlayer({ encoder: {}, context }), TypeError);
-  // the default rate is 12 frames per second: frame 1 starts after 83.3 ms
+});
+
+test("the automatic player switches once, resumes at the current rate and wraps its counter", () => {
+  const encoder = new PetalStreamEncoder(payload(12182, 5), 2);
+  assert.equal(encoder.systematicFrames(), 39);
+  const context = recordingContext();
+  const shown = [];
+  let tick;
+  const player = new PetalStreamPlayer({
+    encoder, context, startFrame: 65534,
+    requestAnimationFrame: (callback) => { tick = callback; return 0; },
+    cancelAnimationFrame: () => { tick = null; },
+    onFrame: (frame) => shown.push(frame),
+  });
+  player.start();
+  const at = (ticks) => ticks * 1000 / 60;
+  // Pause five ticks into the six-tick fourth card.
+  for (const t of [0, 4, 5, 10, 15, 20]) tick(at(t));
+  assert.deepEqual(shown, [65534, 65535, 0, 1]);
+  player.stop();
+  player.start();
+  for (const t of [0, 1, 5, 6, 179, 183, 184, 190, 191]) tick(10000 + at(t));
+  assert.deepEqual(shown, [65534, 65535, 0, 1, 2, 3, 36, 37, 38]);
+  player.stop();
+  player.start();
+  for (const t of [0, 5, 6]) tick(22000 + at(t));
+  assert.deepEqual(shown.slice(-2), [38, 39]);
+  player.stop();
+});
+
+test("a one-frame pass slows after five ticks and explicit rates stay fixed", () => {
+  const encoder = new PetalStreamEncoder(payload(1, 9), 1);
+  const context = recordingContext();
+  const play = (options) => {
+    const ticks = [];
+    const player = new PetalStreamPlayer({
+      encoder, context, ...options,
+      requestAnimationFrame: (callback) => ticks.push(callback),
+    });
+    player.start();
+    const drawn = [0, 33, 34, 50, 83, 84, 100, 116, 117, 167, 534].map((time) => {
+      ticks.shift()(time);
+      return player.frame;
+    });
+    player.stop();
+    return drawn;
+  };
+  assert.deepEqual(play({}), [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 5]);
+  assert.deepEqual(play({ fps: 30 }), [0, 0, 1, 1, 2, 2, 3, 3, 3, 5, 16]);
+  assert.deepEqual(play({ fps: 20 }), [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 10]);
+  assert.deepEqual(play({ fps: 10 }), [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 5]);
+  const fixed = [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 6];
+  assert.deepEqual(play({ fps: 12 }), fixed);
+  assert.deepEqual(play({ encoder: { cells: (frame) => encoder.cells(frame) } }), fixed);
+  assert.throws(() => play({ encoder: { cells: () => null, systematicFrames: () => -1 } }), TypeError);
+});
+
+test("the player extends every fourth card across the transition and counter wrap", () => {
+  const encoder = new PetalStreamEncoder(payload(12182, 5), 2);
+  const context = recordingContext();
   const ticks = [];
   const drawn = [];
   const defaults = new PetalStreamPlayer({ encoder, context, requestAnimationFrame: (callback) => ticks.push(callback), onFrame: (frame) => drawn.push(frame) });
   defaults.start();
-  for (const time of [0, 83, 84, 167]) ticks.shift()(time);
-  assert.deepEqual(drawn, [0, 1, 2]);
+  const origin = 9876543.2;
+  const deadlineAt = (i) => {
+    const n = Math.min(i, 39);
+    return origin + (5 * n + 6 * (i - n) + Math.floor(i / 4)) * 1000 / 60;
+  };
+  assert.equal(deadlineAt(39), origin + 3400);
+  assert.equal(deadlineAt(247), origin + 1504 * 1000 / 60);
+  for (let i = 0; i <= 42; i += 1) {
+    const deadline = deadlineAt(i);
+    if (i > 0) {
+      ticks.shift()(deadline - 0.002);
+      assert.equal(defaults.frame, i - 1);
+      ticks.shift()(deadline - 0.0001);
+      assert.equal(defaults.frame, i);
+    }
+    ticks.shift()(deadline);
+    assert.equal(defaults.frame, i);
+  }
+  assert.deepEqual(drawn, Array.from({ length: 43 }, (_, i) => i));
+  for (const i of [247, 65536, 65537, 65540]) {
+    ticks.shift()(deadlineAt(i) - 0.002);
+    assert.equal(defaults.frame, (i - 1) % 65536);
+    ticks.shift()(deadlineAt(i));
+    assert.equal(defaults.frame, i % 65536);
+  }
   defaults.stop();
 });
 
+test("a 5 fps camera sees every beacon sector at each recovery sampling phase", () => {
+  const encoder = new PetalStreamEncoder(payload(12182, 5), 2);
+  const context = recordingContext();
+  let tick;
+  const player = new PetalStreamPlayer({
+    encoder, context,
+    requestAnimationFrame: (callback) => { tick = callback; },
+  });
+  player.start();
+  // Record a full set of 12 possible offsets relative to a 60 Hz display.
+  // Each phase samples 16 times, with a 12-tick gap between captures.
+  const phases = Array.from({ length: 12 }, () => []);
+  tick(0);
+  for (let elapsed = 0; elapsed < 16 * 12; elapsed += 1) {
+    tick((204 + elapsed) * 1000 / 60);
+    phases[elapsed % 12].push(player.frame);
+    context.calls.length = 0;
+  }
+  player.stop();
+  for (const frames of phases) {
+    assert.equal(new Set(frames.map(fieldBeaconSector)).size, 4);
+    const advances = frames.slice(1).map((frame, i) => frame - frames[i]);
+    assert.deepEqual(new Set(advances), new Set([1, 2]), "the camera samples both odd and even counters");
+  }
+});
+
 test("the camera scanner reads a stream from video frames", async () => {
-  const data = payload(260, 12);
+  const data = payload(400, 12);
   const encoder = new PetalStreamEncoder(data, 4);
   const frames = [];
   for (let frame = 0; frame < 6; frame += 1) frames.push(renderPetalFrame(encoder.cells(frame), { size: 320, supersample: 2 }));
@@ -3691,6 +4042,113 @@ test("the camera scanner downsizes large frames and tolerates frames without dat
   scanner.stop();
   assert.ok(!scanner.scanning);
   assert.throws(() => new PetalCameraScanner({}), TypeError);
+});
+
+test("the scanner samples a ready first exposure before waiting for the next camera callback", async () => {
+  const paints = [];
+  const exposures = [];
+  const video = {
+    videoWidth: 64, videoHeight: 64, paused: true, readyState: 0,
+    play() { this.paused = false; this.readyState = 2; },
+    requestVideoFrameCallback: (callback) => exposures.push(callback),
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: 1 }),
+  };
+  const context = {
+    drawImage() {},
+    getImageData: () => ({ data: new Uint8ClampedArray(64 * 64 * 4) }),
+  };
+  const scanner = new PetalCameraScanner({
+    stream: {}, video,
+    createCanvas: (width, height) => ({ width, height, getContext: () => context }),
+    requestAnimationFrame: (callback) => paints.push(callback),
+    cancelAnimationFrame: () => paints.pop(),
+  });
+  await scanner.start();
+  assert.equal(exposures.length, 0);
+  scanner.stop();
+  assert.equal(paints.length, 0, "the pending first read can be cancelled");
+  await scanner.start();
+  paints.shift()(16);
+  assert.equal(scanner.session.stats().frames, 1);
+  assert.equal(paints.length, 0);
+  exposures.shift()(350);
+  assert.equal(scanner.session.stats().frames, 2, "native frame callbacks always win over playback statistics");
+  assert.equal(exposures.length, 1);
+  scanner.stop();
+});
+
+test("animation polling skips repeat readbacks but still allows deferred turns and manual scans", async () => {
+  const frame = renderPetalFrame(new PetalStreamEncoder(payload(3000, 3), 2).cells(0), { size: 512, supersample: 2 });
+  let count = 1;
+  let reads = 0;
+  let tick;
+  const video = {
+    videoWidth: frame.width, videoHeight: frame.height,
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: count }),
+  };
+  const context = {
+    drawImage() {},
+    getImageData: () => { reads += 1; return frame; },
+  };
+  const session = costed(a55Cost);
+  const scanner = new PetalCameraScanner({
+    video, session,
+    createCanvas: (width, height) => ({ width, height, getContext: () => context }),
+    requestAnimationFrame: (callback) => { tick = callback; },
+    now: () => 0,
+  });
+  await scanner.start();
+  tick(0);
+  assert.equal(session.stats().turnTries, 0);
+  for (let i = 1; i < 12; i += 1) tick(i * 1000 / 60);
+  assert.equal(reads, 2, "one retry for the deferred turns");
+  assert.equal(session.stats().turnLanes, 4);
+  count += 1;
+  for (let i = 12; i < 24; i += 1) tick(i * 1000 / 60);
+  assert.equal(reads, 3, "one read for a new exposure of the same card");
+  scanner.scanFrame();
+  assert.equal(reads, 4, "explicit reads always run");
+  scanner.stop();
+  await scanner.start();
+  tick(400);
+  assert.equal(reads, 5, "restarting clears the last observed count");
+  count = 0;
+  tick(417);
+  tick(433);
+  video.getVideoPlaybackQuality = () => { throw new Error("unavailable"); };
+  tick(450);
+  assert.equal(reads, 8, "missing playback statistics do not prevent scanning");
+  scanner.stop();
+});
+
+test("animation polling recovers when playback statistics freeze on a nonzero count", async () => {
+  const data = payload(160, 12);
+  const frame = renderPetalFrame(new PetalStreamEncoder(data, 4).cells(0), { size: 320, supersample: 2 });
+  let current = { data: new Uint8ClampedArray(frame.data.length) };
+  let tick;
+  let completed;
+  const context = { drawImage() {}, getImageData: () => current };
+  const scanner = new PetalCameraScanner({
+    video: {
+      videoWidth: frame.width, videoHeight: frame.height,
+      getVideoPlaybackQuality: () => ({ totalVideoFrames: 7 }),
+    },
+    createCanvas: (width, height) => ({ width, height, getContext: () => context }),
+    requestAnimationFrame: (callback) => { tick = callback; },
+    onComplete: (result) => { completed = result; },
+  });
+  await scanner.start();
+  tick(0);
+  tick(PETAL_TRACK_WINDOW_MS - 1);
+  assert.equal(scanner.session.stats().frames, 1);
+  tick(PETAL_TRACK_WINDOW_MS);
+  assert.equal(scanner.session.stats().frames, 2);
+  current = frame;
+  tick(2 * PETAL_TRACK_WINDOW_MS - 1);
+  assert.equal(scanner.session.stats().frames, 2);
+  tick(2 * PETAL_TRACK_WINDOW_MS);
+  assert.deepEqual(completed?.payload, data);
+  assert.ok(!scanner.scanning);
 });
 
 test("stopping the camera scanner while playback starts wins", async () => {

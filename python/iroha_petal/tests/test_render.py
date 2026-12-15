@@ -196,6 +196,44 @@ def literal_pixel(
 
 
 class RenderTest(unittest.TestCase):
+    def test_channel_averaging_matches_scalar_rounding_for_every_sample_sum(self) -> None:
+        from iroha_petal.render import _resolve_rgb
+
+        tables = [bytes(range(256)), bytes(reversed(range(256))), bytes((19,)) * 256]
+        for s in range(1, 5):
+            count = s * s
+            # One pixel for every possible channel sum, including carry boundaries.
+            width = 255 * count + 1
+            samples = bytearray(width * count)
+            expected = bytearray()
+            for x in range(width):
+                for j in range(count):
+                    at = (j // s) * width * s + x * s + j % s
+                    samples[at] = min(255, max(0, x - 255 * j))
+                red = (x + count // 2) // count
+                green = (255 * count - x + count // 2) // count
+                expected.extend((red, green, 19))
+            self.assertEqual(_resolve_rgb(samples, tables, width, 1, s), expected)
+
+    def test_static_grid_cache_does_not_keep_payload_or_palette(self) -> None:
+        from iroha_petal.render import _fixed_layer, _petal_masks
+
+        _fixed_layer.cache_clear()
+        _petal_masks.cache_clear()
+        first = cells(3)
+        second = cells(8)
+        options = RenderOptions(size=192, supersample=2)
+        original = render_frame(first, options)
+        tinted = RenderOptions(size=192, supersample=2, palette=Palette(pink=(240, 32, 50)))
+        different = render_frame(second, tinted)
+        self.assertEqual(_fixed_layer.cache_info().hits, 1)
+        self.assertEqual(_petal_masks.cache_info().hits, 1)
+        self.assertNotEqual(original.data, different.data)
+        self.assertEqual(original.data, render_frame(first, options).data)
+        _fixed_layer.cache_clear()
+        _petal_masks.cache_clear()
+        self.assertEqual(different.data, render_frame(second, tinted).data)
+
     def test_finders_are_solid_blossoms_and_corners_are_otherwise_black(self) -> None:
         image = render_square(cells(1), RenderOptions(size=256, supersample=2))
 
@@ -284,9 +322,9 @@ class RenderTest(unittest.TestCase):
         # 700-byte stream (turned petals and katakana tiles included)
         encoder = StreamEncoder(payload(700, 2), 2)
         for frame, size, s, crc in (
-            (0, 512, 2, 0xCE046763),
-            (1, 300, 3, 0x45EED0F5),
-            (6, 777, 4, 0xE0E9E9D9),
+            (0, 512, 2, 0xA5FCB896),
+            (1, 300, 3, 0xC9C5E549),
+            (6, 777, 4, 0xB717F523),
         ):
             rgb = render_frame(encoder.cells(frame), RenderOptions(size=size, supersample=s))
             self.assertEqual((rgb.width, rgb.height), (size, card_height_px(size)))

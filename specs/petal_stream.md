@@ -21,11 +21,11 @@ locates the code; the bands carry data too:
 | Mark | What it is | Role |
 | --- | --- | --- |
 | **Sakura finders** | Four solid five-petal blossoms in the canvas corners | Locate the code in a camera frame and give the perspective; any three suffice when a thumb, a glare or the frame edge hides one. |
-| **Petal field** | 3,376 petals on 34 concentric bands, each lit or dark, and turned | One bit per petal, in four sectors (lanes `F0`–`F3`). On top of each sector, the first 360 of its lit petals are turned by 0°, 45°, 90° or 135° about their centres: two more bits each, one *turn lane* per sector (`T0`–`T3`). Petals inside the SORA `天` are drawn white, the others pink, over a faint `天`, so the character shows through the storm. |
+| **Petal field** | 3,376 petals on 34 concentric bands, each lit or dark, and turned | One bit per petal, in four sectors (lanes `F0`–`F3`). On top of each sector, 360 to 424 lit petals can be turned by 0°, 45°, 90° or 135° about their centres: two more bits each, one *turn lane* per sector (`T0`–`T3`). Petals inside the SORA `天` are drawn white, the others pink, over a faint `天`, so the character shows through the storm. |
 | **Three dotted rings** | 88, 100 and 108 dot slots at radii 405, 440 and 475 | Which slots are lit carries 240 bits (lane `D`). Fixed *gates* at 3, 6 and 9 o'clock (none at 12) are always lit. |
 | **Katakana bands** | 306 tiles above the square and 306 below it, each a rounded square showing one of sixteen katakana, light or dark | Eight tiles of each band are pilots with fixed symbols. Each of the other 298 shows one bit as its polarity (lanes `P0` above, `P1` below) and four bits as its katakana (lanes `K0`, `K1`). The bands lie in the part of an upright phone's camera frame that the square leaves unused. |
 
-Each lane is exactly one Reed–Solomon codeword over GF(256), so the lanes fail independently:
+Each lane has its own Reed–Solomon protection over GF(256). Turn lanes carry additional parity when their sector has enough lit petals.
 
 * lane `D` (big isolated dots) is the most robust: it survives defocus of 4 px at 720p and carries
   a beacon every fourth frame.
@@ -232,7 +232,7 @@ with `n = 9` (§2.1). The two bands mirror each other in colour. The gutters bet
   most significant bit first.
 * **Lanes `F0`–`F3`**, 105 bytes each: bit `b` of lane `Fs` is `1` iff cell `b` of sector `s`'s bit
   order is lit. Byte `j` holds bits `8j … 8j+7`, most significant bit first.
-* **Lanes `T0`–`T3`**, 90 bytes each: see §3.3.
+* **Lanes `T0`–`T3`**, 90 to 106 bytes each, as specified in §3.3.
 * **Lanes `P0`, `P1`** (polarity), 37 bytes each: bit `b` (`0 … 295`) of band `n`'s lane is `1` iff
   data tile `b` of band `n` is light; data tiles 296 and 297 are always light. Byte `j` holds bits
   `8j … 8j+7`, most significant bit first.
@@ -242,13 +242,13 @@ with `n = 9` (§2.1). The two bands mirror each other in colour. The gutters bet
 
 ### 3.2 Codewords
 
-The transmitted bytes of a lane are `RS(data ‖ parity) XOR whitening`.
+The transmitted bytes of a lane are `(data ‖ parity) XOR whitening`. Turn lanes extend the core codeword as specified in §3.3.
 
 | Lane | Codeword | Data | Parity | Corrects |
 | --- | --- | --- | --- | --- |
 | `D` | 30 B | 19 B | 11 B | 5 wrong bytes, or 11 erased |
 | `F0`–`F3` | 105 B | 83 B | 22 B | 11 wrong bytes, or 22 erased |
-| `T0`–`T3` | 90 B | 68 B | 22 B | 11 wrong bytes, or 22 erased |
+| `T0`–`T3` | 90 + r B | 68 B | 22 + r B | ⌊(22 + r)/2⌋ wrong bytes, or 22 + r erased |
 | `P0`, `P1` | 37 B | 20 B | 17 B | 8 wrong bytes, or 17 erased |
 | `K0`, `K1` | 149 B | 116 B | 33 B | 16 wrong bytes, or 33 erased |
 
@@ -276,16 +276,34 @@ turn lane on top of it uses them:
   order) shuffled by Fisher–Yates with xorshift32 seeded `0x4F524430 + s` ("ORD0" … "ORD3"): for `i`
   from 839 down to 1, positions `i` and `next_u32() mod (i + 1)` swap, where `next_u32()` is the
   state after an update (§3.2). The orders are in the fixture.
-* **Carriers.** The carriers of sector `s` are the first 360 lit cells (per lane `Fs`) in its carrier
-  order. A sector with fewer than 360 lit cells (about one sector in 60 000) has no carriers and no
-  turn lane.
-* **Turns.** Carrier `j` (`0 … 359`) shows bits `2j` and `2j + 1` of the transmitted turn codeword
+* **Carriers.** Count the lit cells `N` in the shuffled list. A sector with fewer than
+  360 lit cells has no turn lane. Otherwise the first 360 carry the core, and the next
+  `4r` carry extra parity where `r = min(16, ⌊N / 4⌋ − 90)`. The reader knows this count
+  from the corrected field word. Partial bytes are never drawn.
+* **Turns.** Carrier `j` (`0 ≤ j < 360 + 4r`) shows bits `2j` and `2j + 1` of the transmitted turn codeword
   (byte `⌊j/4⌋`, most significant bits first) as a two-bit label `L`. Its *turn position* is
   `p = L ^ (L >> 1)` (so `L` is the Gray code of `p`: neighbouring turns differ in one bit, 135° and
   0° included), and its petal is turned clockwise by `π·p/4` (0°, 45°, 90° or 135°) from its outward
   direction. Every other petal is unturned.
-* **Codeword.** The turn lane is one Reed–Solomon codeword of 90 bytes, 68 data and 22 parity
-  (§3.2), XOR-whitened with the sequence `Ts`; its data layout is in §5.3.
+* **Core.** Apply RS(90, 68) to the four atoms and their check (§5.3). The core
+  always contains 22 parity bytes. The lane word APIs and fixture field `turn_words`
+  describe these 90 bytes after whitening.
+* **Supplementary parity.** Before whitening, let `c` be the 90-byte core.
+  For `0 ≤ i < 90` set `xᵢ = α^(105−i)` and `Dᵢ = ∏_{j=0}^{15} (xᵢ XOR α^j)`.
+  Every factor is nonzero. Encode the 68 bytes `cᵢ / Dᵢ` with RS(106, 68), using
+  the same field and first root as §3.2. Call this word `w`. Transmit
+  `c ‖ w[90..90+r]` (exclusive upper bound), XORed with the first `90+r`
+  bytes of the sector's continuous whitening sequence. Each group of four spare
+  petals carries one extra byte, up to 16 extra bytes per sector.
+
+The prefix of the extended word satisfies `wᵢ · Dᵢ = cᵢ` for all 90 coordinates.
+To see why, define `D(x) = ∏_{j=0}^{15} (x XOR α^j)`. For `0 ≤ k < 22`,
+`x^k D(x)` has degree at most 37. The corresponding linear combination of the
+38 zero syndromes of `w` therefore vanishes. The suffix coordinates vanish
+individually because they are roots of `D`. Removing the common factor
+`α^(16k)` leaves the 22 core checks on the scaled prefix. The systematic
+data determine a unique core. This lets the reader use exactly the same
+core symbols with any number of extra bytes.
 
 ## 4. Atoms and the fountain code (normative)
 
@@ -383,18 +401,40 @@ All other 16-byte slots are atoms, regardless of their contents.
 
 ### 5.4 Sender
 
-Show consecutive frames at 8–15 frames per second, with **12 fps** as the default.
-A live sender advances the counter until stopped. Starting from zero, the first
-`⌈4·K / 79⌉` frames carry all source atoms once across the field and ring lanes. Later
-ids, all turns and all kana provide repair atoms. An acknowledgement needs its own stream.
+The default is **up to 12 fps for one systematic pass, then up to 10 fps**. Starting from zero,
+`N = ⌈4·K / 79⌉` consecutive cards send every source atom once across the field and
+ring lanes. Later ids, all turns and all kana provide repair atoms. A receiver can finish
+before the end of the pass as soon as it reaches full rank and verifies the payload CRC.
+An acknowledgement needs its own stream.
 
-For finite exports, the default is `16·⌈(K + 16) / 64⌉` distinct frames. Each sector
-contributes at least four atoms per frame. The extra 16 equations provide a margin for linear
-dependence and rounding up completes the beacon cycle. For 12,182 bytes, K is 762 and the
-export contains 208 frames, or 17.33 seconds at 12 fps. Each sector carries 988 atoms
-over this loop. Receivers can finish as soon as they reach full rank and verify the CRC.
-The one-sector budget targets payloads within the default receiver limit.
-Persistent losses can still leave a recording with insufficient independent data.
+Measure card deadlines from playback start on a monotonic clock. For zero-based card
+index `i`, set `n = min(i, N)`. Its start time in seconds is
+
+```text
+(5·n + 6·(i − n) + floor(i / 4)) / 60
+```
+
+At 60 Hz each opening card lasts five refreshes and each recovery card lasts six.
+Hold every fourth card (indices 3, 7, 11, …) for one extra refresh across both
+passes. This shifts the timing relative to a slow camera that might otherwise
+sample the same transition on every capture. A 33 ms exposure plus 20 ms rolling
+readout fits inside the shortest 83 ms hold when the camera starts early enough.
+The receiver can skip cards and collect independent atoms from later counters.
+
+The sender has no feedback about the receiver's speed. The counter advances
+modulo 65,536 from the chosen first counter. Wrapping does not restart the
+opening or the hold pattern. A live sender keeps advancing until stopped.
+An explicit rate stays fixed without the extra holds. The optical layout and
+transmitted bytes are independent of the timing.
+
+For a repeating export, reserve `R = 16·⌈(K + 16) / 64⌉` distinct recovery cards.
+Each sector contributes at least four atoms per frame. The 16 extra equations allow for
+linear dependence and rounding up completes a beacon cycle. Automatic playback exports
+`N + R` consecutive counters so even a receiver missing the opening has a full recovery
+pass. A fixed-rate export uses `R`. For 12,182 bytes, K is 762. The 39 opening cards
+take 204 refreshes at 60 Hz (3.4 seconds) and the 208 recovery cards take 21⅔ seconds.
+Each sector carries 988 atoms in those recovery cards alone. This budget targets payloads within the default
+receiver limit. Persistent losses can still leave a recording with insufficient independent data.
 
 ### 5.5 Receiver (assembler)
 
@@ -442,8 +482,8 @@ small (12 × 7.5 units) and tiles 25 units: draw them antialiased, notches inclu
 
 Display guidance: full screen brightness, a black surround, the whole card visible (on a phone the
 card's width fills the screen's width), no overlays within one finder diameter of the finders,
-animation at 12 fps (§5.4). A frame must stay up for at least
-two camera frames: 15 fps is the most a 30 fps camera reads (§8).
+and the timing in §5.4. On a slow receiver, process the latest available luma plane
+and drop stale captures. Collecting all the displayed cards is unnecessary (§8).
 
 ## 7. Decoding
 
@@ -524,11 +564,14 @@ The reference algorithm, which the golden captures are calibrated to:
    when it decodes more field lanes, or as many with a larger mean `|level − threshold|` over the cells read; the search stops
    once all four lanes decode. The local read of step 5 then runs once, under the winning pose. A cheap lens moves the outer
    petals of a 480p capture by a third of their pitch while the finders that fix the homography sit far outside the field.
-7. **Reed–Solomon with erasures.** Rank bytes by confidence, least confident first, with ties in position order (a stable sort),
-   and retry with 0, ⅛, ¼, ⅓ and ½ of the parity bytes as erasures (integer division: lane `D` 0, 1, 2, 3, 5; a field lane
-   0, 2, 5, 7, 11). Lane `D` stops at ½: with 11 parity bytes, a further erasure step lets wrong codewords through (§11).
-8. **Merging the captures of one shown frame.** A camera sees each shown frame two to four times (30 fps against 8–15 fps), and
-   noise, display banding or hand shake can cost every one of those captures a field lane. A scan session therefore keeps the
+7. **Reed–Solomon with erasures.** Try the intact word first. If it fails decoding or a lane check,
+   rank bytes by confidence, least confident first, with ties in position order (a stable sort).
+   Retry with ⅛, ¼, ⅓ and ½ of the parity bytes as erasures, rounding down. Including the first
+   try, the counts are 0, 1, 2, 3, 5 for lane `D` and 0, 2, 5, 7, 11 for a field lane.
+   Lane `D` stops at ½ because with 11 parity bytes a further erasure step lets wrong codewords through (§11).
+8. **Merging the captures of one shown frame.** At 30 fps a camera typically starts two or three captures per
+   opening card and three or four per recovery card. Slower cameras may see a card once or miss it.
+   Noise, display banding or hand shake can cost every capture a field lane. A scan session therefore keeps the
    *field evidence* of each capture that reads some lane but not all four field lanes of its frame: the normalised level of every
    field cell (step 5) under that capture's pose. The capture's shown frame is the `(tag, frame)` header (§5.3) that every lane
    decoded from it names; a capture whose lanes name different frames (torn by a frame change) is not kept. Evidence is kept for
@@ -587,22 +630,42 @@ The reference algorithm, which the golden captures are calibrated to:
       window; then, carrier by carrier in order, it takes the best position of its window minus its neighbours at their latest
       positions, with that window's lead as its confidence.
    8. *Codeword.* The positions give the labels `p ^ (p >> 1)`, packed as in §3.3, and a byte's confidence is the least of its
-      four carriers'. Reed–Solomon with erasures as in step 7 (0, 2, 5, 7 and 11 erasures), accepting the first word whose
-      check (§5.3) matches the sector's field lane header.
+      four carriers'. First try only the core with 0, 2, 5, 7 and 11 erasures.
+      If no candidate passes and `r > 0`, undo whitening, divide each of the 90 core bytes
+      by `Dᵢ` (§3.3) and keep the `r` available suffix bytes at their original scale.
+      Decode RS(106, 68) with the missing `16 − r` suffix bytes always erased.
+      Rank only observed bytes, using step 7 with `22 + r` parity bytes to choose
+      additional erasures. Multiply the first 68 corrected bytes by their `Dᵢ`.
+      Both passes require zero syndromes and the CRC for this sector and field
+      header (§5.3). Diagnostic erasure and correction counts exclude unsent bytes.
 10. **Kana lanes.** The bands are read from a capture whose square decoded, under the `(tag, frame)` header its lanes name.
    A scan session reads each band once per shown frame: it remembers the last 12 `(tag, frame, band)` it tried and passes
    those bands over, and after a try that reads no kana lane it passes over the next captures that would try one, as for the
-   turn lanes (step 9) but with its own count (at most 8). The bands go before the turn lanes: a capture first tries the
-   bands, and when that reads no kana lane (no band is left to try for its shown frame, the capture is one the back-off
-   passes over, or the try reads nothing) it tries the turn lanes on the same capture. A capture whose bands read a kana
-   lane tries the turn lanes too only when it has time to spare: when `spent + estimate ≤ 1000/30` ms, a 30 fps camera's
-   frame time, where `spent` is what the capture's work took so far (finding or following the code and taking in its
-   lanes, a merge when one was made, and the bands) and `estimate` is what the session's last turn try took (`2·spent`
-   before its first). Otherwise that shown frame's turn lanes wait for its next capture. On a slow phone core a turn try
-   costs about five tracked decodes and a band try about one (§8): both on one capture took longer than a frame is shown at
-   12 fps, and the session missed the next shown frames. A fast decoder has the time for both, which matters when its
-   camera delivers few frames a second (§8). A session times its work on the monotonic clock; a simulation or a test may
-   give it a model's costs in place of the measured times, so that its choices repeat.
+   turn lanes (step 9) but with its own count (at most 8). A session processes identity and field merges first.
+   After verifying the payload CRC, skip any remaining band and turn work. Otherwise try the bands
+   before the turns. A capture with no readable kana lane can try the turns immediately, subject to
+   duplicate suppression and back-off.
+
+   When a band succeeds, schedule turns using the following budget in milliseconds.
+
+   * Let `S` be the time spent on location or tracking, lane intake, merging and bands.
+     Estimate the turn cost `T` from the last turn read, initially `2·S`. Use a monotonic
+     work clock or the corresponding simulated costs.
+   * Use a zero interval before the first capture, after any non-increasing timestamp,
+     or for a gap longer than 500 ms. Cap each other interval at 200 ms. A reset
+     clears the history. Let `a, b, c` be the last three intervals, newest first.
+   * Full searches use `B = 1000/30`. For a tracked capture, let `m = min(a,b,c)`,
+     `spread = max(a,b,c) − m` and
+     `B = max(1000/30, 0.90·min(a,b), min(180, 0.95·m − spread))`.
+     Two 100 ms gaps give 90 ms. Three give 95 ms, with the observed variation
+     deducted from that allowance. One slow interval alone never raises the budget.
+   * Try turns if `S + T ≤ B`. When `B > 1000/30` and the previous capture made no turn
+     attempt, also allow a read if `S + T ≤ 1.5·B` and `2·S + T ≤ 2·B`. This allows a
+     slower camera to spread one turn read over two intervals while reserving the
+     next capture's estimated base work. Otherwise defer turns to a later capture.
+     The estimate can be wrong. Camera adapters should keep only the latest capture
+     when busy. This scheduling rule changes neither lane checks nor acceptance.
+
    1. *Placing.* The square's pose, applied to points beyond the square, places every tile. A tile one of whose corners maps
       outside the image is not read.
    2. *Samples.* A tile is sampled at a grid of points, moved by the tile's shift: the pose maps the tile's centre `o` (its
@@ -643,9 +706,26 @@ The reference algorithm, which the golden captures are calibrated to:
       `B / |ink| / √energy` (both 0 when the energy is at most 10⁻⁹). A tile's glyph is the one whose better polarity
       correlates best (ties to the lower symbol), with that correlation minus the next glyph's as its confidence.
    8. *Codewords.* The polarity bits and glyph nibbles form the lanes' words (§3.1); a byte's confidence is the least of its
-      tiles' (a tile that is not read has confidence 0 and shows 0 bits). Reed–Solomon with 0, ⅛, ¼, ⅓ and ½ of the parity
-      bytes erased (polarity 0, 2, 4, 5 and 8; glyphs 0, 4, 8, 11 and 16), accepting the first word whose check (§5.3) matches
-      the square's frame, the frame after it or the frame before it, in that order.
+      tiles'. An unread tile contributes zero bits and zero confidence. Try the least confident
+      bytes as erasures in the order 0, 2, 4, 5, 8, 13 for polarity and 0, 4, 8, 11, 16 for glyphs.
+      Each candidate needs zero syndromes and a matching check (§5.3). Test the square's frame,
+      then its successor, then its predecessor, with counter wrap.
+   9. *Soft decisions.* Only if the glyph lane failed and the polarity lane passed, re-encode
+      the polarity data including parity and whitening. This selects the correct light or dark
+      correlations from step 7 for each tile. The final two tiles are always light.
+      Given the sixteen selected scores `s₀ … s₁₅`, choose the first symbol with maximum
+      score `b` and compute the reliability weight in symbol order using the following expression.
+
+      ```text
+      p = 1 / Σ_g exp((s_g − b) · 8 / (1.01 − b))
+      ```
+
+      A missing tile has glyph zero and weight zero. Form the word again using these
+      glyphs. Give each byte the product of its two weights. Stop if the sum of
+      `1 − weight` over bytes in order exceeds 48. Otherwise retry with 7, 15, 23 and 29
+      erasures in ascending weight order, breaking ties by byte position. Require zero
+      syndromes and a CRC matching the **exact frame of the verified polarity lane**.
+      The scores are reused from the same image. No additional camera capture is required.
 
 **Tracking.** A scan session that decoded a frame reads the next ones by following that pose instead of searching the
 whole image, as long as the pose is at most 500 ms old. Each corner finder is re-found from where the previous pose puts it:
@@ -668,10 +748,88 @@ are in the fixture as probes (§10) so that a port can check its tables.
 **Format 6 regression checks.** The 12,182-byte transfer test exercises each sector alone,
 loses 16 consecutive frames, and duplicates each surviving capture. It also tests a receiver
 seeing only odd frames, and the three-sector case with the rings but without turns or kana.
-Each case must deliver the exact bytes in one default loop. A separate camera trial joins
-at counter 17 and reads six captures per second without rings or bands.
+Each case must deliver the exact bytes in one recovery loop. The single-sector test
+also discards the whole opening before losing the 16-card burst.
 
-**Historical measurements.** The tables below record the format 5 simulation baseline before
+The timing test sweeps 100 starting phases at 6, 8, 10, 12, 15, 20, 24 and 30 fps.
+For a 33 ms exposure and 20 ms rolling readout, each tested phase gives at least
+two captures entirely within individual cards during the first two seconds of
+each pass. A separate full-size replay at 65,536 bytes recovered from each sector
+alone after losing the 208 opening cards and cards 40–55 of the 1,040-card
+recovery pass.
+
+**Coding checks.** For each extension length from 0 to 16 bytes and each sector,
+the turn tests recover at the error bound `⌊(22 + r)/2⌋` and reject a different frame.
+With 10 extra bytes the tests also recover 14 unknown errors and four known erasures.
+The core is independently decodable even when the extra positions are damaged.
+
+A paired simulation compared the core and initial kana reader with the extended
+encoder and soft reader. Each version rendered the same 900-byte stream at 768 px
+with 2× supersampling, using the same poses and noise seeds. The eight conditions
+were upright worst 480p, 480p with blur 1.2 and 1.4 px, 720p with blur 2.2 and
+2.6 px, upright legacy 720p with blur 1.8 and 1.3 px, and legacy 720p at arbitrary
+rotation. Each used 120 held-out poses (trial indices 120–239).
+
+| Lane | Core and initial reader | Extended encoder and soft reader | Newly recovered | Previously readable, now missed |
+| --- | ---: | ---: | ---: | ---: |
+| Field | 3,745 | 3,745 | 3 | 3 |
+| Turn | 702 | 808 | 110 | 4 |
+| Polarity | 1,690 | 1,748 | 59 | 1 |
+| Glyph | 841 | 995 | 154 | 0 |
+
+All recovered lane bytes matched. The four missed turns occurred at arbitrary
+rotation. The other four misses occurred under the worst 480p setting. That
+setting recovered no glyphs or turns in either run. Isolating just the kana
+reader on identical images recovered 1,749 polarity and 995 glyph lanes,
+retaining every prior kana success. These are individual lane counts.
+
+A binary (1192, 928) LDPC prototype with an interleaver and a glyph mapping
+trained on likely confusions helped with blur. It lost six previously readable
+glyph lanes on torn images. For a contiguous 16-byte inversion at each of 134
+offsets, it recovered none at 12 or 32 iterations. RS(149, 116) recovered
+all 134. The selected mapping keeps each glyph within a single nibble.
+Changing the labels of visually similar glyphs can reduce bit errors without
+reducing the number of erroneous bytes that Reed–Solomon must repair.
+
+**Slow-camera simulation.** Times are mean simulated seconds to verify 12,182
+bytes from counter zero. Both runs used the same payload, camera seeds,
+33 ms exposure, 20 ms rolling readout and §5.4 playback. The Cortex-A55
+cost model processes the newest capture when the decoder becomes free.
+The baseline includes the two-interval scheduler with the core turn word
+and initial kana reader. The current run adds the coding changes and
+steady-interval rule. Both recovered all 50 transfers, five per profile and rate.
+
+| Capture fps | Legacy 720p baseline | Legacy 720p current | Worst 480p baseline | Worst 480p current |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 3.85 | 3.65 | 10.98 | 10.70 |
+| 6 | 3.04 | 3.00 | 9.48 | 9.28 |
+| 10 | 2.15 | 2.11 | 5.64 | 5.39 |
+| 12 | 2.08 | 2.08 | 4.95 | 4.82 |
+| 15 | 2.11 | 2.09 | 4.33 | 4.27 |
+
+Both comparisons hold modeled work costs fixed. Additional carriers and retries
+can use more CPU. In a sensitivity check with a 90 ms turn read and 16.5 ms
+per band, the steady-interval rule reduced the legacy 10 fps mean from 2.43 s
+to 2.12 s. With the same higher costs at 15 fps the mean was 2.16 s.
+Physical device times remain unmeasured.
+
+When joining at counter 53, an 8 fps camera with 45 ms exposure and 25 ms
+readout completed all three trials on each profile, averaging 2.61 s on
+legacy 720p and 7.76 s on worst 480p.
+
+With the rings and bands hidden, a 6 fps camera joining at counter 17 with a 4 ms
+exposure recovered the payload in all three trials on each of two profiles.
+The modern profile averaged 3.50 s and the soft profile averaged 6.67 s.
+
+**Fast-camera trade-off.** With a 30 fps virtual camera, 16.7 ms exposure, no
+rolling readout and the desktop work model, five trials per profile averaged
+1.23 s (modern), 1.27 s (legacy), 1.84 s (soft) and 3.48 s (worst). All
+completed. A faster opening can reduce latency for a sharp camera. The sender
+uses the slower schedule by default because it cannot measure the receiving
+camera's exposure or capture rate. Physical camera latency and failure rates
+remain open.
+
+**Historical measurements.** The remaining tables record the format 5 simulation baseline before
 the palette and transmission changes. Their byte rates and completion times describe those
 measurements only.
 The shared captures in §10 use the current colours. The simulator in `crates/iroha_petal/src/sim.rs`
@@ -780,7 +938,7 @@ cameras:
 | format 3, harshest 480p preset | 6.32 / 1.08 s | 5.70 / 1.04 s | 5.76 / 1.02 s | 6.31 / 1.29 s |
 | animated QR (Apple Vision), 720p cameras | 6.4 / 1.2 s | 5.1 s | 4.3 s | 3.4 s |
 
-Every trial completed and none delivered a wrong payload. At the default 12 fps a Payment takes 1.19 s on a sharp camera,
+Every trial completed and none delivered a wrong payload. At the 12 fps setting a Payment takes 1.19 s on a sharp camera,
 1.25 s on an older one and 1.76 s on a soft one, against 1.65, 1.87 and 2.98 s for format 3 and 6.4 s for the apps' animated
 QR at its 8 fps; a Request takes 0.16–0.26 s. The three 720p cameras read 44–46 kana lanes a second of the 48 that 12 fps
 shows; the harshest 480p preset reads 12 and completes in 3.20 s. The bands keep their lead under both rolling shutters
@@ -870,8 +1028,12 @@ Run the evidence yourself:
 ```
 cargo run --release -p iroha_petal --example qualify -- 40            # per-frame matrix
 cargo run --release -p iroha_petal --example stress -- 24             # light, motion and hidden-corner matrix
-cargo run --release -p iroha_petal --example stream_sim -- 20 12182 12 # end to end at the default 12 fps, phone upright
-cargo run --release -p iroha_petal --example stream_sim -- 3 12182 12 modern,soft --camera-fps 6 --first-frame 17 --hide-rings --hide-bands --exposure-ms 4
+cargo run --release -p iroha_petal --example stream_sim -- 5 12182 auto
+for fps in 5 6 10 12 15; do
+  cargo run --release -p iroha_petal --example stream_sim -- 5 12182 auto legacy,worst --camera-fps "$fps" --exposure-ms 33 --readout-ms 20 --phone a55
+done
+cargo run --release -p iroha_petal --example stream_sim -- 3 12182 auto legacy,worst --camera-fps 8 --first-frame 53 --exposure-ms 45 --readout-ms 25 --phone a55
+cargo run --release -p iroha_petal --example stream_sim -- 3 12182 auto modern,soft --camera-fps 6 --first-frame 17 --hide-rings --hide-bands --exposure-ms 4
 cargo run --release -p iroha_petal --example stream_sim -- 24 12182 12 --hide-bands   # the same trials, square alone
 cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12 modern,legacy,soft --camera-fps 10
 cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12 --readout-ms 30 --exposure-ms 16
@@ -887,14 +1049,23 @@ iroha offline petal simulate --camera legacy --bytes 12182 --fps 12   # end to e
 iroha offline petal encode   --input payload.bin --output out/ --kind 3 [--frames N] [--size 1024] [--fps 12] [--format png|gif]
 iroha offline petal decode   --input-dir out/ --output payload.out
 iroha offline petal inspect  --input out/frame_0000.png
-iroha offline petal simulate --camera modern|legacy|soft|worst --bytes 12182 --fps 12 --trials 4
+iroha offline petal simulate --camera modern|legacy|soft|worst --bytes 12182 [--fps 12] --trials 4
 ```
 
 `encode` writes cards `--size` pixels wide (1024 × 1668 at the default) as `frame_0000.png …` (or one looping `stream.gif`
 with the `offline-visual-codecs` feature) and `manifest.json` (`iroha.offline.petal.encode.v6`). `decode` reads PNG frames in
 file-name order and reports independent rank, scan phase, framing guidance and lane counts.
-A zero or omitted `--frames` uses §5.4. GIF delays follow rounded centisecond boundaries to preserve the
-selected cadence over a second. `inspect` prints which lanes, turn lanes and kana lanes decode, the blur the turn reader fits, the orientation, the
+For recorded transfers, `first_lock_at_frame` is zero-based. Compare `frames_advancing` with
+`frames_readable` and `frames_stalled` to spot repeated captures. `merge_attempts`,
+`merged_field_lanes` and `integrity_failures` separate recovery work from integrity resets.
+A zero or omitted `--frames` uses §5.4. Play the manifest's `frame_durations_ms` in order.
+Each delay is the difference between consecutive deadlines rounded to milliseconds for PNG
+or centiseconds for GIF. The manifest gives the nominal `fps` for the first `opening_frames`
+cards and `recovery_fps` thereafter. An explicit `--fps` fixes both rates and sets `opening_frames`
+to zero. The payload rate estimate uses the duration of a complete systematic pass.
+`simulate` follows §5.4 and reports the nominal opening rate as `display_fps`.
+The `decode` rate describes input capture timestamps.
+`inspect` prints which lanes, turn lanes and kana lanes decode, the blur the turn reader fits, the orientation, the
 lens distortion and the beacon of one frame. `simulate` holds the receiving phone upright (§8).
 
 ## 10. Fixtures and conformance
@@ -905,9 +1076,9 @@ lens distortion and the beacon of one frame. `simulate` holds the receiving phon
   polylines, palette, CRC-32C, xorshift32/`mix32`, whitening (lanes `D`, `F0`–`F3`, `T0`–`T3`, `P0`, `K0`, `P1`, `K1`),
   Reed–Solomon vectors, fountain masks, the atom-id schedules of the field, turn and kana lanes, probes of the turn
   reader's templates (`turn_reader`: every blur at six points) and of the kana reader's templates (`kana_reader`: every
-  blur at six grid points), and for three streams (`tiny`, `one-pass`, `wrap`) the lane data and transmitted words of every
-  lane (turn and kana lanes included, the kana lanes in the order `P0`, `K0`, `P1`, `K1`), the lit dots, the lit petals, the
-  turn position of every cell (`turns`, one digit per cell), and every tile's glyph (`kana_glyphs`, one hex digit per tile)
+  blur at six grid points), and for three streams (`tiny`, `one-pass`, `wrap`) the lane data and core words of every
+  lane (the kana lanes in the order `P0`, `K0`, `P1`, `K1`), the lit dots, the lit petals, the
+  turn position of every cell including supplementary parity (`turns`, one digit per cell), and every tile's glyph (`kana_glyphs`, one hex digit per tile)
   and polarity (`kana_light_hex`, one bit per tile) of every listed frame. Encoders must reproduce all of it bit for bit,
   and a port's templates must match the probes to 10⁻¹².
 * `fixtures/petal/petal_captures_v6.json` — sixteen degraded camera luma planes (zlib + base64, row-major 8-bit) of cards
@@ -948,11 +1119,12 @@ Implementations: Rust (`crates/iroha_petal`, `iroha offline petal`), Swift (`Iro
   random byte confidences, one decoding of lane `D` accepts 3 in 40 000 (0.0075 %) and of a field lane none in 40 000. (Lane `D`
   used to try a seventh erasure; that accepted 0.4 % of random words.) The stream layer absorbs what is left: lane headers carry
   the stream tag (a stranger passes with probability 1/256) and the payload CRC-32C is verified before delivery, so a false
-  accept can cause an integrity reset. Both beacon copies also check their metadata, physical lane and header. A turn lane has the field lanes' 22 parity bytes on a shorter
-  word and must also match its 32-bit check, which binds it to the stream tag, frame and sector of the field lane it was read
-  on, so a misread turn lane (or one read under a wrong field lane) passes with probability about 2⁻³² on top of the
-  Reed–Solomon odds. A kana lane must match its 32-bit check under one of three frames, which binds it to the stream tag, a
-  frame and the lane: a misread passes with probability about 3 · 2⁻³² on top of the Reed–Solomon odds.
+  accept can cause an integrity reset. Both beacon copies also check their metadata, physical lane and header. A turn lane has 22 to 38 parity bytes
+  and must also match the CRC bound to its field header and sector. A kana candidate must
+  match the check for its tag, counter and lane. Each additional trial is another chance
+  for a spurious match. Limit turn trials to five core and five extended attempts, polarity
+  to six attempts, and glyphs to five ordinary and four soft attempts. The soft attempts
+  test only the verified polarity counter. Never relax the final payload check.
 * The payload CRC-32C and the Reed–Solomon codes detect corruption, not forgery. A screen in front of the camera can always show
   garbage or a different stream; the application must authenticate the payload (KAGEMUSHA messages carry their own proofs and
   signatures) and must not treat a completed Petal stream as authentic.
@@ -962,7 +1134,7 @@ Implementations: Rust (`crates/iroha_petal`, `iroha offline petal`), Swift (`Iro
 ## 12. Open work
 
 * TODO: physical-device qualification of the matrices in §8, including the OLED/PWM and rolling-shutter effects, the
-  exposure-compensation guidance, and the 12 fps default with a real camera on an older 4 GB Android phone.
+  exposure-compensation guidance, and both automatic and fixed 12 fps playback with a real camera on an older 4 GB Android phone.
 * TODO: check the katakana bands with real cameras and screens: how people frame the card (the square or the whole card),
   the bands' exposure on OLED and LCD screens, and banding, the bands' weak spot in simulation (§8).
 * TODO: check the turn lanes with real cameras and screens. The simulator has no denoising, display subpixels or video

@@ -2844,7 +2844,7 @@
   "crates/iroha_data_model/src/soranet/vpn.rs::fn verify_vpn_receipt_usage(": "39bb8ff2f4b6edcc2ca5c71d7256c8860c0c4b1fdb7adb0f5a71b60e7f3bf52e",
   "crates/iroha_data_model/src/soranet/vpn.rs::pub fn fee_for_usage(": "d4191468a632602a060d2778c5a800e9648b3855e8e8673c56fa1e46bfc0d88c",
   "crates/iroha_data_model/src/soranet/vpn.rs::pub fn verify_settlement_evidence(": "a92169d4ef91ab4c71063ce7e048b8af4b07f5c89afb20a7f0e45d2dc6658010",
-  "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn prepare": "9d9d5b676e3ee72fc5301b94809fe327870213844cee267f2f3af17be77f3841",
+  "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn prepare": "20634eeef48d225c44c7283883bbff7b38890707e96d32cac947a433b1a5e465",
   "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn settle": "f28164ef6e79fa41e195dc80c4147726215918360b6193f7bcbafeb3f05756b2",
   "crates/iroha_data_model/src/sumeragi_amx/state.rs::pub fn begin": "a4393169c1afbabb1ff02a1a5ed9c98f50f285225a25d6417d576053932c99f1",
   "crates/iroha_data_model/src/sumeragi_amx/state.rs::pub fn expire_one": "8796ad30e97e5b01b436e61205d75306dd0d076b153f5bc856a2b4a6053928d9",

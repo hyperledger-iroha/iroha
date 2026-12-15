@@ -8994,12 +8994,15 @@ pub(crate) mod tests {
         let successor_policy =
             PrivateSettlementAuditPolicyV1::new(body).expect("successor policy of another class");
         let successor_governance = successor_governance_projection(&fixture, &successor_policy);
-        // A retained ciphertext and current credentials still require the exact
-        // archived class when the governed addition is active.
+        // Both auditor routes require the historical and current classes at
+        // their respective revisions when the governed addition is active.
         {
             use crate::{
                 kura::Kura,
-                private_settlement::fetch_private_settlement_auditor_view_v1,
+                private_settlement::{
+                    fetch_private_settlement_auditor_view_v1,
+                    fetch_private_settlement_retained_auditor_view_v1,
+                },
                 query::store::LiveQueryStore,
                 state::{State, World},
             };
@@ -9036,16 +9039,6 @@ pub(crate) mod tests {
             block
                 .private_settlement_governance
                 .insert(pool, successor_governance.clone());
-            block.private_settlement_padding.insert(
-                Key {
-                    pool,
-                    revision: current.lifecycle.governance_revision,
-                },
-                Row {
-                    governance: current,
-                    capsule_padding: successor_class,
-                },
-            );
             block.commit();
             let recover = || {
                 fetch_private_settlement_auditor_view_v1(
@@ -9056,30 +9049,59 @@ pub(crate) mod tests {
                     successor_signing.public_key(),
                 )
             };
-            assert!(matches!(
-                recover(),
-                Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
-            ));
-            for class in [successor_class, original_class] {
+            let retained = || {
+                fetch_private_settlement_retained_auditor_view_v1(
+                    &state.view(),
+                    &store,
+                    digest,
+                    &fixture.sidecar.authority.validators[0],
+                    &fixture.sidecar.manifest,
+                    &fixture.sidecar.payload.availability,
+                    &successor_policy,
+                    successor_signing.public_key(),
+                )
+            };
+            for (historical, access, allowed) in [
+                (None, Some(successor_class), false),
+                (Some(successor_class), Some(successor_class), false),
+                (Some(original_class), None, false),
+                (Some(original_class), Some(original_class), false),
+                (Some(original_class), Some(successor_class), true),
+            ] {
                 let mut block = state.world.private_settlement_padding.block();
-                block.insert(
-                    Key {
+                for (governance, class) in [(archived, historical), (current, access)] {
+                    let key = Key {
                         pool,
-                        revision: archived.lifecycle.governance_revision,
-                    },
-                    Row {
-                        governance: archived,
-                        capsule_padding: class,
-                    },
-                );
+                        revision: governance.lifecycle.governance_revision,
+                    };
+                    if let Some(capsule_padding) = class {
+                        block.insert(
+                            key,
+                            Row {
+                                governance,
+                                capsule_padding,
+                            },
+                        );
+                    } else {
+                        block.remove(key);
+                    }
+                }
                 block.commit();
-                if class == original_class {
+                if allowed {
                     let read = recover().expect("original class and current authority");
                     assert_eq!(read.view.audit_capsule.padding, original_class);
-                    assert_eq!(read.access_policy, successor_policy);
+                    assert!(read.access_policy == successor_policy);
+                    let retained = retained().expect("share signer serves the original class");
+                    assert_eq!(retained.material.audit_capsule.padding, original_class);
+                    assert!(retained.access_policy == successor_policy);
+                    assert_eq!(read.auditor_id, retained.auditor_id);
                 } else {
                     assert!(matches!(
                         recover(),
+                        Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+                    ));
+                    assert!(matches!(
+                        retained(),
                         Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
                     ));
                 }

@@ -370,6 +370,12 @@ RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench
 
 ## Parity Tests and Benches
 
+From the workspace root, run `python3 scripts/check_norito_codec_contracts.py`
+to check layout selection, frame writing and derive code. Run
+`python3 scripts/tests/norito_codec_contracts_test.py` to verify that the
+checker rejects incorrect changes. Use `cargo test -p norito` for wire
+fixtures, round trips and allocation checks.
+
 - Parity tests: see `crates/norito/tests/crc64.rs` and `crates/norito/tests/crc64_prop.rs`.
   Run with `cargo test -p norito`.
 

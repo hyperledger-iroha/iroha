@@ -286,7 +286,9 @@ object PetalKana {
      * capture whose square [frame] decoded under [header] (the stream tag and frame its lanes
      * name). A lane passes when its Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓ or ½ of its
      * parity bytes' worth of its least confident bytes erased, into data whose [kanaCheck] matches
-     * [header]'s frame, the frame after it or the frame before it. Returns four entries in
+     * [header]'s frame, the frame after it or the frame before it. Polarity gets one additional
+     * trial at 13 erasures. A failed glyph word can use the verified polarity to disambiguate
+     * glyphs and rank uncertain bytes, bound to that exact frame. Returns four entries in
      * [PetalKanaLane.ALL] order, `null` where no lane was read.
      */
     @JvmStatic
@@ -314,12 +316,11 @@ object PetalKana {
         return PetalKanaReader().observe(image, frame, band)
     }
 
-    /**
-     * Tries Reed–Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident bytes of [word] erased
-     * (n the parity bytes; a stable ranking: ties keep byte order) and returns the first result
-     * whose check matches [header]'s frame, the frame after it or the frame before it. [order] and
-     * [trial] are scratch (at least [PetalKanaLane.wordLength] entries).
-     */
+    private val POLARITY_TRIALS = intArrayOf(0, 2, 4, 5, 8, 13)
+    private val GLYPH_TRIALS = intArrayOf(0, 4, 8, 11, 16)
+    private val SOFT_TRIALS = intArrayOf(7, 15, 23, 29)
+
+    /** Erase the least confident bytes first. A [soft] read can only match its polarity's exact header. */
     internal fun decodeKanaWord(
         lane: PetalKanaLane,
         header: PetalLaneHeader,
@@ -328,6 +329,7 @@ object PetalKana {
         order: IntArray,
         trial: ByteArray,
         checkScratch: ByteArray,
+        soft: Boolean = false,
     ): PetalKanaResult? {
         val length = lane.wordLength
         // stable sort of byte positions by confidence (`sort_by` with `total_cmp`)
@@ -340,16 +342,17 @@ object PetalKana {
             }
             order[j + 1] = i
         }
-        val nsym = lane.parityLength
-        val schedule = intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)
-        var previous = -1
+        val schedule = when {
+            soft -> SOFT_TRIALS
+            lane.isGlyph -> GLYPH_TRIALS
+            else -> POLARITY_TRIALS
+        }
+        val frames = if (soft) 1 else 3
         for (erasures in schedule) {
-            if (erasures == previous) continue // `dedup` of consecutive repeats
-            previous = erasures
             System.arraycopy(word, 0, trial, 0, length)
             for (index in 0 until erasures) trial[order[index]] = 0
             val result = decodeOrNull(lane, trial.copyOf(length), order, erasures) ?: continue
-            for (step in 0 until 3) {
+            for (step in 0 until frames) {
                 // the square's frame, the frame after it, the frame before it
                 val candidate = when (step) {
                     0 -> header
@@ -630,8 +633,7 @@ internal class PetalKanaReader {
         /** A pilot whose final correlation is below this is not used. */
         const val PILOT_MIN = 0.5
 
-        val REFINE_COARSE = doubleArrayOf(1.0)
-        val REFINE_FINE = doubleArrayOf(1.0, 0.5, 0.25)
+        val BLURS = PetalKana.KANA_BLURS.size
     }
 
     private var image: PetalLuma? = null
@@ -654,6 +656,10 @@ internal class PetalKanaReader {
     private val coarseX = DoubleArray(PILOTS)
     private val coarseY = DoubleArray(PILOTS)
     private var coarseCount = 0
+    private val fitX = DoubleArray(PILOTS * BLURS)
+    private val fitY = DoubleArray(PILOTS * BLURS)
+    private val fitScore = DoubleArray(PILOTS * BLURS)
+    private val fitLevel = DoubleArray(PILOTS * BLURS)
     private val foundCentreX = DoubleArray(PILOTS)
     private val foundCentreY = DoubleArray(PILOTS)
     private val foundShiftX = DoubleArray(PILOTS)
@@ -690,6 +696,8 @@ internal class PetalKanaReader {
     private val tileGlyph = IntArray(DATA)
     private val tileLead = DoubleArray(DATA)
     private val scores = DoubleArray(PetalGlyphs.GLYPH_COUNT)
+    private val lightScores = DoubleArray(DATA * PetalGlyphs.GLYPH_COUNT)
+    private val darkScores = DoubleArray(DATA * PetalGlyphs.GLYPH_COUNT)
 
     // codewords
     private val polarity = ByteArray(PetalKana.KANA_POLARITY_WORD)
@@ -732,11 +740,62 @@ internal class PetalKanaReader {
             }
             val polarityLane = PetalKanaLane.of(band, false)
             val glyphLane = PetalKanaLane.of(band, true)
-            results[2 * band] = PetalKana.decodeKanaWord(polarityLane, header, polarity, polarityConfidence, order, trial, checkScratch)
+            val signs = PetalKana.decodeKanaWord(polarityLane, header, polarity, polarityConfidence, order, trial, checkScratch)
+            results[2 * band] = signs
             results[2 * band + 1] = PetalKana.decodeKanaWord(glyphLane, header, glyphs, glyphConfidence, order, trial, checkScratch)
+                ?: signs?.let { recoverGlyphs(glyphLane, it, tileRead, lightScores, darkScores) }
         }
         this.image = null
         this.pose = null
+    }
+
+    /**
+     * Reconstruct the polarity word, including its parity bytes. Only a failed glyph
+     * lane pays for the soft read. The two final tiles are always light.
+     */
+    internal fun recoverGlyphs(
+        lane: PetalKanaLane,
+        verified: PetalKanaResult,
+        read: BooleanArray,
+        light: DoubleArray,
+        dark: DoubleArray,
+    ): PetalKanaResult? {
+        val signs = PetalKana.encodeKanaLane(PetalKanaLane.of(lane.band, false), verified.result.dataView)
+        Arrays.fill(glyphs, 0.toByte())
+        Arrays.fill(glyphConfidence, 1.0)
+        var uncertainty = 0.0
+        for (i in 0 until DATA) {
+            val byte = i / 2
+            if (read[i]) {
+                val isLight = i >= signs.size * 8 || (signs[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0
+                val values = if (isLight) light else dark
+                val offset = i * PetalGlyphs.GLYPH_COUNT
+                val first = bestGlyph(values, offset)
+                val nibble = if (i % 2 == 0) first shl 4 else first
+                glyphs[byte] = (glyphs[byte].toInt() or nibble).toByte()
+                // Normalize all 16 correlations. Poor template matches spread the mass.
+                val best = values[offset + first]
+                var mass = 0.0
+                for (g in 0 until PetalGlyphs.GLYPH_COUNT) {
+                    mass += StrictMath.exp((values[offset + g] - best) * 8.0 / (1.01 - best))
+                }
+                glyphConfidence[byte] *= 1.0 / mass
+            } else {
+                glyphConfidence[byte] = 0.0
+            }
+            if (i % 2 == 1) {
+                uncertainty += 1.0 - glyphConfidence[byte]
+                if (uncertainty > 48.0) return null
+            }
+        }
+        return PetalKana.decodeKanaWord(lane, verified.header, glyphs, glyphConfidence, order, trial, checkScratch, soft = true)
+    }
+
+    /** Correlation ties go to the first glyph in the alphabet. */
+    private fun bestGlyph(values: DoubleArray, offset: Int): Int {
+        var first = 0
+        for (g in 1 until PetalGlyphs.GLYPH_COUNT) if (values[offset + g] > values[offset + first]) first = g
+        return first
     }
 
     /** [PetalKana.observeBand]. */
@@ -777,14 +836,18 @@ internal class PetalKanaReader {
             }
         }
         if (coarseCount < 2) return false
-        // the blur under which the pilots, each at its best shift within a unit, correlate best
+        // Score each of the nine shifts once against all blur templates.
+        for (c in 0 until coarseCount) {
+            scoreShift(c, 0, BLURS, coarseX[c], coarseY[c], reset = true)
+            refinePilot(c, 0, BLURS, 1.0)
+        }
+        // Sum in pilot order. Equal scores keep the first blur.
         blur = 0
         var best = -Double.MAX_VALUE
         for (index in PetalKana.KANA_BLURS.indices) {
             var sum = 0.0
             for (c in 0 until coarseCount) {
-                refinePilot(coarseTile[c], index, coarseX[c], coarseY[c], REFINE_COARSE)
-                sum += bestScore
+                sum += fitScore[c * BLURS + index]
             }
             if (sum > best) {
                 best = sum
@@ -794,17 +857,16 @@ internal class PetalKanaReader {
         foundCount = 0
         for (c in 0 until coarseCount) {
             val tile = coarseTile[c]
-            refinePilot(tile, blur, coarseX[c], coarseY[c], REFINE_FINE)
-            if (bestScore < PILOT_MIN) continue
-            val shiftX = bestX
-            val shiftY = bestY
-            sampleTile(PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], shiftX, shiftY, PetalKanaTables.GRID)
+            refinePilot(c, blur, blur + 1, 0.5)
+            refinePilot(c, blur, blur + 1, 0.25)
+            val at = c * BLURS + blur
+            if (fitScore[at] < PILOT_MIN) continue
             val half = PetalLayout.KANA_TILE / 2.0
             foundCentreX[foundCount] = PetalLayout.TILE_X[tile] + half
             foundCentreY[foundCount] = PetalLayout.TILE_Y[tile] + half
-            foundShiftX[foundCount] = shiftX
-            foundShiftY[foundCount] = shiftY
-            foundLevel[foundCount] = mean
+            foundShiftX[foundCount] = fitX[at]
+            foundShiftY[foundCount] = fitY[at]
+            foundLevel[foundCount] = fitLevel[at]
             foundLight[foundCount] = PetalLayout.KANA_PILOT_LIGHT[PetalLayout.TILE_PILOT[tile]]
             foundCount += 1
         }
@@ -837,7 +899,7 @@ internal class PetalKanaReader {
             val threshold = (high + low) / 2.0
             // a light template is the inside less the ink, so one dot product with the inside and
             // one with each glyph's ink give both polarities' correlations
-            java.util.Arrays.fill(scores, 0.0)
+            val offset = i * PetalGlyphs.GLYPH_COUNT
             if (energy > 1e-9) {
                 val root = Math.sqrt(energy)
                 val insideDot = dot(inside, blur * POINTS)
@@ -846,11 +908,16 @@ internal class PetalKanaReader {
                     val norms = blur * PetalGlyphs.GLYPH_COUNT + g
                     val light = (insideDot - inkDot) / PetalKanaTables.LIGHT_NORM[norms] / root
                     val dark = inkDot / PetalKanaTables.DARK_NORM[norms] / root
+                    lightScores[offset + g] = light
+                    darkScores[offset + g] = dark
                     scores[g] = PetalNumerics.max(light, dark)
                 }
+            } else {
+                Arrays.fill(scores, 0.0)
+                Arrays.fill(lightScores, offset, offset + PetalGlyphs.GLYPH_COUNT, 0.0)
+                Arrays.fill(darkScores, offset, offset + PetalGlyphs.GLYPH_COUNT, 0.0)
             }
-            var first = 0
-            for (g in 1 until PetalGlyphs.GLYPH_COUNT) if (scores[g] > scores[first]) first = g
+            val first = bestGlyph(scores, 0)
             var second = -Double.MAX_VALUE
             for (g in 0 until PetalGlyphs.GLYPH_COUNT) if (g != first) second = PetalNumerics.max(second, scores[g])
             tileRead[i] = true
@@ -895,42 +962,40 @@ internal class PetalKanaReader {
     }
 
     /**
-     * Refines a pilot's shift under [blurIndex]: the best of the shifts one step around it, for
-     * steps of [steps] in turn (ties keep the earlier); the result is left in [bestX], [bestY] and
-     * [bestScore].
+     * Try the eight neighbours in row order, keeping the previous winner's score and level at
+     * the centre. Blurs are searched together only when they share the same starting shift.
      */
-    private fun refinePilot(tile: Int, blurIndex: Int, startX: Double, startY: Double, steps: DoubleArray) {
-        var bx = startX
-        var by = startY
-        var best = pilotScore(tile, blurIndex, startX, startY)
-        for (step in steps) {
-            val centreX = bx
-            val centreY = by
-            for (dy in -1..1) {
-                for (dx in -1..1) {
-                    if (dx == 0 && dy == 0) continue
-                    val sx = centreX + step * dx.toDouble()
-                    val sy = centreY + step * dy.toDouble()
-                    val score = pilotScore(tile, blurIndex, sx, sy)
-                    if (score > best) {
-                        bx = sx
-                        by = sy
-                        best = score
-                    }
-                }
+    private fun refinePilot(c: Int, first: Int, end: Int, step: Double) {
+        val centreX = fitX[c * BLURS + first]
+        val centreY = fitY[c * BLURS + first]
+        for (dy in -1..1) {
+            for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                scoreShift(c, first, end, centreX + step * dx.toDouble(), centreY + step * dy.toDouble())
             }
         }
-        bestX = bx
-        bestY = by
-        bestScore = best
     }
 
-    /** The correlation of a pilot tile's samples, moved by `(sx, sy)`, with its template under [blurIndex]. */
-    private fun pilotScore(tile: Int, blurIndex: Int, sx: Double, sy: Double): Double {
+    /**
+     * The first shift initializes every candidate. Strict comparison then keeps the centre on
+     * a tie, including when a reader is reused.
+     */
+    private fun scoreShift(c: Int, first: Int, end: Int, sx: Double, sy: Double, reset: Boolean = false) {
+        val tile = coarseTile[c]
         val pilot = PetalLayout.TILE_PILOT[tile]
+        val glyph = PetalLayout.KANA_PILOT_GLYPHS[pilot]
+        val templates = if (PetalLayout.KANA_PILOT_LIGHT[pilot]) PetalKanaTables.LIGHT else PetalKanaTables.DARK
         sampleTile(PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], sx, sy, PetalKanaTables.GRID)
-        val offset = PetalKanaTables.offset(blurIndex, PetalLayout.KANA_PILOT_GLYPHS[pilot])
-        return correlate(if (PetalLayout.KANA_PILOT_LIGHT[pilot]) PetalKanaTables.LIGHT else PetalKanaTables.DARK, offset)
+        for (index in first until end) {
+            val score = correlate(templates, PetalKanaTables.offset(index, glyph))
+            val at = c * BLURS + index
+            if (reset || score > fitScore[at]) {
+                fitX[at] = sx
+                fitY[at] = sy
+                fitScore[at] = score
+                fitLevel[at] = mean
+            }
+        }
     }
 
     /**

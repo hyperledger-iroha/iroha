@@ -10,6 +10,80 @@ import kotlin.test.assertTrue
 
 /** Ports of the reference `kana`, `glyphs` and card `layout` tests. */
 class PetalKanaTest {
+    private fun decode(lane: PetalKanaLane, header: PetalLaneHeader, word: ByteArray, confidence: DoubleArray) =
+        PetalKana.decodeKanaWord(
+            lane, header, word, confidence, IntArray(word.size), ByteArray(word.size), ByteArray(lane.dataLength),
+        )
+
+    @Test
+    fun extendedPolarityRequiresAMatchingCrcEvenAtWrap() {
+        val lane = PetalKanaLane.P0
+        val header = PetalLaneHeader(33, 0)
+        val data = PetalKana.kanaData(header, lane, ByteArray(16) { 11 })
+        val word = PetalKana.encodeKanaLane(lane, data)
+        val confidence = DoubleArray(word.size) { 1.0 }
+        for (i in 0 until 13) {
+            word[i] = (word[i].toInt() xor 0x53).toByte()
+            confidence[i] = 0.0
+        }
+        val recovered = assertNotNull(decode(lane, PetalLaneHeader(33, 65535), word, confidence))
+        assertEquals(header, recovered.header)
+        assertContentEquals(data, recovered.result.data)
+        assertEquals(13, recovered.result.erasures)
+        assertNull(decode(lane, PetalLaneHeader(34, 65535), word, confidence))
+    }
+
+    @Test
+    fun softGlyphsRecoverThirtyDamagedBytesOnlyUnderVerifiedPolarity() {
+        val header = PetalLaneHeader(44, 2)
+        val p = PetalKanaLane.P0
+        val k = PetalKanaLane.K0
+        val signs = PetalKana.encodeKanaLane(p, PetalKana.kanaData(header, p, ByteArray(16) { 42 }))
+        val verified = assertNotNull(decode(p, header, signs, DoubleArray(signs.size)))
+        val data = PetalKana.kanaData(header, k, ByteArray(112) { 7 })
+        val word = PetalKana.encodeKanaLane(k, data)
+        val seen = BooleanArray(PetalKana.KANA_DATA_TILES) { it != 0 }
+        val light = DoubleArray(seen.size * 16)
+        val dark = DoubleArray(light.size)
+        for (i in seen.indices) {
+            val values = if (i >= 296 || (signs[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0) light else dark
+            val glyph = (word[i / 2].toInt() ushr (if (i % 2 == 0) 4 else 0)) and 15
+            values[16 * i + glyph] = 0.9
+            if (i < 60 && i % 2 == 0) {
+                values[16 * i + (glyph xor 1)] = 0.9001
+                word[i / 2] = (word[i / 2].toInt() xor 0x10).toByte()
+            }
+        }
+        assertNull(decode(k, header, word, DoubleArray(word.size)))
+        val reader = PetalKanaReader()
+        val result = assertNotNull(reader.recoverGlyphs(k, verified, seen, light, dark))
+        assertContentEquals(data, result.result.data)
+        assertEquals(29, result.result.erasures)
+        val other = PetalKanaResult(verified.result, PetalLaneHeader(header.tag, 3))
+        assertNull(reader.recoverGlyphs(k, other, seen, light, dark))
+        seen.fill(false)
+        assertNull(reader.recoverGlyphs(k, verified, seen, light, dark))
+    }
+
+    @Test
+    fun sharedPilotSamplesPreserveTheIndependentBlurFits() {
+        // The two bands select different blurs. Check the original independent searches'
+        // confidence values at opposite edges, then switch back on the same reader.
+        val encoder = PetalStreamEncoder(PetalTestSupport.payload(3_000, 3), 2)
+        val image = PetalTestSupport.renderLuma(encoder, 3, 448, 2)
+        val frame = assertNotNull(PetalDecoder.decode(image).frame)
+        val reader = PetalKanaReader()
+        for (band in intArrayOf(0, 1, 0)) {
+            val reading = assertNotNull(reader.observe(image, frame, band))
+            assertEquals(if (band == 0) 1.0 else 1.6, reading.blur)
+            assertEquals(if (band == 0) 8 else 7, reading.pilots)
+            val first = assertNotNull(reading.tiles.first())
+            val last = assertNotNull(reading.tiles.last())
+            assertEquals(if (band == 0) 0.8342696396711171 else 2.060917520858152, first.lightMargin, 1e-12)
+            assertEquals(if (band == 0) 0.2829870531766412 else 0.30403336295517747, last.glyphLead, 1e-12)
+        }
+    }
+
     @Test
     fun laneSizesAndIdsAreConsistent() {
         assertEquals(149, PetalKana.KANA_GLYPH_WORD)

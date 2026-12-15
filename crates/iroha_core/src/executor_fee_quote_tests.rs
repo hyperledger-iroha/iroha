@@ -459,6 +459,151 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
 }
 
 #[test]
+fn transfer_admission_checks_limits_and_balance_without_a_gas_tail() {
+    let (world, nexus, mut pipeline, mut payload) = multi_component_fee_quote_fixture();
+    pipeline.gas.accepted_assets.clear();
+    let asset = nexus.fees.fee_asset_id.clone();
+    let payer = AssetId::new(asset.clone(), payload.authority.clone());
+    payload.instructions = vec![InstructionBox::from(Transfer::asset_quantity(
+        payer.clone(),
+        1_u32,
+        BOB_ID.clone(),
+    ))]
+    .into();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let evaluate = |payload: &TransactionPayload| {
+        evaluate_nexus_fee_admission_payload(
+            &world.view(),
+            &nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            true,
+        )
+        .map(ValidatedFeeAdmission::into_rejection_tail_quote)
+    };
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::InvalidFeeIntent);
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            asset,
+            nexus.fees.base_fee.clone(),
+        )],
+        None,
+    );
+    assert_eq!(evaluate(&payload).unwrap(), None);
+    let quote = quote_nexus_fee_admission_payload(
+        &world.view(),
+        &nexus,
+        &pipeline,
+        &crate::gas::DEFAULT_ZK_GAS,
+        &payload,
+        &witness,
+        0,
+        None,
+        1,
+        Some(DataSpaceId::UNIVERSAL),
+    )
+    .unwrap();
+    assert_eq!(
+        quote.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+    assert_eq!(quote.authority_charge_assets[&FeeChargeKind::Nexus], payer);
+}
+
+#[test]
+fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() {
+    let (world, mut nexus, mut pipeline, payload) = multi_component_fee_quote_fixture();
+    let asset = nexus.fees.fee_asset_id.clone();
+    pipeline.gas.accepted_assets = vec![asset.canonical_address()];
+    pipeline.gas.units_per_gas[0].asset = asset.canonical_address();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let mut world = world.block();
+    let evaluate = |world: &crate::state::WorldBlock<'_>,
+                    nexus: &iroha_config::parameters::actual::Nexus| {
+        evaluate_nexus_fee_admission_payload(
+            world,
+            nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload: &payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            false,
+        )
+        .map(ValidatedFeeAdmission::into_rejection_tail_quote)
+    };
+    let quote = evaluate(&world, &nexus)
+        .unwrap()
+        .expect("pipeline gas tail");
+    let payer = AssetId::new(asset, payload.authority.clone());
+    assert_eq!(quote.charges.len(), 2);
+    assert_eq!(quote.authority_balances.len(), 1);
+    assert_eq!(
+        quote.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+    for kind in [FeeChargeKind::Nexus, FeeChargeKind::PipelineGas] {
+        assert_eq!(quote.authority_charge_assets[&kind], payer);
+    }
+    // Leave exactly enough for both charges. The shared reserve must be
+    // subtracted once, both in admission and in the exported queue capacity.
+    let total = quote.charges[0]
+        .max_bound
+        .checked_add(&quote.charges[1].max_bound)
+        .unwrap();
+    let reserved = quote.authority_balances[&payer]
+        .checked_sub(&total)
+        .unwrap();
+    world
+        .public_lane_stake_reserves
+        .insert(payer.clone(), reserved.clone());
+    let exact = evaluate(&world, &nexus)
+        .unwrap()
+        .expect("both charges funded");
+    assert_eq!(exact.authority_balances[&payer], total);
+    world.public_lane_stake_reserves.insert(
+        payer.clone(),
+        reserved.checked_add(&Quantity::one()).unwrap(),
+    );
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&world, &nexus).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+    world.public_lane_stake_reserves.remove(payer.clone());
+
+    // The payer can fund either component alone, but cannot fund both.
+    nexus.fees.base_fee = Quantity::from(1_000_000_u32);
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&world, &nexus).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+    let required = nexus
+        .fees
+        .base_fee
+        .checked_add(&quote.charges[1].max_bound)
+        .unwrap();
+    assert!(
+        error
+            .reason()
+            .contains(&format!("requires {required}, available 1000000"))
+    );
+}
+
+#[test]
 fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
     let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
     let witness = iroha_test_samples::sample_account_witness(&payload.authority);

@@ -11,38 +11,51 @@ namespace Hyperledger.Iroha.Petal;
 /// an <c>SKCanvasView.PaintSurface</c> handler or a WPF
 /// <c>OnRender</c>) with the time since playback started and an
 /// <see cref="IPetalCanvas"/> adapter over the native canvas, then invalidate
-/// the view on a timer. Frames advance at <see cref="FramesPerSecond"/> and
-/// the 16-bit frame counter wraps on a beacon frame, so playback can run
-/// forever.
+/// the view on a timer. Opening cards last five 60 Hz ticks and recovery
+/// cards last six. Every fourth card gets one extra tick throughout to
+/// shift the camera phase. An explicit rate stays fixed.
+/// The 16-bit counter wraps without restarting the initial pass.
 /// </para>
 /// <para>The draw list of the current frame is cached; instances are thread-safe.</para>
 /// </remarks>
 public sealed class PetalFramePlayer
 {
-    /// <summary>Default display rate: 12 frames a second, of which a 30 fps camera reads practically every frame.</summary>
+    /// <summary>Initial display rate for the first systematic pass.</summary>
     public const double DefaultFramesPerSecond = 12.0;
 
+    /// <summary>Display rate after the first pass, allowing more captures of each frame.</summary>
+    public const double RecoveryFramesPerSecond = 10.0;
+
+    private const int DisplayHz = 60;
+    private const int GroupFrames = 4;
+    private const int OpeningTicks = DisplayHz / (int)DefaultFramesPerSecond;
+    private const int RecoveryTicks = DisplayHz / (int)RecoveryFramesPerSecond;
+    private readonly bool adaptive;
+
     private readonly object gate = new();
+    private readonly object bitmapGate = new();
     private int cachedFrame = -1;
     private PetalDrawList? cachedDrawList;
+    private PetalRenderer.Prepared? bitmap;
 
     /// <summary>Creates a player.</summary>
     /// <param name="encoder">The stream to show.</param>
-    /// <param name="framesPerSecond">Display rate; must be positive and finite.</param>
+    /// <param name="framesPerSecond">Optional fixed display rate. Omit for automatic pacing.</param>
     /// <param name="firstFrame">Frame counter shown at time zero.</param>
     /// <param name="palette">Colours; <see cref="PetalPalette.Default"/> when omitted.</param>
     /// <exception cref="ArgumentOutOfRangeException">The frame rate is not positive and finite.</exception>
     public PetalFramePlayer(
         PetalStreamEncoder encoder,
-        double framesPerSecond = DefaultFramesPerSecond,
+        double? framesPerSecond = null,
         ushort firstFrame = 0,
         PetalPalette? palette = null)
     {
         ArgumentNullException.ThrowIfNull(encoder);
-        if (!double.IsFinite(framesPerSecond) || framesPerSecond <= 0.0)
+        if (framesPerSecond is { } rate && (!double.IsFinite(rate) || rate <= 0.0))
             throw new ArgumentOutOfRangeException(nameof(framesPerSecond));
         Encoder = encoder;
-        FramesPerSecond = framesPerSecond;
+        adaptive = framesPerSecond is null;
+        FramesPerSecond = framesPerSecond ?? DefaultFramesPerSecond;
         FirstFrame = firstFrame;
         Palette = palette ?? PetalPalette.Default;
     }
@@ -50,7 +63,7 @@ public sealed class PetalFramePlayer
     /// <summary>The stream being shown.</summary>
     public PetalStreamEncoder Encoder { get; }
 
-    /// <summary>Display rate in frames per second.</summary>
+    /// <summary>Initial display rate in frames per second.</summary>
     public double FramesPerSecond { get; }
 
     /// <summary>Frame counter shown at time zero.</summary>
@@ -59,14 +72,52 @@ public sealed class PetalFramePlayer
     /// <summary>Colours.</summary>
     public PetalPalette Palette { get; }
 
-    /// <summary>Time one frame stays on screen.</summary>
-    public TimeSpan FrameDuration => TimeSpan.FromSeconds(1.0 / FramesPerSecond);
+    /// <summary>Duration of the initial frame.</summary>
+    public TimeSpan FrameDuration => TimeSpan.FromTicks(checked((long)Math.Ceiling(TimeSpan.TicksPerSecond / FramesPerSecond)));
+
+    /// <summary>Display rate in effect at the supplied playback time.</summary>
+    /// <param name="elapsed">Time since playback started.</param>
+    /// <returns>The current card's effective rate, including each longer opening card.</returns>
+    public double FramesPerSecondAt(TimeSpan elapsed)
+    {
+        if (!adaptive)
+            return FramesPerSecond;
+        var index = AutomaticIndex(elapsed);
+        var ticks = index < Encoder.SystematicFrames ? OpeningTicks : RecoveryTicks;
+        if (index % GroupFrames == GroupFrames - 1)
+            ticks++;
+        return (double)DisplayHz / ticks;
+    }
+
+    private long AutomaticIndex(TimeSpan elapsed)
+    {
+        // Floor once at 60 Hz, without rounding the duration of an individual
+        // card to a TimeSpan tick. Split whole seconds to avoid long overflow.
+        var ticks = Math.Max(elapsed.Ticks, 0L);
+        var display = ticks / TimeSpan.TicksPerSecond * DisplayHz
+            + ticks % TimeSpan.TicksPerSecond * DisplayHz / TimeSpan.TicksPerSecond;
+        var opening = Encoder.SystematicFrames;
+        var transition = OpeningTicks * opening + opening / GroupFrames;
+        // Count the periodic extra ticks from card zero, including when
+        // recovery starts partway through a group.
+        var cardTicks = OpeningTicks;
+        if (display >= transition)
+        {
+            display += (RecoveryTicks - OpeningTicks) * opening;
+            cardTicks = RecoveryTicks;
+        }
+        var groupTicks = cardTicks * GroupFrames + 1;
+        return display / groupTicks * GroupFrames + Math.Min(display % groupTicks / cardTicks, GroupFrames - 1);
+    }
 
     /// <summary>The frame counter to show <paramref name="elapsed"/> after playback started.</summary>
     /// <param name="elapsed">Time since playback started; negative values count as zero.</param>
     /// <returns>The frame counter (wrapping at 65536).</returns>
     public ushort FrameAt(TimeSpan elapsed)
     {
+        if (adaptive)
+            return unchecked((ushort)(FirstFrame + AutomaticIndex(elapsed)));
+
         var seconds = Math.Max(elapsed.TotalSeconds, 0.0);
         var steps = Math.Floor(seconds * FramesPerSecond) % 65_536.0;
         return unchecked((ushort)(FirstFrame + (int)steps));
@@ -106,13 +157,26 @@ public sealed class PetalFramePlayer
     }
 
     /// <summary>Software-renders the frame shown at <paramref name="elapsed"/> (for bitmap-only surfaces).</summary>
+    /// <remarks>
+    /// For widths divisible by 64 up to 1024, the first call prepares geometry at the selected
+    /// supersampling rate. Render frame zero before starting the clock to absorb that one-time cost.
+    /// The player retains one grid and returns an independent RGB image per call.
+    /// </remarks>
     /// <param name="elapsed">Time since playback started.</param>
     /// <param name="options">Render options; the player's palette is applied.</param>
     /// <returns>The RGB image.</returns>
     public PetalRgbImage RenderAt(TimeSpan elapsed, PetalRenderOptions? options = null)
     {
         options = (options ?? PetalRenderOptions.Default) with { Palette = Palette };
-        return PetalRenderer.Render(Encoder.Cells(FrameAt(elapsed)), options);
+        var cells = Encoder.Cells(FrameAt(elapsed));
+        if (!PetalRenderer.Prepared.Supports(options))
+            return PetalRenderer.Render(cells, options);
+        lock (bitmapGate)
+        {
+            if (bitmap?.Options != options)
+                bitmap = new PetalRenderer.Prepared(options);
+            return bitmap.Render(cells);
+        }
     }
 }
 

@@ -142,7 +142,7 @@ fn rotated_pool_world_from_base_replays() {
     let ivm = IVM::new(0);
     let (map, added) = frozen_pool_fields();
     // Only inspect the frozen projection here. Startup support is checked above.
-    let restored = decode_world_fields(
+    let mut restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),

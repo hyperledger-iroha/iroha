@@ -2,12 +2,14 @@
 //! independently signed, fee-paying asset transfers.
 //!
 //! The benchmark drives the real Core path through `CertifiedTestChain`: an original signed
-//! genesis with the `20k-transfers` block limits (2,048 network inputs, 100 ms cadence) and the
+//! genesis with the `20k-transfers` block limits (2,048 network inputs, 100 ms cadence) or
+//! `--one-second` (20,000 inputs, 1,000 ms cadence). Both use the
 //! paid benchmark's fee policy (one unit of the canonical fee asset, burned), 128 funded payers,
 //! and for each block: stateless admission, the production payload assembler, native RS16
 //! availability authoring, the native `StateExecutor` thread, commit-certificate preparation,
-//! durable Kura append and State publication. The only shortcut is the certificate: the fixture
-//! signs the three Commit votes with the committee's keys instead of running Core rounds.
+//! durable Kura append and State publication. The fixture feeds admitted inputs directly to
+//! the assembler and signs the three Commit votes with the committee's keys. The signed
+//! cadence advances ledger time. It does not pace the host or measure network block times.
 //!
 //! Each phase reports wall time, calling-thread CPU, process CPU and per-thread CPU (macOS),
 //! per block and per transfer, as a human table and as `JSON {...}` lines. Every block is
@@ -46,7 +48,7 @@ use iroha_core::{
     },
     tx::AcceptedTransaction,
 };
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountAdmissionPolicy, AccountId},
     asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
@@ -69,8 +71,21 @@ use norito::json::{Map, Value};
 const SCHEMA: u64 = 1;
 /// Payers of the qualification workloads (`transfer_throughput.rs`).
 const DEFAULT_PAYERS: usize = 128;
-/// Signed cadence of the `20k-transfers` profile.
-const CADENCE_MS: u64 = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
+/// The input and cadence limits are selected together in the original signed genesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockProfile {
+    max_inputs: NonZeroU32,
+    cadence_ms: NonZeroU64,
+}
+
+const DEFAULT_PROFILE: BlockProfile = BlockProfile {
+    max_inputs: BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+    cadence_ms: NonZeroU64::new(BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS).expect("cadence"),
+};
+const ONE_SECOND: BlockProfile = BlockProfile {
+    max_inputs: BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
+    cadence_ms: NonZeroU64::new(BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS).expect("cadence"),
+};
 /// Genesis creation time of the fixture chain.
 const GENESIS_MS: u64 = 10_000;
 /// Principal and fee units minted to every payer at genesis.
@@ -123,6 +138,7 @@ impl Workload {
 }
 
 struct Options {
+    profile: BlockProfile,
     sizes: Vec<usize>,
     workloads: Vec<Workload>,
     reps: usize,
@@ -138,11 +154,31 @@ struct Options {
     sample_interval_ms: u64,
 }
 
+impl Options {
+    /// Keep appended results distinguishable even when both profiles run the same size.
+    fn json_header(&self, kind: &str) -> Map {
+        let mut object = Map::new();
+        object.insert("kind".into(), Value::from(kind));
+        object.insert("schema".into(), Value::from(SCHEMA));
+        object.insert("label".into(), Value::from(self.label.as_str()));
+        object.insert(
+            "max_inputs".into(),
+            Value::from(self.profile.max_inputs.get()),
+        );
+        object.insert(
+            "cadence_ms".into(),
+            Value::from(self.profile.cadence_ms.get()),
+        );
+        object
+    }
+}
+
 const USAGE: &str = "\
 transfer_pipeline_bench: in-process per-phase CPU of one validator on paid-transfer blocks
 
 OPTIONS
-  --sizes LIST          block sizes (signed transfers), default 1,64,512,2048 (max 2048)
+  --one-second          sign genesis for 20000 inputs at 1000 ms instead of 2048 at 100 ms
+  --sizes LIST          block sizes (signed transfers), default 1,64,512,2048 or 20000 with --one-second
   --workloads LIST      disjoint,shared (default both)
   --reps N              measured blocks per (size, workload), default 3
   --warmup N            unmeasured warm-up block size per workload, default 512 (0: none)
@@ -153,14 +189,16 @@ OPTIONS
   --settle-max-ms N     longest wait for background threads after publication, default 5000
   --sample-dir DIR      run /usr/bin/sample during selected phases (perturbs timings)
   --sample-phases LIST  phases to sample, default assemble,availability,execute,prepare,append,publish
-  --sample-size N       sample only blocks of this size, default 2048
+  --sample-size N       sample only blocks of this size, default to the signed input limit
   --sample-interval-ms N  sampler interval, default 10
 ";
 
 /// Parse command-line flags (without the program name); `--help` prints usage and exits.
 fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
+    let mut sample_size = None;
     let mut options = Options {
-        sizes: vec![1, 64, 512, 2048],
+        profile: DEFAULT_PROFILE,
+        sizes: Vec::new(),
         workloads: vec![Workload::Disjoint, Workload::Shared],
         reps: 3,
         warmup_size: 512,
@@ -180,7 +218,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
         ]
         .map(str::to_owned)
         .to_vec(),
-        sample_size: 2048,
+        sample_size: 0,
         sample_interval_ms: 10,
     };
     let number = |value: Option<String>, flag: &str| -> usize {
@@ -194,6 +232,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
+            "--one-second" => options.profile = ONE_SECOND,
             "--sizes" => {
                 options.sizes = args
                     .next()
@@ -234,14 +273,26 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
                     .map(|s| s.trim().to_owned())
                     .collect();
             }
-            "--sample-size" => options.sample_size = number(args.next(), "--sample-size"),
+            "--sample-size" => sample_size = Some(number(args.next(), "--sample-size")),
             "--sample-interval-ms" => {
                 options.sample_interval_ms = number(args.next(), "--sample-interval-ms") as u64;
             }
             other => panic!("unknown option {other}\n{USAGE}"),
         }
     }
-    let limit = BlockParameters::TRANSFER_BENCHMARK_INPUTS.get() as usize;
+    let limit = options.profile.max_inputs.get() as usize;
+    if options.sizes.is_empty() {
+        options.sizes = if options.profile == ONE_SECOND {
+            vec![limit]
+        } else {
+            vec![1, 64, 512, limit]
+        };
+    }
+    options.sample_size = sample_size.unwrap_or(limit);
+    assert!(
+        (1..=limit).contains(&options.sample_size),
+        "--sample-size must be between 1 and {limit}"
+    );
     assert!(
         options
             .sizes
@@ -750,13 +801,13 @@ fn fee_sink() -> AccountId {
     )
 }
 
-/// The signed genesis of the benchmark: the `20k-transfers` block parameters and cadence, the
+/// The signed genesis of the benchmark: the selected block parameters and cadence, the
 /// paid benchmark's root fee policy, and every payer and payee registered and funded.
-fn genesis_config(pairs: &[Pair]) -> TestChainConfig {
+fn genesis_config(pairs: &[Pair], profile: BlockProfile) -> TestChainConfig {
     let mut config = TestChainConfig::new(World::new(), GENESIS_MS);
-    config.genesis_block_cadence_ms = NonZeroU64::new(CADENCE_MS).expect("cadence");
-    let block = BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS)
-        .expect("20k-transfers block parameters");
+    config.genesis_block_cadence_ms = profile.cadence_ms;
+    let block = BlockParameters::throughput_benchmark(profile.max_inputs)
+        .expect("coherent benchmark output and FASTPQ source limits");
     config
         .genesis_parameters
         .extend(block.parameters().map(Parameter::Block));
@@ -890,7 +941,7 @@ impl BlockRecord {
 impl Bench {
     fn start(options: Options) -> Self {
         let pairs = pairs(options.payers);
-        let config = genesis_config(&pairs);
+        let config = genesis_config(&pairs, options.profile);
         let chain = CertifiedTestChain::start(config)
             .unwrap_or_else(|failure| panic!("benchmark genesis did not start: {failure:?}"));
         let mut balances = HashMap::new();
@@ -910,6 +961,23 @@ impl Bench {
         }
         let (fee_supply, principal_supply) = {
             let view = chain.state().view();
+            let parameters = view.world().parameters();
+            let block = parameters.block();
+            assert_eq!(
+                parameters.sumeragi().block_cadence_ms(),
+                options.profile.cadence_ms
+            );
+            assert_eq!(
+                block.max_transactions(),
+                NonZeroU64::from(options.profile.max_inputs)
+            );
+            assert_eq!(
+                block
+                    .fastpq_source()
+                    .maximum_network_inputs(block.execution_output())
+                    .expect("committed FASTPQ input capacity"),
+                options.profile.max_inputs.get()
+            );
             (
                 view.world()
                     .asset_total_amount(&fee_asset())
@@ -1011,7 +1079,8 @@ impl Bench {
             .block()
             .header()
             .creation_time();
-        let block_time = parent_time + Duration::from_millis(CADENCE_MS);
+        let cadence = Duration::from_millis(self.options.profile.cadence_ms.get());
+        let block_time = parent_time + cadence;
         let signed_at = block_time
             .checked_sub(Duration::from_millis(1))
             .expect("block time is its parent's plus the block cadence");
@@ -1100,7 +1169,7 @@ impl Bench {
             Assembly {
                 parent: &parent,
                 view: 0,
-                cadence: Duration::from_millis(CADENCE_MS),
+                cadence,
                 proposed_time: Duration::ZERO,
             },
             &accepted,
@@ -1228,7 +1297,25 @@ impl Bench {
             })
             .collect();
         drop(marks);
-        let wire_bytes = self.verify_block(&txs, &committed, &readback, height, workload);
+        let (wire_bytes, wire_hash) =
+            self.verify_block(&txs, &committed, &readback, height, workload);
+        // The signed proposal limit applies before the results and certificate are attached.
+        let proposal_bytes = committed
+            .block()
+            .resultless_proposal_wire_len()
+            .expect("proposal size");
+        let max_bytes = self
+            .chain
+            .state()
+            .view()
+            .world()
+            .parameters()
+            .sumeragi()
+            .max_block_bytes();
+        assert!(
+            proposal_bytes <= max_bytes.get() as usize,
+            "oversized proposal"
+        );
         let record = BlockRecord {
             workload,
             n,
@@ -1236,7 +1323,14 @@ impl Bench {
             measured,
             phases,
         };
-        self.emit(&record, height, wire_bytes, quiet);
+        self.emit(
+            &record,
+            height,
+            wire_bytes,
+            wire_hash,
+            proposal_bytes,
+            quiet,
+        );
         self.records.push(record);
     }
 
@@ -1248,7 +1342,7 @@ impl Bench {
         readback: &iroha_core::sumeragi::certified_chain::CommittedBlock,
         height: u64,
         workload: Workload,
-    ) -> usize {
+    ) -> (usize, Hash) {
         let block = committed.block();
         assert_eq!(committed.height(), height);
         assert_eq!(block.network_entrypoint_count(), txs.len(), "block inputs");
@@ -1327,12 +1421,17 @@ impl Bench {
             "every signed transfer is in the block"
         );
         let wire = block.encode_wire().expect("certified block wire");
+        assert!(
+            wire.len() <= iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES,
+            "executed block exceeds the authenticated finality wire limit"
+        );
         let reread = readback.block().encode_wire().expect("readback wire");
         assert_eq!(wire, reread, "canonical-history readback differs");
         assert_eq!(readback.core_hash(), committed.core_hash());
         assert_eq!(readback.result(), committed.result());
         self.verify_ledger();
-        wire.len()
+        // Compare the complete certificate and results across builds outside the timed path.
+        (wire.len(), Hash::new(&wire))
     }
 
     fn verify_ledger(&self) {
@@ -1363,7 +1462,15 @@ impl Bench {
         );
     }
 
-    fn emit(&mut self, record: &BlockRecord, height: u64, wire_bytes: usize, quiet: bool) {
+    fn emit(
+        &mut self,
+        record: &BlockRecord,
+        height: u64,
+        wire_bytes: usize,
+        wire_hash: Hash,
+        proposal_bytes: usize,
+        quiet: bool,
+    ) {
         let load = clocks::load_average();
         let swap_mib = clocks::swap_used_mib();
         let memory_free = clocks::memory_free_percent();
@@ -1373,7 +1480,7 @@ impl Bench {
         });
         let paging = major >= MAJOR_FAULT_FLAG;
         println!(
-            "block workload={} n={} rep={} height={height} measured={} wire_bytes={wire_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
+            "block workload={} n={} rep={} height={height} measured={} proposal_bytes={proposal_bytes} wire_bytes={wire_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
             record.workload.label(),
             record.n,
             record.rep,
@@ -1409,16 +1516,15 @@ impl Bench {
                 cpu * 1e3 / n
             );
         }
-        let mut object = Map::new();
-        object.insert("kind".into(), Value::from("block"));
-        object.insert("schema".into(), Value::from(SCHEMA));
-        object.insert("label".into(), Value::from(self.options.label.as_str()));
+        let mut object = self.options.json_header("block");
         object.insert("workload".into(), Value::from(record.workload.label()));
         object.insert("n".into(), Value::from(record.n));
         object.insert("rep".into(), Value::from(record.rep));
         object.insert("measured".into(), Value::from(record.measured));
         object.insert("height".into(), Value::from(height));
         object.insert("wire_bytes".into(), Value::from(wire_bytes));
+        object.insert("wire_hash".into(), Value::from(wire_hash.to_string()));
+        object.insert("proposal_bytes".into(), Value::from(proposal_bytes));
         object.insert("settled".into(), Value::from(quiet));
         object.insert("load1".into(), Value::from(load[0]));
         object.insert("max_rss_bytes".into(), Value::from(clocks::max_rss_bytes()));
@@ -1484,10 +1590,7 @@ impl Bench {
                 f64::midpoint(v[mid - 1], v[mid])
             }
         };
-        let mut summary = Map::new();
-        summary.insert("kind".into(), Value::from("summary"));
-        summary.insert("schema".into(), Value::from(SCHEMA));
-        summary.insert("label".into(), Value::from(self.options.label.as_str()));
+        let mut summary = self.options.json_header("summary");
         let mut by_workload = Map::new();
         println!();
         println!(
@@ -1524,6 +1627,10 @@ impl Bench {
                     cell.insert("process_cpu_ms".into(), Value::from(cpu));
                     cell.insert("wall_ms".into(), Value::from(wall));
                     cell.insert(
+                        "wall_us_per_transfer".into(),
+                        Value::from(wall * 1e3 / *n as f64),
+                    );
+                    cell.insert(
                         "process_cpu_us_per_transfer".into(),
                         Value::from(cpu * 1e3 / *n as f64),
                     );
@@ -1533,7 +1640,11 @@ impl Bench {
                 let points: Vec<(f64, f64)> =
                     rows.iter().map(|r| (r.n as f64, r.value(name).0)).collect();
                 let (fixed, slope) = fit(&points);
-                println!(" {fixed:>11.2} {:>13.2}", slope * 1e3);
+                if slope.is_finite() {
+                    println!(" {fixed:>11.2} {:>13.2}", slope * 1e3);
+                } else {
+                    println!(" {:>11} {:>13}", "-", "-");
+                }
                 let mut entry = Map::new();
                 entry.insert("cells".into(), Value::Object(cells));
                 entry.insert("fixed_ms".into(), Value::from(fixed));
@@ -1543,20 +1654,27 @@ impl Bench {
             // Implied serial ceiling at the largest measured size.
             let largest = *sizes.iter().max().expect("sizes");
             let at = |name: &str| {
-                median(
-                    rows.iter()
-                        .filter(|r| r.n == largest)
-                        .map(|r| r.value(name).0)
-                        .collect(),
-                )
+                let values = rows
+                    .iter()
+                    .filter(|r| r.n == largest)
+                    .map(|r| r.value(name));
+                let (cpu, wall) = values.unzip();
+                (median(cpu), median(wall))
             };
-            let block_path = at("block_path");
-            let execute = at("execute");
+            let (block_path, block_wall) = at("block_path");
+            let (execute, execute_wall) = at("execute");
             let budget_execute = largest as f64 * BUDGET_US_PER_TRANSFER / 1e3;
             let ceiling = largest as f64 / (block_path / 1e3);
             let with_budget = largest as f64 / ((block_path - execute + budget_execute) / 1e3);
-            let v = at("V_build_to_certificate");
-            let d = at("D_post_certificate");
+            let (v, _) = at("V_build_to_certificate");
+            let (d, _) = at("D_post_certificate");
+            println!(
+                "[{}] n={largest}: median execute wall {execute_wall:.1} ms ({:.1} us/transfer), \
+                 estimated block_path wall {block_wall:.1} ms, signed cadence {} ms",
+                workload.label(),
+                execute_wall * 1e3 / largest as f64,
+                self.options.profile.cadence_ms,
+            );
             println!(
                 "[{}] n={largest}: block_path CPU {block_path:.1} ms -> serial ceiling {ceiling:.0} transfers/s; \
                  with execute at budget ({budget_execute:.1} ms) {with_budget:.0} transfers/s; \
@@ -1614,7 +1732,8 @@ fn fit(points: &[(f64, f64)]) -> (f64, f64) {
     let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
     let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
     if sxx == 0.0 {
-        return (mean_y, f64::NAN);
+        // With just one block size (e.g. --one-second), neither parameter is identifiable.
+        return (f64::NAN, f64::NAN);
     }
     let slope = sxy / sxx;
     (slope.mul_add(-mean_x, mean_y), slope)
@@ -1638,7 +1757,7 @@ fn run(options: Options) {
         clocks::memory_free_percent()
     );
     println!(
-        "shape: {} payers, workloads={}, sizes={:?}, reps={}, warmup={}; genesis 20k-transfers (max {} inputs, {CADENCE_MS} ms cadence), \
+        "shape: {} payers, workloads={}, sizes={:?}, reps={}, warmup={}; genesis max {} inputs, {} ms cadence, \
          fee 1 unit of the canonical fee asset per transfer, burned; principal nativepayment/principal; \
          one in-process validator (CertifiedTestChain: production assembler, RS16 authoring, StateExecutor, Kura, publication; \
          fixture signs the 3 Commit votes)",
@@ -1652,7 +1771,8 @@ fn run(options: Options) {
         options.sizes,
         options.reps,
         options.warmup_size,
-        BlockParameters::TRANSFER_BENCHMARK_INPUTS
+        options.profile.max_inputs,
+        options.profile.cadence_ms,
     );
     let setup = Instant::now();
     let mut bench = Bench::start(options);
@@ -1721,6 +1841,8 @@ mod tests {
     #[test]
     fn parse_options_defaults_and_overrides() {
         let defaults = args(&[]);
+        assert_eq!(defaults.profile, DEFAULT_PROFILE);
+        assert_eq!(defaults.sample_size, 2048);
         assert_eq!(defaults.sizes, vec![1, 64, 512, 2048]);
         assert_eq!(
             defaults.workloads,
@@ -1770,6 +1892,47 @@ mod tests {
     }
 
     #[test]
+    fn one_second_defaults_to_one_full_block_size_and_accepts_smaller_samples() {
+        let full = args(&["--one-second"]);
+        assert_eq!(full.sizes, vec![20_000]);
+        assert_eq!(full.sample_size, 20_000);
+        for kind in ["block", "summary"] {
+            let header = full.json_header(kind);
+            assert_eq!(header["kind"], Value::from(kind));
+            assert_eq!(header["max_inputs"], Value::from(20_000_u32));
+            assert_eq!(header["cadence_ms"], Value::from(1_000_u64));
+        }
+        for flags in [
+            [
+                "--one-second",
+                "--sizes",
+                "4096,20000",
+                "--sample-size",
+                "4096",
+            ],
+            [
+                "--sizes",
+                "4096,20000",
+                "--sample-size",
+                "4096",
+                "--one-second",
+            ],
+        ] {
+            let custom = args(&flags);
+            assert_eq!(custom.sizes, vec![4096, 20_000]);
+            assert_eq!(custom.sample_size, 4096);
+        }
+    }
+
+    #[test]
+    fn one_second_rejects_out_of_range_sizes() {
+        for flag in ["--sizes", "--warmup", "--sample-size"] {
+            assert!(std::panic::catch_unwind(|| args(&["--one-second", flag, "20001"])).is_err());
+        }
+        assert!(std::panic::catch_unwind(|| args(&["--one-second", "--sizes", "0"])).is_err());
+    }
+
+    #[test]
     #[should_panic(expected = "limited to the signed")]
     fn parse_options_rejects_blocks_above_the_signed_limit() {
         let _ = args(&["--sizes", "4096"]);
@@ -1791,7 +1954,8 @@ mod tests {
         let (a, b) = fit(&[(1.0, 3.0), (2.0, 5.0), (4.0, 9.0)]);
         assert!((a - 1.0).abs() < 1e-9 && (b - 2.0).abs() < 1e-9);
         assert!(fit(&[(1.0, 1.0)]).0.is_nan());
-        assert!(fit(&[(2.0, 1.0), (2.0, 3.0)]).1.is_nan());
+        let (fixed, slope) = fit(&[(2.0, 1.0), (2.0, 3.0)]);
+        assert!(fixed.is_nan() && slope.is_nan());
     }
 
     #[test]
@@ -1993,8 +2157,8 @@ mod tests {
 
     #[test]
     fn genesis_config_carries_limits_fees_and_funding() {
-        let config = genesis_config(&pairs(2));
-        assert_eq!(config.genesis_block_cadence_ms.get(), CADENCE_MS);
+        let config = genesis_config(&pairs(2), DEFAULT_PROFILE);
+        assert_eq!(config.genesis_block_cadence_ms.get(), 100);
         // Four registrations, then three mints per pair: payers and payees are created by
         // receipt under the signed admission quota, never registered explicitly.
         assert_eq!(config.genesis_instructions.len(), 4 + 3 * 2);
@@ -2019,6 +2183,45 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, Parameter::Block(_)))
         );
+    }
+
+    #[test]
+    fn one_second_commits_the_full_capacity_and_uses_its_cadence_for_small_blocks() {
+        on_big_stack(|| {
+            let mut bench = Bench::start(args(&[
+                "--one-second",
+                "--payers",
+                "2",
+                "--sizes",
+                "3",
+                "--warmup",
+                "0",
+            ]));
+            let height = bench.chain.height();
+            let parent = bench
+                .chain
+                .committed(height)
+                .block()
+                .header()
+                .creation_time();
+            bench.run_block(Workload::Shared, 3, 0, true);
+            let block = bench.chain.committed(height + 1);
+            assert_eq!(
+                block.block().header().creation_time(),
+                parent + Duration::from_secs(1)
+            );
+            assert_eq!(block.block().network_entrypoint_count(), 3);
+            let view = bench.chain.state().view();
+            let limits = view.world().parameters().block();
+            assert_eq!(limits.max_transactions().get(), 20_000);
+            assert_eq!(
+                limits
+                    .fastpq_source()
+                    .maximum_network_inputs(limits.execution_output())
+                    .unwrap(),
+                20_000
+            );
+        });
     }
 
     #[test]

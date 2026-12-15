@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass
@@ -34,7 +35,14 @@ _ISO_STATUS_VALUES = {
     "accepted": "Accepted",
     "rejected": "Rejected",
 }
-_PACS002_STATUS_CODES = frozenset({"ACTC", "ACSP", "ACSC", "ACWC", "PDNG", "RJCT"})
+# The current ISO bridge's IsoMessageRecordV2::derived_status pairs.
+_PACS002_BY_STATUS = {
+    "Pending": frozenset({"ACTC", "ACSP", "ACWC", "PDNG"}),
+    "Accepted": frozenset({"ACSP", "ACSC"}),
+    "Rejected": frozenset({"RJCT"}),
+}
+_PACS002_STATUS_CODES = frozenset(code for codes in _PACS002_BY_STATUS.values() for code in codes)
+_ISO_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
 
 
 def normalize_iso_optional_string(
@@ -96,12 +104,20 @@ def normalize_pacs002_code(value: Any, context: str) -> Optional[str]:
     if not isinstance(value, str):
         raise TypeError(f"{context} must be a string or null")
     trimmed = value.strip().upper()
-    if not trimmed:
-        return None
     if trimmed not in _PACS002_STATUS_CODES:
         allowed = ", ".join(sorted(_PACS002_STATUS_CODES))
         raise ValueError(f"{context} must be one of {allowed}")
     return trimmed
+
+
+def normalize_iso_lifecycle(record: Mapping[str, Any], context: str) -> Tuple[str, Optional[str]]:
+    """A pacs.002 code, when reported, must be consistent with the bridge state."""
+
+    status = normalize_iso_status(record.get("status"), f"{context}.status")
+    code = normalize_pacs002_code(record.get("pacs002_code"), f"{context}.pacs002_code")
+    if code is not None and code not in _PACS002_BY_STATUS[status]:
+        raise ValueError(f"{context}.pacs002_code conflicts with status {status}")
+    return status, code
 
 
 def is_iso_status_terminal(status: Optional[Any], resolve_on_accepted: bool) -> bool:
@@ -214,7 +230,7 @@ class ToriiClientIsoOperatorContextMixin:
         timeout: Optional[float],
         context: str,
     ) -> Optional[Any]:
-        payload = _normalize_payload(message, f"{context}.message")
+        payload = normalize_iso_payload(message, f"{context}.message")
         return submit_iso_message(
             self,
             path,
@@ -278,17 +294,18 @@ def _require_profile(value: Optional[str], context: str) -> Optional[str]:
     return value
 
 
-def _normalize_payload(message: Any, context: str) -> bytes:
+def normalize_iso_payload(message: Any, context: str) -> bytes:
+    """Snapshot the exact XML bytes for both operator signing and status recovery."""
+
     if isinstance(message, (bytes, bytearray, memoryview)):
         payload = bytes(message)
         if not payload:
             raise ValueError(f"{context} must be non-empty")
         return payload
     if isinstance(message, str):
-        trimmed = message.strip()
-        if not trimmed:
+        if not message.strip():
             raise ValueError(f"{context} must be a non-empty string")
-        return trimmed.encode("utf-8")
+        return message.encode("utf-8")
     raise TypeError(f"{context} must be bytes or a UTF-8 string")
 
 
@@ -419,6 +436,18 @@ def operator_post(
     )
 
 
+def _iso_response(client: Any, response: Any, context: str) -> Optional[Mapping[str, Any]]:
+    """Reject ambiguous responses before they reach either raw or typed callers."""
+
+    record = client._bounded_strict_json_object_response(response, _ISO_RESPONSE_MAX_BYTES, context)
+    if record is not None:
+        message_id = record.get("message_id")
+        if not isinstance(message_id, str) or not message_id or message_id.strip() != message_id:
+            raise RuntimeError(f"{context}.message_id must be an exact nonempty string")
+        normalize_iso_lifecycle(record, context)
+    return record
+
+
 def submit_iso_message(
     client: Any,
     path: str,
@@ -448,11 +477,17 @@ def submit_iso_message(
         data=payload,
         headers=headers,
         timeout=timeout,
+        stream=True,
         allow_retry=False,
         allow_redirects=False,
     )
     client._expect_status(response, (202,))
-    return client._maybe_json(response)
+    record = _iso_response(client, response, context)
+    if record is not None:
+        reported = record.get("payload_hash")
+        if reported is not None and reported != hashlib.sha256(payload).hexdigest():
+            raise RuntimeError("ISO submission payload_hash does not match the submitted XML")
+    return record
 
 
 def get_iso_message_status(
@@ -471,8 +506,9 @@ def get_iso_message_status(
         path,
         headers=headers,
         timeout=timeout,
+        stream=True,
         allow_retry=False,
         allow_redirects=False,
     )
     client._expect_status(response, (200,))
-    return client._maybe_json(response)
+    return _iso_response(client, response, context)

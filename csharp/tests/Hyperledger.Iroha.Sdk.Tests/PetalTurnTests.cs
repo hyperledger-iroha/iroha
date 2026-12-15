@@ -23,6 +23,12 @@ public sealed class PetalTurnTests
     private static PetalDecodedFrame WithFields(PetalDecodedFrame frame, PetalLaneResult?[] fields) =>
         new(frame.Pose, frame.Rotation, frame.Mirrored, frame.D, fields, frame.InferredCorner);
 
+    private static int[] AllCarriers(PetalFrameCells cells, int sector)
+    {
+        var lit = PetalTurns.CarrierOrder(sector).Where(cell => cells.Petals[cell]).Take(424).ToArray();
+        return lit.Length < 360 ? [] : lit[..(lit.Length / 4 * 4)];
+    }
+
     [Fact]
     public void LaneSizesAreConsistent()
     {
@@ -103,6 +109,83 @@ public sealed class PetalTurnTests
         Assert.False(PetalTurns.TryDecodeTurnLane(0, word, [], out _, out _));
     }
 
+    [Theory]
+    [InlineData(0, "61d402016991274bc76bd55e77e0b117")]
+    [InlineData(1, "05cadade05cb5f0b6b630849ec1e3cab")]
+    public void ExtraParityMatchesReferenceAndUsesOnlyCompleteGroups(int sector, string expected)
+    {
+        var data = Enumerable.Range(0, 68).Select(i => (byte)i).ToArray();
+        var words = Enumerable.Range(0, 4).Select(s => PetalTurns.EncodeTurnLane(s, data)).ToArray();
+        var extra = Convert.FromHexString(expected);
+        var cells = new PetalFrameCells();
+        var order = PetalTurns.CarrierOrder(sector);
+        foreach (var lit in new[] { 430, 423, 364, 363, 360, 359 })
+        {
+            for (var i = 0; i < order.Count; i++)
+                cells.Petals[order[i]] = i < lit;
+            cells.SetTurns(words);
+            var selected = AllCarriers(cells, sector);
+            Assert.Equal(lit < 360 ? null : words[sector], cells.TurnWord(sector));
+            for (var i = 360; i < selected.Length; i++)
+                Assert.Equal(PetalTurns.CarrierPosition(extra, i - 360), cells.Turns[selected[i]]);
+            Assert.All(order.Skip(selected.Length), i => Assert.Equal(0, cells.Turns[i]));
+        }
+    }
+
+    [Fact]
+    public void ExtraParityRepairsCoreFailuresAndKeepsSectorCheck()
+    {
+        var header = new PetalLaneHeader(7, 300);
+        var data = PetalTurns.TurnData(header, 2, Atoms(77));
+        var core = PetalTurns.EncodeTurnLane(2, data);
+        for (var extra = 1; extra <= 16; extra++)
+        {
+            var word = new byte[core.Length + extra];
+            core.CopyTo(word, 0);
+            var confidence = Enumerable.Repeat(1.0, word.Length).ToArray();
+            // Corrupt extra bytes cannot invalidate a clean core.
+            var clean = PetalTurns.DecodeTurnWord(2, header, word, confidence);
+            Assert.NotNull(clean);
+            Assert.Equal(data, clean.Data);
+            Assert.Equal(0, clean.Corrected);
+            PetalTurns.EncodeExtension(2, core, word.AsSpan(core.Length));
+            var errors = (PetalTurns.TurnParityLength + extra) / 2;
+            for (var i = 0; i < errors; i++)
+                word[45 + i] ^= 0x53;
+            var result = PetalTurns.DecodeTurnWord(2, header, word, confidence);
+            Assert.NotNull(result);
+            Assert.Equal(data, result.Data);
+            Assert.Equal(errors, result.Corrected);
+            Assert.Equal(0, result.Erasures);
+            Assert.Null(PetalTurns.DecodeTurnWord(2, header with { Frame = 299 }, word, confidence));
+        }
+    }
+
+    [Fact]
+    public void MissingParityNeverCountsAsAnObservedErasure()
+    {
+        var header = new PetalLaneHeader(8, 11);
+        var data = PetalTurns.TurnData(header, 0, Atoms(42));
+        var core = PetalTurns.EncodeTurnLane(0, data);
+        // 14 spare bytes give 36 usable checks. Four erasures leave 17
+        // unknown errors. Nine leave 12, fitting the extended code.
+        var word = new byte[core.Length + 14];
+        core.CopyTo(word, 0);
+        PetalTurns.EncodeExtension(0, core, word.AsSpan(core.Length));
+        var confidence = Enumerable.Repeat(1.0, word.Length).ToArray();
+        for (var i = 0; i < 21; i++)
+        {
+            word[55 + i] ^= 0xF3;
+            confidence[55 + i] = 0.0;
+        }
+
+        var result = PetalTurns.DecodeTurnWord(0, header, word, confidence);
+        Assert.NotNull(result);
+        Assert.Equal(data, result.Data);
+        Assert.Equal(21, result.Corrected);
+        Assert.Equal(9, result.Erasures);
+    }
+
     [Fact]
     public void CarriersShowTheCodewordTwoBitsAtATime()
     {
@@ -128,7 +211,7 @@ public sealed class PetalTurnTests
 
         // dark petals and lit petals beyond the carriers stay unturned
         var carried = Enumerable.Range(0, PetalLayout.Sectors)
-            .Sum(s => PetalTurns.Carriers(cells.Petals, s)!.Count(cell => cells.Turns[cell] != 0));
+            .Sum(s => AllCarriers(cells, s).Count(cell => cells.Turns[cell] != 0));
         var turned = cells.Turns.Count(static turn => turn != 0);
         Assert.Equal(carried, turned);
         Assert.True(turned > PetalLayout.Sectors * PetalTurns.TurnCarriers * 6 / 10, $"{turned} turned petals");
@@ -239,9 +322,9 @@ public sealed class PetalTurnTests
         var observed = PetalTurns.ObservedTurns(image, decoded.Frame);
         Assert.NotNull(observed);
         Assert.Contains(observed.Blur, PetalTurns.TurnBlurs.Take(3));
-        Assert.Equal(PetalLayout.Sectors * PetalTurns.TurnCarriers, observed.Carriers.Count);
+        Assert.InRange(observed.Carriers.Count, 4 * 360, 4 * 424);
         // sector by sector in carrier order, every one at its drawn turn
-        var expected = Enumerable.Range(0, PetalLayout.Sectors).SelectMany(s => PetalTurns.Carriers(cells.Petals, s)!);
+        var expected = Enumerable.Range(0, PetalLayout.Sectors).SelectMany(s => AllCarriers(cells, s));
         Assert.Equal(expected, observed.Carriers.Select(static carrier => carrier.Cell));
         Assert.All(observed.Carriers, carrier => Assert.Equal(cells.Turns[carrier.Cell], carrier.Position));
         Assert.All(observed.Carriers, static carrier => Assert.True(carrier.Lead > 0.0));

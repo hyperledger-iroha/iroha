@@ -50,15 +50,22 @@ mod proof_json {
                 return Err(invalid());
             }
             let mut buffer = Vec::new();
-            buffer.try_reserve_exact(length).map_err(|_| invalid())?;
+            buffer
+                .try_reserve_exact(length)
+                .map_err(|_| Error::AllocationFailed)?;
             buffer.resize(length, 0_u8);
             Ok(buffer)
         })?;
         // The maximum and its first excess byte can share an encoded length.
         // Bound the destination itself and require canonical padding and pad bits.
         let capacity = (encoded.len() / 4 * 3).min(MAX_BYTES);
+        // The parser charges the encoded string. The raw destination is live
+        // alongside it and shares the caller's cumulative allocation limit.
+        norito::core::reserve_decode_allocation(capacity).map_err(Error::from_decode_resource)?;
         let mut proof = Vec::new();
-        proof.try_reserve_exact(capacity).map_err(|_| invalid())?;
+        proof
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::AllocationFailed)?;
         proof.resize(capacity, 0);
         let length = STANDARD
             .decode_slice(&encoded, &mut proof)
@@ -3064,6 +3071,18 @@ mod tests {
                 assert!(decoded == response);
             }
         }
+    }
+
+    #[test]
+    fn restricted_proof_json_charges_both_buffers_before_decoding() {
+        let decode = |budget| {
+            norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, budget, usize::MAX),
+                || proof_json::deserialize(&mut norito::json::Parser::new(r#""AQID""#)),
+            )
+        };
+        assert!(decode(6).unwrap_err().is_decode_resource_limit());
+        assert_eq!(decode(7).unwrap(), [1, 2, 3]);
     }
 
     #[test]

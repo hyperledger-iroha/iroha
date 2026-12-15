@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.offline.petal
 
+import java.nio.ByteBuffer
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -70,7 +71,7 @@ class PetalScanSessionTest {
 
     @Test
     fun aTurnLaneIsReadOncePerShownFrame() {
-        val encoder = PetalStreamEncoder(payload(3000), 2)
+        val encoder = PetalStreamEncoder(payload(32_768), 2)
         val config = camera(12.0)
         val session = PetalScanSession()
         val shown = render(encoder, 5)
@@ -97,7 +98,7 @@ class PetalScanSessionTest {
 
     @Test
     fun triesThatReadNothingBackOff() {
-        val encoder = PetalStreamEncoder(payload(3000), 2)
+        val encoder = PetalStreamEncoder(payload(32_768), 2)
         // unturned petals: every field lane reads, no turn lane ever does
         fun unturned(frame: Int): PetalRgb {
             val words = encoder.words(frame)
@@ -154,20 +155,61 @@ class PetalScanSessionTest {
         assertEquals(8L to 2L, stats.turnLanes to stats.spareTurns)
     }
 
+    // Pixel 6 held to its Cortex-A55 cores, matching the reference simulator's model.
+    private fun slowSession() = costed { work ->
+        when (work) {
+            PetalWork.Search -> 105.0
+            PetalWork.Track -> 14.5
+            PetalWork.Merge -> 10.0
+            is PetalWork.Bands -> 15.0 * work.count
+            PetalWork.Turns -> 75.0
+        }
+    }
+
+    @Test
+    fun aFiveHzCameraCanReuseItsBufferAcrossMissedCardsAndResolutionChanges() {
+        val data = payload(3000)
+        val encoder = PetalStreamEncoder(data, 2)
+        val baseline = slowSession()
+        val scanner = slowSession()
+        val buffer = ByteBuffer.allocateDirect(960 * 540)
+        for (index in 0 until 30) {
+            val config = if (index < 3) camera(8.0) else camera(8.0).copy(width = 960, height = 540)
+            val image = PetalCameraSimulator.capture(render(encoder, 2 * index), config)
+            val now = index * 200L
+            val expected = baseline.push(image, now)
+            buffer.clear()
+            buffer.put(image.data())
+            buffer.flip()
+            val result = scanner.pushPlane(buffer, image.width, image.height, image.width, 1, now)
+            assertEquals(0, buffer.position())
+            assertEquals(expected.progress, result.progress)
+            assertEquals(baseline.stats(), scanner.stats())
+            result.completed?.let {
+                assertContentEquals(data, it.payload)
+                assertTrue(index >= 3)
+                return
+            }
+        }
+        error("No completed payload after ${scanner.stats()}")
+    }
+
+    @Test
+    fun invalidCameraPlanesLeaveTheSessionUntouched() {
+        val session = PetalScanSession(PetalScanLimits(decode = PetalDecodeOptions(maxPixels = 64 * 64)))
+        val plane = ByteBuffer.allocate(128 * 128)
+        assertFailsWith<IllegalArgumentException> { session.pushPlane(plane, 128, 128, 128, 1, 0) }
+        assertFailsWith<IllegalArgumentException> { session.pushPlane(plane, 64, 64, 63, 1, 0) }
+        assertFailsWith<IllegalArgumentException> { session.pushPlane(plane, 64, 64, 64, 1, -1) }
+        plane.limit(64 * 64 - 1)
+        assertFailsWith<IllegalArgumentException> { session.pushPlane(plane, 64, 64, 64, 1, 0) }
+        assertEquals(0L, session.stats().frames)
+    }
+
     @Test
     fun aSlowDecoderLeavesTheTurnLanesToTheNextCapture() {
         val encoder = PetalStreamEncoder(payload(3000), 2)
-        // a Pixel 6 held to its Cortex-A55 cores (the reference simulator's model): the bands take
-        // the first capture's spare time
-        val session = costed { work ->
-            when (work) {
-                PetalWork.Search -> 105.0
-                PetalWork.Track -> 14.5
-                PetalWork.Merge -> 10.0
-                is PetalWork.Bands -> 15.0 * work.count
-                PetalWork.Turns -> 75.0
-            }
-        }
+        val session = slowSession()
         val first = session.push(PetalCameraSimulator.capture(card(encoder, 1), upright), 0)
         assertEquals("P0K0P1K1" to "", first.kana to first.turned)
         val again = session.push(PetalCameraSimulator.capture(card(encoder, 1), upright), 33)
@@ -175,6 +217,123 @@ class PetalScanSessionTest {
         val next = session.push(PetalCameraSimulator.capture(card(encoder, 2), upright), 83)
         assertEquals("P0K0P1K1" to "", next.kana to next.turned)
         assertEquals(0L, session.stats().spareTurns)
+    }
+
+    @Test
+    fun trackedSlowCapturesUseTwoGapsAndReturnImmediatelyToTheFastBudget() {
+        val encoder = PetalStreamEncoder(payload(12_182), 2)
+        val session = slowSession()
+        fun read(index: Int, now: Long): Boolean {
+            val outcome = session.push(PetalCameraSimulator.capture(card(encoder, index), upright), now)
+            assertEquals("P0K0P1K1", outcome.kana)
+            return outcome.turned == "0123"
+        }
+        val times = listOf(0L, 200L, 400L, 600L, 633L, 833L, 1033L)
+        assertEquals(listOf(false, false, true, true, false, false, true), times.mapIndexed(::read))
+        session.reset()
+        assertEquals(listOf(false, false, true), listOf(1233L, 1433L, 1633L).mapIndexed(::read))
+        assertEquals(4L, session.stats().spareTurns)
+    }
+
+    @Test
+    fun threeSteadyIntervalsIncreaseTheBudgetWithinTheSameCap() {
+        val session = PetalScanSession()
+        val baseline = PetalScanSession.CAPTURE_BUDGET_MILLIS
+        fun budget(at: Long) = session.observeCapture(at, tracked = true)
+        assertEquals(baseline, budget(0))
+        assertEquals(baseline, budget(100))
+        assertEquals(90.0, budget(200))
+        assertEquals(95.0, budget(300))
+        assertEquals(93.0, budget(402))
+        assertEquals(93.0, budget(502))
+        assertEquals(90.0, budget(612))
+        assertEquals(baseline, session.observeCapture(712, tracked = false))
+        assertEquals(90.0, budget(812))
+        assertEquals(95.0, budget(912))
+        assertEquals(baseline, budget(912))
+        assertEquals(baseline, budget(900))
+        assertEquals(baseline, budget(1501))
+        assertEquals(baseline, budget(1801))
+        assertEquals(180.0, budget(2101))
+        assertEquals(180.0, budget(2401))
+        session.reset()
+        assertEquals(baseline, budget(2501))
+        assertEquals(baseline, budget(2601))
+        assertEquals(90.0, budget(2701))
+    }
+
+    @Test
+    fun steadyTenHzCamerasCanAffordTheLongerParityRead() {
+        val encoder = PetalStreamEncoder(payload(12_182), 2)
+        val cards = (0..4).map { PetalCameraSimulator.capture(card(encoder, it), upright) }
+        val session = costed { work ->
+            when (work) {
+                PetalWork.Search -> 105.0
+                PetalWork.Track -> 14.5
+                PetalWork.Merge -> 10.0
+                is PetalWork.Bands -> 16.5 * work.count
+                PetalWork.Turns -> 90.0
+            }
+        }
+        // Repeating the first card measures the turn cost. The longer read fits
+        // after three steady intervals and only if the previous capture skipped it.
+        val times = listOf(0L, 33L, 133L, 233L, 333L, 433L)
+        val reads = times.mapIndexed { i, now -> session.push(cards[maxOf(0, i - 1)], now).turned }
+        assertEquals(listOf("", "0123", "", "", "0123", ""), reads)
+        assertEquals(1L, session.stats().spareTurns)
+    }
+
+    @Test
+    fun tenHzCapturesCanSpreadOneTurnReadOverTwoBudgets() {
+        val encoder = PetalStreamEncoder(payload(12_182), 2)
+        val session = slowSession()
+        val reads = (0..6).map { index ->
+            val outcome = session.push(PetalCameraSimulator.capture(card(encoder, index), upright), 100L * index)
+            assertEquals("P0K0P1K1", outcome.kana)
+            outcome.turned
+        }
+        assertEquals(listOf("", "", "0123", "", "0123", "", "0123"), reads)
+        assertEquals(3L, session.stats().spareTurns)
+    }
+
+    @Test
+    fun anExtraTurnReadMustRespectBothTheOverrunAndTheTwoCaptureLimit() {
+        val encoder = PetalStreamEncoder(payload(12_182), 2)
+        val captures = (0..2).map { PetalCameraSimulator.capture(card(encoder, it), upright) }
+        fun read(spent: Double, turns: Double): String {
+            val session = costed { work ->
+                when (work) {
+                    PetalWork.Search, PetalWork.Track -> spent
+                    PetalWork.Turns -> turns
+                    else -> 0.0
+                }
+            }
+            // Reading the same card twice establishes a measured turn cost.
+            assertEquals("", session.push(captures[0], 0).turned)
+            assertEquals("0123", session.push(captures[0], 33).turned)
+            assertEquals("", session.push(captures[1], 133).turned)
+            return session.push(captures[2], 233).turned
+        }
+        // At 10 Hz the budget is 90 ms. The two bounds are 135 and 180 ms.
+        assertEquals("0123", read(45.0, 90.0))
+        assertEquals("", read(40.0, 96.0))
+        assertEquals("", read(50.0, 81.0))
+    }
+
+    @Test
+    fun verifiedCompletionSkipsRemainingAuxiliaryReaders() {
+        for (length in listOf(100, 384)) {
+            val data = payload(length)
+            val encoder = PetalStreamEncoder(data, 2)
+            val session = costed { 0.0 }
+            val capture = PetalCameraSimulator.capture(card(encoder, 0), upright)
+            val outcome = session.push(capture, 0L)
+            assertContentEquals(data, assertNotNull(outcome.completed).payload)
+            assertEquals(if (length == 100) 0L else 2L, session.stats().kanaTries)
+            assertEquals(0L, session.stats().turnTries)
+            assertNull(session.push(capture, 200L).completed)
+            assertEquals(0L, session.stats().turnTries)
+        }
     }
 
     @Test
@@ -201,7 +360,7 @@ class PetalScanSessionTest {
 
     @Test
     fun bandTriesThatReadNothingBackOff() {
-        val encoder = PetalStreamEncoder(payload(3000), 2)
+        val encoder = PetalStreamEncoder(payload(32_768), 2)
         // bare squares: every field lane reads, no band is in view
         val config = camera(12.0)
         val session = PetalScanSession()
@@ -567,14 +726,17 @@ class PetalScanSessionTest {
     @Test
     fun absoluteTimeoutForgetsStreamsThatNeverFinish() {
         val encoder = PetalStreamEncoder(payload(4000), 1)
-        val session = PetalScanSession(PetalScanLimits(idleTimeoutMillis = 10_000, absoluteTimeoutMillis = 2_000))
+        val limits = PetalScanLimits(idleTimeoutMillis = 10_000, absoluteTimeoutMillis = 2_000)
+        // Make both sessions read the same supplemental lanes regardless of machine load.
+        fun receiver() = PetalScanSession(limits) { _, _ -> 0.0 }
+        val session = receiver()
         val first = session.push(render(encoder, 0).toLuma(), 0)
         assertEquals("D0123", first.lanes)
         assertTrue(session.push(render(encoder, 1).toLuma(), 1_500).progress.rank > first.progress.rank)
         // still progressing, but the stream started more than 2 s ago
         val late = session.push(render(encoder, 2).toLuma(), 2_600)
         assertEquals(null, late.error)
-        val fresh = PetalScanSession().push(render(encoder, 2).toLuma(), 2_600)
+        val fresh = receiver().push(render(encoder, 2).toLuma(), 2_600)
         assertEquals(fresh.progress.rank, late.progress.rank)
         assertEquals(encoder.meta, late.progress.meta, "frame 2 immediately reacquires the field beacon")
     }

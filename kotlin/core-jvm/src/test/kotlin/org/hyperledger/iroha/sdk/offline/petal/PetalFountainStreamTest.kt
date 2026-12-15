@@ -137,6 +137,73 @@ class PetalFountainStreamTest {
     }
 
     @Test
+    fun playbackUsesTheSystematicPassThenFreshCountersAtRecoveryRate() {
+        val automatic = PetalStreamEncoder(payload(12_182, 3), 2).playback
+        val small = PetalStreamEncoder(byteArrayOf(8), 0).playback
+        assertEquals(39, automatic.openingFrames)
+        assertEquals(12.0, PetalPlayback.OPENING_FPS)
+        assertEquals(10.0, PetalPlayback.RECOVERY_FPS)
+        assertEquals(15.0 / 60, automatic.secondsAt(3))
+        assertEquals(3L, automatic.frameAt(20.0 / 60))
+        assertEquals(21.0 / 60, automatic.secondsAt(4))
+        assertEquals(204.0 / 60, automatic.secondsAt(39))
+        assertEquals(38L, automatic.frameAt(203.0 / 60))
+        assertEquals(39L, automatic.frameAt(204.0 / 60))
+        assertEquals(39L, automatic.frameAt(210.0 / 60))
+        assertEquals(211.0 / 60, automatic.secondsAt(40))
+        assertEquals(229.0 / 60, automatic.secondsAt(43))
+        assertEquals(1504.0 / 60, automatic.secondsAt(247))
+        assertEquals(10.0, automatic.framesPerSecond(3))
+        assertEquals(12.0, automatic.framesPerSecond(38))
+        assertEquals(60.0 / 7, automatic.framesPerSecond(39))
+        assertEquals(10.0, automatic.framesPerSecond(40))
+        assertEquals(33, automatic.counterAt(39, 65_530))
+        assertEquals(0, automatic.counterAt(65_536))
+        assertEquals(10.0, automatic.framesPerSecond(65_536))
+        assertEquals(1, small.openingFrames)
+        assertEquals(5.0 / 60, small.secondsAt(1))
+        assertEquals(24.0 / 60, small.secondsAt(4))
+        val group = PetalStreamEncoder(payload(4_800, 2), 1).playback
+        assertEquals(16, group.openingFrames)
+        assertEquals(84.0 / 60, group.secondsAt(16))
+        assertEquals(16L, group.frameAt(89.0 / 60))
+        assertEquals(30.0, PetalPlayback.fixed(30.0).framesPerSecond(39))
+        assertEquals(36L, PetalPlayback.fixed(12.0).frameAt(3.0))
+        assertEquals(60L, PetalPlayback.fixed(20.0).frameAt(3.0))
+        assertEquals(16L, PetalPlayback.fixed(30.0).frameAt(32.0 / 60))
+        for (plan in listOf(automatic, small, group, PetalPlayback.fixed(30.0))) {
+            for (index in 1L..65_550L) {
+                val boundary = plan.secondsAt(index)
+                assertEquals(index, plan.frameAt(boundary))
+                assertEquals(index - 1, plan.frameAt(Math.nextDown(boundary)))
+            }
+        }
+    }
+
+    @Test
+    fun wholeAtomEncodingMatchesBytewiseMasksAcrossPartialWords() {
+        for (length in listOf(1, 7, 8, 9, 15, 16, 17, 511, 512, 513, 1_031)) {
+            val bytes = payload(length, 13)
+            val source = PetalFountain.splitPayload(bytes)
+            val encoder = PetalStreamEncoder(bytes, 2)
+            val field = encoder.laneData(0).field(0)
+            for (id in intArrayOf(0, source.size - 1, source.size, Int.MIN_VALUE, -1)) {
+                val mask = PetalFountain.maskWords(source.size, encoder.meta.crc, id)
+                val expected = ByteArray(PetalLanes.ATOM_LEN)
+                for ((i, atom) in source.withIndex()) {
+                    if (((mask[i / 32] ushr (i % 32)) and 1) == 0) continue
+                    for (byte in atom.indices) expected[byte] = (expected[byte].toInt() xor atom[byte].toInt()).toByte()
+                }
+                assertContentEquals(expected, PetalFountain.encodeAtom(source, encoder.meta.crc, id))
+                if (id in 0..4) {
+                    val first = PetalLanes.LANE_HEADER_LEN + id * PetalLanes.ATOM_LEN
+                    assertContentEquals(expected, field.copyOfRange(first, first + PetalLanes.ATOM_LEN))
+                }
+            }
+        }
+    }
+
+    @Test
     fun atomIdsAreContiguousAcrossFrames() {
         var expected = 0
         for (frame in 0..70) {

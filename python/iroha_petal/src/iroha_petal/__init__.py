@@ -14,12 +14,13 @@ In the bands: 306 tiles each, light or dark and showing one of sixteen
 katakana, carry the kana lanes (``P0``, ``K0``, ``P1``, ``K1``, see
 :mod:`iroha_petal.kana`). Each lane is one Reed-Solomon codeword. One field
 sector carries a checked beacon on every frame. The ring repeats it every
-fourth frame. Live displays advance the frame counter, wrapping at 65536.
+fourth frame. Live displays use StreamEncoder.playback_ticks for the first
+pass at up to 12 fps and recovery at up to 10 fps, wrapping the counter at 65536.
 
 Sender::
 
     encoder = StreamEncoder(payload, kind=1)
-    for frame in range(encoder.recommended_loop_frames()):
+    for frame in range(encoder.systematic_frames() + encoder.recommended_loop_frames()):
         rgb = render_frame(encoder.cells(frame), RenderOptions(size=768))  # 768 x 1251
 
 Receiver::
@@ -200,6 +201,7 @@ from .turns import (
     TURN_CARRIERS,
     TURN_CHECK_LEN,
     TURN_DATA,
+    TURN_EXTRA,
     TURN_ID_BASE,
     TURN_PARITY,
     TURN_POSITIONS,
@@ -211,6 +213,7 @@ from .turns import (
     decode_turn_lane_counted,
     encode_turn_lane,
     observed_turns,
+    physical_carriers,
     read_turns,
     turn_angle,
     turn_check,
@@ -280,6 +283,7 @@ __all__ = [
     "TURN_PARITY",
     "TURN_POSITIONS",
     "TURN_WORD",
+    "TURN_EXTRA",
     "AssemblerLimits",
     "AtomPacket",
     "BackdropCell",
@@ -343,6 +347,7 @@ __all__ = [
     "carrier_order",
     "carrier_position",
     "carriers",
+    "physical_carriers",
     "cell_angle",
     "cell_center",
     "cell_light",

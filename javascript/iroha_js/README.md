@@ -385,16 +385,22 @@ rings surround 3,376 petals on 34 concentric bands, white inside the violet
 SORA `天` and pink outside it. The ring dots (lane `D`) and the lit petals of the
 field's four sectors (lanes `F0`-`F3`) are five independent Reed-Solomon
 codewords carrying fountain-coded 16-byte atoms. On top of each field lane, the
-first 360 lit petals of its sector are turned by 0°, 45°, 90° or 135° about
-their centres: a turn lane (`T0`-`T3`) of four more atoms, which a camera that
-resolves the petals' shapes reads once the field lane has said which petals are
-lit. Each band holds 306 rounded tiles, eight of them pilots with fixed symbols;
-each of the other 298 shows one of sixteen katakana (イロハニヘトワカレムノケアヒスン),
+first 360 lit petals in carrier order turn by 0°, 45°, 90° or 135° about
+their centres. They carry four more atoms in a turn lane (`T0`-`T3`). Each
+additional group of four lit petals carries one extra parity byte, up to 16
+bytes. A reader first tries the 90-byte core and uses extra parity only if
+that fails. With all 16 extra bytes it can correct up to 19 wrong bytes.
+
+Each band holds 306 rounded tiles, eight of them pilots with fixed symbols.
+Each of the other 298 shows one of sixteen katakana (イロハニヘトワカレムノケアヒスン),
 light (filled, the glyph in ink) or dark. The dark tiles' glyphs and the rings
 grade from sakura pink to ice blue as they extend outwards. The polarity of a
 band's tiles is a lane `P0`/`P1` of one atom and their katakana a lane `K0`/`K1`
 of seven, each closed by a CRC-32C that binds the atoms to the stream tag, the
-frame and the lane. A card carries up to 52 atoms (832 bytes). A phone held
+frame and the lane. If a glyph word fails, a verified polarity word lets
+the reader score all sixteen possible glyphs for each tile under its known
+polarity. It makes up to four further attempts, each requiring the same
+frame and a valid check. A card carries up to 52 atoms (832 bytes). A phone held
 upright sees both bands. A camera that frames only the square can still read
 the payload.
 
@@ -409,11 +415,23 @@ nine bytes. Three zero bytes complete the slot. A failed check discards the
 whole lane. If the rings are unreadable, the decoder tries the field in every
 allowed orientation, including reflections by default.
 
-The live player advances the frame counter at 12 frames per second by default.
-For a finite animation, export `encoder.recommendedLoopFrames()` consecutive
-frames. For payloads within the default 65,536-byte receiver limit, this
+By default the live player holds each card for five 60 Hz ticks during
+the first `encoder.systematicFrames()` frames (up to 12 fps), then six
+ticks for each fresh recovery card (up to 10 fps). Every fourth card gets
+one extra tick throughout playback. This shifts the timing relative to
+slower cameras so they can capture different parts of the stream. A
+12,182-byte payload takes 39 frames (204 ticks, 3.4 s) for the first pass.
+Pausing and resuming preserves the timing, even across counter wrap.
+Set `fps` for a fixed rate. Encoders without `systematicFrames()` use a
+fixed 12 fps by default.
+
+For a finite animation, reserve `encoder.recommendedLoopFrames()` consecutive
+recovery frames after the opening pass. With an explicit fixed rate, export
+just the recovery budget. For payloads within the default 65,536-byte receiver limit, this
 budgets at least 16 spare atoms even if only one sector is readable in each
-frame and rounds up to a full 16-frame beacon cycle.
+frame and rounds up to a full 16-frame beacon cycle. With automatic timing,
+the 12,182-byte example uses 39 opening and 208 recovery frames for a
+247-card loop of 1,504 ticks (about 25.07 s).
 
 The module is a port of the `iroha_petal` Rust reference: the encoder is
 bit-exact and the decoder follows the reference step by step. It is pure
@@ -459,8 +477,12 @@ atoms (`progress.rank`) out of `progress.sourceAtoms`. After 1,500 ms
 adjust the angle and focus. New independent atoms resume progress. The
 scanner reports `complete` after verifying the payload.
 
-`PetalCameraScanner` grabs frames with `requestVideoFrameCallback` (falling back
-to `requestAnimationFrame`), downsizes them to at most 1280 pixels on the long
+`PetalCameraScanner` reads a ready frame on the first paint, then uses
+`requestVideoFrameCallback`. On browsers with only `requestAnimationFrame`,
+playback counters let the scanner skip duplicate exposures after any deferred
+turn read. If the counter stops advancing, the scanner checks the image every
+500 ms. A manual `scanFrame()` always requests a read. The scanner
+downsizes frames to at most 1280 pixels on the long
 side, converts them to Rec. 601 luma and feeds a `PetalScanSession`, which
 applies the reference idle (30 s) and absolute (180 s) timeouts. Once a frame
 decoded, the session reads the next ones by tracking the code from its pose
@@ -488,14 +510,24 @@ frame's decode. `outcome.turned` lists the turn lanes read (the sector digits of
 their field lanes); `stats().turnTries` and `turnLanes` count tries and lanes
 read. The katakana bands are read the same way, each band once per shown frame
 (the last 12 tried are remembered), with their own back-off of up to eight
-captures after band tries that read nothing (bands out of view or too blurred),
-and they go first: a capture whose bands read a kana lane tries the turn lanes
-too only when its work and the session's last turn try fit a 30 fps camera's
-frame time (`PETAL_CAPTURE_BUDGET_MS`); otherwise that shown frame's turn lanes
-wait for its next capture. A turn try costs a slow phone core about five
-tracked decodes and a band try about one, so both on one capture overran a
-frame shown at 12 fps. The session times its work with `performance.now()`;
-the constructor's second argument, `workCost(work, measuredMs)`, puts a model's
+captures after band tries that read nothing (bands out of view or too blurred).
+Once the payload verifies, remaining band or turn reads are skipped.
+
+The bands go first. A capture that reads no kana lane can try turns immediately.
+Otherwise the session estimates whether the turns fit a 30 fps frame time
+(`PETAL_CAPTURE_BUDGET_MS`). When tracking succeeds, two consecutive slow
+capture intervals can raise the budget to 90% of the shorter interval.
+Three steady intervals can raise it further to 95% of the shortest minus
+the difference between the longest and shortest. Each interval is capped
+at 200 ms and the budget at 180 ms. A gap longer than 500 ms, a
+non-advancing timestamp or a reset clears that history.
+If the previous capture skipped turns, a slow camera may spend up to 1.5
+times its raised budget on one capture when two captures together would
+stay on budget. This allows a phone to read turns on alternate cards.
+The session times its work with `performance.now()`.
+It excludes one-time template preparation from the turn cost estimate so
+the first read cannot charge that setup time to later frames.
+The constructor's second argument, `workCost(work, measuredMs)`, puts a model's
 costs in their place, and `stats().spareTurns` counts the captures that had
 the time. `outcome.kana` lists the kana
 lanes read (`"P0K0P1K1"` for all four); `stats().kanaTries` and `kanaLanes`
@@ -581,6 +613,25 @@ lanes it reads exactly as the reference) and ports the reference unit tests;
 band reader tests and pins the reader's intermediates on the golden captures, and
 `test/petalMerge.test.js` the merge sets. Run them on their own with
 `node --test test/petal.test.js test/petalKana.test.js test/petalMerge.test.js`.
+
+Run `node scripts/benchmark-petal.mjs` in this directory to measure encoding,
+vector preparation, software rendering, camera decoding and repair-only
+recovery. Pass another format 6 SDK directory as the argument to alternate
+baseline and current runs. Values are median milliseconds over seven measured
+batches after two warmups. Camera decoding uses eight generated captures and
+a fixed work budget so both runs attempt the same lanes.
+
+To measure live Canvas playback, serve this directory over local HTTP and
+open `scripts/benchmark-petal-canvas.html` in a foreground tab. It records
+the displayed counters, measures submission and pixel readback, then decodes
+the captures and checks the payload. Append `?live` to feed the playing
+canvas through `captureStream()` into `PetalCameraScanner` and time the full
+transfer. Use `?live&captureFps=5` to cap the input at five frames per
+second or append `&raf` to test animation polling. The report includes
+time to the first processed exposure and total time inside `scanFrame()`.
+Neither mode requires a physical camera. On native Canvas contexts
+the player builds short `Path2D` batches and fills them together. Browser
+antialiasing can vary at the edges. Use `renderPetalFrame` for pixel checks.
 
 ## Native confidential-payment sessions
 
@@ -3960,8 +4011,14 @@ parameter. Bearer/API tokens, application-account auth headers, the retired
 `X-Iroha-Iso-Profile` header, and caller-supplied operator headers are rejected
 before dispatch.
 
-`submitIsoPacs008` and `submitIsoPacs009` accept strings or binary buffers and
-enforce `application/xml` content-type by default. `submitIsoPacs008AndWait` /
+`submitIsoPacs008` and `submitIsoPacs009` accept strings or nonempty binary
+buffers and default to `application/xml`. They copy the selected byte range
+before signing and reject shared memory. Any reported `payload_hash` must
+match the SHA-256 digest of those exact XML bytes, even when the first hash
+arrives during polling. Structured submissions also require the returned
+`message_id` to match the XML group header's `MsgId`.
+
+`submitIsoPacs008AndWait` /
 `submitIsoPacs009AndWait` poll `/v1/iso20022/messages` until the bridge reports
 `Rejected` or `Accepted` with `pacs002_code: "ACSC"`. An assigned transaction hash
 can precede execution. Polling continues through `Pending` and `Accepted` with
@@ -3972,8 +4029,10 @@ monetary settlement.
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
-for another message. Once a submission or poll reports a `payload_hash`, every
-subsequent status must carry that same hash. Each `onPoll` call receives a copy
+for another message. The SDK rejects duplicate JSON fields and contradictory
+status and pacs.002 code pairs before notifying observers. Once a submission
+or poll reports a `payload_hash`, every subsequent status must carry that
+same hash. Each `onPoll` call receives a copy
 so that the observer cannot change the outcome. Polls inherit the submission's
 `signal` and `retryProfile`
 unless overridden inside `wait`. An `AbortSignal` stops the wait during a
@@ -6372,8 +6431,9 @@ prevent recovery.
   rejection. The payment can have up to eight transaction identities in total.
 - `resume` reuses the exact retained carrier without authorizing replacement.
 - `recover` checks the outcome without signing or dispatching.
-- Cancelling an observation leaves any ledger effect intact. Reopen the same
-  workflow and recover its outcome.
+- A signal already aborted when the call starts prevents submission.
+  Cancelling an observation in progress leaves any ledger effect intact.
+  Reopen the same workflow and recover its outcome.
 
 Only a successful `outcome.receipt` grants a `VerifiedPaymentReceipt`. A
 receiver can use `NativePaymentReceiptVerifier` with its own genesis pins,

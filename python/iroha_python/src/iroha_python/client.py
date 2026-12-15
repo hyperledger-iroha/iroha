@@ -292,19 +292,19 @@ from .torii_client_iso20022 import (
     is_iso_status_terminal as _is_iso_status_terminal,
 )
 from .torii_client_iso20022 import (
+    normalize_iso_lifecycle as _normalize_iso_lifecycle,
+)
+from .torii_client_iso20022 import (
     normalize_iso_optional_string as _normalize_iso_optional_string,
 )
 from .torii_client_iso20022 import (
-    normalize_iso_status as _normalize_iso_status,
+    normalize_iso_payload as _normalize_iso_payload,
 )
 from .torii_client_iso20022 import (
     normalize_iso_string_array as _normalize_iso_string_array,
 )
 from .torii_client_iso20022 import (
     normalize_iso_wait_kwargs as _normalize_iso_wait_kwargs,
-)
-from .torii_client_iso20022 import (
-    normalize_pacs002_code as _normalize_pacs002_code,
 )
 from .torii_client_pipeline_status import (
     _extract_pipeline_status_kind,
@@ -4515,11 +4515,7 @@ class IsoStatusHistoryRecord:
     ) -> "IsoStatusHistoryRecord":
         if not isinstance(payload, Mapping):
             raise TypeError(f"{context} must be a JSON object")
-        status = _normalize_iso_status(payload.get("status"), f"{context}.status")
-        pacs002_code = _normalize_pacs002_code(
-            payload.get("pacs002_code"),
-            f"{context}.pacs002_code",
-        )
+        status, pacs002_code = _normalize_iso_lifecycle(payload, context)
         if pacs002_code is None:
             raise ValueError(f"{context}.pacs002_code must be present")
         updated_at_field = payload.get("updated_at_ms")
@@ -4618,11 +4614,10 @@ class IsoSubmissionRecord:
         if not isinstance(payload, Mapping):
             raise TypeError(f"{context} must be a JSON object")
         record = dict(payload)
-        message_id = _require_non_empty_string(record.get("message_id"), f"{context}.message_id")
-        status = _normalize_iso_status(record.get("status"), f"{context}.status")
-        pacs002_code = _normalize_pacs002_code(
-            record.get("pacs002_code"), f"{context}.pacs002_code"
+        message_id = _require_exact_non_empty_string(
+            record.get("message_id"), f"{context}.message_id"
         )
+        status, pacs002_code = _normalize_iso_lifecycle(record, context)
         transaction_hash = _normalize_iso_optional_string(
             record.get("transaction_hash"),
             f"{context}.transaction_hash",
@@ -13221,12 +13216,15 @@ class ToriiClient(
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
         encoded_id = quote(normalized_id, safe="")
-        return _get_iso_message_status(
+        payload = _get_iso_message_status(
             self,
             f"/v1/iso20022/messages/{encoded_id}",
             timeout=timeout,
             context="get_iso_message_status",
         )
+        if payload is not None and payload.get("message_id") != normalized_id:
+            raise RuntimeError("ISO status response message_id does not match the request")
+        return payload
 
     def get_iso_message_status_typed(
         self,
@@ -13278,6 +13276,7 @@ class ToriiClient(
         message_id: str,
         payload_hash: Optional[str],
         *,
+        hash_reported: bool = False,
         poll_interval: float = _DEFAULT_ISO_POLL_INTERVAL_SECONDS,
         max_attempts: int = _DEFAULT_ISO_WAIT_ATTEMPTS,
         resolve_on_accepted: bool = False,
@@ -13294,10 +13293,14 @@ class ToriiClient(
             attempts += 1
             status_payload = self.get_iso_message_status_typed(message_id, timeout=timeout)
             if status_payload is not None:
-                if payload_hash is None:
-                    payload_hash = status_payload.payload_hash
-                elif status_payload.payload_hash != payload_hash:
-                    raise RuntimeError("ISO status response payload_hash does not match the payment")
+                reported = status_payload.payload_hash
+                # A submit-and-wait knows the XML digest before Torii first reports it.
+                # Once a digest appears, every later status must include it.
+                if hash_reported or reported is not None:
+                    if payload_hash is not None and reported != payload_hash:
+                        raise RuntimeError("ISO status response payload_hash does not match the payment")
+                    payload_hash = reported
+                    hash_reported = True
             if on_poll is not None:
                 on_poll(status_payload, attempts)
             if status_payload and _is_iso_status_terminal(status_payload, resolve_on_accepted):
@@ -13319,8 +13322,9 @@ class ToriiClient(
         """Submit a pacs.008 payload and wait for a terminal status."""
 
         wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs008_and_wait.wait")
+        payload = _normalize_iso_payload(message, "submit_iso_pacs008.message")
         submission = self.submit_iso_pacs008_typed(
-            message,
+            payload,
             content_type=content_type,
             profile=profile,
             timeout=timeout,
@@ -13328,7 +13332,10 @@ class ToriiClient(
         if submission is None:
             raise RuntimeError("ISO pacs.008 submission did not return a message_id")
         return self._poll_iso_message_status(
-            submission.message_id, submission.payload_hash, **wait_kwargs
+            submission.message_id,
+            submission.payload_hash or hashlib.sha256(payload).hexdigest(),
+            hash_reported=submission.payload_hash is not None,
+            **wait_kwargs,
         )
 
     def submit_iso_pacs009_and_wait(
@@ -13343,8 +13350,9 @@ class ToriiClient(
         """Submit a pacs.009 payload and wait for a terminal status."""
 
         wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs009_and_wait.wait")
+        payload = _normalize_iso_payload(message, "submit_iso_pacs009.message")
         submission = self.submit_iso_pacs009_typed(
-            message,
+            payload,
             content_type=content_type,
             profile=profile,
             timeout=timeout,
@@ -13352,7 +13360,10 @@ class ToriiClient(
         if submission is None:
             raise RuntimeError("ISO pacs.009 submission did not return a message_id")
         return self._poll_iso_message_status(
-            submission.message_id, submission.payload_hash, **wait_kwargs
+            submission.message_id,
+            submission.payload_hash or hashlib.sha256(payload).hexdigest(),
+            hash_reported=submission.payload_hash is not None,
+            **wait_kwargs,
         )
 
     # ------------------------------------------------------------------

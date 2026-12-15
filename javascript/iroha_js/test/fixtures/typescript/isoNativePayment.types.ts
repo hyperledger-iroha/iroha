@@ -6,6 +6,7 @@ import {
   type BuildPacs008Options,
   type BuildPacs009Options,
   type IsoBridgeStatus,
+  type IsoMessageStatusResponse,
   type IsoNexusSettlement,
   type ToriiClient,
 } from "../../../index.js";
@@ -13,6 +14,10 @@ import {
 // @ts-expect-error Committed describes a pipeline status outside the ISO bridge lifecycle.
 const pipelineStatus: IsoBridgeStatus = "Committed";
 void pipelineStatus;
+
+// An observation can arrive without a timestamp.
+const missingTimestamp: IsoMessageStatusResponse["updated_at_ms"] = null;
+void missingTimestamp;
 
 declare const terms: IsoNexusSettlement;
 declare const customer: BuildPacs008Options;

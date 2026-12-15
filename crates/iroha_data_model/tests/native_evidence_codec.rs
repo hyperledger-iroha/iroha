@@ -82,12 +82,12 @@ fn native_pair_constructor_is_order_independent_and_wire_is_strict() {
 fn native_pair_comparison_funds_both_exact_outputs_and_preserves_wire_order() {
     let proof = Evidence::from_native(&native()).unwrap();
     let ordered = proof.decode_native().unwrap();
-    let NativeEvidence::VoteEquivocation(first, second) = ordered else {
+    let NativeEvidence::VoteEquivocation(first, second) = &ordered else {
         panic!("vote pair")
     };
-    let reversed = NativeEvidence::VoteEquivocation(second, first);
-    let left = norito::canonical_frame_len(&first).unwrap();
-    let right = norito::canonical_frame_len(&second).unwrap();
+    let reversed = NativeEvidence::VoteEquivocation(second.clone(), first.clone());
+    let left = norito::canonical_frame_len(first).unwrap();
+    let right = norito::canonical_frame_len(second).unwrap();
     let pool = AllocationBudget::new(left + right);
     let blocker = pool.try_reserve_bytes(right + 1).unwrap();
     for failure in [
@@ -226,7 +226,7 @@ fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
     let NativeEvidence::VoteEquivocation(first, second) = native() else {
         unreachable!()
     };
-    let qc = |vote: Vote| Qc {
+    let qc = |vote: &Vote| Qc {
         kind: vote.kind,
         instance: vote.instance,
         epoch: vote.epoch,
@@ -245,7 +245,7 @@ fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
             view: first.view,
             high_pqc,
             signer: first.signer,
-            sig: first.sig,
+            sig: first.sig.clone(),
         })
     };
     let pool = AllocationBudget::new(MAX_EVIDENCE_FRAME_BYTES);
@@ -255,12 +255,12 @@ fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
             NativeEvidence::ProposalEquivocation(Box::new(proposal(2)), Box::new(proposal(1))),
         ),
         (
-            NativeEvidence::TimeoutEquivocation(timeout(None), timeout(Some(qc(first)))),
-            NativeEvidence::TimeoutEquivocation(timeout(Some(qc(first))), timeout(None)),
+            NativeEvidence::TimeoutEquivocation(timeout(None), timeout(Some(qc(&first)))),
+            NativeEvidence::TimeoutEquivocation(timeout(Some(qc(&first))), timeout(None)),
         ),
         (
-            NativeEvidence::ConflictingCertificates(qc(first), qc(second)),
-            NativeEvidence::ConflictingCertificates(qc(second), qc(first)),
+            NativeEvidence::ConflictingCertificates(qc(&first), qc(&second)),
+            NativeEvidence::ConflictingCertificates(qc(&second), qc(&first)),
         ),
     ] {
         let expected = Evidence::from_native(&pair).unwrap();
@@ -284,11 +284,11 @@ fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
 fn native_pair_logical_limit_precedes_pool_admission_and_keeps_its_original_cause() {
     let proof = Evidence::from_native(&native()).unwrap();
     let pair = proof.decode_native().unwrap();
-    let NativeEvidence::VoteEquivocation(first, second) = pair else {
+    let NativeEvidence::VoteEquivocation(first, second) = &pair else {
         panic!("vote pair")
     };
-    let left = norito::canonical_frame_len(&first).unwrap();
-    let total = left + norito::canonical_frame_len(&second).unwrap();
+    let left = norito::canonical_frame_len(first).unwrap();
+    let total = left + norito::canonical_frame_len(second).unwrap();
     let pool = AllocationBudget::new(left);
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, total - 1, 64);
     let failure =

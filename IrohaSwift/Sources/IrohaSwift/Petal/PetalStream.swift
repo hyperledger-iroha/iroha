@@ -142,6 +142,64 @@ public enum PetalStream {
     }
 }
 
+/// Live playback deadlines relative to the first displayed counter.
+/// The counter wraps at 65,536 without restarting the faster opening pass.
+public struct PetalPlayback: Equatable, Sendable {
+    /// Peak opening rate, five refreshes on a 60 Hz screen.
+    public static let openingFPS = 12.0
+    /// Peak recovery rate, six refreshes on a 60 Hz screen.
+    public static let recoveryFPS = 10.0
+
+    /// Number of cards in the automatic opening pass, or zero for a fixed rate.
+    public let openingFrames: Int
+    private let fixedFPS: Double?
+
+    fileprivate init(openingFrames: Int, fixedFPS: Double? = nil) {
+        self.openingFrames = openingFrames
+        self.fixedFPS = fixedFPS
+    }
+
+    /// Constant-rate playback for an explicitly specified positive, finite display rate.
+    public static func fixed(_ framesPerSecond: Double) -> PetalPlayback {
+        precondition(framesPerSecond.isFinite && framesPerSecond > 0)
+        return PetalPlayback(openingFrames: 0, fixedFPS: framesPerSecond)
+    }
+
+    /// Elapsed seconds at the start of zero-based frame `index`.
+    public func seconds(at index: Int) -> TimeInterval {
+        let i = max(0, index)
+        if let fixedFPS { return Double(i) / fixedFPS }
+        let n = min(i, openingFrames)
+        // An extra tick every fourth card shifts the camera sampling phase
+        // across the transition to recovery and through counter wrap.
+        return (5 * Double(n) + 6 * Double(i - n) + Double(i / 4)) / 60
+    }
+
+    /// Zero-based playback index at an elapsed time, before wrapping the counter.
+    public func frame(at elapsed: TimeInterval) -> Int {
+        guard elapsed.isFinite, elapsed > 0 else { return 0 }
+        // Four cards occupy 21 opening ticks or 25 recovery ticks. Each
+        // opening card saved one tick against the recovery schedule.
+        let estimate: Double
+        if let fixedFPS {
+            estimate = elapsed * fixedFPS
+        } else if elapsed < seconds(at: openingFrames) {
+            estimate = elapsed * 60 * 4 / 21
+        } else {
+            estimate = (elapsed * 60 + Double(openingFrames)) * 4 / 25
+        }
+        let index = Int(min(estimate, 1e15))
+        if seconds(at: index) > elapsed { return max(0, index - 1) }
+        if seconds(at: index + 1) <= elapsed { return index + 1 }
+        return index
+    }
+
+    /// The wire counter at a playback index, relative to any starting counter.
+    public func counter(at index: Int, startFrame: UInt16 = 0) -> UInt16 {
+        startFrame &+ UInt16(truncatingIfNeeded: index)
+    }
+}
+
 /// Errors raised by the Petal sender.
 public enum PetalStreamError: Error, Equatable, LocalizedError, Sendable {
     /// The payload is empty.
@@ -313,8 +371,10 @@ public struct PetalStreamEncoder: Sendable {
         return frames
     }
 
-    private func appendAtoms(firstID: UInt32, count: Int, to data: inout [UInt8]) {
-        var mask = [UInt32](repeating: 0, count: PetalFountain.maskLength(sourceAtoms: meta.sourceAtoms))
+    /// Show one systematic pass at up to 12 fps, then send new counters at up to 10 fps.
+    public var playback: PetalPlayback { PetalPlayback(openingFrames: systematicFrames) }
+
+    private func appendAtoms(firstID: UInt32, count: Int, mask: inout [UInt32], to data: inout [UInt8]) {
         for index in 0..<count {
             let offset = data.count
             data.append(contentsOf: repeatElement(0, count: PetalLane.atomLength))
@@ -337,12 +397,13 @@ public struct PetalStreamEncoder: Sendable {
             UInt8(truncatingIfNeeded: frame >> 8),
             UInt8(truncatingIfNeeded: frame),
         ]
+        var mask = [UInt32](repeating: 0, count: PetalFountain.maskLength(sourceAtoms: meta.sourceAtoms))
         let fields = PetalLane.fields.map { lane -> [UInt8] in
             var data = header
             data.reserveCapacity(lane.dataLength)
             let carriesBeacon = lane == .field(PetalStream.fieldBeaconSector(frame))
             let count = lane.atomCount - (carriesBeacon ? 1 : 0)
-            appendAtoms(firstID: PetalStream.laneFirstID(lane, frame: frame), count: count, to: &data)
+            appendAtoms(firstID: PetalStream.laneFirstID(lane, frame: frame), count: count, mask: &mask, to: &data)
             if carriesBeacon { PetalStream.appendBeacon(meta, lane: lane, to: &data) }
             return data
         }
@@ -350,7 +411,7 @@ public struct PetalStreamEncoder: Sendable {
         if PetalStream.isBeaconFrame(frame) {
             PetalStream.appendBeacon(meta, lane: .d, to: &d)
         } else {
-            appendAtoms(firstID: PetalStream.laneFirstID(.d, frame: frame), count: PetalLane.d.atomCount, to: &d)
+            appendAtoms(firstID: PetalStream.laneFirstID(.d, frame: frame), count: PetalLane.d.atomCount, mask: &mask, to: &d)
         }
         let laneHeader = PetalLaneHeader(tag: meta.tag, frame: frame)
         let turns = (0..<PetalLayout.sectors).map { sector -> [UInt8] in
@@ -359,6 +420,7 @@ public struct PetalStreamEncoder: Sendable {
             appendAtoms(
                 firstID: PetalTurns.turnFirstID(frame: frame, sector: sector),
                 count: PetalTurns.atomCount,
+                mask: &mask,
                 to: &atoms
             )
             return PetalTurns.turnDataValidated(laneHeader, sector: sector, atoms: atoms)
@@ -366,7 +428,7 @@ public struct PetalStreamEncoder: Sendable {
         let kana = PetalKanaLane.allCases.map { lane -> [UInt8] in
             var atoms: [UInt8] = []
             atoms.reserveCapacity(lane.dataLength)
-            appendAtoms(firstID: PetalKana.kanaFirstID(frame: frame, lane: lane), count: lane.atomCount, to: &atoms)
+            appendAtoms(firstID: PetalKana.kanaFirstID(frame: frame, lane: lane), count: lane.atomCount, mask: &mask, to: &atoms)
             return PetalKana.kanaDataValidated(laneHeader, lane: lane, atoms: atoms)
         }
         return PetalLaneData(d: d, fields: fields, turns: turns, kana: kana)

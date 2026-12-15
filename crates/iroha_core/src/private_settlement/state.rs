@@ -390,6 +390,40 @@ fn authorize_private_settlement_auditor_v1(
     Ok(auditor.auditor_id.clone())
 }
 
+/// Both auditor read paths require the class committed at each policy's
+/// own revision. Today's admission mask does not govern historical access.
+fn auditor_governance_v1<'a>(
+    state: &'a StateView<'_>,
+    statement: &PrivateSettlementProofStatementV1,
+    manifest: &AtomicPrivateSettlementV1,
+    stored_policy: &PrivateSettlementAuditPolicyV1,
+    authoritative_height: u64,
+    access_policy: &PrivateSettlementAuditPolicyV1,
+) -> Result<&'a PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementSidecarStoreErrorV1> {
+    let unavailable = || PrivateSettlementSidecarStoreErrorV1::Unavailable;
+    let key = PrivateSettlementPoolKeyV1::new(statement.route, statement.pool_id)
+        .map_err(|_| unavailable())?;
+    let governance = state
+        .world
+        .private_settlement_governance
+        .get(&key)
+        .ok_or_else(unavailable)?;
+    for (height, policy) in [
+        (manifest.authority_context_height, stored_policy),
+        (authoritative_height, access_policy),
+    ] {
+        let revision = governance.revision_at(height).ok_or_else(unavailable)?;
+        if !state.world.private_settlement_padding_matches(
+            key,
+            revision,
+            policy.body.capsule_padding,
+        ) {
+            return Err(unavailable());
+        }
+    }
+    Ok(governance)
+}
+
 /// Fetch one encrypted auditor capsule using only state-bound authorization.
 ///
 /// The caller supplies the complete restricted policy as evidence, never as
@@ -414,28 +448,14 @@ pub fn fetch_private_settlement_auditor_view_v1(
     let authoritative_height = u64::try_from(state.block_hashes.len())
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
     let view = store.auditor_material_v1(digest, authoritative_height)?;
-    let key = PrivateSettlementPoolKeyV1::new(view.statement.route, view.statement.pool_id)
-        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-    let governance = state
-        .world
-        .private_settlement_governance
-        .get(&key)
-        .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-    for (height, policy) in [
-        (view.manifest.authority_context_height, &view.policy),
-        (authoritative_height, access_policy),
-    ] {
-        let revision = governance
-            .revision_at(height)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if !state.world.private_settlement_padding_matches(
-            key,
-            revision,
-            policy.body.capsule_padding,
-        ) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
-    }
+    let governance = auditor_governance_v1(
+        state,
+        &view.statement,
+        &view.manifest,
+        &view.policy,
+        authoritative_height,
+        access_policy,
+    )?;
     authorize_private_settlement_auditor_view_against_governance_v1(
         governance,
         &state.network_id,
@@ -527,7 +547,6 @@ pub fn fetch_private_settlement_retained_auditor_view_v1(
     signing_key: &PublicKey,
 ) -> Result<PrivateSettlementAuthenticatedRetainedAuditorViewV1, PrivateSettlementSidecarStoreErrorV1>
 {
-    let unavailable = || PrivateSettlementSidecarStoreErrorV1::Unavailable;
     let authoritative_height = retained_read_height_v1(state, manifest)?;
     let material = store.retained_material_v1(
         digest,
@@ -537,13 +556,14 @@ pub fn fetch_private_settlement_retained_auditor_view_v1(
         availability,
         authoritative_height,
     )?;
-    let key = PrivateSettlementPoolKeyV1::new(material.statement.route, material.statement.pool_id)
-        .map_err(|_| unavailable())?;
-    let governance = state
-        .world
-        .private_settlement_governance
-        .get(&key)
-        .ok_or_else(unavailable)?;
+    let governance = auditor_governance_v1(
+        state,
+        &material.statement,
+        &material.manifest,
+        &material.audit_policy,
+        authoritative_height,
+        access_policy,
+    )?;
     let auditor_id = authorize_private_settlement_auditor_v1(
         governance,
         &state.network_id,

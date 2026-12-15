@@ -440,39 +440,51 @@ def _ink_rows(glyph: int, inside: Sequence[bytes]) -> List[bytes]:
     return rows
 
 
-def _blur_raster(table: Sequence[float], sigma: float) -> List[float]:
-    """Separable Gaussian blur of a raster: taps every :data:`_RASTER_STEP` out to
-    ``ceil(3 sigma / step)``, weights ``exp(-d^2 / (2 sigma^2))`` normalised by their sum,
-    points outside counting as zero; rows first. Every output sums its taps in order from
-    zero, as the reference does."""
-    side = _RASTER_SIDE
+# Output coordinate, first input coordinate and its normalized tap weights.
+_BlurTaps = Tuple[int, int, Tuple[float, ...]]
+
+
+def _blur_plan(sigma: float, coarse: bool) -> List[_BlurTaps]:
+    """Only the two raster neighbours of each sampled grid point are needed.
+
+    Precompute their clipped Gaussian kernels once for all glyphs. The coarse
+    pilot search uses an additional grid at just one blur.
+    """
+    positions = set()
+    for grid in ((KANA_GRID, KANA_COARSE_GRID) if coarse else (KANA_GRID,)):
+        for i in range(grid):
+            lo = math.floor((_grid_point(i, grid) + _RASTER_MARGIN) / _RASTER_STEP)
+            positions.update((lo, lo + 1))
     reach = math.ceil(3.0 * sigma / _RASTER_STEP)
     weights = []
     for k in range(-reach, reach + 1):
         d = k * _RASTER_STEP
         weights.append(math.exp(-(d * d) / (2.0 * sigma * sigma)))
     total = reduce(add, weights, -0.0)
-    weights = [w / total for w in weights]
-    last_tap = 2 * reach
+    kernel = tuple(w / total for w in weights)
+    plan = []
+    for at in sorted(positions):
+        start = max(at - reach, 0)
+        end = min(at + reach + 1, _RASTER_SIDE)
+        plan.append((at, start, kernel[start + reach - at : end + reach - at]))
+    return plan
 
-    def one_pass(source: Sequence[float], rows: bool) -> List[float]:
-        out = [0.0] * (side * side)
-        for b in range(side):
-            for a in range(side):
-                # the taps that land inside the raster, in tap order
-                at = a if rows else b
-                first = max(reach - at, 0)
-                last = min(reach + side - 1 - at, last_tap)
-                if rows:
-                    start = b * side + a - reach + first
-                    values = source[start : start + last - first + 1]
-                else:
-                    start = (b - reach + first) * side + a
-                    values = source[start : start + (last - first) * side + 1 : side]
-                out[b * side + a] = reduce(add, map(mul, weights[first : last + 1], values), 0.0)
-        return out
 
-    return one_pass(one_pass(table, True), False)
+def _blur_raster(table: Sequence[float], plan: Sequence[_BlurTaps]) -> List[float]:
+    """Blur the raster where bilinear sampling reads it, preserving tap order."""
+    side = _RASTER_SIDE
+    horizontal = [0.0] * (side * side)
+    for row in range(0, side * side, side):
+        for x, start, weights in plan:
+            values = table[row + start : row + start + len(weights)]
+            horizontal[row + x] = reduce(add, map(mul, weights, values), 0.0)
+    out = [0.0] * (side * side)
+    for y, start, weights in plan:
+        for x, _, _ in plan:
+            offset = start * side + x
+            values = horizontal[offset : offset + len(weights) * side : side]
+            out[y * side + x] = reduce(add, map(mul, weights, values), 0.0)
+    return out
 
 
 def _sample_raster(table: Sequence[float], side: int) -> List[float]:
@@ -537,12 +549,15 @@ class _Tables:
         self.coarse_dark: List[Tuple[float, ...]] = []
         blurs = []
         for index, sigma in enumerate(KANA_BLURS):
-            inside_blurred = _blur_raster(inside, sigma)
+            plan = _blur_plan(sigma, index == _COARSE_BLUR)
+            inside_blurred = _blur_raster(inside, plan)
             inside_points = _sample_raster(inside_blurred, KANA_GRID)
+            if index == _COARSE_BLUR:
+                coarse_inside = _sample_raster(inside_blurred, KANA_COARSE_GRID)
             templates = _Templates()
             templates.inside = tuple(inside_points)
             for ink in inks:
-                ink_blurred = _blur_raster(ink, sigma)
+                ink_blurred = _blur_raster(ink, plan)
                 ink_points = _sample_raster(ink_blurred, KANA_GRID)
                 light = [a - b for a, b in zip(inside_points, ink_points)]
                 light_norm = _norm(light)
@@ -553,7 +568,6 @@ class _Tables:
                 templates.dark.append(_scaled(ink_points, dark_norm))
                 templates.ink.append(tuple(ink_points))
                 if index == _COARSE_BLUR:
-                    coarse_inside = _sample_raster(inside_blurred, KANA_COARSE_GRID)
                     coarse_ink = _sample_raster(ink_blurred, KANA_COARSE_GRID)
                     coarse = [a - b for a, b in zip(coarse_inside, coarse_ink)]
                     self.coarse_light.append(_scaled(coarse, _norm(coarse)))
@@ -925,6 +939,19 @@ def observe_band(image: Luma, frame: DecodedFrame, band: int) -> Optional[BandRe
     """Read one band's tiles, before any Reed-Solomon correction (for diagnostics); ``None``
     when fewer than two pilots are found or the pilots show no contrast between light and
     dark tiles (or the plane's buffer does not match its size)."""
+    return _observe_band(image, frame, band, None)
+
+
+# Indexed by tile, then polarity (0 dark, 1 light), then glyph.
+_GlyphScores = Tuple[List[float], List[float]]
+
+
+def _observe_band(
+    image: Luma,
+    frame: DecodedFrame,
+    band: int,
+    evidence: Optional[List[Optional[_GlyphScores]]],
+) -> Optional[BandReading]:
     _check_band(band)
     if len(image.data) != image.width * image.height:
         return None
@@ -978,7 +1005,7 @@ def observe_band(image: Luma, frame: DecodedFrame, band: int) -> Optional[BandRe
     light_norms = templates.light_norm
     dark_norms = templates.dark_norm
     readings: List[Optional[TileReading]] = []
-    for tile in kana_data_tiles(band):
+    for index, tile in enumerate(kana_data_tiles(band)):
         t = tiles[tile]
         if not _tile_in_image(image, pose, t.x, t.y):
             readings.append(None)
@@ -997,6 +1024,10 @@ def observe_band(image: Luma, frame: DecodedFrame, band: int) -> Optional[BandRe
         # a light template is the inside less the ink, so one dot product with the inside
         # and one with each glyph's ink give both polarities' correlations
         scores = [0.0] * GLYPH_COUNT
+        if evidence is not None:
+            dark_scores = [0.0] * GLYPH_COUNT
+            light_scores = [0.0] * GLYPH_COUNT
+            evidence[index] = (dark_scores, light_scores)
         if energy > 1e-9:
             root = math.sqrt(energy)
             inside = reduce(add, map(mul, samples, inside_template), -0.0)
@@ -1005,6 +1036,9 @@ def observe_band(image: Luma, frame: DecodedFrame, band: int) -> Optional[BandRe
                 light = (inside - ink) / light_norms[g] / root
                 dark = ink / dark_norms[g] / root
                 scores[g] = f64_max(light, dark)
+                if evidence is not None:
+                    light_scores[g] = light
+                    dark_scores[g] = dark
         first = 0
         for g in range(1, GLYPH_COUNT):
             if scores[g] > scores[first]:
@@ -1037,18 +1071,21 @@ class KanaResult:
 
 
 def _decode_kana_word(
-    lane: KanaLane, header: LaneHeader, word: bytes, confidence: Sequence[float]
+    lane: KanaLane,
+    header: LaneHeader,
+    word: bytes,
+    confidence: Sequence[float],
+    *,
+    verified_frame: bool = False,
 ) -> Optional[KanaResult]:
-    """Tries Reed-Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident bytes erased
-    (n the parity bytes; ties keep byte order) and accepts the first result whose check
-    matches the square's header or the frame after or before it."""
+    """Rank erasures stably. A polarity-assisted retry must match that exact frame."""
     order = sorted(range(len(word)), key=lambda i: total_key(confidence[i]))
-    nsym = lane.parity_len
-    schedule: List[int] = []
-    for count in (0, nsym // 8, nsym // 4, nsym // 3, nsym // 2):
-        if not schedule or schedule[-1] != count:
-            schedule.append(count)
-    frames = (header.frame, (header.frame + 1) & 0xFFFF, (header.frame - 1) & 0xFFFF)
+    if verified_frame:
+        schedule = (7, 15, 23, 29)
+        frames = (header.frame,)
+    else:
+        schedule = (0, 2, 4, 5, 8, 13) if lane.kind is KanaKind.POLARITY else (0, 4, 8, 11, 16)
+        frames = (header.frame, (header.frame + 1) & 0xFFFF, (header.frame - 1) & 0xFFFF)
     for erasures in schedule:
         positions = order[:erasures]
         trial = bytearray(word)
@@ -1068,6 +1105,42 @@ def _decode_kana_word(
     return None
 
 
+def _soft_glyph(scores: Sequence[float]) -> Tuple[int, float]:
+    """Estimate reliability from the whole distribution of template scores."""
+    first = max(range(GLYPH_COUNT), key=scores.__getitem__)
+    best = scores[first]
+    mass = 0.0
+    for score in scores:
+        mass += math.exp((score - best) * 8.0 / (1.01 - best))
+    return first, 1.0 / mass
+
+
+def _recover_glyphs(
+    lane: KanaLane,
+    polarity: KanaResult,
+    evidence: Sequence[Optional[_GlyphScores]],
+) -> Optional[KanaResult]:
+    """Reconstruct even the polarity parity bits before selecting glyph scores."""
+    signs = encode_kana_lane(KANA_LANES[2 * lane.band], polarity.result.data)
+    word = bytearray(KANA_GLYPH_WORD)
+    confidence = [1.0] * KANA_GLYPH_WORD
+    uncertainty = 0.0
+    for i, scores in enumerate(evidence):
+        byte = i >> 1
+        if scores is None:
+            confidence[byte] = 0.0
+        else:
+            light = i >= KANA_POLARITY_WORD * 8 or (signs[i >> 3] >> (7 - (i & 7))) & 1
+            glyph, probability = _soft_glyph(scores[light])
+            word[byte] |= glyph if i & 1 else glyph << 4
+            confidence[byte] *= probability
+        if i & 1:
+            uncertainty += 1.0 - confidence[byte]
+            if uncertainty > 48.0:
+                return None
+    return _decode_kana_word(lane, polarity.header, bytes(word), confidence, verified_frame=True)
+
+
 _NO_SKIP = (False,) * KANA_BANDS
 
 
@@ -1081,10 +1154,10 @@ def read_kana(
     a capture whose square ``frame`` decoded under ``header`` (the stream tag and frame its
     lanes name).
 
-    A lane passes when its Reed-Solomon codeword decodes, with 0, 1/8, 1/4, 1/3 or 1/2 of
-    its parity bytes' worth of its least confident bytes erased (polarity 0, 2, 4, 5 and 8;
-    glyphs 0, 4, 8, 11 and 16), into data whose :func:`kana_check` matches ``header``'s
-    frame, the frame after it or the frame before it. A byte's confidence is the least of
+    The first pass tries 0, 2, 4, 5, 8 and 13 erasures on polarity and 0, 4, 8, 11
+    and 16 on glyphs. A failed glyph word may use the verified polarity to
+    retry with soft scores under that exact frame. Every read must pass
+    :func:`kana_check`. A first-pass byte's confidence is the least of
     its tiles' (a tile that is not read has confidence 0 and shows 0 bits). Returns four
     entries in the order ``P0``, ``K0``, ``P1``, ``K1``, ``None`` where no lane was read;
     :func:`kana_packet` turns a result into atoms under its :attr:`KanaResult.header`.
@@ -1099,7 +1172,8 @@ def read_kana(
     for band in range(KANA_BANDS):
         if skip[band]:
             continue
-        reading = observe_band(image, frame, band)
+        evidence: List[Optional[_GlyphScores]] = [None] * KANA_DATA_TILES
+        reading = _observe_band(image, frame, band, evidence)
         if reading is None:
             continue
         polarity = bytearray(KANA_POLARITY_WORD)
@@ -1129,4 +1203,7 @@ def read_kana(
         results[2 * band + 1] = _decode_kana_word(
             KANA_LANES[2 * band + 1], header, bytes(glyphs), glyph_confidence
         )
+        verified = results[2 * band]
+        if verified is not None and results[2 * band + 1] is None:
+            results[2 * band + 1] = _recover_glyphs(KANA_LANES[2 * band + 1], verified, evidence)
     return tuple(results)

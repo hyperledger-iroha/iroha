@@ -16,7 +16,7 @@ import { parseElectionTallyResponseV1 } from "./electionTallyV1.js";
 import { createSorafsAliasResponseNormalizers } from "./sorafsAliasResponses.js";
 import { normalizeContractErrorMessagesV1, normalizeContractErrorTypeV1, normalizeContractEnumTypeV1, normalizeContractEnumTypesV1, normalizeContractErrorTypesV1, validateManifestErrorTypeBindingsV1 } from "./contractErrorTypes.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { JS_TYPE_BIGINT, JS_TYPE_FUNCTION, JS_TYPE_NUMBER, JS_TYPE_OBJECT, JS_TYPE_STRING, KAIGI_MAX_PARTICIPANTS_V1 } from "./commonLiterals.js";
 import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
 import {
@@ -135,13 +135,13 @@ import {
 } from "./operatorRequest.js";
 import {
   getIsoStatusTransport,
+  normalizeIsoLifecycle,
   normalizeIsoOptionalString,
   normalizeIsoProfile,
-  normalizeIsoStatus,
   normalizeIsoStringArray,
-  normalizePacs002Code,
   submitIsoTransport,
 } from "./iso20022Transport.js";
+import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { blake2b256 } from "./blake2b.js";
 import { NetworkId, networkIdBytes } from "./networkId.js";
 import { generateConnectSid, validateConnectSessionResponseIdentity } from "./connectSession.js";
@@ -172,6 +172,7 @@ import {
 } from "./identifierOwnerPrf.js";
 import {
   isExactJsonMediaType,
+  JSON_RESPONSE_MAX_BYTES,
   maybeBoundedJsonResponse, maybeJsonResponse,
   PIPELINE_FASTPQ_RECOVERY_JSON_MAX_BYTES,
   PIPELINE_RECOVERY_JSON_MAX_BYTES,
@@ -424,7 +425,6 @@ const DEFAULT_ISO_POLL_ATTEMPTS = 12;
 // Bounded JSON response limits are part of the client-side resource boundary.
 // They apply to bytes emitted by the decoded response stream, not just advertised
 // Content-Length values, so compressed or chunked responses cannot bypass them.
-const JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const ELECTION_TALLY_JSON_RESPONSE_MAX_BYTES = 8 * 1024;
 const SUMERAGI_EVIDENCE_COUNT_JSON_RESPONSE_MAX_BYTES = 1024;
 // The maximum 1,000-record fixed evidence envelope remains below this ceiling,
@@ -919,10 +919,19 @@ function signalAbortReason(signal) {
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
+// A listener on a shared signal can stop propagation before a signer or poll
+// sees cancellation. A private follower receives the actual abort independently.
+// Reuse it across reads and retries so cleanup detaches from the same target.
+const abortFollowers = new WeakMap();
 function addSignalAbortListener(signal, listener) {
   if (!signal) return;
   if (hasAbortSignalBrand(signal) && eventTargetAddEventListener !== null) {
-    Reflect.apply(eventTargetAddEventListener, signal, ["abort", listener, { once: true }]);
+    let follower = abortFollowers.get(signal);
+    if (!follower) {
+      follower = AbortSignal.any([signal]);
+      abortFollowers.set(signal, follower);
+    }
+    Reflect.apply(eventTargetAddEventListener, follower, ["abort", listener, { once: true }]);
     return;
   }
   const add = ownDataMethod(signal, "addEventListener");
@@ -934,7 +943,8 @@ function removeSignalAbortListener(signal, listener) {
   if (!signal) return;
   try {
     if (hasAbortSignalBrand(signal) && eventTargetRemoveEventListener !== null) {
-      Reflect.apply(eventTargetRemoveEventListener, signal, ["abort", listener]);
+      const follower = abortFollowers.get(signal);
+      if (follower) Reflect.apply(eventTargetRemoveEventListener, follower, ["abort", listener]);
       return;
     }
     const remove = ownDataMethod(signal, "removeEventListener");
@@ -9214,18 +9224,7 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async submitIsoPacs008(message, options = {}) {
-    const transportOptions = normalizeIsoSubmissionOptions(
-      options,
-      "submitIsoPacs008",
-    );
-    const body = normalizeIsoPayload(message, "submitIsoPacs008.message");
-    const payload = await submitIsoTransport(this, "pacs008", body, {
-      ...transportOptions,
-      operatorSigningContext: this._operatorSigningContext,
-    });
-    return payload == null
-      ? null
-      : normalizeIsoSubmissionResponse(payload, "ISO pacs008 submission");
+    return this.#submitIso("pacs.008", message, options);
   }
 
   /**
@@ -9235,18 +9234,33 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async submitIsoPacs009(message, options = {}) {
-    const transportOptions = normalizeIsoSubmissionOptions(
-      options,
-      "submitIsoPacs009",
-    );
-    const body = normalizeIsoPayload(message, "submitIsoPacs009.message");
-    const payload = await submitIsoTransport(this, "pacs009", body, {
+    return this.#submitIso("pacs.009", message, options);
+  }
+
+  async #submitIso(kind, message, options, polling = null, expectedId = null) {
+    throwIfAborted(polling?.signal);
+    const route = kind === "pacs.009" ? "pacs009" : "pacs008";
+    const method = kind === "pacs.009" ? "submitIsoPacs009" : "submitIsoPacs008";
+    const transportOptions = normalizeIsoSubmissionOptions(options, method);
+    const body = normalizeIsoPayload(message, `${method}.message`);
+    // Torii's payload_hash covers the exact inbound XML, including whitespace.
+    const xmlHash = createHash("sha256").update(body).digest("hex");
+    const payload = await submitIsoTransport(this, route, body, {
       ...transportOptions,
       operatorSigningContext: this._operatorSigningContext,
     });
-    return payload == null
+    const submission = payload == null
       ? null
-      : normalizeIsoSubmissionResponse(payload, "ISO pacs009 submission");
+      : normalizeIsoSubmissionResponse(payload, `ISO ${route} submission`);
+    if (submission && expectedId !== null && submission.message_id !== expectedId) {
+      rejectType("ISO submission.message_id must match the submitted group-header MsgId");
+    }
+    if (submission?.payload_hash != null && submission.payload_hash !== xmlHash) {
+      rejectType("ISO submission.payload_hash must match the submitted XML");
+    }
+    if (!polling) return submission;
+    if (!submission) rejectError(`ISO ${kind} submission did not return a message_id`);
+    return this._pollIsoMessageStatus(submission.message_id, polling, xmlHash, submission.payload_hash != null);
   }
 
   /**
@@ -9263,11 +9277,11 @@ export class ToriiClient {
       ...transportOptions,
       operatorSigningContext: this._operatorSigningContext,
     });
-    if (!payload) {
+    if (payload == null) {
       return null;
     }
     const status = normalizeIsoStatusResponse(payload, "ISO status response");
-    if (payload.message_id !== normalizedId) {
+    if (status.message_id !== normalizedId) {
       throw new TypeError("ISO status response.message_id must match the requested messageId");
     }
     return status;
@@ -9390,7 +9404,7 @@ export class ToriiClient {
     return { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll };
   }
 
-  async _pollIsoMessageStatus(normalizedId, options, submittedHash = null) {
+  async _pollIsoMessageStatus(normalizedId, options, expectedHash = null, hashReported = false) {
     const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
     const runStep = async (step) => {
       try {
@@ -9401,7 +9415,7 @@ export class ToriiClient {
         throw error;
       }
     };
-    let payloadHash = submittedHash;
+    let payloadHash = expectedHash;
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
@@ -9411,10 +9425,13 @@ export class ToriiClient {
       throwIfAborted(signal);
       // A message ID can be reused after retention. The payload stays fixed
       // even when a later transaction carries the same payment.
-      if (status && payloadHash != null && status.payload_hash !== payloadHash) {
-        throw new TypeError("ISO status response.payload_hash must match the original payment");
+      if (status && (hashReported || status.payload_hash != null)) {
+        payloadHash ??= status.payload_hash;
+        if (status.payload_hash !== payloadHash) {
+          throw new TypeError("ISO status response.payload_hash must match the original payment");
+        }
+        hashReported = true;
       }
-      payloadHash ??= status?.payload_hash;
       lastStatus = status ?? null;
       if (onPoll) {
         // Observers may annotate their copy without changing the outcome or its history.
@@ -9444,7 +9461,7 @@ export class ToriiClient {
     const path = "submitIsoPacs008AndWait.options";
     const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
     const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
-    return this._submitIsoAndWait("pacs.008", message, submit, polling);
+    return this.#submitIso("pacs.008", message, submit, polling);
   }
 
   /**
@@ -9457,19 +9474,7 @@ export class ToriiClient {
     const path = "submitIsoPacs009AndWait.options";
     const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
     const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
-    return this._submitIsoAndWait("pacs.009", message, submit, polling);
-  }
-
-  async _submitIsoAndWait(kind, message, submitOptions, polling) {
-    throwIfAborted(polling.signal);
-    const submission = kind === "pacs.009"
-      ? await this.submitIsoPacs009(message, submitOptions)
-      : await this.submitIsoPacs008(message, submitOptions);
-    const messageId = submission?.message_id;
-    if (!messageId) {
-      rejectError(`ISO ${kind} submission did not return a message_id`);
-    }
-    return this._pollIsoMessageStatus(messageId, polling, submission.payload_hash);
+    return this.#submitIso("pacs.009", message, submit, polling);
   }
 
   /**
@@ -9537,12 +9542,9 @@ export class ToriiClient {
       profile,
       retryProfile,
     };
-    if (polling) {
-      return this._submitIsoAndWait(kind, xml, submissionOptions, polling);
-    }
-    return kind === "pacs.009"
-      ? this.submitIsoPacs009(xml, submissionOptions)
-      : this.submitIsoPacs008(xml, submissionOptions);
+    // pacs.009 defaults GrpHdr/MsgId to InstrId when no messageId was supplied.
+    const expectedId = (normalizedFields.messageId ?? normalizedFields.instructionId).trim();
+    return this.#submitIso(kind, xml, submissionOptions, polling, expectedId);
   }
 
   /**
@@ -10331,7 +10333,7 @@ export class ToriiClient {
     response,
     maxBytes,
     context,
-    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths } = {},
+    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths, allowEmptyBody = false } = {},
   ) {
     let contentType;
     try {
@@ -10350,12 +10352,13 @@ export class ToriiClient {
       );
       rejectType(`${context} must use the application/json media type`);
     }
-    const { bytes, body } = await this._readBoundedResponseBytes(
+    const { bytes, body } = await this.#readBoundedResponseBytes(
       response,
       maxBytes,
       context,
-      { signal },
+      { signal, allowEmptyBody },
     );
+    if (allowEmptyBody && bytes.byteLength === 0) return null;
     let text;
     try {
       text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -11906,17 +11909,12 @@ function normalizeIsoSubmissionResponse(payload, context, options = {}) {
   if (typeof rawMessageId !== JS_TYPE_STRING || rawMessageId.trim().length === 0) {
     rejectError(`${context} did not return a message_id`);
   }
-  const messageId = rawMessageId.trim();
-  const status = normalizeIsoStatus(record.status, `${context}.status`);
-  let pacs002Code = null;
-  if (record.pacs002_code !== undefined && record.pacs002_code !== null) {
-    pacs002Code = normalizePacs002Code(record.pacs002_code, `${context}.pacs002_code`);
-  }
-
   const base = {
-    message_id: messageId,
-    status,
-    pacs002_code: pacs002Code,
+    // Preserve the exact status identifier for comparison with the requested ID.
+    message_id: options.includeStatusFields
+      ? rawMessageId
+      : requireExactNonEmptyString(rawMessageId, `${context}.message_id`),
+    ...normalizeIsoLifecycle(record, context, { optionalCode: true }),
     transaction_hash: normalizeIsoOptionalString(record.transaction_hash, `${context}.transaction_hash`),
     profile_id: normalizeIsoOptionalString(record.profile_id, `${context}.profile_id`),
     message_type: normalizeIsoOptionalString(record.message_type, `${context}.message_type`),
@@ -12114,11 +12112,7 @@ function normalizeIsoStatusHistory(value, context) {
   return value.map((entry, index) => {
     const record = ToriiClient._requirePlainObject(entry, `${context}[${index}]`);
     return {
-      status: normalizeIsoStatus(record.status, `${context}[${index}].status`),
-      pacs002_code: normalizePacs002Code(
-        record.pacs002_code,
-        `${context}[${index}].pacs002_code`,
-      ),
+      ...normalizeIsoLifecycle(record, `${context}[${index}]`),
       updated_at_ms:
         record.updated_at_ms === undefined || record.updated_at_ms === null
           ? null
@@ -16074,7 +16068,9 @@ function toXmlBuffer(value, name) {
     }
     return Buffer.from(value, "utf8");
   }
-  return toBuffer(value);
+  // The signer can yield before Fetch starts. Both must see the same XML
+  // even if the caller immediately reuses the original byte window.
+  return snapshotBoundedBytes(value, name, MAX_SAFE_INTEGER);
 }
 
 function attachHeaderAccessors(headers) {

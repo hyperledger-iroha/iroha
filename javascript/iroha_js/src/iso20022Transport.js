@@ -1,3 +1,4 @@
+import { JSON_RESPONSE_MAX_BYTES } from "./toriiBoundedResponse.js";
 import {
   createValidationError,
   ValidationErrorCode,
@@ -22,7 +23,7 @@ function requireIsoNonEmptyString(value, context) {
 }
 
 /** Normalize a Torii ISO lifecycle status label. */
-export function normalizeIsoStatus(value, context) {
+function normalizeIsoStatus(value, context) {
   const status = requireIsoNonEmptyString(value, context).trim();
   const normalized = ISO_STATUS_VALUES.get(status.toLowerCase());
   if (!normalized) {
@@ -34,7 +35,7 @@ export function normalizeIsoStatus(value, context) {
 }
 
 /** Normalize an ISO pacs.002 status code. */
-export function normalizePacs002Code(value, context) {
+function normalizePacs002Code(value, context) {
   const code = requireIsoNonEmptyString(value, context).trim().toUpperCase();
   if (!PACS002_STATUS_CODES.has(code)) {
     throw new TypeError(
@@ -42,6 +43,18 @@ export function normalizePacs002Code(value, context) {
     );
   }
   return code;
+}
+
+/** Match the lifecycle pairs emitted by IsoMessageRecordV2::derived_status. */
+export function normalizeIsoLifecycle(record, context, { optionalCode = false } = {}) {
+  const status = normalizeIsoStatus(record.status, `${context}.status`);
+  if (optionalCode && record.pacs002_code == null) return { status, pacs002_code: null };
+  const code = normalizePacs002Code(record.pacs002_code, `${context}.pacs002_code`);
+  const consistent = status === "Rejected" ? code === "RJCT"
+    : status === "Accepted" ? code === "ACSP" || code === "ACSC"
+    : code === "ACTC" || code === "ACSP" || code === "ACWC" || code === "PDNG";
+  if (!consistent) throw new TypeError(`${context}.pacs002_code conflicts with status ${status}`);
+  return { status, pacs002_code: code };
 }
 
 /** Normalize an optional ISO response string. */
@@ -110,8 +123,11 @@ export async function submitIsoTransport(client, kind, body, options) {
     operatorSigningContext: options.operatorSigningContext,
     requireIsoOperatorAuth: true,
   });
-  await client._expectStatus(response, [202]);
-  return client._maybeJson(response);
+  await client._expectStatus(response, [202], { signal: options.signal });
+  return client._readBoundedLosslessIntegerJson(
+    response, JSON_RESPONSE_MAX_BYTES, `ISO ${kind} submission`,
+    { signal: options.signal, allowEmptyBody: true },
+  );
 }
 
 /** One-shot ISO 20022 status transport; every call receives a fresh signature. */
@@ -127,6 +143,9 @@ export async function getIsoStatusTransport(client, messageId, options) {
       requireIsoOperatorAuth: true,
     },
   );
-  await client._expectStatus(response, [200]);
-  return client._maybeJson(response);
+  await client._expectStatus(response, [200], { signal: options.signal });
+  return client._readBoundedLosslessIntegerJson(
+    response, JSON_RESPONSE_MAX_BYTES, "ISO status response",
+    { signal: options.signal, allowEmptyBody: true },
+  );
 }
