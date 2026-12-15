@@ -3793,7 +3793,7 @@ impl<'s> Worker<'s> {
         self.results
             .retain(|_, (source, _)| source.height() > height);
         if let Some(queue) = &self.queue {
-            queue.remove_committed_hashes(pending.hashes, None);
+            queue.remove_committed_hashes_with_state(pending.hashes, &self.state);
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));

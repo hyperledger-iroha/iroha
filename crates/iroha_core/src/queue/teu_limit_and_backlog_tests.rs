@@ -102,6 +102,8 @@ fn queue_backlog_reports_available_lane_headroom() {
         .dataspace_teu_pending
         .insert((test_lane, test_dataspace), PendingTeu::default());
     let queue = Arc::new(queue_inner);
+    let first_hash = first_tx.hash_as_entrypoint();
+    let second_hash = second_tx.hash_as_entrypoint();
     queue
         .push(first_tx, state.view())
         .expect("first push should succeed");
@@ -129,4 +131,36 @@ fn queue_backlog_reports_available_lane_headroom() {
         .expect("lane snapshot missing");
     assert_eq!(snapshot.committed, expected_committed);
     assert_eq!(snapshot.buckets.headroom, expected_headroom);
+    drop(lane_snapshots);
+
+    // Read the same cache as /status. A partial commit must leave only the
+    // other input's cost. The last commit must clear it without another push.
+    let backlog = || {
+        metrics
+            .nexus_scheduler_dataspace_teu_status
+            .read()
+            .expect("data space TEU cache poisoned")
+            .get(&(test_lane.as_u32(), test_dataspace.as_u64()))
+            .expect("data space snapshot missing")
+            .backlog
+    };
+    assert!(pending_teu > second_teu && second_teu > 0);
+    assert_eq!(backlog(), pending_teu);
+    assert_eq!(
+        queue.remove_committed_hashes_with_state([first_hash], &state),
+        1
+    );
+    assert_eq!(backlog(), second_teu);
+    assert_eq!(
+        queue.remove_committed_hashes_with_state([second_hash], &state),
+        1
+    );
+    assert_eq!(backlog(), 0);
+    let snapshots = metrics
+        .nexus_scheduler_lane_teu_status
+        .read()
+        .expect("lane TEU cache poisoned");
+    let lane = &snapshots[&test_lane.as_u32()];
+    assert_eq!(lane.committed, 0);
+    assert_eq!(lane.buckets.headroom, lane_capacity);
 }
