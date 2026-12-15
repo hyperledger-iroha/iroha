@@ -29,6 +29,36 @@ impl std::fmt::Display for PrivateSwapHttpError {
 
 impl std::error::Error for PrivateSwapHttpError {}
 
+// Torii negotiates errors using the same Accept header as a successful vote.
+// Only the status and the uniform public code cross this redaction boundary.
+// A caller must never mistake a malformed request or overload for a refusal.
+fn priced_phase_rejected(response: &Response<Vec<u8>>) -> bool {
+    const REFUSAL: &str = "private_settlement_phase_rejected";
+    if response.status() != StatusCode::BAD_REQUEST || response.body().len() > 4096 {
+        return false;
+    }
+    let Ok(media) = exact_single_response_header_bytes(response, "content-type") else {
+        return false;
+    };
+    let mut codes = response.headers().get_all("x-iroha-reject-code").iter();
+    if codes
+        .next()
+        .is_some_and(|code| code.as_bytes() != REFUSAL.as_bytes())
+        || codes.next().is_some()
+    {
+        return false;
+    }
+    let envelope: Option<iroha_torii_shared::ErrorEnvelope> =
+        if media == APPLICATION_NORITO.as_bytes() {
+            norito::decode_canonical(response.body()).ok()
+        } else if Client::is_exact_json_content_type_bytes(media) {
+            norito::json::from_slice(response.body()).ok()
+        } else {
+            None
+        };
+    envelope.is_some_and(|error| error.code() == REFUSAL)
+}
+
 impl Client {
     /// Send a priced private settlement request to one explicit committee endpoint.
     ///
@@ -109,7 +139,7 @@ impl Client {
         if response.status() != StatusCode::OK {
             return Err(PrivateSwapHttpError {
                 status: response.status().as_u16(),
-                phase_rejected: private_settlement_phase_rejected_v1(&response),
+                phase_rejected: priced_phase_rejected(&response),
             }
             .into());
         }
@@ -277,26 +307,76 @@ mod tests {
             (429, "private_settlement_phase_rejected", false),
             (503, "private_settlement_phase_rejected", false),
         ] {
-            let response = Response::builder()
-                .status(status)
-                .header("content-type", APPLICATION_JSON)
-                .body(format!(r#"{{"code":"{code}","message":"sensitive detail"}}"#).into_bytes())
-                .unwrap();
-            let (result, sent) = capture_requests(response, |transport| {
-                client_with_base_url(base_url())
-                    .with_test_http_transport(transport)
-                    .private_swap_request_v1(&base_url(), &Selector(vec![7; 32]))
-            });
-            let err = result.unwrap_err();
-            assert_eq!(sent.len(), 1);
-            assert!(!format!("{err:?}").contains("sensitive detail"));
-            assert_eq!(
-                err.downcast_ref::<PrivateSwapHttpError>(),
-                Some(&PrivateSwapHttpError {
-                    status,
-                    phase_rejected: rejected
-                })
-            );
+            let envelope = iroha_torii_shared::ErrorEnvelope::new(code, "sensitive detail");
+            for (media, bytes) in [
+                (APPLICATION_JSON, norito::json::to_vec(&envelope).unwrap()),
+                (APPLICATION_NORITO, norito::to_bytes(&envelope).unwrap()),
+            ] {
+                let response = Response::builder()
+                    .status(status)
+                    .header("content-type", media)
+                    .body(bytes)
+                    .unwrap();
+                let (result, sent) = capture_requests(response, |transport| {
+                    client_with_base_url(base_url())
+                        .with_test_http_transport(transport)
+                        .private_swap_request_v1(&base_url(), &Selector(vec![7; 32]))
+                });
+                let err = result.unwrap_err();
+                assert_eq!(sent.len(), 1);
+                assert!(!format!("{err:?}").contains("sensitive detail"));
+                assert_eq!(
+                    err.downcast_ref::<PrivateSwapHttpError>(),
+                    Some(&PrivateSwapHttpError {
+                        status,
+                        phase_rejected: rejected
+                    }),
+                    "unexpected {media} classification"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn priced_refusal_needs_an_unambiguous_bounded_envelope() {
+        let code = "private_settlement_phase_rejected";
+        let envelope = iroha_torii_shared::ErrorEnvelope::new(code, "The request is invalid.");
+        let bytes = norito::to_bytes(&envelope).unwrap();
+        let reply = || {
+            Response::builder()
+                .status(400)
+                .header("content-type", APPLICATION_NORITO)
+        };
+        assert!(priced_phase_rejected(&reply().body(bytes.clone()).unwrap()));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        for invalid in [
+            reply().body(trailing).unwrap(),
+            reply().body(bytes[..bytes.len() - 1].to_vec()).unwrap(),
+            reply().body(vec![0; 4097]).unwrap(),
+            reply()
+                .body(norito::json::to_vec(&envelope).unwrap())
+                .unwrap(),
+            reply()
+                .header("content-type", APPLICATION_NORITO)
+                .body(bytes.clone())
+                .unwrap(),
+            reply()
+                .header("x-iroha-reject-code", "bad_request")
+                .body(bytes.clone())
+                .unwrap(),
+            reply()
+                .header("x-iroha-reject-code", code)
+                .header("x-iroha-reject-code", code)
+                .body(bytes.clone())
+                .unwrap(),
+            Response::builder()
+                .status(400)
+                .header("x-iroha-reject-code", code)
+                .body(vec![])
+                .unwrap(),
+        ] {
+            assert!(!priced_phase_rejected(&invalid));
         }
     }
 

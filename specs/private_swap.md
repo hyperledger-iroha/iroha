@@ -341,7 +341,10 @@ workers and returns replies in roster order. The caller verifies signer
 identities and certificates. A failed call can leave votes at some members.
 Neither API replays a failed POST. An HTTP refusal carries a redacted
 `PrivateSwapHttpError`. HTTP 429 indicates pressure and cannot count as a
-protocol refusal.
+protocol refusal. Priced callers recognize a rejected vote only from a bounded
+HTTP 400 error envelope carrying `private_settlement_phase_rejected`. The
+declared content type selects canonical Norito or JSON. Missing or ambiguous
+media types, conflicting rejection headers or a bare status are insufficient.
 
 The coordinator reconstructs the manifest from the signed availability addresses,
 expected delta digests and shared proof. Each committee receives only its own
