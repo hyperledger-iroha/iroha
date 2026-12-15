@@ -384,8 +384,11 @@ fn original_owner_optional_child_existing_lock_and_regular_retirement_are_closed
             .unwrap(),
         child.identity().unwrap()
     );
-    assert!(child.remove_regular("body").unwrap());
-    assert!(!child.remove_regular("body").unwrap());
+    let held = child.open_regular_optional("body").unwrap().unwrap();
+    let original = crate::FileIdentity::of(&held).unwrap();
+    assert_eq!(child.remove_regular("body").unwrap(), Some(original));
+    drop(held);
+    assert_eq!(child.remove_regular("body").unwrap(), None);
     child.remove_empty().unwrap();
     assert!(directory.open_child_optional("height").unwrap().is_none());
     directory.require_same_lock("lock", &lock).unwrap();
