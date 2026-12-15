@@ -228,7 +228,7 @@ impl PayloadDissemination {
         }
     }
 
-    pub(super) fn body(&self) -> &AvailableBody {
+    pub(in crate::sumeragi) fn body(&self) -> &AvailableBody {
         &self.body
     }
 
@@ -260,7 +260,7 @@ impl PayloadDissemination {
     /// Advance an admitted wire row. Send all systematic rows first so each
     /// stripe reaches decoding rank before repair traffic in the lossless case.
     /// Both passes retain the original signed indices and cover the whole codeword.
-    pub(super) fn next_row_index(&self, index: usize) -> usize {
+    pub(in crate::sumeragi) fn next_row_index(&self, index: usize) -> usize {
         let count = self
             .codeword
             .as_ref()

@@ -817,10 +817,28 @@ pub fn propose<V: StateReadOnly>(
     }
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
+    // Each authenticated frame costs a read even when its inputs have gone stale.
+    // Growing the backlog on every retry can exhaust the fixed build deadline
+    // indefinitely. A fresh replacement narrows the total prefix, preserving
+    // the rotating first lane's full input capacity for at least one frame.
+    // Never change the prefix budget on a retry of the same build request.
+    let per_lane = u64::from(policy.max_merge_blocks);
+    let mut remaining =
+        if request.build_view == 0 || cfg!(all(test, sumeragi_core_mutation = "HC883")) {
+            u64::MAX
+        } else {
+            per_lane
+                .checked_shr(u32::try_from(request.build_view).unwrap_or(u32::MAX))
+                .unwrap_or(0)
+                .max(1)
+        };
     let mut used = 0usize;
     let mut time_floor_ms = 0u64;
     let mut merges = Vec::new();
     for offset in 0..active.len() {
+        if remaining == 0 {
+            break;
+        }
         let record = active[(start + offset) % active.len()];
         let Some(from) = record.merged.height.checked_add(1) else {
             continue;
@@ -828,12 +846,7 @@ pub fn propose<V: StateReadOnly>(
         let Some(tip) = source.tip(record.lane, &record.incarnation)? else {
             continue;
         };
-        let last = tip.min(
-            record
-                .merged
-                .height
-                .saturating_add(u64::from(policy.max_merge_blocks)),
-        );
+        let last = tip.min(record.merged.height.saturating_add(per_lane.min(remaining)));
         let mut end = None;
         for lane_height in from..=last {
             let Some(block) =
@@ -854,6 +867,7 @@ pub fn propose<V: StateReadOnly>(
             end = Some((lane_height, block));
         }
         if let Some((to, block)) = end {
+            remaining -= to - record.merged.height;
             merges.push(SumeragiLaneMerge {
                 lane: record.lane,
                 incarnation: record.incarnation,

@@ -77,7 +77,9 @@ function checkEffect(effect, height, sender, recipient) {
   assert.deepEqual(fee.transaction, bytes(effect.transaction));
   assert.deepEqual(fee.height, receipt.height);
   assert.deepEqual(fee.debit, Buffer.concat([encodeNoritoEnumTag(0), encodeNoritoField(sender)]));
-  assert.equal(effect.fee_asset, effect.asset);
+  assert.equal(effect.fee_asset, payment.fee_asset);
+  assert.notEqual(effect.asset, effect.fee_asset);
+  assert.equal(effect.original_transaction, payment.transaction);
   assert.deepEqual(fee.asset, asset(effect.fee_asset));
   assert.equal(effect.burn, "1");
   assert.deepEqual(fee.amount, quantity("1"));
@@ -89,6 +91,7 @@ test("native payment, paid full return and split return share the original signe
   withNoritoWireLayout("current", () => {
     assert.equal(vectors.version, 1);
     assert.equal(payment.quantity, "250000");
+    assert.equal(payment.remaining, payment.quantity);
     // Derive both authorities from the independently decoded account commitments.
     const payer = account(payment.source);
     const receiver = account(payment.recipient);
@@ -105,8 +108,15 @@ test("native payment, paid full return and split return share the original signe
     };
     assert.equal(full.part, null);
     assert.equal(full.effect.quantity, payment.quantity);
+    assert.equal(full.effect.remaining, "0");
     assert.deepEqual(parts.map(({ part }) => part), [1, 2]);
     assert.deepEqual(parts.map(({ effect }) => effect.quantity), ["150000", "100000"]);
+    let remaining = BigInt(payment.quantity);
+    for (const { effect } of parts) {
+      remaining -= BigInt(effect.quantity);
+      assert.equal(effect.remaining, remaining.toString());
+    }
+    assert.equal(remaining, 0n);
     const ids = new Set();
     for (const { part, identity_frame_hex: hex, effect } of [full, ...parts]) {
       const reverse = checkEffect(effect, part === 2 ? 4 : 3, receiver, payer);

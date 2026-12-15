@@ -85,7 +85,7 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => return Ok(false)", "EncoderSink::Writer(_) | EncoderSink::Compare(_) => 0", "encoding.framed_child_declines_streams"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "value.serialize(self)?;", "let _ = value;", "encoding.framed_child_single_emission"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "if self.rejected_write {", "if false {", "encoding.framed_child_rejects_overrun"),
-            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "patch_prefix(&mut sink.buf, prefix_at, reserved, compact)?;", "let _ = sink;", "encoding.framed_child_patches_written_length"),
+            (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", "patch_prefix(buffer, prefix_at, reserved, compact)?", "()", "encoding.framed_child_patches_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "write_framed_child", ".checked_sub(prefix_at)", ".checked_sub(0)", "encoding.framed_child_counts_counted_length"),
             (GATE.validate_encoding, GATE.ENCODER, "patch_prefix", "let length = buffer.len() - body_at;", "let length = 0;", "encoding.prefix_patch_uses_written_length"),
             (GATE.validate_encoding, GATE.ENCODER, "in_place_buffer", "if self.limit.is_some()\n            || self.rejected_write", "if self.rejected_write", "encoding.in_place_declines_untrusted"),
@@ -185,6 +185,8 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.ENCODER, roles["count_destination"].name, f"if !self.{roles['count_kind'].name}()", "if false", "encoding.count_destination_isolation"),
             (GATE.ENCODER, roles["count_destination"].name, "super::encode_work::charge(0)?;", "self.written = length;", "encoding.count_destination_isolation"),
             (GATE.ENCODER, roles["count_constructor"].name, "EncoderSink::Counting(counter)", "EncoderSink::Writer(counter)", "encoding.count_constructor_destination"),
+            (GATE.ENCODER, roles["buffer_constructor"].name, "EncoderSink::Buffer(buffer)", "EncoderSink::Writer(buffer)", "encoding.buffer_constructor_destination"),
+            (GATE.ENCODER, roles["byte_sink_constructor"].name, "Self::for_buffer(&mut sink.buf)", "Self::new(sink)", "encoding.byte_sink_uses_buffer"),
             (GATE.CORE, "write_counted_payload", f"writer.{roles['exact_scope'].name}(measured_len, |writer| {{\n            let _work = encode_work::ValueGuard::enter()?;\n            value.serialize(writer)\n        }})", "value.serialize(writer)", "encoding.measured_emission_uses_scope"),
             (GATE.CORE, "serialize_to_writer_exact", "serialize_to_writer(value, &mut exact)", "Ok(())", "encoding.public_exact_checks_output"),
         )

@@ -16284,7 +16284,7 @@
       },
       {
         "path": "crates/iroha_model_base/src/topology.rs",
-        "reason": "Committee geometry is a fixed protocol admission structure: exactly 3f + 1 validators for 1 <= f <= 10. These unchanged constants moved to the model-base topology owner. The exact geometry is distinct from the larger generic frame-sizing ceiling transport.max_committee_size; neither is a local tuning knob.",
+        "reason": "Committee geometry fixes 3f + 1 validators for 1 <= f <= 10. The PQ archive derives a ceiling of 2f + 1 votes at the largest committee size. Verification still requires exactly the actual committee's quorum. The separate transport.max_committee_size sizes generic frames.",
         "symbols": [
           "MAX_FAULTS_PER_HEIGHT",
           "MAX_VALIDATORS_PER_HEIGHT"
@@ -16295,8 +16295,63 @@
         },
         "term_of": {
           "MAX_FAULTS_PER_HEIGHT": [
+            "crates/iroha_core/src/sumeragi/finality/pq/archive.rs: MAX_QUORUM",
             "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT"
           ]
+        }
+      },
+      {
+        "reason": "The validator's PQ signer stores one private signing record. The publisher bounds its provisioned transition plan and the incoming batch for one step. The collector limits canonical ML-DSA vote frames on encode and decode. These limits can refuse local signing or publication after native execution without changing transaction or block validity.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/pq.rs",
+            "symbols": [
+              "MAX_RECORD_BYTES"
+            ],
+            "exprs": {
+              "MAX_RECORD_BYTES": "8 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher.rs",
+            "symbols": [
+              "MAX_FRAMES_PER_STEP",
+              "MAX_TRANSITIONS"
+            ],
+            "exprs": {
+              "MAX_FRAMES_PER_STEP": "64",
+              "MAX_TRANSITIONS": "64"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/pq/transport.rs",
+            "symbols": [
+              "MAX",
+              "MAX_FRAME_BYTES"
+            ],
+            "exprs": {
+              "MAX": "PqVoteCollectorV1::MAX_FRAME_BYTES",
+              "MAX_FRAME_BYTES": "4096"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The PQ archive limits replica directories, single vote frames, cached quorum bundles and archived decisions for local publication and replay. A decision wraps one block subject to block.finality_proof_max_block_bytes. MAX_QUORUM caps decoded vote counts at 21 before independent verification of the native proof and the exact ML-DSA quorum for that committee. A rejected archive input conveys no authority and cannot alter native execution.",
+        "path": "crates/iroha_core/src/sumeragi/finality/pq/archive.rs",
+        "symbols": [
+          "MAX_QUORUM",
+          "MAX_BYTES",
+          "MAX_MIRRORS",
+          "FRAME_BYTES",
+          "QUORUM_BYTES"
+        ],
+        "exprs": {
+          "MAX_QUORUM": "2 * MAX_FAULTS_PER_HEIGHT + 1",
+          "MAX_BYTES": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
+          "MAX_MIRRORS": "MAX_VALIDATORS_PER_HEIGHT",
+          "FRAME_BYTES": "PqVoteCollectorV1::MAX_FRAME_BYTES",
+          "QUORUM_BYTES": "128 * 1024"
         }
       },
       {
@@ -20476,7 +20531,7 @@
         ]
       },
       {
-        "reason": "The game-session and native execution-proof product: participant, resource, reservation and admission-frame bounds of a game session, the tick and player bounds of the race relation and the canonical proof-envelope ceiling of its closed execution catalog. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "Game sessions have their own participant, resource, reservation, admission frame and signed checkpoint replay limits. The Stock gas charge reserves all eight slots for the full race tick limit. The race relation also limits players. The native execution-proof catalog caps the canonical proof envelope at 4 MiB. Every transaction carrying these records remains subject to transaction.max_tx_bytes (10 MiB) and transaction.max_instructions.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/execution_proofs.rs",
@@ -20495,6 +20550,7 @@
             "path": "crates/iroha_data_model/src/game.rs",
             "symbols": [
               "GAME_MAX_PARTICIPANTS_V1",
+              "GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1",
               "GAME_ADMISSION_MAX_PARTICIPANT_DATA_BYTES_V1",
               "GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1",
               "GAME_ADMISSION_MAX_NFT_ENCODED_BYTES_V1",
@@ -20503,6 +20559,7 @@
             ],
             "exprs": {
               "GAME_MAX_PARTICIPANTS_V1": "32",
+              "GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1": "512 * 1024",
               "GAME_ADMISSION_MAX_PARTICIPANT_DATA_BYTES_V1": "4096",
               "GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1": "32 * 1024",
               "GAME_ADMISSION_MAX_NFT_ENCODED_BYTES_V1": "1024",
@@ -20527,6 +20584,15 @@
               "GAME_RESOURCE_MAX_ACCOUNT_ID_BYTES_V1": "16 * 1024",
               "GAME_RESOURCE_MAX_CLAUSE_BYTES_V1": "1024",
               "GAME_RESOURCE_MAX_SET_BYTES_V1": "1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/gas.rs",
+            "symbols": [
+              "STOCK_MAX_SLOT_TICKS"
+            ],
+            "exprs": {
+              "STOCK_MAX_SLOT_TICKS": "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
             }
           }
         ]
@@ -26916,6 +26982,16 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/sns/mod.rs",
+        "reason": "The exact SNS record lookup formats a canonical path in a fixed stack buffer. The longest decimal u16 suffix and 64 hexadecimal digits of the name hash determine its capacity. This buffer imposes no additional limit on selectors.",
+        "symbols": [
+          "CAPACITY"
+        ],
+        "exprs": {
+          "CAPACITY": "\"sns/records/65535/\".len() + 64"
+        }
+      },
+      {
         "reason": "Native finality component shape: the result header width, result-body bytes, history-tree geometry and rotation-validity window are fixed components of the certificate. They are not proposal-payload allowances; transport.frame_overhead_bytes accounts for the certificate and the existing result-preimage exclusion pins its total width.",
         "files": [
           {
@@ -31666,6 +31742,12 @@
               }
             },
             {
+              "path": "crates/iroha_torii/src/game/proof.rs",
+              "sites": {
+                "(unit * 2).min(NATIVE_FINALITY_MAX_JOURNAL_BYTES)": 1
+              }
+            },
+            {
               "path": "crates/iroha_torii/src/reserve_account_proof.rs",
               "sites": {
                 "(unit * 2).min(NATIVE_FINALITY_MAX_JOURNAL_BYTES)": 1
@@ -32803,6 +32885,58 @@
               "path": "crates/iroha_core/src/sumeragi/net.rs",
               "sites": {
                 ".bulk_every .max(3)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The Global PQ verifier checks the byte length of the chain label selected with its original genesis and validator keys. This identifies the reader's trust anchor and sets no transaction, block or proof size.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/pq.rs",
+              "sites": {
+                "chain.len() <= 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The PQ verifier seeds its prefix at genesis. A retained quorum witness, signing intent, key transition or archive delivery requires a successor at height two or later. These comparisons select history and bound no work.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/pq.rs",
+              "sites": {
+                "proof.height() >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq.rs",
+              "sites": {
+                "vote.height < 2": 1,
+                "height >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq/archive.rs",
+              "sites": {
+                "height < 2": 4
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq/publisher.rs",
+              "sites": {
+                "height < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The supervised PQ worker inspects at most 31 returned vote frames per poll before filtering by size. This limits local processing after the transport read. It does not bound the transport's allocation or change quorum verification.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/pq/service.rs",
+              "sites": {
+                ".iter() .take(31)": 1
               }
             }
           ]

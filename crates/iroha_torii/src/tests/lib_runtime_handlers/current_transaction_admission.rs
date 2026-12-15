@@ -1361,9 +1361,12 @@ mod committed_crypto_policy_admission {
             builder.sign(key.private_key())
         };
         let expiring = build("expiring input", before, window);
+        let early_offset = window
+            .checked_sub(Duration::from_millis(500))
+            .expect("the early input must cross the drift bound within the window");
         let early = build(
             "early input",
-            before + admission.max_clock_drift + window - Duration::from_millis(500),
+            before + admission.max_clock_drift + early_offset,
             Duration::from_secs(60),
         );
         let neighbour = build("valid neighbour", before, Duration::from_secs(60));

@@ -1404,6 +1404,19 @@ fn finality_chain_from_proofs(
     Ok((journal, blocks))
 }
 
+fn verify_frozen_target(
+    next: &iroha::data_model::sumeragi::epoch::ValidatorEpochAuthorizationV1,
+    target: &ValidatorCommitteePreparationV1,
+) -> Result<()> {
+    ensure!(
+        (next.epoch, next.first_height, next.last_height)
+            == (target.target_epoch, target.first_height, target.last_height)
+            && next.transition_id == target.transition_id().map_err(|error| eyre!(error))?,
+        "boundary does not decide its frozen E+2 target"
+    );
+    Ok(())
+}
+
 // Both the original fresh reader and the growing journal run the same complete
 // native verifier. Earlier rows never acquire authority from being retained.
 fn authenticate_finality_journal(
@@ -1456,14 +1469,7 @@ fn authenticate_finality_journal(
             target
                 .validate_against_preparing_authorization(&schedule.current.authorization)
                 .map_err(|error| eyre!(error))?;
-            ensure!(
-                next.epoch == target.target_epoch
-                    && next.first_height == target.first_height
-                    && next.last_height == target.last_height
-                    && next.transition_id
-                        == target.transition_id().map_err(|error| eyre!(error))?,
-                "boundary does not decide its frozen E+2 target"
-            );
+            verify_frozen_target(next, target)?;
             match next.decision {
                 ValidatorEpochDecisionV1::Activate => {
                     let session = target.beacon_session_id().map_err(|error| eyre!(error))?;
@@ -3520,6 +3526,33 @@ fn exact_quorum_uses_only_three_f_plus_one_equal_vote_geometry() {
         }
     }
     assert!(exact_quorum(usize::MAX).is_err());
+}
+
+#[test]
+fn frozen_target_binds_epoch_height_interval_and_transition_id() -> Result<()> {
+    use iroha::data_model::nexus::ValidatorCommitteeTransitionV1;
+    use norito::codec::DecodeAll as _;
+
+    let encoded = include_str!("../../fixtures/validator_staking/norito_v1.tsv")
+        .lines()
+        .find_map(|line| line.strip_prefix("committee_transition\t"))
+        .expect("committee transition fixture");
+    let bytes = hex::decode(encoded)?;
+    let transition = ValidatorCommitteeTransitionV1::decode_all(&mut bytes.as_slice())?;
+    let target = transition.preparation;
+    let mut next = transition.outcome.expect("activation fixture");
+    // The SDK wire fixture uses a placeholder ID. Bind it to this exact preparation.
+    next.transition_id = target.transition_id().map_err(|error| eyre!(error))?;
+    verify_frozen_target(&next, &target)?;
+    let mut changed = [next; 4];
+    changed[0].epoch = target.selection_epoch;
+    changed[1].first_height += 1;
+    changed[2].last_height -= 1;
+    changed[3].transition_id[0] ^= 1;
+    for other in changed {
+        assert!(verify_frozen_target(&other, &target).is_err());
+    }
+    Ok(())
 }
 
 #[test]

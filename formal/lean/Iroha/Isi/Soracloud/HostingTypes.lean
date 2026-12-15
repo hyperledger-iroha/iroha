@@ -5,7 +5,7 @@ import Iroha.Isi.Soracloud.LeaseRules
 namespace Iroha.Isi.Soracloud
 
 inductive ServiceAction where
-  | deploy | upgrade | rollback | rollout | config | secret | stateMutation | fheRevoke
+  | deploy | upgrade | rollback | rollout | config | secret | stateMutation | fheRegister | fheRotate | fheRun | fheRevoke
   | decryption | leaseUsage | epochRollover
   deriving DecidableEq, Repr
 
@@ -31,6 +31,13 @@ structure RuntimeState where
   bundleHash : Nat
   deriving DecidableEq, Repr
 
+/-- Only an admitted ciphertext or a computed output has trusted bound metadata. -/
+structure FheBound where
+  publicKey : Nat
+  exact : Bool
+  bound : Nat
+  deriving DecidableEq, Repr
+
 structure StateEntry where
   service : Nat
   binding : Nat
@@ -41,6 +48,7 @@ structure StateEntry where
   commitment : Nat
   updated : Nat
   linkage : Nat
+  fheBound : Option FheBound
   deriving DecidableEq, Repr
 
 structure DecryptionRecord where
@@ -91,6 +99,10 @@ structure Receipt where
   deriving DecidableEq, Repr
 
 structure ServiceTables where
+  /-- Immutable projection of `is_taira_testnet(chain_id)` and the public fixture digest.
+  Neither comes from transaction arguments or the replaceable block environment. -/
+  taira : Bool
+  fixtureKey : Nat
   revisions : Nat → Nat → Option Bundle
   deployments : List Deployment
   events : List ServiceEvent

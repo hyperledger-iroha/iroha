@@ -137,6 +137,10 @@ fn sign_paid_messages(
 
 #[inline(never)]
 fn with_messages(assert_original: fn(&CertifiedTestChain, [u8; 32], [u8; 32])) {
+    // Every caller measures exact refunds in the original State pool. Pin
+    // before genesis so a retired fixture generation cannot credit that pool
+    // between the baseline, proof admission and final owner drop.
+    let _fixture_epoch = crossbeam_epoch::pin();
     let chain = message_chain(false);
     let (first, second) = {
         let view = chain.state().view();
@@ -245,8 +249,6 @@ fn native_message_binds_real_odd_leaf_path_and_older_history_to_original_x() {
 
 #[test]
 fn native_message_capacity_refusal_keeps_original_wait_and_same_receipt_retry() {
-    // Pin before genesis so retired fixture State generations cannot alter exact refunds.
-    let _fixture_epoch = crossbeam_epoch::pin();
     with_messages(|chain, id, _| {
         let stop = AtomicBool::new(false);
         let view = chain.state().view();
@@ -305,8 +307,6 @@ fn native_message_capacity_refusal_keeps_original_wait_and_same_receipt_retry() 
 
 #[test]
 fn native_message_missing_or_future_record_refuses_and_final_owner_unwind_refunds() {
-    // Pin before genesis so retired fixture State generations cannot alter exact refunds.
-    let _fixture_epoch = crossbeam_epoch::pin();
     with_messages(|chain, first, second| {
         let stop = AtomicBool::new(false);
         let view = chain.state().view();

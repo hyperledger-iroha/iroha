@@ -3173,33 +3173,40 @@ fn encode_varint(mut value: u64, out: &mut [u8; MAX_VARINT_BYTES]) -> usize {
     i
 }
 #[inline]
-const fn varint_encoded_len(value: u64) -> usize {
+pub(crate) const fn varint_encoded_len(value: u64) -> usize {
     // Seven payload bits per byte; zero still occupies one byte.
     let significant_bits = (u64::BITS - (value | 1).leading_zeros()) as usize;
     significant_bits.div_ceil(7)
 }
-pub(crate) fn varint_encoded_len_u64(value: u64) -> usize {
-    varint_encoded_len(value)
+
+pub(crate) fn decode_varint_from_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
+    let mut bytes = bytes.iter().copied();
+    decode_varint(|| bytes.next().ok_or(Error::LengthMismatch))
 }
-fn decode_varint_from_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
-    let (&first, rest) = bytes.split_first().ok_or(Error::LengthMismatch)?;
+
+// Read through the terminator only. A stream must never consume the next
+// field, even when this prefix is truncated or exceeds the wire limit.
+#[inline]
+fn decode_varint(mut read: impl FnMut() -> Result<u8, Error>) -> Result<(u64, usize), Error> {
+    let first = read()?;
     if first < 0x80 {
         return Ok((u64::from(first), 1));
     }
     let mut result = u64::from(first & 0x7f);
-    for (idx, &byte) in rest.iter().take(MAX_VARINT_BYTES - 1).enumerate() {
-        let shift = 7 * (idx + 1);
+    for index in 1..MAX_VARINT_BYTES {
+        let byte = read()?;
+        let shift = 7 * index;
         let payload = u64::from(byte & 0x7f);
         if shift == 63 && payload > 1 {
             return Err(Error::LengthMismatch);
         }
         result |= payload << shift;
         if byte & 0x80 == 0 {
-            // A multi-byte encoding is minimal exactly when its highest group is nonzero.
+            // A multi-byte varint is shortest exactly when its last group is nonzero.
             if payload == 0 {
                 return Err(Error::LengthMismatch);
             }
-            return Ok((result, idx + 2));
+            return Ok((result, index + 1));
         }
     }
     Err(Error::LengthMismatch)
@@ -6349,29 +6356,12 @@ pub mod stream {
                 self.read_exact(&mut bytes)?;
                 return Ok(u64::from_le_bytes(bytes));
             }
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            for used in 1..=super::MAX_VARINT_BYTES {
-                let mut byte = [0u8; 1];
+            let (value, _) = super::decode_varint(|| {
+                let mut byte = [0];
                 self.read_exact(&mut byte)?;
-                let b = byte[0];
-                let payload = (b & 0x7f) as u64;
-                if shift == 63 && payload > 1 {
-                    return Err(Error::LengthMismatch);
-                }
-                result |= payload << shift;
-                if b & 0x80 == 0 {
-                    if used != super::varint_encoded_len(result) {
-                        return Err(Error::LengthMismatch);
-                    }
-                    return Ok(result);
-                }
-                shift += 7;
-                if shift >= 64 {
-                    break;
-                }
-            }
-            Err(Error::LengthMismatch)
+                Ok(byte[0])
+            })?;
+            Ok(value)
         }
 
         /// Only dense counts are varints. Compact and dense fields use varint
@@ -6725,54 +6715,40 @@ impl_tuple!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8);
 impl_tuple!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9);
 impl_tuple!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9, K k 10);
 impl_tuple!(A a 0, B b 1, C c 2, D d 3, E e 4, F f 5, G g 6, H h 7, I i 8, J j 9, K k 10, L l 11);
-/// Internal byte sink with amortized growth.
-///
-/// ByteSink implements `Write` and is optimized for small, frequent writes by using a growth policy
-/// and typed little-endian writers. It can reserve initial headroom for the Norito header. It keeps
-/// no running checksum: framed encoders compute CRC64 once over the finished payload, and bare
-/// payloads need none.
+/// Little-endian byte writer with optional space for a Norito header.
+/// Framed encoders compute CRC64 once over the finished payload.
 pub(crate) struct ByteSink {
     buf: Vec<u8>,
     headroom: usize,
 }
+
 impl ByteSink {
-    /// Create a new sink with capacity hint for payload and reserved headroom.
-    pub(crate) fn with_headroom(payload_capacity: usize, headroom: usize) -> Self {
-        // Ensure a minimal capacity to avoid early reallocations on tiny values.
-        let mut buf = Vec::with_capacity(headroom + payload_capacity.max(1024));
-        buf.resize(headroom, 0); // reserve header space
-        Self { buf, headroom }
+    /// Allocate a headerless output whose size was planned by the caller.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            headroom: 0,
+        }
     }
-    /// Reuse an existing buffer while reserving headroom and payload capacity.
+
+    fn with_headroom(payload_capacity: usize, headroom: usize) -> Self {
+        Self::with_headroom_from(Vec::new(), payload_capacity, headroom)
+    }
+
     fn with_headroom_from(mut buf: Vec<u8>, payload_capacity: usize, headroom: usize) -> Self {
         buf.clear();
-        let min_capacity = headroom + payload_capacity.max(1024);
-        if buf.capacity() < min_capacity {
-            buf.reserve(min_capacity - buf.capacity());
-        }
+        // reserve counts from the cleared length and reuses any existing storage.
+        buf.reserve(headroom + payload_capacity.max(1024));
         buf.resize(headroom, 0);
         Self { buf, headroom }
     }
-    #[inline]
-    fn ensure_capacity(&mut self, extra: usize) {
-        let needed = self.buf.len() + extra;
-        if self.buf.capacity() < needed {
-            // Growth: round up to the next power-of-two-like step to amortize.
-            let mut cap = self.buf.capacity().max(self.headroom + 1024);
-            while cap < needed {
-                cap = cap.saturating_mul(2);
-            }
-            self.buf.reserve(cap - self.buf.capacity());
-        }
-    }
+
     #[inline]
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
-        self.ensure_capacity(bytes.len());
         self.buf.extend_from_slice(bytes);
     }
     #[inline]
     pub(crate) fn write_u8(&mut self, v: u8) {
-        self.ensure_capacity(1);
         self.buf.push(v);
     }
     #[inline]
@@ -6784,16 +6760,8 @@ impl ByteSink {
         self.write_bytes(&v.to_le_bytes());
     }
     #[inline]
-    pub(crate) fn write_var_u64(&mut self, mut v: u64) {
-        let mut buf = [0u8; 10];
-        let mut idx = 0usize;
-        while v >= 0x80 {
-            buf[idx] = (v as u8) | 0x80;
-            v >>= 7;
-            idx += 1;
-        }
-        buf[idx] = v as u8;
-        self.write_bytes(&buf[..=idx]);
+    pub(crate) fn write_var_u64(&mut self, v: u64) {
+        write_varint_len_to_vec(&mut self.buf, v);
     }
     /// Align the payload to `align` bytes by writing zero padding.
     #[inline]
@@ -6803,7 +6771,6 @@ impl ByteSink {
         let mis = len & (align - 1);
         if mis != 0 {
             let pad = align - mis;
-            self.ensure_capacity(pad);
             self.buf.resize(len + pad, 0);
         }
     }
@@ -7397,6 +7364,24 @@ mod bytesink_tests {
         s.write_all(&[1, 2, 3, 4, 5]).unwrap();
         assert_eq!(s.checksum(), crc64(&[1, 2, 3, 4, 5]));
     }
+    #[test]
+    fn bytesink_reuses_storage_and_reserves_the_whole_requested_payload() {
+        for initial in [0, 900, 2048] {
+            let input = vec![0xcc; initial];
+            let sink = ByteSink::with_headroom_from(input, 1200, Header::SIZE);
+            assert_eq!(sink.buf, vec![0; Header::SIZE]);
+            assert!(sink.buf.capacity() >= initial.max(Header::SIZE + 1200));
+        }
+
+        let mut sink = ByteSink::with_capacity(11);
+        sink.write_var_u64(127);
+        sink.write_var_u64(u64::MAX);
+        assert_eq!(
+            sink.payload(),
+            &[127, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+        );
+    }
+
     #[test]
     fn bytesink_typed_writes_le() {
         let mut s = ByteSink::with_headroom(0, 0);

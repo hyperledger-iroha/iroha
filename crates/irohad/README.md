@@ -872,3 +872,13 @@ Queue allocation qualification remain required before activating this path.
 The supervised native AMX relay uses explicitly funded account routes and the
 existing durable workflow journal. Its configuration, trust pins and current
 Prepared delivery boundary are specified in [native AMX relay](../../specs/native_amx_relay.md).
+
+For disposable network tests, `iroha_test_amx_crash` shares the
+`test-network-disposable-broker` build feature. Only this launcher reads
+`IROHA_TEST_AMX_CRASH_JOURNAL` (the absolute journal directory),
+`IROHA_TEST_AMX_CRASH_NETWORK` (the destination network ID) and
+`IROHA_TEST_AMX_CRASH_CUT` (index 0–9 in [the publication table](src/amx_relay/crash.rs)).
+At the selected publication the child atomically records the workflow ID in an
+owner-only sibling file named `<journal>.crash-<index>` and exits with code 71.
+Recovery uses the ordinary daemon and the original journal. The receipt identifies
+the interrupted workflow and carries no evidence of ledger execution.

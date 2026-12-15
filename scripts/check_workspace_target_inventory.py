@@ -86,6 +86,7 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("iroha_release_bundle", "iroha_release_bundle"),
         ("iroha_test_network", "taira_beacon_bootstrap"),
         ("iroha_torii", "iroha-verify-iso-native-payment"),
+        ("irohad", "iroha_test_amx_crash"),
         ("irohad", "iroha_test_runtime_provider_broker"),
         ("irohad", "sorafs_external_software_signer"),
         ("ivm", "gas_probe"),

@@ -6,9 +6,32 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
+const { createRequire } = require("node:module");
 const m = require("./sccp_v1_model.js");
 const h = require("./sccp_edr_harness.js");
-const { bytes } = require("./sccp_live_fourpeer.js");
+const { blake2b } = createRequire(path.join(m.RUNTIME_DIR, "package.json"))("@noble/hashes/blake2.js");
+
+function bytes(value, length, name) {
+  if (typeof value !== "string") {
+    assert(Array.isArray(value), `${name}: bytes must be a JSON array or hex string`);
+    assert(value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255), `${name}: canonical byte values`);
+  }
+  if (typeof value === "string") {
+    const digits = value.startsWith("0x") ? value.slice(2) : value;
+    assert(/^[0-9a-fA-F]+$/.test(digits) && digits.length % 2 === 0, `${name}: canonical hex bytes`);
+    value = `0x${digits}`;
+  }
+  // Block wires have variable length. Check their original bytes without
+  // copying a whole block into a hex buffer or treating presence as finality.
+  if (length === null) {
+    assert(value.length > 0, `${name}: nonempty wire required`);
+    return;
+  }
+  const encoded = m.ethers.hexlify(typeof value === "string" ? value : Uint8Array.from(value));
+  assert.equal(m.ethers.getBytes(encoded).length, length, name);
+  return encoded;
+}
 
 // Never perform BigInt coercion on an input string, a boolean or a rounded
 // JSON number. The export reader preserves large integers at parse time.
@@ -49,48 +72,76 @@ function certificate(input, network, keys) {
   };
 }
 
-function decodeBundle(source) {
+function decodePin(source, input) {
   assert.equal(source.version, 1);
   assert.equal(typeof source.chain_id, "string");
   assert(source.chain_id.length > 0);
   bytes(source.signed_genesis_wire, null, "original signed genesis");
-  assert(!Object.hasOwn(source, "certificate"), "ambiguous certificate sequences");
-  assert.equal(source.certificates.length, 3, "normal, rotation, successor certificates");
-  const role = source.certificate_roles[1];
-  assert(["heartbeat", "key_change"].includes(role), "a named native transition is required");
-  assert.deepEqual(source.certificate_roles, ["normal", role, "successor"]);
   const network = bytes(source.network_id, 32, "original network id");
   const instance = bytes(source.consensus_instance, 32, "original consensus instance");
+  // Sumeragi §1.8. The contract verifies the QC under this exact Global
+  // instance. The native producer authenticates the signed genesis itself.
+  const digest = blake2b(m.ethers.getBytes(m.ethers.concat([
+    m.ethers.toUtf8Bytes("sumeragi/instance"), network, m.ethers.toUtf8Bytes(source.chain_id), new Uint8Array(5),
+  ])), { dkLen: 32 });
+  digest[31] |= 1;
+  assert.equal(instance, m.ethers.hexlify(digest), "wrong Global consensus instance for this chain and network");
   const initial = source.initial_generation;
   const keys = initial.keys.map((key) => bytes(key, 48, "original generation key"));
   assert.equal(keys.length, 4, "the source run uses four original validators");
   const root = bytes(initial.committee_root, 32, "original committee root");
   assert.equal(m.committeeRoot(keys), root);
-  const nextKeys = source.certificates[2].committee.map((key) => bytes(key, 48, "successor key"));
-  if (role === "heartbeat") assert.deepEqual(nextKeys, keys, "heartbeat preserves original ordered keys");
-  else assert.equal(nextKeys.length, 7, "the native key-change scenario expands four validators to seven");
-  const nextRoot = m.committeeRoot(nextKeys);
-  if (role === "key_change") assert.notEqual(nextRoot, root, "key change requires a new committee");
-  const certificates = source.certificates.map((input, index) => certificate(input, network, index === 2 ? nextKeys : keys));
-  const [normal, rotation, successor] = certificates.map((item) => item.parsed);
+  const first = certificate(input, network, keys);
+  const normal = first.parsed;
   assert.equal(normal.rotation, false);
-  assert.equal(rotation.rotation, true);
-  assert.equal(successor.rotation, false);
   assert.equal(normal.generation, uint(initial.generation));
-  assert.equal(rotation.generation, normal.generation, "the outgoing generation signs the rotation");
-  assert.equal(rotation.nextCommitteeRoot, nextRoot, "the signed rotation binds the successor's ordered keys");
-  assert.equal(successor.generation, rotation.generation + 1n);
-  assert(normal.height >= uint(initial.start_height) && uint(initial.start_height) > 0n);
-  assert.equal(rotation.height, normal.height + 1n, "the native export includes the immediately preceding block");
-  assert.equal(successor.height, rotation.height + 1n);
-  assert(rotation.timestampMs > normal.timestampMs);
-  assert(successor.timestampMs > rotation.timestampMs);
+  const start = uint(initial.start_height);
+  assert(normal.height >= start && start > 0n);
+  assert.equal(normal.generation === 1n, start === 1n);
+  const causes = normal.generation === 1n ? ["genesis"] : ["heartbeat", "key_change", "resync"];
+  assert(causes.includes(initial.cause?.cause), "invalid initial generation cause");
+  assert.deepEqual(initial.cause, { cause: initial.cause.cause, detail: null });
   const initialDeadline = uint(initial.deadline_ms);
   const startTime = uint(initial.start_timestamp_ms);
   const validity = uint(initial.validity_ms);
   assert.equal(initial.end, null, "the pin must precede generation closure");
   assert(startTime <= normal.timestampMs && validity > 0n && validity <= m.MAX_VALIDITY_MS);
   assert.equal(initialDeadline, startTime + validity > m.U64_MAX ? m.U64_MAX : startTime + validity);
+  assert(((normal.timestampMs + 999n) / 1000n) * 1000n <= initialDeadline, "the original generation is live at replay time");
+  const deployment = {
+    tairaNetworkId: network, consensusInstance: instance,
+    networkTag: m.PROFILES.ethereum.tag, routeRevision: 1,
+    maxWrappedSupply: 1_000_000_000_000_000_000n,
+    initialGeneration: normal.generation, initialCommitteeRoot: root,
+    initialStartHeight: start, initialUntilMs: initialDeadline,
+  };
+  return { network, initial, keys, root, first, initialDeadline, deployment };
+}
+
+function decodeBundle(source) {
+  assert(!Object.hasOwn(source, "certificate"), "ambiguous certificate sequences");
+  assert(Array.isArray(source.certificates) && source.certificates.length === 3, "normal, rotation, successor certificates");
+  const role = source.certificate_roles[1];
+  assert(["heartbeat", "key_change"].includes(role), "a named native transition is required");
+  assert.deepEqual(source.certificate_roles, ["normal", role, "successor"]);
+  const { network, initial, keys, root, first, initialDeadline, deployment } = decodePin(source, source.certificates[0]);
+  const nextKeys = source.certificates[2].committee.map((key) => bytes(key, 48, "successor key"));
+  if (role === "heartbeat") assert.deepEqual(nextKeys, keys, "heartbeat preserves original ordered keys");
+  else assert.equal(nextKeys.length, 7, "the native key-change scenario expands four validators to seven");
+  const nextRoot = m.committeeRoot(nextKeys);
+  if (role === "key_change") assert.notEqual(nextRoot, root, "key change requires a new committee");
+  const certificates = [first, certificate(source.certificates[1], network, keys),
+    certificate(source.certificates[2], network, nextKeys)];
+  const [normal, rotation, successor] = certificates.map((item) => item.parsed);
+  assert.equal(rotation.rotation, true);
+  assert.equal(successor.rotation, false);
+  assert.equal(rotation.generation, normal.generation, "the outgoing generation signs the rotation");
+  assert.equal(rotation.nextCommitteeRoot, nextRoot, "the signed rotation binds the successor's ordered keys");
+  assert.equal(successor.generation, rotation.generation + 1n);
+  assert.equal(rotation.height, normal.height + 1n, "the native export includes the immediately preceding block");
+  assert.equal(successor.height, rotation.height + 1n);
+  assert(rotation.timestampMs > normal.timestampMs);
+  assert(successor.timestampMs > rotation.timestampMs);
   const renewedDeadline = rotation.timestampMs + rotation.validityMs;
   const successorDeadline = renewedDeadline > m.U64_MAX ? m.U64_MAX : renewedDeadline;
   assert(successorDeadline > initialDeadline, "the actual rotation renews validity");
@@ -98,6 +149,8 @@ function decodeBundle(source) {
   // generation records against those exact headers before any local replay.
   assert(Array.isArray(source.generations) && source.generations.length === 2, "ended and successor generations required");
   const [ended, next] = source.generations;
+  assert.deepEqual(ended.cause, initial.cause);
+  assert.deepEqual(next.cause, { cause: role, detail: null }, "successor cause must match the signed handoff");
   assert.equal(ended.generation, initial.generation);
   assert.equal(ended.start_height, initial.start_height);
   assert.equal(ended.start_timestamp_ms, initial.start_timestamp_ms);
@@ -118,7 +171,7 @@ function decodeBundle(source) {
   assert.equal(uint(next.deadline_ms), successorDeadline);
   assert.equal(next.end, null);
   if (role === "key_change") {
-    assert(!Object.hasOwn(source, "heartbeat"));
+    assert(!Object.hasOwn(source, "heartbeat") && !Object.hasOwn(source, "idle"));
     const transition = source.transition;
     assert.equal(uint(transition.boundary_height), rotation.height);
     assert.equal(uint(transition.successor_height), successor.height);
@@ -131,16 +184,8 @@ function decodeBundle(source) {
     assert.equal(uint(source.heartbeat.height), rotation.height);
     bytes(source.heartbeat.signed_block_wire, null, "original heartbeat block");
   }
-  for (const [index, item] of certificates.entries()) {
-    assert(((item.parsed.timestampMs + 999n) / 1000n) * 1000n <= (index < 2 ? initialDeadline : successorDeadline), "generation remains live at replay time");
-  }
-  const deployment = {
-    tairaNetworkId: network, consensusInstance: instance,
-    networkTag: m.PROFILES.ethereum.tag, routeRevision: 1,
-    maxWrappedSupply: 1_000_000_000_000_000_000n,
-    initialGeneration: normal.generation, initialCommitteeRoot: root,
-    initialStartHeight: uint(initial.start_height), initialUntilMs: initialDeadline,
-  };
+  assert(((rotation.timestampMs + 999n) / 1000n) * 1000n <= initialDeadline, "the outgoing generation is live at rotation");
+  assert(((successor.timestampMs + 999n) / 1000n) * 1000n <= successorDeadline, "the successor is live at replay time");
   if (role === "heartbeat") assert(Object.hasOwn(source, "destination_latch"), "heartbeat export requires explicit destination latch certificate");
   let latch = null;
   if (Object.hasOwn(source, "destination_latch")) {
@@ -290,4 +335,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { certificate, decodeBundle, parseExport, verifyCheckpointLogs, replayLatch, replay };
+module.exports = { bytes, certificate, decodePin, decodeBundle, parseExport, verifyCheckpointLogs, replayLatch, replay };

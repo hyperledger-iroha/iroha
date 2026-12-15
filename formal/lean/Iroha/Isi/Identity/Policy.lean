@@ -80,7 +80,7 @@ theorem RegisterPolicy.permissionless (a : AccountId) (p : Policy) (g : Program)
     (RegisterPolicy.exec a p).run w =
       .ok ((), { w with fam := { w.fam with policies := w.fam.policies.put p.id p } }) := by
   have hv' := hv
-  simp only [Program.valid, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hv'
+  simp only [Program.valid, Program.header, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hv'
   have hc : g.commitmentBackend = .hkdf := hv'.1.1.symm.trans hb
   have hok : p.phoneOk w.fam = true := by
     unfold Policy.phoneOk

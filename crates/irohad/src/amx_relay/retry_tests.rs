@@ -1,13 +1,12 @@
 //! Authenticated rejection replacement and bounded exhaustion through the existing journal.
 
+use super::super::crash::{self, CUTS, INTERRUPTED, InterruptedStore};
 use super::*;
 use iroha::workflow::{
-    BuiltStepPayload, Digest32, DriverIdentityV1, FileWorkflowStorage, SignedStepTransaction,
-    StepContext, StepDescriptorV1, StepFailure, TransactionStateV1, WorkflowAccount,
-    WorkflowBindingV1, WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowErrorCode,
-    WorkflowId, WorkflowJournalV1, WorkflowKindV1, WorkflowPlanV1, WorkflowRunOptions,
-    WorkflowRunnerLease, WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError,
-    WorkflowStorageErrorKind,
+    BuiltStepPayload, DriverIdentityV1, FileWorkflowStorage, SignedStepTransaction, StepContext,
+    StepDescriptorV1, StepFailure, TransactionStateV1, WorkflowAccount, WorkflowBindingV1,
+    WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowErrorCode, WorkflowJournalV1,
+    WorkflowKindV1, WorkflowPlanV1, WorkflowRunOptions, WorkflowStorage, WorkflowStorageDurability,
 };
 use iroha_data_model::{
     executor::ValidationFail, sumeragi_finality::test_fixtures::NativeFinalityFixture,
@@ -344,87 +343,22 @@ async fn relay_replacement_bound_exhaustion_never_claims_delivery() {
     replacement_case(&[true, true, true]).await;
 }
 
-// Stop the real workflow immediately before or after a named file publication.
-// A reopened engine sees only the last durable file and native pending custody.
-struct InterruptedStore {
-    files: FileWorkflowStorage,
-    cut: TransactionStateV1,
-    after: bool,
-    crash: bool,
-}
-
-impl WorkflowStorage for InterruptedStore {
-    fn durability(&self) -> WorkflowStorageDurability {
-        self.files.durability()
-    }
-
-    fn load(&self, id: &WorkflowId) -> Result<Option<Vec<u8>>, WorkflowStorageError> {
-        self.files.load(id)
-    }
-
-    fn acquire_runner(
-        &self,
-        id: &WorkflowId,
-    ) -> Result<Box<dyn WorkflowRunnerLease>, WorkflowStorageError> {
-        self.files.acquire_runner(id)
-    }
-
-    fn compare_and_store(
-        &self,
-        id: &WorkflowId,
-        expected: Option<&Digest32>,
-        record: &[u8],
-    ) -> Result<(), WorkflowStorageError> {
-        let journal = WorkflowJournalV1::decode_record(record).unwrap();
-        let stop = journal.steps[0].transaction.as_ref().unwrap().state == self.cut;
-        if !stop || self.after {
-            self.files.compare_and_store(id, expected, record)?;
-        }
-        if stop {
-            if self.crash {
-                // Only the isolated test child exits. No relay, lease or
-                // journal destructor runs before the parent reopens the files.
-                std::process::exit(INTERRUPTED);
-            }
-            return Err(WorkflowStorageError::new(
-                WorkflowStorageErrorKind::WriteUncertain,
-                "interrupted relay publication",
-            ));
-        }
-        Ok(())
-    }
-}
-
-const INTERRUPTED: i32 = 71;
-
 #[tokio::test]
 async fn relay_reopens_each_durable_workflow_boundary_with_one_exact_effect() {
     use TransactionStateV1 as S;
-    let cuts = [
-        (S::Planned, true),
-        (S::Prepared, true),
-        (S::Proving, true),
-        (S::ReadyToSign, true),
-        (S::Signed, true),
-        (S::Submitting, true), // intent durable, no transport yet
-        (S::Pending, false),   // transport succeeded, acknowledgment lost
-        (S::Pending, true),
-        (S::Finalized, false), // native checkpoint durable, journal still pending
-        (S::Finalized, true),
-    ];
     const CHILD: &str = "IROHA_TEST_AMX_RELAY_CRASH_CUT";
     if let Ok(index) = std::env::var(CHILD) {
-        let (cut, after) = cuts[index.parse::<usize>().unwrap()];
+        let index = index.parse::<usize>().unwrap();
         let root = std::env::current_dir().unwrap();
-        run_boundary(&root, cut, after, Interruption::Crash).await;
+        run_boundary(&root, index, Interruption::Crash).await;
         panic!("isolated relay missed the publication boundary");
     }
     let module = module_path!().split_once("::").unwrap().1;
-    for (index, (cut, after)) in cuts.into_iter().enumerate() {
+    for (index, (cut, after)) in CUTS.into_iter().enumerate() {
         // Check both an ambiguous store error and abrupt process exit.
         let refused = tempfile::tempdir().unwrap();
-        run_boundary(refused.path(), cut, after, Interruption::WriteUncertain).await;
-        run_boundary(refused.path(), cut, after, Interruption::Resume).await;
+        run_boundary(refused.path(), index, Interruption::WriteUncertain).await;
+        run_boundary(refused.path(), index, Interruption::Resume).await;
 
         let crashed = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -441,7 +375,35 @@ async fn relay_reopens_each_durable_workflow_boundary_with_one_exact_effect() {
             Some(INTERRUPTED),
             "child missed {cut:?} after={after}"
         );
-        run_boundary(crashed.path(), cut, after, Interruption::Resume).await;
+        let receipt = crashed.path().join(format!("relay.crash-{index}"));
+        let id = std::fs::read_to_string(&receipt).unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(receipt).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        let path = crashed.path().join("relay").join(&id).join("journal");
+        let journal = WorkflowJournalV1::decode_record(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(journal.id().to_hex(), id);
+        let durable = match (cut, after) {
+            (S::Pending, false) => S::Submitting,
+            (S::Finalized, false) => S::Pending,
+            (state, true) => state,
+            _ => panic!("missing expected predecessor"),
+        };
+        assert_eq!(
+            journal.steps[0].transaction.as_ref().unwrap().state,
+            durable
+        );
+        run_boundary(crashed.path(), index, Interruption::Resume).await;
     }
 }
 
@@ -451,7 +413,8 @@ enum Interruption {
     Resume,
 }
 
-async fn run_boundary(root: &Path, cut: TransactionStateV1, after: bool, mode: Interruption) {
+async fn run_boundary(root: &Path, index: usize, mode: Interruption) {
+    let (cut, after) = CUTS[index];
     let (ledger, account, digest) = retry_fixture(&[false], Some(root));
     let path = root.join("relay");
     let plan = WorkflowPlanV1 {
@@ -468,16 +431,35 @@ async fn run_boundary(root: &Path, cut: TransactionStateV1, after: bool, mode: I
         retry_rejected_step: true,
     };
     let restart = matches!(mode, Interruption::Resume);
-    let files = FileWorkflowStorage::open_or_create(&path).unwrap();
-    let storage: Arc<dyn WorkflowStorage> = if restart {
-        Arc::new(files)
-    } else {
-        Arc::new(InterruptedStore {
+    let files: Arc<dyn WorkflowStorage> =
+        Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap());
+    let network = account.binding().network;
+    let storage: Arc<dyn WorkflowStorage> = match mode {
+        Interruption::Resume => files,
+        Interruption::WriteUncertain => Arc::new(InterruptedStore {
             files,
-            cut,
-            after,
-            crash: matches!(mode, Interruption::Crash),
-        })
+            cut: (cut, after),
+            network,
+            receipt: None,
+        }),
+        Interruption::Crash => {
+            crash::install_test_amx_crash(index, path.clone(), network.clone()).unwrap();
+            assert!(crash::install_test_amx_crash(index, path.clone(), network.clone()).is_err());
+            assert!(crash::validate_target(root, [network.clone()].into_iter()).is_err());
+            assert!(crash::validate_target(&path, ["foreign".into()].into_iter()).is_err());
+            crash::validate_target(&path, [network.clone()].into_iter()).unwrap();
+            let unselected =
+                crash::scoped_storage(files.clone(), "foreign", ledger.custody.clone()).unwrap();
+            assert!(Arc::ptr_eq(&files, &unselected));
+            let stale = root.join(format!("relay.crash-{index}"));
+            std::fs::write(&stale, b"stale").unwrap();
+            assert!(
+                crash::scoped_storage(files.clone(), &network, ledger.custody.clone()).is_err()
+            );
+            assert_eq!(std::fs::read(&stale).unwrap(), b"stale");
+            std::fs::remove_file(stale).unwrap();
+            crash::scoped_storage(files, &network, ledger.custody.clone()).unwrap()
+        }
     };
     assert_eq!(storage.durability(), WorkflowStorageDurability::Durable);
     ledger.begin_test_observation(digest, None).unwrap();

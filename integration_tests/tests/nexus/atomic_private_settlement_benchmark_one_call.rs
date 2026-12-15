@@ -144,6 +144,7 @@ pub(super) struct Case {
     checkpoints: mpsc::Receiver<usize>,
     starting_balance: Quantity,
     manifest: AtomicPrivateSettlementV1,
+    require_all_promotions: bool,
     _custody: tempfile::TempDir,
 }
 
@@ -315,8 +316,16 @@ impl Case {
             checkpoints,
             starting_balance: sponsor_nexus_fee_balance(sponsor)?,
             manifest: manifest.clone(),
+            require_all_promotions: false,
             _custody: custody,
         })
+    }
+
+    // The reuse test needs the same audited proof on every member across successive
+    // payments. Keep the measured workload's ordinary quorum timing unchanged.
+    pub(super) fn require_all_promotions(mut self) -> Self {
+        self.require_all_promotions = true;
+        self
     }
 
     pub(super) fn measure(
@@ -395,6 +404,7 @@ impl Case {
                                 &governed[i],
                                 &committees[i],
                                 &certs[i],
+                                self.require_all_promotions,
                                 started + FINALITY_TIMEOUT,
                                 || work.is_finished(),
                             )
@@ -537,6 +547,35 @@ struct LegAudit {
     bytes: u64,
 }
 
+// Promotion runs concurrently with the independent auditor. A quorum may
+// already be visible while the fourth upload is still being rehydrated.
+// Poll only missing observations. A conflicting signed view fails immediately.
+fn wait_for_all_promotions(
+    deadline: Instant,
+    done: impl Fn() -> bool + Sync,
+    matches: impl Fn(usize) -> Result<bool> + Sync,
+) -> Result<()> {
+    benchmark_fanout(VALIDATORS_PER_LANE, |index| {
+        loop {
+            ensure!(
+                !done() && Instant::now() < deadline,
+                "incomplete committee promotion"
+            );
+            match matches(index) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(eyre!("committee promotion differs from the signed quorum"));
+                }
+                Err(_) => thread::sleep(
+                    MEASURED_PREPARE_AUDIT_POLL_INTERVAL
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
+            }
+        }
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn observe_leg(
     network: &Network,
@@ -546,8 +585,9 @@ fn observe_leg(
     leg: &GovernedLeg,
     committee: &CommitteeEndpoints,
     cert: &PrivateSettlementSidecarAvailabilityV1,
+    require_all_promotions: bool,
     deadline: Instant,
-    done: impl Fn() -> bool,
+    done: impl Fn() -> bool + Sync,
 ) -> Result<LegAudit> {
     ensure!(
         usize::from(cert.body.leg_ordinal) == index
@@ -583,6 +623,21 @@ fn observe_leg(
             && fetched.audit_policy == leg.policy
             && fetched.committee_authority == committee.authority
     );
+    if require_all_promotions {
+        ensure!(committee.endpoints.len() == VALIDATORS_PER_LANE);
+        let expected = fetched.view_digest_material();
+        wait_for_all_promotions(deadline, done, |member| {
+            let signed = client.private_settlement_auditor_capsule_from_v1(
+                &committee.endpoints[member],
+                digest,
+                &request,
+                &signer,
+            )?;
+            Ok(signed.responder_attestation.body.responder
+                == committee.authority.validators[member]
+                && signed.view_digest_material() == expected)
+        })?;
+    }
     let height = fetched.authoritative_height;
     let view = PrivateSettlementAuditorSidecarViewV1 {
         manifest: fetched.manifest,
@@ -685,6 +740,30 @@ fn stage_ms(start: Instant, end: Instant) -> Result<f64> {
         .ok_or_else(|| eyre!("benchmark stage timestamps missing or out of order"))?
         .as_secs_f64()
         * 1000.0)
+}
+
+#[test]
+fn pool_reuse_waits_for_the_last_promotion_and_rejects_conflicting_views() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = [const { AtomicUsize::new(0) }; VALIDATORS_PER_LANE];
+    let deadline = Instant::now() + FINALITY_TIMEOUT;
+    wait_for_all_promotions(
+        deadline,
+        || false,
+        |index| {
+            let prior = reads[index].fetch_add(1, Ordering::Relaxed);
+            if index == VALIDATORS_PER_LANE - 1 && prior == 0 {
+                return Err(eyre!("last promotion pending"));
+            }
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(reads.map(AtomicUsize::into_inner), [1, 1, 1, 2]);
+    assert!(wait_for_all_promotions(deadline, || false, |index| Ok(index != 3)).is_err());
+    assert!(wait_for_all_promotions(Instant::now(), || false, |_| panic!("expired")).is_err());
+    assert!(wait_for_all_promotions(deadline, || true, |_| panic!("already done")).is_err());
 }
 
 #[test]

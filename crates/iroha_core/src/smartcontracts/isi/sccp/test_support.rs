@@ -26,7 +26,7 @@ use iroha_data_model::{
         },
     },
     sccp::{
-        commitment::{SccpBlockCommitmentV1, SccpHistoryStateV1},
+        commitment::SccpBlockCommitmentV1,
         control::{SccpControlRecordV1, SccpLeafRefV1},
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
         escrow::sccp_xor_route_escrow_account_id_v1,
@@ -411,8 +411,13 @@ pub fn sample_generation(
 pub fn populate_every_sccp_map(
     block: &mut WorldBlock<'_>,
     seed: u8,
+    taira: &NetworkId,
     budget: &iroha_allocation::AllocationBudget,
 ) {
+    use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    use iroha_sccp::v1::{hashes, history::HistoryAccumulatorV1, payload::SccpTransferPayloadV1};
+    use mv::storage::StorageReadOnly as _;
+
     let network = SccpNetworkV1::EthereumMainnet;
     let height = u64::from(seed) + 10;
     *block.sccp_parameters.get_mut() = Some(SccpParametersV1::taira_default());
@@ -443,43 +448,74 @@ pub fn populate_every_sccp_map(
         .sccp_anchor_chunks
         .try_insert_admitted(u64::from(seed), word(seed))
         .unwrap();
+    // Both snapshot images must describe the same deployment and enclosing
+    // network. The seed picks distinct parties, not the next nonce or index.
+    let mut route = block.sccp_routes.get(&network).cloned().unwrap_or_else(|| {
+        let mut route = sample_route(network);
+        route.escrow = sccp_xor_route_escrow_account_id_v1(taira, network).unwrap();
+        route
+    });
+    let revision = route.revisions.get_mut(&1).unwrap();
+    revision.activation = SccpRouteActivationV1::Bidirectional;
+    revision.ever_activated = true;
+    let nonce = revision.next_outbound_nonce;
+    let amount = 1_000_000_000;
+    revision.next_outbound_nonce += 1;
+    revision.liability += amount;
+    let deadline_ms = height * 4_000 + 604_800_000;
+    let sender = authority(seed);
+    let account = super::outbound::sender_bytes(&sender).unwrap();
+    let peer = address(seed).to_vec();
+    let outbound = SccpTransferPayloadV1::outbound(
+        network,
+        nonce,
+        1,
+        deadline_ms,
+        amount,
+        account.clone(),
+        peer.clone(),
+    )
+    .unwrap();
+    let inbound = SccpTransferPayloadV1::inbound(network, nonce, 1, amount, peer, account).unwrap();
+    let id = outbound.message_id(taira.as_bytes()).unwrap();
+    let leaf = hashes::transfer_leaf(&id, &revision.destination_word);
     block
         .sccp_block_leaves
-        .insert((height, 0), SccpLeafRefV1::transfer(word(seed)));
+        .insert((height, 0), SccpLeafRefV1::transfer(id));
+    let history = block.sccp_history.get_mut();
+    let history_index = history.size;
+    let history_leaf = hashes::history_leaf(height, &leaf, 1);
+    history.peaks =
+        HistoryAccumulatorV1::appended_peaks(history_index, &history.peaks, &history_leaf).unwrap();
+    history.size += 1;
     block.sccp_block_commitments.insert(
         height,
         SccpBlockCommitmentV1 {
-            root: word(seed),
+            root: leaf,
             message_count: 1,
-            history_index: u64::from(seed),
+            history_index,
         },
     );
-    *block.sccp_history.get_mut() = SccpHistoryStateV1 {
-        size: 1,
-        peaks: vec![word(seed)],
-    };
     block
         .sccp_history_leaves
-        .insert(u64::from(seed), (height, word(seed)));
+        .insert(history_index, (height, history_leaf));
     block.sccp_outbound_messages.insert(
-        word(seed),
+        id,
         SccpOutboundMessageRecordV1 {
             network,
             revision: 1,
-            nonce: u64::from(seed),
+            nonce,
             height,
             commitment_index: 0,
-            deadline_ms: height * 4_000 + 604_800_000,
-            sender: authority(seed),
-            amount: 1_000_000_000,
-            payload: vec![seed; 8],
-            leaf: word(seed),
+            deadline_ms,
+            sender,
+            amount,
+            payload: outbound.encode().unwrap(),
+            leaf,
             status: SccpOutboundStatusV1::Recorded,
         },
     );
-    block
-        .sccp_outbound_by_nonce
-        .insert((network, 1, u64::from(seed)), word(seed));
+    block.sccp_outbound_by_nonce.insert((network, 1, nonce), id);
     block.sccp_fast_pauses.insert(
         network,
         super::pause_record::RetainedSccpFastPause::admit(&sample_fast_pause(seed), budget)
@@ -516,19 +552,19 @@ pub fn populate_every_sccp_map(
             effect_hash: [5; 32],
         },
     );
-    block.sccp_routes.insert(network, sample_route(network));
     block
         .sccp_destination_words
-        .insert(word(seed), (network, 1));
+        .insert(route.revisions[&1].destination_word, (network, 1));
+    block.sccp_routes.insert(network, route);
     block
         .sccp_governance_revisions
         .insert(SccpGovernanceSubjectV1::Route(network), u64::from(seed));
     block.sccp_inbound_messages.insert(
-        word(seed),
+        inbound.message_id(taira.as_bytes()).unwrap(),
         SccpInboundRecordV1 {
             network,
             revision: 1,
-            payload: vec![seed; 8],
+            payload: inbound.encode().unwrap(),
             source_locator: SccpSourceLocatorV1 {
                 source_height: height,
                 block_hash: word(seed),
@@ -541,7 +577,7 @@ pub fn populate_every_sccp_map(
     );
     block
         .sccp_pending_counts
-        .insert((network, 1), (u64::from(seed), 0));
+        .insert((network, 1), (nonce + 1, 0));
     block.sccp_light_clients.insert(
         network,
         SccpLightClientV1 {

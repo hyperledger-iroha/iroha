@@ -1528,7 +1528,6 @@ impl TestSuite {
 ///     - Every instruction validated against the multisig account: authorized
 /// 6. Execution or expiration records a terminal occurrence and removes its active entry;
 ///    a rejected approval rolls back and retains the active proposal.
-#[expect(clippy::cast_possible_truncation)]
 fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
     const N_SIGNATORIES: usize = 5;
     let TestSuite {

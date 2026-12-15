@@ -2046,6 +2046,10 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
     // original-pool refusal and synchronous refund observations.
     let _state_retirement = crossbeam_epoch::pin();
     with_worker(|chain, worker, blocks, events| {
+        let queue = Arc::new(Queue::for_certified_fixture(chain.execution_time_source()));
+        let (reply, result) = mpsc::sync_channel(1);
+        worker.serve(Request::AttachQueue(Arc::clone(&queue), reply));
+        assert_eq!(result.recv().unwrap(), Ok(()));
         let block = proposal(chain, worker);
         let block_hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
         let mut occupied = None;
@@ -2093,6 +2097,11 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
             .as_ptr();
         let witness = iroha_crypto::HashOf::new(pending.witness.wire());
         let event_count = pending.events.len();
+        let other = Arc::new(Queue::for_certified_fixture(chain.execution_time_source()));
+        let (reply, result) = mpsc::sync_channel(1);
+        worker.serve(Request::AttachQueue(other, reply));
+        assert!(result.recv().unwrap().is_err());
+        assert!(Arc::ptr_eq(worker.queue.as_ref().unwrap(), &queue));
         for _ in 0..2 {
             assert!(matches!(
                 worker.execute(&block, block_hash, false),
@@ -2125,6 +2134,10 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
         };
         assert!(worker.finishing.is_none());
         let live = worker.live.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            live.publication_queue.as_ref().unwrap(),
+            &queue
+        ));
         assert_eq!(
             std::ptr::from_ref(live.overlay.as_deref().unwrap()),
             overlay
@@ -4799,13 +4812,7 @@ fn original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publica
         assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(qc.result));
         blocks.append(&block, &qc).unwrap();
         let layout = completion_observer::control_layout();
-        let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
-            worker.commit(&block, &qc)
-        });
-        assert!(
-            denied,
-            "the actual publisher requested the final shell allocation"
-        );
+        let result = completion_observer::refuse_control_during(|| worker.commit(&block, &qc));
         let Err(PublicationError::Deferred(reason)) = result else {
             panic!("actual physical refusal remains retryable publication")
         };

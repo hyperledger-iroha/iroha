@@ -288,10 +288,14 @@ fn stock_signs_only_the_replayed_settlement_and_remaining_owner_claim() {
 fn stock_never_prompts_for_different_bytes_terms_or_operation() {
     let (_temporary, store, relayer, before, after) = fixture();
     let order = before.order(&relayer, StockActionV1::Settle);
-    let payload = builder_for(&order, &before.read().unwrap())
-        .unwrap()
-        .0
-        .encode_payload();
+    let read = before.read().unwrap();
+    let payload = builder_for(&order, &read).unwrap().0.encode_payload();
+    let mut wrong_asset = order.clone();
+    wrong_asset.xor_asset = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("session", "universal").unwrap(),
+        "other".parse().unwrap(),
+    );
+    assert!(wrong_asset.require_scope(&read).is_err());
     let mut appended = payload.clone();
     appended.push(0);
     let mut altered = payload.clone();
@@ -307,6 +311,7 @@ fn stock_never_prompts_for_different_bytes_terms_or_operation() {
     };
     reject(&order, &appended, &before);
     reject(&order, &altered, &before);
+    reject(&wrong_asset, &payload, &before);
     let mut changed = order.clone();
     changed.max_fee = 2_u32.into();
     reject(&changed, &payload, &before);

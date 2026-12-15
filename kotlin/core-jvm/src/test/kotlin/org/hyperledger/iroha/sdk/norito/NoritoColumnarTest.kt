@@ -6,6 +6,184 @@ import kotlin.test.assertFailsWith
 
 class NoritoColumnarTest {
     @Test
+    fun adaptiveDecodersRequireAKnownLayout() {
+        val decoders = listOf(
+            NoritoColumnar::decodeRowsU64StrBoolAdaptive,
+            NoritoColumnar::decodeRowsU64BytesAdaptive,
+            NoritoColumnar::decodeRowsU64BytesBoolAdaptive,
+            NoritoColumnar::decodeRowsU64OptionalStringBoolAdaptive,
+            NoritoColumnar::decodeRowsU64OptionalU32BoolAdaptive,
+            NoritoColumnar::decodeRowsU64EnumBoolAdaptive,
+        )
+        for (decode in decoders) {
+            assertFailsWith<IllegalArgumentException> { decode(byteArrayOf()) }
+            assertFailsWith<IllegalArgumentException> { decode(byteArrayOf(-1, 1)) }
+        }
+    }
+
+    @Test
+    fun `unsigned ID deltas cross the signed boundary but never wrap`() {
+        fun rows(first: Long, second: Long) = listOf(
+            NoritoColumnar.StrBoolRow(first, "x", true),
+            NoritoColumnar.StrBoolRow(second, "y", false),
+        )
+
+        for (pair in listOf(
+            rows(0L, -1L), rows(-1L, 0L), // gaps too large for i64
+            rows(0L, 1L shl 62), // a single ten-byte delta would cost more than a fixed ID
+            rows(0L, 1L shl 48), // eight-byte delta ties the fixed width
+        )) {
+            val data = NoritoColumnar.encodeNcbU64StrBool(pair)
+            assertEquals(0x13, data[4].toInt())
+            assertEquals(pair, NoritoColumnar.decodeNcbU64StrBool(data))
+        }
+        for (pair in listOf(rows(Long.MAX_VALUE, Long.MIN_VALUE), rows(Long.MIN_VALUE, Long.MAX_VALUE))) {
+            val data = NoritoColumnar.encodeNcbU64StrBool(pair)
+            assertEquals(0x53, data[4].toInt())
+            assertEquals(pair, NoritoColumnar.decodeNcbU64StrBool(data))
+        }
+        for (pair in listOf(rows(0L, 1L), rows(-1L, -2L))) {
+            val data = NoritoColumnar.encodeNcbU64StrBool(pair)
+            data[16] = if (pair.first().id == 0L) 1 else 2 // subtract from zero or add to u64::MAX
+            assertFailsWith<IllegalArgumentException> { NoritoColumnar.decodeNcbU64StrBool(data) }
+        }
+    }
+
+    @Test
+    fun `ten byte ZigZag deltas preserve the full signed range when the column saves space`() {
+        assertFailsWith<IllegalArgumentException> { Varint.encode(-1L) }
+        for ((first, next, encoded) in listOf(
+            Triple(0L, 1L shl 62, "80".repeat(9) + "01"),
+            Triple(0L, Long.MAX_VALUE, "fe" + "ff".repeat(8) + "01"),
+            Triple(Long.MIN_VALUE, 0L, "ff".repeat(9) + "01"),
+        )) {
+            val rows = listOf(
+                NoritoColumnar.StrBoolRow(first, "x", true),
+                NoritoColumnar.StrBoolRow(next, "y", false),
+                NoritoColumnar.StrBoolRow(next, "z", true),
+            )
+            val data = NoritoColumnar.encodeNcbU64StrBool(rows)
+            assertEquals(0x53, data[4].toInt())
+            assertEquals(encoded + "00", data.copyOfRange(16, 27).toHex())
+            assertEquals(rows, NoritoColumnar.decodeNcbU64StrBool(data))
+            for (last in listOf(0, 2, 0x81)) {
+                val bad = data.copyOf().also { it[25] = last.toByte() }
+                assertFailsWith<IllegalArgumentException> { NoritoColumnar.decodeNcbU64StrBool(bad) }
+            }
+        }
+    }
+
+    @Test
+    fun `ID count must fit fixed values or the delta base and gaps`() {
+        for ((descriptor, size) in listOf(0x13 to 15, 0x53 to 8)) {
+            val body = byteArrayOf(2, 0, 0, 0, descriptor.toByte(), 0, 0, 0) + ByteArray(size)
+            val failure = assertFailsWith<IllegalArgumentException> {
+                NoritoColumnar.decodeNcbU64StrBool(body)
+            }
+            assertEquals("Invalid NCB string row count", failure.message)
+        }
+    }
+
+    @Test
+    fun `enum deltas span the full unsigned code range in either direction`() {
+        val rows = listOf(0L, 0xffff_ffffL, 0xffff_ffffL, 0L).mapIndexed { i, code ->
+            NoritoColumnar.EnumBoolRow(i.toLong(), NoritoColumnar.EnumCode(code), false)
+        }
+        val data = NoritoColumnar.encodeNcbU64EnumBool(rows)
+        assertEquals(0x67, data[4].toInt())
+        // Base code, positive gap, repeated code, negative gap and flags.
+        assertEquals("00000000feffffff1f00fdffffff1f00", data.takeLast(16).toByteArray().toHex())
+        assertEquals(rows, NoritoColumnar.decodeNcbU64EnumBool(data))
+    }
+
+    @Test
+    fun `enum code deltas reject both ends of unsigned overflow`() {
+        for (base in listOf(0L, 0xffff_ffffL)) {
+            val rows = listOf(
+                NoritoColumnar.EnumBoolRow(1L, NoritoColumnar.EnumCode(base), false),
+                NoritoColumnar.EnumBoolRow(2L, NoritoColumnar.EnumCode(base xor 1L), true),
+            )
+            val data = NoritoColumnar.encodeNcbU64EnumBool(rows)
+            assertEquals(0x67, data[4].toInt())
+            assertEquals(rows, NoritoColumnar.decodeNcbU64EnumBool(data))
+            data[data.lastIndex - 1] = if (base == 0L) 1 else 2
+            assertFailsWith<IllegalArgumentException> { NoritoColumnar.decodeNcbU64EnumBool(data) }
+        }
+    }
+
+    @Test
+    fun `dictionary thresholds preserve first-seen order and enum layout choices`() {
+        val names = listOf("zzzzzzzz", "aaaaaaaa", "zzzzzzzz", "zzzzzzzz", "aaaaaaaa")
+        val strings = names.mapIndexed { i, name -> NoritoColumnar.StrBoolRow(i.toLong(), name, i == 1) }
+        val data = NoritoColumnar.encodeNcbU64StrBool(strings)
+        assertEquals(0x93, data[4].toInt() and 0xff)
+        assertEquals(
+            "020000000000000008000000100000007a7a7a7a7a7a7a7a6161616161616161" +
+                "000000000100000000000000000000000100000002",
+            data.copyOfRange(48, data.size).toHex(),
+        )
+        assertEquals(strings, NoritoColumnar.decodeNcbU64StrBool(data))
+        assertEquals(0x53, NoritoColumnar.encodeNcbU64StrBool(strings.take(4))[4].toInt())
+        val short = strings.map { NoritoColumnar.StrBoolRow(it.id, "雪雪雪", it.flag) }
+        assertEquals(0x53, NoritoColumnar.encodeNcbU64StrBool(short)[4].toInt())
+
+        val enums = listOf(NoritoColumnar.EnumBoolRow(0L, NoritoColumnar.EnumCode(7L), true)) +
+            strings.map { NoritoColumnar.EnumBoolRow(it.id + 1, NoritoColumnar.EnumName(it.name), it.flag) } +
+            NoritoColumnar.EnumBoolRow(6L, NoritoColumnar.EnumCode(6L), false)
+        val encoded = NoritoColumnar.encodeNcbU64EnumBool(enums)
+        assertEquals(0xe7, encoded[4].toInt() and 0xff)
+        assertEquals(enums, NoritoColumnar.decodeNcbU64EnumBool(encoded))
+    }
+
+    @Test
+    fun `small rows with empty fields keep fixed IDs and duplicate offsets`() {
+        val names = listOf("", "x")
+        val strings = names.mapIndexed { i, name -> NoritoColumnar.StrBoolRow(i.toLong(), name, true) }
+        val bytes = strings.map { NoritoColumnar.BytesBoolRow(it.id, it.name.toByteArray(), it.flag) }
+        val raw = bytes.map { NoritoColumnar.BytesRow(it.id, it.data) }
+        val ids = "00000000000000000100000000000000"
+        val body = ids + "00000000000000000100000078"
+        assertEquals("0200000013000000" + body + "03", NoritoColumnar.encodeNcbU64StrBool(strings).toHex())
+        assertEquals("0200000014000000" + body + "03", NoritoColumnar.encodeNcbU64BytesBool(bytes).toHex())
+        assertEquals("0200000021000000" + body, NoritoColumnar.encodeNcbU64Bytes(raw).toHex())
+    }
+
+    @Test
+    fun `optional bitmaps span bytes and distinguish empty from absent fields`() {
+        val rows = List(9) { i ->
+            val name = when (i) {
+                0 -> ""
+                7 -> "猫"
+                8 -> "x"
+                else -> null
+            }
+            NoritoColumnar.OptionalStringBoolRow(i + 1L, name, i == 1 || i >= 7)
+        }
+        val encoded = NoritoColumnar.encodeNcbU64OptionalStringBool(rows)
+        assertEquals(
+            "8101000000000000000000000300000004000000e78cab788201",
+            encoded.copyOfRange(24, encoded.size).toHex(),
+        )
+        assertEquals(rows, NoritoColumnar.decodeNcbU64OptionalStringBool(encoded))
+        val bytes = rows.map { NoritoColumnar.BytesOptionalRow(it.id, it.value?.toByteArray()) }
+        val encodedBytes = NoritoColumnar.encodeNcbU64OptionalBytes(bytes)
+        assertEquals("8101", encodedBytes.takeLast(2).toByteArray().toHex())
+        assertEquals(bytes, NoritoColumnar.decodeNcbU64OptionalBytes(encodedBytes))
+    }
+
+    @Test
+    fun `adaptive selection keeps AoS on ties and above the small row limit`() {
+        val tie = listOf("a".repeat(128), "b".repeat(129), "c".repeat(130), "d").mapIndexed { i, name ->
+            NoritoColumnar.StrBoolRow(i * 64L, name, false)
+        }
+        assertEquals(NoritoAoS.encodeU64StrBool(tie).size, NoritoColumnar.encodeNcbU64StrBool(tie).size)
+        assertEquals(0, NoritoColumnar.encodeRowsU64StrBoolAdaptive(tie)[0].toInt())
+        val rows = List(65) { NoritoColumnar.StrBoolRow(it.toLong(), "x", false) }
+        assertEquals(1, NoritoColumnar.encodeRowsU64StrBoolAdaptive(rows.take(64))[0].toInt())
+        assertEquals(0, NoritoColumnar.encodeRowsU64StrBoolAdaptive(rows)[0].toInt())
+    }
+
+    @Test
     fun `plain names require ordered UTF-8 boundaries and exact flags`() {
         val rows = listOf(
             NoritoColumnar.StrBoolRow(1L, "é", true),

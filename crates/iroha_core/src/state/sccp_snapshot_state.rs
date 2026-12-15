@@ -24,6 +24,10 @@ use crate::smartcontracts::isi::sccp::{
 use crate::state::deserialize::StateRestoreError;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
 
+mod destinations;
+mod pricing;
+pub(super) mod transfers;
+
 /// Snapshot syntax and original resource refusal remain distinct through the State reader.
 #[derive(Debug, thiserror::Error)]
 pub enum SccpRestoreError {
@@ -51,6 +55,23 @@ pub enum SccpRestoreError {
     /// Fixed reconciliation snapshot decoder refused its original local resources.
     #[error("SCCP reconciliation snapshot decoder: {0}")]
     ReconciliationDecode(norito::core::DecodeResourceError),
+}
+
+/// Admit exactly the scratch space needed to check a permanent index. Keep
+/// pool refusals distinct from physical failures and invalid snapshot data.
+fn index_buffer<T>(
+    capacity: usize,
+    budget: &AllocationBudget,
+) -> Result<iroha_allocation::ChargedBuffer<T>, SccpRestoreError> {
+    use iroha_allocation::{ChargedBuffer, ChargedBufferError};
+    ChargedBuffer::new(capacity, budget).map_err(|error| match error {
+        ChargedBufferError::Admission(original) => SccpRestoreError::Admission(original),
+        ChargedBufferError::Allocator { .. } => mv::storage::AdmittedStorageError::Allocator {
+            layout: std::alloc::Layout::array::<T>(capacity)
+                .expect("physical allocation follows layout admission"),
+        }
+        .into(),
+    })
 }
 
 /// Decode the canonical deployment key without narrowing an unknown network.
@@ -186,9 +207,9 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
                     || pin.generation <= initial.generation
                     || pin.start_height <= initial.start_height
             })
-            || row
-                .proof_window
-                .is_some_and(|w| w.light_client_revision > version || w.start_lc > lc)
+            || row.proof_window.is_some_and(|w| {
+                w.light_client_revision == 0 || w.light_client_revision > version || w.start_lc > lc
+            })
         {
             return Err(invalid(
                 "sccp_risk",
@@ -203,6 +224,32 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
             } else {
                 records.current().get(&key)
             };
+            if !before {
+                // G2a observes the parent client. A G3 enactment or a later
+                // transaction may replace it after the window starts or closes.
+                let closing = record.is_some_and(|r| r.rho.is_some())
+                    && records
+                        .revert_map()
+                        .get(&key)
+                        .is_some_and(|old| old.as_ref().is_none_or(|r| r.rho.is_none()));
+                let mut binding = false;
+                if let Some(old) = risk.revert_map().get(&encoded) {
+                    let prior = old.as_ref().and_then(|r| r.proof_window);
+                    binding = prior
+                        .is_none_or(|w| w.light_client_revision != window.light_client_revision);
+                    // An unusable client can restart grace without rebinding.
+                    if (binding || prior.is_some_and(|w| w.start_lc != window.start_lc))
+                        && window.start_lc != lc
+                    {
+                        return Err(invalid("sccp_risk", "incorrect proof grace restart").into());
+                    }
+                }
+                if (closing || binding)
+                    && governance.get_before_block(&subject) != Some(&window.light_client_revision)
+                {
+                    return Err(invalid("sccp_risk", "stale reconciliation verifier").into());
+                }
+            }
             // An open window can wait for a usable client beyond its deadline.
             // A priced window must already have observed the full grace period.
             if record.is_some_and(|record| record.rho.is_some())
@@ -274,30 +321,13 @@ fn validate_release_history(
     let sums = mv::storage::Storage::<Key, ReleaseTotals, Mode>::try_new_admitted(budget.clone())?;
     sums.try_with_admitted_block(|block| {
         for (id, before) in inbound.revert_map().iter() {
-            let Some(after) = inbound.current().get(id) else {
-                // A key touched and removed within this block can leave a tombstone.
-                if before.is_some() {
-                    return Err(mismatch());
-                }
+            // check_burn_changes already checked permanence and immutable fields.
+            if before.as_ref().is_some_and(|old| !old.status.is_pending()) {
                 continue;
-            };
-            if let Some(old) = before {
-                if old.network != after.network
-                    || old.revision != after.revision
-                    || old.payload != after.payload
-                    || old.source_locator != after.source_locator
-                    || old.proven_at_height != after.proven_at_height
-                    || old.fee_due > after.fee_due
-                {
-                    return Err(mismatch());
-                }
-                if !old.status.is_pending() {
-                    if old != after {
-                        return Err(mismatch());
-                    }
-                    continue;
-                }
             }
+            let Some(after) = inbound.current().get(id) else {
+                continue; // Inserted and removed in this block.
+            };
             let amount = match &after.status {
                 Status::Pending(_) => continue,
                 Status::Released(value) | Status::Stranded(value) => value.payout,
@@ -1013,6 +1043,14 @@ fn validate_revision_obligations(
         .map(|(key, route)| (key, route, true));
     let mut matched = 0;
     for (&network, route, before) in current.chain(previous) {
+        if before
+            && routes.current().get(&network).is_none_or(|current| {
+                current.escrow != route.escrow || current.route_id != route.route_id
+            })
+        {
+            return Err(invalid("sccp_routes", "missing or replaced route escrow").into());
+        }
+        let mut live = false;
         for (&id, revision) in &route.revisions {
             let key = (network, id);
             let pending = if before {
@@ -1022,9 +1060,34 @@ fn validate_revision_obligations(
             }
             .is_some();
             matched += usize::from(pending);
+            if revision.activation.is_live() && std::mem::replace(&mut live, true) {
+                return Err(invalid("sccp_routes", "multiple live revisions").into());
+            }
             let initial = revision.initial_committee;
             let floor = revision.forgery_floor;
+            // Only RemoveStaged may erase a revision. In particular, dropping
+            // the whole row cannot erase a permanent quarantine or a liability.
+            if before
+                && routes
+                    .current()
+                    .get(&network)
+                    .is_none_or(|r| !r.revisions.contains_key(&id))
+                && (revision.activation != SccpRouteActivationV1::Staged
+                    || revision.ever_activated
+                    || revision.liability != 0
+                    || revision.quarantine.is_some()
+                    || pending)
+            {
+                return Err(invalid("sccp_routes", "removed non-disposable revision").into());
+            }
             if !initial.is_well_formed()
+                || revision.ever_activated != (revision.activation != SccpRouteActivationV1::Staged)
+                || (revision.destination_frozen && revision.activation.is_live())
+                || !revision.deployment.fits_network(network)
+                || revision.destination_word != revision.deployment.destination_word()
+                || revision.max_wrapped_supply == 0
+                || (network.is_ton()
+                    && revision.max_wrapped_supply >= iroha_sccp::v1::constants::TON_AMOUNT_BOUND)
                 || floor < initial.generation
                 || (!before
                     && routes
@@ -1033,6 +1096,15 @@ fn validate_revision_obligations(
                         .is_some_and(|prior| {
                             prior.initial_committee != initial
                                 || prior.deployment != revision.deployment
+                                || prior.max_wrapped_supply != revision.max_wrapped_supply
+                                || prior.registered_at_height != revision.registered_at_height
+                                || (prior.quarantine.is_some()
+                                    && prior.quarantine != revision.quarantine)
+                                || (prior.ever_activated && !revision.ever_activated)
+                                || (prior.activation == SccpRouteActivationV1::InboundOnly
+                                    && revision.activation.is_live())
+                                || (prior.activation == SccpRouteActivationV1::Retired
+                                    && revision.activation != prior.activation)
                                 || prior.forgery_floor > floor
                                 || (prior.destination_frozen && !revision.destination_frozen)
                         }))
@@ -1844,7 +1916,7 @@ impl SnapshotSccpState {
         let mut routes = self
             .sccp_routes
             .decode::<SccpNetworkV1, SccpRouteV1>("sccp_routes", store::routes::valid_entry)?;
-        let destination_words = self
+        let mut destination_words = self
             .sccp_destination_words
             .decode::<[u8; 32], (SccpNetworkV1, u32)>("sccp_destination_words", |_, _| true)?;
         let mut governance_revisions = self
@@ -1889,6 +1961,7 @@ impl SnapshotSccpState {
             }
             .into());
         }
+        transfers::check_burn_changes(&mut inbound_messages)?;
         let risk_selected = crate::smartcontracts::isi::sccp::risk::selection_status(
             world.runtime_selection.view().get(),
         )
@@ -1926,6 +1999,15 @@ impl SnapshotSccpState {
                 &mut world.sccp_release_at,
                 budget,
             )?;
+            pricing::validate_pricing(
+                &mut reconciliations,
+                &mut world.sccp_risk,
+                &mut routes,
+                &mut pending_refund_amount,
+                &mut inbound_messages,
+                &mut outbound_messages,
+                budget,
+            )?;
         }
         validate_pending_settlements(
             &mut inbound_messages,
@@ -1940,6 +2022,7 @@ impl SnapshotSccpState {
             &mut pending_counts,
             risk_selected.then_some(&mut world.sccp_risk),
         )?;
+        destinations::validate(&mut routes, &mut destination_words, budget)?;
         let mut light_clients = self
             .sccp_light_clients
             .decode::<SccpNetworkV1, SccpLightClientV1>("sccp_light_clients", |_, _| true)?;

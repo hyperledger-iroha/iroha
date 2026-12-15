@@ -1051,13 +1051,22 @@ fn ton_parse_pruned_branch(cell: &TonBocCell) -> Option<TonPrunedBranch> {
     })
 }
 
-/// Parse a bounded `BoC` header and cell table, or `None` when it is malformed.
-/// Parse a bounded TON bag of cells, rejecting malformed headers, cells and references.
+/// Parse a bounded single-root TON bag of cells, rejecting malformed headers, cells and references.
 pub fn parse_ton_boc(bytes: &[u8]) -> Option<TonBoc> {
     parse_ton_boc_with(bytes, &Memory::detached())
 }
 
 fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
+    parse_ton_boc_with_root_slots(bytes, memory, &mut [0; 1])
+}
+
+// Only discovery reads liteserver pages with multiple roots. The caller's fixed
+// scratch space bounds the root list before allocating any part of the graph.
+fn parse_ton_boc_with_root_slots(
+    bytes: &[u8],
+    memory: &Memory<'_>,
+    root_slots: &mut [usize],
+) -> Option<TonBoc> {
     if bytes.len() < 6 || bytes.len() > TON_MAX_BOC_BYTES || bytes.get(..4)? != TON_BOC_MAGIC {
         return None;
     }
@@ -1083,13 +1092,19 @@ fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
     let roots_count = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
     let absent_count = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
     let total_cells_size = ton_read_sized_uint(bytes, &mut cursor, offset_bytes)?;
-    if cells_count == 0 || cells_count > TON_MAX_BOC_CELLS || roots_count != 1 || absent_count != 0
+    if cells_count > TON_MAX_BOC_CELLS
+        || !(1..=cells_count).contains(&roots_count)
+        || absent_count != 0
     {
         return None;
     }
-    let root = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
-    if root >= cells_count {
-        return None;
+    let roots = root_slots.get_mut(..roots_count)?;
+    for index in 0..roots_count {
+        let root = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
+        if root >= cells_count || roots[..index].contains(&root) {
+            return None;
+        }
+        roots[index] = root;
     }
     // Every cell needs two descriptor bytes. Bind both the count and optional index
     // to physical input before allocating from either advertised count.
@@ -1105,7 +1120,7 @@ fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
     if cells_count > total_cells_size / 2 || expected_bytes != bytes.len() {
         return None;
     }
-    let roots = memory.copy(&[root])?;
+    let roots = memory.copy(roots)?;
     let index_offsets = if has_index {
         let mut offsets = memory.buffer(cells_count)?;
         let mut previous = 0_usize;
@@ -5341,6 +5356,30 @@ mod tests {
             0x00,
         ];
         assert_eq!(parse_ton_boc(&excessive_cells), None);
+    }
+
+    #[test]
+    fn discovery_root_slots_bound_the_list_before_charging_the_caller() {
+        // An indexed two-root graph. The roots are in reverse physical order.
+        let wire = [
+            0xb5, 0xee, 0x9c, 0x72, 0x81, 1, 2, 2, 0, 5, 1, 0, 2, 5, 0, 0, 0, 2, 9,
+        ];
+        let graph = parse_ton_boc_with_root_slots(&wire, &Memory::detached(), &mut [0; 2]).unwrap();
+        assert_eq!(graph.roots.as_slice(), &[1, 0]);
+        assert!(parse_ton_boc(&wire).is_none());
+        assert!(ton_boc_single_root_hash_v1(&wire).is_none());
+
+        let budget = iroha_allocation::AllocationBudget::new(0);
+        let memory = Memory::admitted(&budget);
+        assert!(parse_ton_boc_with(&wire, &memory).is_none());
+        for (position, value) in [(7, 0), (7, 3), (10, 2), (11, 1)] {
+            let mut invalid = wire;
+            invalid[position] = value;
+            assert!(parse_ton_boc_with_root_slots(&invalid, &memory, &mut [0; 2]).is_none());
+        }
+        assert!(memory.take_refusal().is_none());
+        assert!(parse_ton_boc_with_root_slots(&wire, &memory, &mut [0; 2]).is_none());
+        assert!(memory.take_refusal().is_some());
     }
 
     #[test]

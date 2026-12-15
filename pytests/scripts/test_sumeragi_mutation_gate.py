@@ -146,10 +146,68 @@ def test_every_registered_mutation_has_a_current_source_switch_and_named_test():
         ("MS31d", {"f24", "f10"}),
         ("MS32a", {"f24", "f26"}),
         ("ML15", {"f13", "f11"}),
+        ("ML18", {"f01", "f06"}),
     ],
 )
 def test_recovery_mutations_select_both_fault_scenarios(mid, required):
     assert required <= set(gate.BY_ID[mid].scenarios)
+
+
+@pytest.mark.parametrize("defect", [
+    None, "short", "failed", "duplicate", "foreign", "outside", "missing", "wrong-label",
+])
+def test_scenario_success_requires_actual_seed_count_from_declared_test(monkeypatch, tmp_path, defect):
+    name = gate.SCENARIOS["f06"]
+    marker = "F6: 200 seeds passed, 0 failed"
+    output = ["running 1 test", f"test {name} ... ok", "successes:",
+              f"---- {name} stdout ----", marker, "successes:", f"    {name}",
+              "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.1s"]
+    if defect == "short":
+        output[4] = "F6: 20 seeds passed, 0 failed"
+    elif defect == "failed":
+        output[4] = "F6: 199 seeds passed, 1 failed"
+    elif defect == "duplicate":
+        output.insert(4, marker)
+    elif defect == "foreign":
+        output[3] = "---- sim::tests::foreign stdout ----"
+    elif defect == "outside":
+        output.extend(output[3:5])
+        del output[3:5]
+    elif defect == "missing":
+        output.pop(4)
+    elif defect == "wrong-label":
+        output[4] = "F1: 200 seeds passed, 0 failed"
+    selected_cargo_results(monkeypatch, 0, "\n".join(output), names=(name,))
+    step = gate.run_step(SimpleNamespace(), tmp_path, None, [name], 200, 5, tmp_path / "baseline.log")
+    assert step.status == ("execution-error" if defect else "pass")
+    if not defect:
+        assert step.seed_results == {"passed": 200, "failed": 0}
+
+
+@pytest.mark.parametrize("reproducer", ["11", "200", None])
+def test_scenario_failure_retains_first_reproducer_and_counts(monkeypatch, tmp_path, reproducer):
+    name = gate.SCENARIOS["f01"]
+
+    def cargo_test(args, target, mutation, filters, seeds, timeout, log, **kwargs):
+        if "--list" in filters:
+            return 0, f"{name}: test\n\n1 test, 0 benchmarks\n", 0.0, empty_custody()
+        assert "--show-output" in filters
+        first = f"F1: 2 failing seeds; first (seed {reproducer}):\n" if reproducer else ""
+        return 101, (
+            f"running 1 test\ntest {name} ... FAILED\nfailures:\n---- {name} stdout ----\n"
+            "F1: 198 seeds passed, 2 failed; heights 23\n"
+            f"thread '{name}' panicked at src/sim/sweep.rs:1:1:\n"
+            f"{first}failures:\n    {name}\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.1s\n"
+        ), 0.1, empty_custody()
+
+    monkeypatch.setattr(gate, "cargo_test", cargo_test)
+    step = gate.run_step(SimpleNamespace(), tmp_path, "ML18", [name], 200, 5, tmp_path / "scenario.log")
+    if reproducer == "11":
+        assert step.status == "fail"
+        assert step.seed_results == {"passed": 198, "failed": 2, "first_failed": 11}
+    else:
+        assert step.status == "execution-error"
 
 
 def test_ms54_requires_both_refused_vote_paths():
@@ -594,6 +652,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (873, "sumeragi/lanes/global.rs"),
     (877, "sumeragi/proposal_admission.rs"),
     (878, "sumeragi/lanes/executor.rs"),
+    (883, "sumeragi/lanes/merge.rs"),
+    (884, "sumeragi/lanes/runner/history.rs"),
     (840, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -2093,7 +2153,8 @@ def capture_command(monkeypatch,tmp_path):
         returncode=0
         def communicate(self,*,timeout=None): return ('').encode(),None
     def popen(command,**kwargs):
-        captured.update(command=command,seed_base=kwargs['env'].get('SUMERAGI_SIM_SEED_BASE'))
+        captured.update(command=command, seed_base=kwargs['env'].get('SUMERAGI_SIM_SEED_BASE'),
+                        nocapture=kwargs['env'].get('RUST_TEST_NOCAPTURE'))
         return Child()
     monkeypatch.setattr(gate.subprocess,'Popen',popen)
     stub_compiler_host(monkeypatch)
@@ -2106,6 +2167,12 @@ def test_actual_mutation_command_cannot_resolve_an_unlocked_dependency_graph(mon
 def test_actual_mutation_command_rejects_inherited_simulator_seed_base(monkeypatch,tmp_path):
     monkeypatch.setenv('SUMERAGI_SIM_SEED_BASE','123456789')
     assert capture_command(monkeypatch,tmp_path)['seed_base'] is None
+
+
+def test_mutation_commands_cannot_disable_owned_scenario_output(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUST_TEST_NOCAPTURE", "1")
+    assert capture_command(monkeypatch, tmp_path)["nocapture"] is None
+
 
 @pytest.mark.parametrize('scenarios,expected',[ ((),[900]), (('F1',),[900,3600]) ])
 def test_actual_baseline_keeps_original_named_and_scenario_deadlines(monkeypatch,tmp_path,scenarios,expected):
@@ -8932,7 +8999,9 @@ def test_ingress_retirement_mutation_retains_real_pool_refund_and_unlocked_reent
         'cfg!(all(test, sumeragi_core_mutation = "HC347"))',
         'let removed = { self.routes.write().remove(instance) };',
         'let replaced = { self.routes.write().insert(instance, sink) };',
-        'let sink = { self.routes.read().get(&frame.instance).cloned() };',
+        'let sink = self.routes.read().get(&instance).cloned();',
+        'let history = self.lane_history.read().as_ref().and_then(Weak::upgrade);',
+        'ingress.lane_history.try_write().is_some()',
         'ChargedBuffer::new(64, &budget)', 'ReleaseRegistration::from_reservation(',
         'ingress.routes.try_write()', 'AllocationRefusal::Capacity { release, .. }',
         'ingress.unregister(&self.instance)', 'self.probe.reentered.load(Ordering::SeqCst)',

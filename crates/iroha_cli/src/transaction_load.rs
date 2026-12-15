@@ -1666,9 +1666,9 @@ impl Run for Args {
                     eyre!("capability preflight failed; external error detail is not retained")
                 })?;
             }
-            let baselines = tokio::task::block_in_place(|| {
-                workload::preflight(backend.as_ref(), &records, journal.sender.as_ref())
-            })?;
+            // The blocking SDK rejects even block_in_place on an entered runtime.
+            // Await each original signer's one-shot query before starting the clock.
+            let baselines = workload::preflight(backend.as_ref(), &records, journal.sender.as_ref()).await?;
             let initial_offset = schedule
                 .start(Cohort::Warmup)
                 .checked_sub(bounds.ahead_ns)
@@ -1709,9 +1709,7 @@ impl Run for Args {
             let (transaction_outcome, resource_outcome) = futures::join!(transactions, sampling);
             transaction_outcome?;
             recorder.record(norito::json!({"event": "workload_postconditions_started"}))?;
-            tokio::task::block_in_place(|| {
-                workload::verify(backend.as_ref(), &records, &baselines, recorder.as_ref())
-            })?;
+            workload::verify(backend.as_ref(), &records, &baselines, recorder.as_ref()).await?;
             resource_outcome
         });
         for record in &mut records {

@@ -29,6 +29,9 @@ Purpose
     the original step deadline; ignored or incomplete controls cannot establish a kill.
     A named step is a mutation's exact selector tuple. Baselines run each distinct
     tuple once; baseline and mutant randomized steps run one distinct scenario each.
+    For scenarios, --show-output supplies observed seed counts. A successful sweep must
+    report the configured count in its own captured output. A failing sweep reports
+    the first failing seed, or no totals if an assertion halted the sweep early.
     Cargo JSON identifies the exact owning libtest; every discovery/runtime must
     retain its original build executable identity and bytes before and after execution.
     A capture-only Cargo target runner records the owning package directory and
@@ -188,6 +191,13 @@ SCENARIOS = {
     "f32s": "sim::mutation_group_3::f32s_cluster_restart_without_proposers",
     # F21 with the O3 halt oracle: the divergent node must halt by ApplyDiverged (MS34).
     "f21h": "sim::mutation_group_1::f21_divergent_executor_halts",
+}
+SWEEPS = {
+    **{f"F{i}": SCENARIOS[f"f{i:02}"] for i in range(1, 40) if i != 37},
+    "exact-quorum": SCENARIOS["exact-quorum"],
+    "F9r": SCENARIOS["f09r"],
+    "F21+O3": SCENARIOS["f21h"],
+    "F32s": SCENARIOS["f32s"],
 }
 
 
@@ -465,7 +475,7 @@ MUTATIONS = [
     m("ML16", "initial_stage returns 0", ["det_l16_hint_from_parent_commitqc"], ["f06"]),
     m("ML17", "discard_exec keeps the exec entries", ["det_l17_hidden_pqc_reexecutes"], ["f33"]),
     m("ML18", "leader: views over permutation slots",
-      ["det_l18_f_plus_1_distinct_leaders"], ["f01"]),
+      ["det_l18_f_plus_1_distinct_leaders"], ["f01", "f06"]),
     m("ML19a", "request_proposal clause (a) deleted", ["det_l19_late_entrant_repush"], ["f34"]),
     m("ML19b", "on_status: late-entrant re-push deleted", ["det_l19_late_entrant_repush"], ["f34"]),
     m("ML19c", "on_status: proposal request after the rate limit",
@@ -1456,6 +1466,13 @@ CORE_MUTATIONS = [
        'sumeragi::lanes::evidence::tests::anchor_history_refusal_retains_exact_source_through_lane_evidence_retry']),
     m("HC62", "prepared block custody: accept a different shared control carrying identical certified bytes",
       ['sumeragi::executor::publication_tests::prepared_block_moves_original_graph_and_rejects_replaced_shared_control']),
+    m("HC885", "Executor replaces its funded Queue before validation",
+      ["sumeragi::test_chain::native_payment::funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay"],
+      causes=(ExpectedFailure("the funded proposal must retain its original Queue before validation",
+          "crates/iroha_core/src/sumeragi/test_chain/native_payment.rs",
+          worker_thread="funded-queue-replay",
+          join_source="crates/iroha_core/src/sumeragi/test_chain/native_payment.rs",
+          join_message="called `Result::unwrap()` on an `Err` value: Any { .. }"),)),
     m("HC871", "State publication: transfer a deferred fee journal to a replacement Queue",
       ["sumeragi::executor::archive_tests::partial_archive_failure_retains_exact_decision_and_retries_without_reexecution_or_notifications"],
       causes=(ExpectedFailure("State refusal must retain the original Queue for fee release and cleanup",
@@ -2887,6 +2904,18 @@ CORE_MUTATIONS = [
       ["sumeragi::lanes::executor::tests::builds_executes_commits_and_deduplicates"],
       causes=(ExpectedFailure("lane commit must release the completed builder before the next proposal",
           "crates/iroha_core/src/sumeragi/lanes/executor.rs"),)),
+    m("HC883", "Fresh Global replacement: repeat the full certified backlog on every view",
+      ["sumeragi::executor::payload_owner::tests::fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix"],
+      causes=(ExpectedFailure("a fresh replacement must bound the certified backlog",
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-original-lane-merge-test",
+          join_source="crates/iroha_core/src/sumeragi/lanes/merge_tests.rs",
+          join_message="original lane fixture: Any { .. }"),)),
+
+    m("HC884", "Retired public lane: ignore the first missing certificate after a full outage",
+      ["sumeragi::lanes::runner::history::tests::first_missing_height_requires_an_authenticated_historical_status"],
+      causes=(ExpectedFailure("a lagging peer needs the retired lane's first commit certificate",
+          "crates/iroha_core/src/sumeragi/lanes/runner/history/tests.rs"),)),
 
     m("HC259", "Proposer clock: select future signed inputs on Global and routing lanes",
       ["sumeragi::payload::resource_contract_tests::proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time",
@@ -3183,6 +3212,10 @@ DAEMON_MUTATIONS = [
       ["amx_relay::ledger::approval_tests::prepare_rechecks_the_certified_grant_after_transport_preflight"],
       causes=(ExpectedFailure("a revoke during preflight must withhold the signed Prepare",
           "crates/irohad/src/amx_relay/approval_tests.rs"),)),
+    m("HC882", "AMX admission: let a refused unsigned Prepare occupy the only settlement slot",
+      ["amx_relay::ledger::approval_tests::unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_identity"],
+      causes=(ExpectedFailure("an unsigned Prepare must not monopolize the only settlement slot",
+          "crates/irohad/src/amx_relay/approval_tests.rs"),)),
     m("HC266", "AMX relay journal identity substitutes an unrelated authenticated successful carrier",
       ["amx_relay::ledger::proof_tests::relay_journal_identity_cannot_substitute_an_unrelated_successful_carrier"]),
     m("HC105", "DKG generation restore: ignore original input marker or later producer intent",
@@ -3451,6 +3484,53 @@ class Step:
     panic_owners_valid: bool = False
     artifact: dict | None = None
     custody: dict = field(default_factory=dict)
+    seed_results: dict | None = None
+
+
+def captured_seed_counts(output):
+    """Associate each aggregate with its libtest stdout owner, including failed sweeps."""
+    counts = {}
+    owner = None
+    for line in output.splitlines():
+        if header := re.fullmatch(r"---- (\S+) stdout ----", line):
+            owner = header[1]
+        elif line in ("successes:", "failures:") or line.startswith("test result:"):
+            owner = None
+        elif count := re.match(r"(F\d+[\w+]*|exact-quorum): (\d+) seeds passed, (\d+) failed\b", line):
+            counts.setdefault(count[1], []).append((owner, int(count[2]), int(count[3])))
+    return counts
+
+
+def account_scenario_seeds(step, output, name, seeds, start, end):
+    """Only a complete owned observation can establish a successful scenario sweep."""
+    counts = captured_seed_counts(output)
+    if step.status == "fail" and not counts:
+        # An assertion in the World can stop a mutant before the ordered fold finishes.
+        step.detail.append("scenario failed before reporting seed totals")
+        return
+    label = next((key for key, test in SWEEPS.items() if test == name), None)
+    body = output[start:end]
+    section = "failures:" if name in step.failed else "successes:"
+    parts = body.split("\n" + section + "\n")
+    if (len(parts) != 3 or parts[1].count(f"---- {name} stdout ----") != 1
+            or name not in parts[2].split() or set(counts) != {label}
+            or len(counts[label]) != 1 or captured_seed_counts(parts[1]) != counts):
+        step.status = "execution-error"
+        step.detail.append(f"missing, duplicate or misplaced scenario counts for {name}")
+        return
+    owner, passed, failed = counts[label][0]
+    step.seed_results = {"passed": passed, "failed": failed}
+    if owner != name or passed + failed != seeds or (failed and name not in step.failed):
+        step.status = "execution-error"
+        step.detail.append(f"{name} requires {seeds} seeds, observed {counts[label]}")
+    elif failed:
+        first = re.findall(rf"^{re.escape(label)}: {failed} failing seeds; first \(seed (\d+)\):$",
+                           parts[1], re.M)
+        if len(first) != 1 or int(first[0]) >= seeds:
+            step.status = "execution-error"
+            step.detail.append(f"missing or invalid first failing seed for {name}")
+        else:
+            step.seed_results["first_failed"] = int(first[0])
 
 
 def executable_identity(path, target_dir):
@@ -3683,7 +3763,7 @@ def cargo_test(args, target_dir, mutation, filters, seeds, timeout, log_path, no
                 "SUMERAGI_MODEL_MUTATION", "SUMERAGI_SDK_MUTATION", "SUMERAGI_DEPLOY_MUTATION",
                 "SUMERAGI_TORII_MUTATION", "SUMERAGI_NORITO_MUTATION", "SUMERAGI_P2P_MUTATION",
                 "SUMERAGI_SIM_SEED", "SUMERAGI_SIM_SEED_BASE", "SUMERAGI_SIM_SEEDS",
-                "NORITO_JSON_CLEANUP_TEST_CHILD"):
+                "RUST_TEST_NOCAPTURE", "NORITO_JSON_CLEANUP_TEST_CHILD"):
         env.pop(key, None)
     _, _, mutation_env = package_options(args)
     if mutation:
@@ -3833,9 +3913,11 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
     required = {name for name in selected
                 if any(test_selector_matches(selector, name) for selector in filters)}
     remaining = max(0.0, timeout - elapsed) if timeout else 0
+    options = ["--test-threads=1", "--format", "pretty", "--color", "never"]
+    if seeds is not None:
+        options.append("--show-output")
     code, out, runtime_elapsed, runtime_custody = cargo_test(
-        args, target_dir, mutation,
-        [*filters, "--test-threads=1", "--format", "pretty", "--color", "never"],
+        args, target_dir, mutation, [*filters, *options],
         seeds, remaining, log_path, expected_artifact=artifact)
     elapsed = max(time.monotonic() - started, discovery_elapsed + runtime_elapsed)
     terminals, terminal_owners_valid = serial_test_terminals(out)
@@ -3866,10 +3948,9 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
         step.detail.append(f"cargo exited {code} without a normal completed test failure")
     elif failed:
         step.status = "fail"
-        seeds_failed = re.findall(r"failing seeds (\[[^\]]*\])", out)
         violations = re.findall(r"violation: (.*)", out)
         panics = re.findall(r"panicked at [^\n]*\n([^\n]*)", out)
-        step.detail = (seeds_failed[:3] + violations[:3] + panics[:3])[:6]
+        step.detail = violations[:3] + panics[:3]
     if missing and step.status in ("pass", "fail"):
         step.detail.append(f"no executed declared control: {missing}")
         step.status = "missing-test"
@@ -3893,6 +3974,8 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
         if not exact or code != (101 if failed else 0):
             step.status = "execution-error"
             step.detail.append("cargo did not complete every discovered test exactly once with a matching summary")
+        elif seeds is not None:
+            account_scenario_seeds(step, out, filters[0], seeds, terminals[-1][3], completions[0].start())
     return step
 
 

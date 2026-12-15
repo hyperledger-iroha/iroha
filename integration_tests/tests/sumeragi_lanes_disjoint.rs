@@ -598,8 +598,14 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             ),
             "fresh work finalized or failed while its entire lane committee was stopped"
         );
-        for peer in &network.committee_validators()[..MEMBERS] {
-            restart_peer(&network, &rt, peer)?;
+        // Rejoin this unavailable committee together. Serial readiness waits here
+        // can consume the original carrier's TTL before quorum even starts.
+        // Retain every startup result and keep the all-seat restart below serial.
+        let stopped = &network.committee_validators()[..MEMBERS];
+        for started in rt.block_on(futures_util::future::join_all(
+            stopped.iter().map(|peer| restart_peer(&network, peer)),
+        )) {
+            started?;
         }
         let recovered = wait_frontiers(&network, [after[0] + 1, after[1]])?;
         // Finality is for the exact original pending carrier, with no replay submission.
@@ -622,7 +628,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             rt.block_on(stop_disjoint_seat(peer))?;
         }
         for peer in network.all_peers() {
-            restart_peer(&network, &rt, peer)?;
+            rt.block_on(restart_peer(&network, peer))?;
         }
         wait_for_committed(&network, height, Duration::from_secs(120))?;
         ensure!(

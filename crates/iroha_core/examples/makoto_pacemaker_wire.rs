@@ -348,8 +348,8 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
             let digest = att_digest(&net.crypto, justify, parent);
             lines.push(format!(
                 "att {n} {} {} = {}",
-                justify.map_or("-".to_owned(), |tc| hex(&enc(tc))),
-                parent.map_or("-".to_owned(), |qc| hex(&enc(qc))),
+                justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc))),
+                parent.map_or_else(|| "-".to_owned(), |qc| hex(&enc(qc))),
                 hex(digest.as_bytes())
             ));
         }
@@ -386,7 +386,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         };
         lines.push(format!(
             "justify {n} {view} {} = {defect}",
-            justify.map_or("-".to_owned(), |tc| hex(&enc(tc)))
+            justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc)))
         ));
     }
 }
@@ -607,4 +607,26 @@ fn main() {
     }
     fs::write(out.join("vectors.txt"), lines.join("\n") + "\n").unwrap();
     eprintln!("{} vectors", lines.len());
+}
+
+#[test]
+fn tc_vectors_encode_optional_certificates() {
+    let out = tempfile::tempdir().unwrap();
+    let net = Net::new(4, out.path());
+    let formed = form_lines(&net, &mut Vec::new());
+    let mut lines = Vec::new();
+    tc_lines(&net, &formed, &mut lines);
+
+    let tc = formed.iter().find(|tc| tc.high_pqc.is_some()).unwrap();
+    let parent = net.qc(VoteKind::Commit, H - 1, 0, 0, 0x16);
+    let justify = hex(&enc(tc));
+    let commit = hex(&enc(&parent));
+    for justification in ["-", justify.as_str()] {
+        for parent in ["-", commit.as_str()] {
+            let prefix = format!("att 4 {justification} {parent} = ");
+            assert!(lines.iter().any(|line| line.starts_with(&prefix)));
+        }
+    }
+    assert!(lines.contains(&"justify 4 0 - = None".to_owned()));
+    assert!(lines.contains(&format!("justify 4 {} {justify} = None", V + 1)));
 }

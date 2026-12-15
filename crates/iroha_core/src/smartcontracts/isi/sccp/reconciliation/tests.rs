@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{blank_state, header, sample_route};
-use iroha_data_model::sccp::{native::SccpQuarantineV1, params::SccpParametersV1};
+use iroha_data_model::sccp::{
+    governance::SccpGovernanceSubjectV1, native::SccpQuarantineV1, params::SccpParametersV1,
+};
 use iroha_sccp::light_client::proof::SccpSourceEmitterV1;
 
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
@@ -99,6 +101,7 @@ fn pin_source(
         state_hash: [2; 32],
     };
     store::light_clients::insert(stx, ETH, client).unwrap();
+    store::set_governance_revision(stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
     assert!(end_one(stx, ETH, 1).unwrap());
     let window = risk::get(&*stx.world, key).proof_window.unwrap();
     assert_eq!(window.source.source_height, 120);
@@ -258,6 +261,36 @@ fn ton_epoch_required_for_both_new_exposure_and_the_finalized_source_cut() {
     records::put(&mut setup, key, due).unwrap();
     setup.apply();
 
+    // Even with an authentic epoch, the outgoing profile cannot pin a
+    // challenge period on behalf of the next verifier or an absent issuer.
+    for revision in [0, 2] {
+        let mut tx = block.transaction();
+        store::set_governance_revision(
+            &mut tx,
+            SccpGovernanceSubjectV1::LightClient(network),
+            revision,
+        );
+        if revision == 2 {
+            let activation_height = tx.block_height() + 1;
+            store::light_client_profiles::insert(
+                &mut tx,
+                (network, 2),
+                iroha_data_model::sccp::light_client::SccpLcProfileActivationV1 {
+                    activation_height,
+                    profile_hash: [3; 32],
+                    proposal_id: [4; 32],
+                },
+            )
+            .unwrap();
+        }
+        assert!(end_one(&mut tx, network, 1).unwrap());
+        assert_eq!(risk::get(&*tx.world, key).proof_window, None);
+        assert_eq!(
+            records::get(&*tx.world, &key).unwrap().closes_at_ms,
+            now + SCCP_MIN_HEARTBEAT_MS_V1
+        );
+    }
+
     for missing in [true, false] {
         let mut tx = block.transaction();
         if missing {
@@ -307,6 +340,49 @@ fn ton_epoch_required_for_both_new_exposure_and_the_finalized_source_cut() {
         assert_eq!(budget.reserved_bytes(), retained);
         assert_eq!(records::get(&*tx.world, &key), Some(&due));
         assert_eq!(risk::get(&*tx.world, key).proof_window, None);
+    }
+    // Exercise the block-start owner as well as the instruction. Let the
+    // World child open, then leave no credits for the epoch decoder.
+    {
+        use crate::{
+            smartcontracts::isi::sccp::{
+                governance_clock::SccpPassOwnerV1,
+                parliament_iface::{ForeignPassOwnerV1, GovernancePassItemV1},
+            },
+            state::StateBlockStartError,
+        };
+        let budget = block.execution_budget();
+        let limit = budget.limit_bytes();
+        let child_limit = {
+            let _child = block.try_transaction().unwrap();
+            budget.reserved_bytes()
+        };
+        let mut owner = SccpPassOwnerV1::<()>::default();
+        let item = GovernancePassItemV1::Reconciliation {
+            due_ms: now,
+            network,
+            revision: 1,
+        };
+        let at = iroha_data_model::governance::GovernanceAnchorV1 {
+            height: block._curr_block.height().get(),
+            position: 0,
+            timestamp_ms: now,
+        };
+        budget.set_limit_bytes(child_limit);
+        let result = owner.apply(&mut block, item, at);
+        budget.set_limit_bytes(limit);
+        let Err(StateBlockStartError::ExecutionDeferred(original)) = result else {
+            panic!("rank-three refused verifier must defer with its original owner: {result:?}");
+        };
+        assert!(matches!(
+            original.allocation_refusal(),
+            Some(iroha_allocation::AllocationRefusal::Capacity {
+                reserved_bytes, limit_bytes, ..
+            }) if *reserved_bytes == child_limit && *limit_bytes == child_limit
+        ));
+        assert!(owner.is_live(&block, item).unwrap());
+        assert_eq!(records::get(&block.world, &key), Some(&due));
+        assert_eq!(risk::get(&block.world, key).proof_window, None);
     }
     let mut retry = block.transaction();
     assert!(light_clients::is_usable(
@@ -365,6 +441,7 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
         },
     )
     .unwrap();
+    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
     assert!(end_one(&mut stx, ETH, 1).unwrap());
     assert_eq!(
         risk::get(&*stx.world, key).proof_window,
@@ -477,7 +554,7 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     client.head.latest_finalized = window.source;
     client.head.latest_finalized.source_height += 1;
     store::light_clients::insert(&mut stx, ETH, client).unwrap();
-    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
+    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 2);
     // The replacement has already moved to 121. Its retained block 120 still
     // contradicts the original cut, even for a proof from 119.
     use iroha_data_model::sccp::light_client::{
@@ -511,6 +588,7 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     assert!(end_one(&mut stx, ETH, 1).unwrap());
     let resumed_window = risk::get(&*stx.world, key).proof_window.unwrap();
     assert_eq!(resumed_window.source, window.source);
+    assert_eq!(resumed_window.light_client_revision, 2);
     assert_eq!(resumed_window.start_lc, resumed);
     assert!(accept_proof(&mut stx, key, source(121)).is_err());
     assert!(accept_proof(&mut stx, key, conflict).is_err());

@@ -118,14 +118,14 @@ pub(super) async fn authenticate_rejection(
     ensure!((2..=3).contains(&height));
     let next = trusted.authenticated_height().unwrap_or(0) + 1;
     for candidate_height in next..=height {
-        let proof = client
+        let (_, verified) = client
             .client()
-            .get_sumeragi_finality_proof_async(
+            .read_sumeragi_finality_proof_response_async(
                 NonZeroU64::new(candidate_height).unwrap(),
                 SumeragiRootScope::Global,
             )
-            .await?;
-        let verified = trusted.verify(&proof)?;
+            .await?
+            .verify_next(&mut trusted)?;
         if candidate_height != height {
             continue;
         }
@@ -265,18 +265,20 @@ fn check_principal_and_fees(
     Ok(())
 }
 
-async fn require_idle(network: &Network, height: u64) -> Result<()> {
-    let end = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < end {
+async fn require_idle(network: &Network, height: u64, budget: Duration) -> Result<()> {
+    // Three seconds is the minimum quiet interval. Allow the last complete
+    // round to straddle it, with one observation deadline for all peers.
+    let deadline = tokio::time::Instant::now() + budget;
+    status_poll::observe_idle_until(deadline, Duration::from_secs(3), |end| async move {
         for peer in network.validators() {
             ensure!(
                 status_poll::read_until(end, || peer.status()).await?.blocks == height,
                 "read-only rejection recovery produced successor traffic"
             );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[test]
@@ -376,7 +378,8 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             repeat.steps[0].identities == first.steps[0].identities,
             "same journal/default policy must not create another paid rejected carrier"
         );
-        rt.block_on(require_idle(&network, 2))?;
+        let idle_budget = options.workflow.observation_timeout;
+        rt.block_on(require_idle(&network, 2, idle_budget))?;
         drop(operation);
         drop(gateway);
         rt.block_on(network.shutdown());
@@ -444,7 +447,7 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             still_unsubmitted.receipt.is_none() && still_unsubmitted.carrier.is_none(),
             "refused resume must not create a signed identity or fee-producing carrier"
         );
-        rt.block_on(require_idle(&network, 2))?;
+        rt.block_on(require_idle(&network, 2, idle_budget))?;
         check_principal_and_fees(&network, &payer, &recipient, 1)?;
         ensure!(
             rt.block_on(allowance::audit(
@@ -481,7 +484,7 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
                 attempts: &[original_hash, second_hash],
             },
         ))?;
-        rt.block_on(require_idle(&network, 3))?;
+        rt.block_on(require_idle(&network, 3, idle_budget))?;
         Ok(())
     })();
     rt.block_on(network.shutdown_and_release());

@@ -164,6 +164,11 @@ impl<E: std::fmt::Debug> ForeignPassOwnerV1 for SccpPassOwnerV1<E> {
                 let result = super::reconciliation::end_one(&mut tx, network, revision);
                 tx.require_storage_admission()
                     .map_err(StateBlockStartError::Storage)?;
+                // A verifier can return an instruction error while retaining a local
+                // refusal in the child. Export its original owner before classifying
+                // a deterministic verdict or consuming the positioned occurrence.
+                tx.ensure_execution_ready()
+                    .map_err(StateBlockStartError::ExecutionDeferred)?;
                 match result {
                     Ok(true) => tx.apply(),
                     Ok(false) => return unavailable(),

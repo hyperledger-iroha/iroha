@@ -30,9 +30,11 @@ inductive LeaseStatus where
   | active | exhausted | expired | suspended
   deriving DecidableEq, Repr
 
-/-- `require_production_support`: FHE ciphertexts are unavailable in the first release. -/
-def Encryption.supported : Encryption → Bool
-  | .fhe => false
+/-- `require_fhe_support` only waives the FHE availability error on Taira.
+Other validation stays in the caller. -/
+def Encryption.supported (e : Encryption) (taira : Bool) : Bool :=
+  match e with
+  | .fhe => taira
   | _ => true
 
 structure Volume where
@@ -128,7 +130,8 @@ def Bundle.admissible (b : Bundle) : Bool :=
         !b.targets.isEmpty && decide (b.replicas ≤ b.targets.length)
 
 /-- `SoraDeploymentBundleV1::require_production_support`. -/
-def Bundle.supported (b : Bundle) : Bool := b.bindings.all (·.encryption.supported)
+def Bundle.supported (b : Bundle) (taira : Bool) : Bool :=
+  b.bindings.all (·.encryption.supported taira)
 
 /-- `SoraInrouReplicaPlacementV1`. -/
 structure Placement where
@@ -189,9 +192,23 @@ structure Rollout where
   updated : Nat
   deriving DecidableEq, Repr
 
+/-- Projection of the authenticated BFV material. Its digest binds all fields.
+`validated` includes the material digest, policy/parameter compatibility, and key proofs.
+`refreshOk` checks the public refresh fixture and transcript when refresh-only keys occur. -/
+structure FheMaterial where
+  publicKey : Nat
+  exactLift : Bool
+  fixtureRelin : Bool
+  refreshOk : Bool
+  registeredBfv : Bool
+  validated : Bool
+  maxCiphertextBytes : Nat
+  deriving DecidableEq, Repr
+
 structure FheVersion where
   version : Nat
   digest : Nat
+  material : FheMaterial
   admittedBy : Nat
   /-- 0 active, 1 superseded, 2 revoked. -/
   lifecycle : Nat

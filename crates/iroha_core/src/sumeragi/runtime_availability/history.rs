@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod source_refusal_tests;
 
+pub(in crate::sumeragi) mod retired;
 pub mod sccp;
 
 use crate::execution_attempt::{
@@ -359,10 +360,13 @@ impl HistoryScan {
     // Local archive admission refusal leaves the verified prefix, selected original record,
     // exact current carrier and retained directory descriptor untouched for the next call.
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), Attempt<io::Error>> {
-        self.progress().map_err(original_history_attempt)
+        self.progress(None).map_err(original_history_attempt)
     }
 
-    fn progress(&mut self) -> Result<(), Attempt<io::Error>> {
+    fn progress(
+        &mut self,
+        mut lookup: Option<&mut retired::Lookup>,
+    ) -> Result<(), Attempt<io::Error>> {
         self.completed = false;
         while self.next <= self.height {
             if self.current.is_none() {
@@ -446,6 +450,12 @@ impl HistoryScan {
             let bytes = self.current_bytes.take().expect("original context bytes");
             let selected_height = self.selected_height();
             let selected = &mut self.selected;
+            let mut observe = |receipt: &crate::state::VerifiedNativeExecutionCarrier| {
+                if let Some(lookup) = lookup.as_deref_mut() {
+                    return lookup.observe(receipt, selected);
+                }
+                selected.observe(receipt.block().header().height().get(), receipt.lanes())
+            };
             let authority = &mut self.authority;
             let budget = &self.budget;
             let network = self.network;
@@ -454,10 +464,7 @@ impl HistoryScan {
                 let bytes = genesis_bytes
                     .take()
                     .ok_or("original genesis archive owner is missing")?;
-                if selected
-                    .observe(1, genesis.lanes())
-                    .map_err(|error| error.to_string())?
-                {
+                if observe(&genesis).map_err(|error| error.to_string())? {
                     *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
                         bytes,
                         budget.clone(),
@@ -501,7 +508,7 @@ impl HistoryScan {
                     )
                     .into());
                 }
-                if selected.observe(receipt.block().header().height().get(), receipt.lanes())? {
+                if observe(&receipt)? {
                     *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
                         bytes,
                         budget.clone(),
@@ -521,6 +528,21 @@ impl HistoryScan {
                 .next
                 .checked_add(1)
                 .ok_or_else(|| invalid("native authority height exhausted"))?;
+            // The retired reader serves multiple peers on one thread. Yield between
+            // carriers without dropping the original archive, verifier or partial reads.
+            if lookup.is_some() && self.next <= self.height {
+                return Ok(());
+            }
+        }
+        if let Some(lookup) = lookup {
+            let Some((lane, incarnation, instance)) = lookup.retired() else {
+                self.authority = None;
+                self.completed = true;
+                return Ok(());
+            };
+            self.lane = lane;
+            self.incarnation = incarnation;
+            self.instance = instance;
         }
         self.archive
             .as_ref()

@@ -246,6 +246,36 @@ fn f01_crash_rotation_includes_large_committee_and_demoted_slot() {
 }
 
 #[test]
+fn f01_demoted_successor_withholds_its_own_votes() {
+    use super::{scenario::Fault, world::preview};
+
+    // ML18 combines one permanent crash and one Byzantine neighbor, within f = 2.
+    for (seed, withholding) in [
+        (3, None),
+        (11, Some(Strategy::WithholdVotes)),
+        (27, Some(Strategy::WithholdCommits)),
+    ] {
+        let sc = scenarios::f01(seed);
+        assert_eq!(sc.n, 7);
+        let [(0, Fault::Crash(crashed))] = sc.script.as_slice() else {
+            panic!("F1 seed {seed} must crash exactly one member at startup");
+        };
+        let (topology, machines) = preview(&sc, 1);
+        let order: Vec<_> = topology
+            .permutation()
+            .iter()
+            .map(|&id| machines[usize::try_from(id).unwrap()])
+            .collect();
+        let slot = order.iter().position(|id| id == crashed).unwrap();
+        let successor = order[(slot + 1) % sc.n];
+        let mut strategies = vec![Strategy::SilentLeader];
+        strategies.extend(withholding);
+        assert_eq!(sc.byz, [(successor, strategies)], "F1 + F6 seed {seed}");
+        run(sc).unwrap_or_else(|report| panic!("F1 seed {seed}: {report}"));
+    }
+}
+
+#[test]
 fn f01_seed7_finishes_eight_post_crash_heights_within_original_deadline() {
     let mut world = World::new(scenarios::f01(7));
     let minimum = world.duration;

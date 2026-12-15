@@ -497,18 +497,23 @@ recovery requires subsequent unrelated traffic. The `payment_` SDK tests exercis
 real QCs with synthetic execution outputs; Core-to-SDK execution coverage remains
 owned by `integration_tests/tests/native_payment_receipt.rs`.
 
-The Rust SDK owns [shared payment vectors](../fixtures/sdk/native_payment_v1.json).
-Regenerate them with `cargo test --locked -p iroha --lib write_native_payment_sdk_vectors -- --ignored`.
+The [certified-chain fixture](../integration_tests/tests/native_payment_receipt/sdk_vectors.rs)
+owns the [shared payment vectors](../fixtures/sdk/native_payment_v1.json).
+Regenerate them with `cargo test --locked -p integration_tests --test core_api write_native_payment_sdk_vectors -- --ignored`.
 The same authenticated 250,000-unit original starts two alternative histories.
 One returns the entire principal, the other returns 150,000 and 100,000 units
 under distinct part numbers. Each carrier burns one unit in the fixture.
 The fee schedule meters the canonical payload frame plus the encoded authority
 witness. JavaScript decodes the two I105 literals into account commitments and
 checks their Norito bytes against both directions of each transfer.
-The vectors retain canonical Norito intent, receipt, fee and identity frames
-for SDK parity. Run `node --test javascript/iroha_js/test/nativePaymentVectors.test.js`
-to check them against the JavaScript SDK. The synthetic execution outputs
-establish fixture parity only.
+The writer executes each carrier, verifies its certificate and compares the
+SDK receipt with World. The vectors retain the original transaction identity,
+remaining principal and canonical Norito header, evidence, intent, receipt,
+fee and return identity frames. The Rust SDK independently checks signatures
+and reprojects each paid result. Run
+`node --test javascript/iroha_js/test/nativePaymentVectors.test.js` to check
+the JavaScript SDK against the same effects and return identities. Reading
+these projections alone cannot establish finality.
 
 ## Prepared private settlement
 

@@ -4,17 +4,13 @@ from __future__ import annotations
 
 from typing import List, Optional, Sequence, Tuple, Union
 
-from .varint import decode_varint, encode_varint
+from .varint import append_varint, decode_varint
 
 AOS_VERSION: int = 0x1
 
 
-def _write_len(buf: bytearray, length: int) -> None:
-    buf.extend(encode_varint(length))
-
-
 def _write_len_and_version(buf: bytearray, length: int) -> None:
-    _write_len(buf, length)
+    append_varint(buf, length)
     buf.append(AOS_VERSION)
 
 
@@ -35,7 +31,7 @@ def encode_rows_u64_str_bool(rows: Sequence[Tuple[int, str, bool]]) -> bytes:
     for row_id, name, flag in rows:
         buf.extend(int(row_id).to_bytes(8, "little", signed=False))
         data = name.encode("utf-8")
-        _write_len(buf, len(data))
+        append_varint(buf, len(data))
         buf.extend(data)
         buf.append(1 if flag else 0)
     return bytes(buf)
@@ -46,7 +42,7 @@ def encode_rows_u64_bytes_bool(rows: Sequence[Tuple[int, bytes, bool]]) -> bytes
     _write_len_and_version(buf, len(rows))
     for row_id, payload, flag in rows:
         buf.extend(int(row_id).to_bytes(8, "little", signed=False))
-        _write_len(buf, len(payload))
+        append_varint(buf, len(payload))
         buf.extend(payload)
         buf.append(1 if flag else 0)
     return bytes(buf)
@@ -90,7 +86,7 @@ def encode_rows_u64_optstr_bool(rows: Sequence[Tuple[int, Optional[str], bool]])
         else:
             buf.append(1)
             encoded = maybe_name.encode("utf-8")
-            _write_len(buf, len(encoded))
+            append_varint(buf, len(encoded))
             buf.extend(encoded)
         buf.append(1 if flag else 0)
     return bytes(buf)
@@ -178,14 +174,14 @@ EnumMarker = Tuple[str, Union[int, str]]
 def encode_rows_u64_enum_bool(rows: Sequence[Tuple[int, EnumMarker, bool]]) -> bytes:
     buf = bytearray()
     # Historical format omits the version byte to preserve goldens.
-    _write_len(buf, len(rows))
+    append_varint(buf, len(rows))
     for row_id, enum_value, flag in rows:
         tag, payload = enum_value
         buf.extend(int(row_id).to_bytes(8, "little", signed=False))
         if tag == "name":
             buf.append(0)
             encoded = str(payload).encode("utf-8")
-            _write_len(buf, len(encoded))
+            append_varint(buf, len(encoded))
             buf.extend(encoded)
         elif tag == "code":
             buf.append(1)

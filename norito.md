@@ -1912,6 +1912,19 @@ Integer columns use little-endian words. Rust views can borrow fixed-width
 columns directly on suitably aligned little-endian inputs. They reconstruct
 the same values for unaligned inputs, big-endian hosts and delta columns.
 
+Delta columns start with a fixed-width base when nonempty. Each following
+value stores its signed difference from the previous unsigned value as a
+ZigZag-encoded, shortest-form `u64` varint. An ID gap outside the `i64`
+range requires fixed-width IDs for the whole block, even when deltas were
+requested. Decoders reject a step outside the destination's unsigned range.
+
+Optional strings and integers begin with one presence bit per row, low bit
+first. Pad that bitmap to a multiple of four bytes relative to the start of
+the optional column, even if delta IDs end mid-word. Only present rows
+contribute values. Strings have one more `u32` offset than present rows,
+followed by their UTF-8 bytes. A present empty string repeats an offset.
+The Rust adaptive writer uses AoS if the combined string bytes exceed `u32`.
+
 For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
 automatic name encoding compares the existing offsets and dictionary layouts.
 Let `n` be the number of names (only `Name` variants for enum rows), `d` the

@@ -65,6 +65,24 @@ struct TonCursor {
     older: Option<ton_watch::Cursor>,
 }
 
+impl TonCursor {
+    /// Keep one catch-up target until its chain reconnects. A tip obtained
+    /// from an untrusted endpoint stays tentative until its first page passes.
+    fn with_tip(mut self, latest: ton_watch::Cursor) -> eyre::Result<Self> {
+        if let Some(tip) = self.tip.or(self.newest)
+            && latest != tip
+            && latest.lt <= tip.lt
+        {
+            eyre::bail!("TON watch tip regressed or conflicts with retained history");
+        }
+        if self.catchup.is_none() && self.newest != Some(latest) {
+            self.tip = Some(latest);
+            self.catchup = Some(latest);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Row {
     revision: u32,
@@ -73,6 +91,23 @@ struct Row {
     until_ms: u64,
     evm: EvmCursor,
     ton: TonCursor,
+}
+
+impl Row {
+    // Apply only to a tentative copy until the entire linked page passes.
+    fn observe_ton(&mut self, progress: ton_watch::Progress) {
+        match progress {
+            ton_watch::Progress::Rotation(pair) if pair.installed.generation > self.generation => {
+                self.generation = pair.installed.generation;
+                self.until_ms = pair.installed.until_ms;
+            }
+            _ => iroha_logger::debug!(
+                revision = self.revision,
+                ?progress,
+                "SCCP TON destination progress observed"
+            ),
+        }
+    }
 }
 
 /// Actual vector backing is reserved before it exists and retired before its allowance.
@@ -437,15 +472,13 @@ impl Lane {
         let state = client.get_account_state(at, id)?;
         let latest = ton_watch::account_cursor(self.network, &state.proof, &account)
             .ok_or_else(|| eyre::eyre!("TON watch account cursor unavailable"))?;
-        if row.ton.catchup.is_none() && row.ton.newest != Some(latest) {
-            row.ton.tip = Some(latest);
-            row.ton.catchup = Some(latest);
-        }
+        let mut observed = *row;
+        observed.ton = row.ton.with_tip(latest)?;
         for older in [false, true] {
             let Some(cursor) = (if older {
-                row.ton.older
+                observed.ton.older
             } else {
-                row.ton.catchup
+                observed.ton.catchup
             }) else {
                 continue;
             };
@@ -453,10 +486,11 @@ impl Lane {
             let page = client.get_transactions(16, id, cursor.lt, cursor.hash)?;
             let mut refusal = None;
             let mut pending = false;
-            let next = ton_watch::certificates(
+            let next = ton_watch::certificates_since(
                 &page.transactions,
                 &account,
                 cursor,
+                if older { None } else { observed.ton.newest },
                 |cert| {
                     let evidence = SubmitSccpForgeryEvidenceV1 {
                         qc: cert.qc,
@@ -476,20 +510,7 @@ impl Lane {
                         }
                     }
                 },
-                |progress| match progress {
-                    ton_watch::Progress::Rotation {
-                        generation,
-                        until_ms,
-                    } if generation > row.generation => {
-                        row.generation = generation;
-                        row.until_ms = until_ms;
-                    }
-                    _ => iroha_logger::debug!(
-                        revision = row.revision,
-                        ?progress,
-                        "SCCP TON destination progress observed"
-                    ),
-                },
+                |progress| observed.observe_ton(progress),
             );
             if let Some(error) = refusal {
                 return Err(error);
@@ -500,20 +521,17 @@ impl Lane {
                 Err(_) => eyre::bail!("TON watch transaction page malformed or unlinked"),
             };
             if older {
-                row.ton.older = next;
-            } else if row.ton.newest.is_none()
-                || next.is_none_or(|position| {
-                    row.ton.newest.is_some_and(|seen| position.lt <= seen.lt)
-                })
-            {
-                if row.ton.newest.is_none() {
-                    row.ton.older = next;
+                observed.ton.older = next;
+            } else if observed.ton.newest.is_none() || next.is_none() {
+                if observed.ton.newest.is_none() {
+                    observed.ton.older = next;
                 }
-                row.ton.newest = row.ton.tip;
-                row.ton.catchup = None;
+                observed.ton.newest = observed.ton.tip;
+                observed.ton.catchup = None;
             } else {
-                row.ton.catchup = next;
+                observed.ton.catchup = next;
             }
+            *row = observed;
         }
         Ok(())
     }
@@ -670,5 +688,75 @@ mod tests {
         rows.insert(&row, &budget).unwrap();
         assert_eq!(rows.rows.len(), 1);
         assert!(rows.charge.is_some());
+    }
+
+    #[test]
+    fn ton_tip_is_tentative_and_must_advance_the_entire_saved_cursor() {
+        let cursor = |lt, byte| ton_watch::Cursor {
+            lt,
+            hash: [byte; 32],
+        };
+        let tip = cursor(20, 2);
+        let retained = TonCursor {
+            newest: Some(tip),
+            tip: Some(tip),
+            older: Some(cursor(10, 1)),
+            catchup: None,
+        };
+        assert!(retained.with_tip(cursor(19, 1)).is_err());
+        assert!(retained.with_tip(cursor(20, 3)).is_err());
+        assert!(retained.with_tip(tip).unwrap().catchup.is_none());
+        let new = cursor(30, 3);
+        let staged = retained.with_tip(new).unwrap();
+        assert_eq!((retained.tip, retained.catchup), (Some(tip), None));
+        assert_eq!((staged.newest, staged.older), (Some(tip), retained.older));
+        assert_eq!((staged.tip, staged.catchup), (Some(new), Some(new)));
+        assert!(staged.with_tip(tip).is_err());
+        assert!(staged.with_tip(cursor(30, 4)).is_err());
+        let next = staged.with_tip(cursor(31, 4)).unwrap();
+        assert_eq!((next.tip, next.catchup), (Some(new), Some(new)));
+    }
+
+    #[test]
+    fn ton_watch_only_moves_its_observed_deadline_for_a_newer_paired_rotation() {
+        use iroha_data_model::sccp::deployment::{
+            SccpCommitteePinV1, SccpTonCodeRefV1, SccpTonDeploymentV1,
+        };
+        use iroha_sccp::light_client::proof::SccpRotationObservationV1;
+        let code = SccpTonCodeRefV1 {
+            hash: [8; 32],
+            depth: 1,
+        };
+        let mut row = Row {
+            revision: 1,
+            deployment: SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                master_account: [1; 32],
+                minter_code: code,
+                wallet_code: code,
+                bucket_code: code,
+            }),
+            generation: 1,
+            until_ms: 100,
+            evm: EvmCursor::default(),
+            ton: TonCursor::default(),
+        };
+        row.observe_ton(ton_watch::Progress::Checkpoint {
+            height: 4,
+            checkpoint_id: [9; 32],
+        });
+        assert_eq!((row.generation, row.until_ms), (1, 100));
+        for (generation, until_ms) in [(3, 300), (2, 200), (3, 333)] {
+            row.observe_ton(ton_watch::Progress::Rotation(SccpRotationObservationV1 {
+                installed: SccpCommitteePinV1 {
+                    generation,
+                    committee_root: [2; 32],
+                    until_ms,
+                    start_height: 5,
+                },
+                checkpoint_id: [9; 32],
+                source_time_ms: 10,
+            }));
+            assert_eq!((row.generation, row.until_ms), (3, 300));
+        }
     }
 }

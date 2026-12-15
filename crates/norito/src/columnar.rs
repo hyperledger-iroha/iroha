@@ -213,7 +213,7 @@ where
     let mut values = Vec::with_capacity(n);
     values.push(value);
     for _ in 1..n {
-        let (encoded, used) = read_varint_u64(&bytes[*off..])?;
+        let (encoded, used) = core::decode_varint_from_slice(&bytes[*off..])?;
         *off += used;
         let next = value.into() + i128::from(zigzag_decode(encoded));
         value = T::try_from(next).map_err(|_| Error::LengthMismatch)?;
@@ -346,15 +346,6 @@ const DESC_U64_BYTES_U32_BOOL: u8 = 0x34;
 const DESC_U64_DELTA_BYTES_U32_BOOL: u8 = 0x74; // +0x40
 const DESC_U64_BYTES_U32DELTA_BOOL: u8 = 0x38; // +0x04
 const DESC_U64_DELTA_BYTES_U32DELTA_BOOL: u8 = 0x78; // +0x40 +0x04
-
-fn pad_to(buf: &mut Vec<u8>, align: usize) {
-    debug_assert!(align.is_power_of_two());
-    let mis = buf.len() & (align - 1);
-    if mis != 0 {
-        let pad = align - mis;
-        buf.extend(std::iter::repeat_n(0u8, pad));
-    }
-}
 
 /// Policy overrides for combo encoders (`(u64, &str, u32, bool)` rows).
 ///
@@ -592,15 +583,7 @@ pub fn materialize_ncb(view: NcbU64StrBoolView<'_>) -> Result<Vec<(u64, String, 
 
 /// Simple heuristic to pick columnar layout over AoS based on row count.
 pub fn should_use_columnar(n: usize) -> bool {
-    if n == 0 {
-        return false;
-    }
-    let heuristics = crate::core::heuristics::get();
-    if n <= heuristics.aos_ncb_small_n {
-        // Small-N path uses two-pass probing; defer to caller to pick the smaller layout.
-        return false;
-    }
-    true
+    n > small_smart_n()
 }
 
 /// Encode rows using either AoS (Vec) or NCB based on a threshold.
@@ -616,10 +599,6 @@ pub fn encode_rows_u64_str_bool_auto(rows: &[(u64, &str, bool)]) -> (u8, Vec<u8>
     }
     (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_str_bool(rows))
 }
-
-// Bring Norito traits into scope for callers (may be unused in AoS ad-hoc paths).
-#[allow(unused_imports)]
-use crate::SerializePayload as _;
 
 /// Tag used to mark AoS encoding inside adaptive payloads.
 pub const ADAPTIVE_TAG_AOS: u8 = 0u8;
@@ -668,21 +647,8 @@ mod telemetry {
     #[inline]
     pub fn record_two_pass(tag: u8, aos_len: usize, ncb_len: usize) {
         PROBES.fetch_add(1, Ordering::Relaxed);
-        match tag {
-            super::ADAPTIVE_TAG_AOS => {
-                AOS_SELECTED.fetch_add(1, Ordering::Relaxed);
-            }
-            super::ADAPTIVE_TAG_NCB => {
-                NCB_SELECTED.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-        let (min, max) = if aos_len < ncb_len {
-            (aos_len, ncb_len)
-        } else {
-            (ncb_len, aos_len)
-        };
-        let saved = max.saturating_sub(min) as u64;
+        record_selection_only(tag);
+        let saved = aos_len.abs_diff(ncb_len) as u64;
         BYTES_SAVED_TOTAL.fetch_add(saved, Ordering::Relaxed);
     }
 
@@ -757,7 +723,7 @@ mod telemetry {
 }
 
 // Simple helper to log two-pass decisions when requested.
-#[cfg(all(feature = "adaptive-telemetry-log", feature = "adaptive-telemetry"))]
+#[cfg(feature = "adaptive-telemetry-log")]
 #[inline]
 fn log_two_pass(kind: &str, tag: u8, aos_len: usize, ncb_len: usize, aos_ns: u64, ncb_ns: u64) {
     let choice = if tag == ADAPTIVE_TAG_NCB || tag == ADAPTIVE_ENUM_TAG_NCB {
@@ -769,25 +735,6 @@ fn log_two_pass(kind: &str, tag: u8, aos_len: usize, ncb_len: usize, aos_ns: u64
         eprintln!(
             "norito.adapt(kind={}): choice={} aos_len={} ncb_len={} aos_ns={} ncb_ns={}",
             kind, choice, aos_len, ncb_len, aos_ns, ncb_ns
-        );
-    }
-}
-
-#[cfg(all(
-    feature = "adaptive-telemetry-log",
-    not(feature = "adaptive-telemetry")
-))]
-#[inline]
-fn log_two_pass(kind: &str, tag: u8, aos_len: usize, ncb_len: usize, _aos_ns: u64, _ncb_ns: u64) {
-    let choice = if tag == ADAPTIVE_TAG_NCB || tag == ADAPTIVE_ENUM_TAG_NCB {
-        "NCB"
-    } else {
-        "AOS"
-    };
-    if crate::debug_trace_enabled() {
-        eprintln!(
-            "norito.adapt(kind={}): choice={} aos_len={} ncb_len={}",
-            kind, choice, aos_len, ncb_len
         );
     }
 }
@@ -824,10 +771,48 @@ fn probe_elapsed(_start: ProbeTimer) -> u64 {
 
 #[inline]
 fn tagged_payload(tag: u8, mut payload: Vec<u8>) -> Vec<u8> {
+    // Reuse exactly sized blocks. A worst-case delta reservation can be
+    // several times the encoded length and should not travel with the result.
+    if payload.capacity() == payload.len() + 1 {
+        payload.insert(0, tag);
+        return payload;
+    }
     let mut out = Vec::with_capacity(1 + payload.len());
     out.push(tag);
     out.append(&mut payload);
     out
+}
+
+fn compare_layouts(
+    kind: &str,
+    start: ProbeTimer,
+    ncb: Vec<u8>,
+    encode_aos: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
+    let ncb_ns = probe_elapsed(start);
+    let timer = probe_start();
+    let aos = encode_aos();
+    finish_two_pass(kind, aos, ncb, probe_elapsed(timer), ncb_ns)
+}
+
+fn select_adaptive(
+    kind: &str,
+    timer: Option<ProbeTimer>,
+    ncb: Option<Vec<u8>>,
+    plain_overflow: bool,
+    encode_aos: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
+    let Some(ncb) = ncb else {
+        return finish_selection(ADAPTIVE_TAG_AOS, encode_aos());
+    };
+    // AoS repeats every name. No need to build a >4 GiB body to compare
+    // against a dictionary block that already fits in u32.
+    if let Some(start) = timer
+        && !(plain_overflow && u32::try_from(ncb.len()).is_ok())
+    {
+        return compare_layouts(kind, start, ncb, encode_aos);
+    }
+    finish_selection(ADAPTIVE_TAG_NCB, ncb)
 }
 
 fn finish_two_pass(_kind: &str, aos: Vec<u8>, ncb: Vec<u8>, _aos_ns: u64, _ncb_ns: u64) -> Vec<u8> {
@@ -965,20 +950,13 @@ pub fn adaptive_metrics_delta_json(
 pub fn encode_rows_u64_str_bool_adaptive(rows: &[(u64, &str, bool)]) -> Vec<u8> {
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
     let plain_len = plain_name_bytes(rows.iter().map(|row| row.1));
-    let Some(ncb) = try_encode_ncb_str(rows, plain_len) else {
-        return finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_str_bool(rows));
-    };
-    if let Some(timer) = timer {
-        // AoS must contain all name bytes, including repeats.
-        if plain_len.is_none() && u32::try_from(ncb.len()).is_ok() {
-            return finish_selection(ADAPTIVE_TAG_NCB, ncb);
-        }
-        let ncb_ns = probe_elapsed(timer);
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_str_bool(rows);
-        return finish_two_pass("u64_str_bool", aos, ncb, probe_elapsed(timer), ncb_ns);
-    }
-    finish_selection(ADAPTIVE_TAG_NCB, ncb)
+    select_adaptive(
+        "u64_str_bool",
+        timer,
+        try_encode_ncb_str(rows, plain_len),
+        plain_len.is_none(),
+        || aos::encode_rows_u64_str_bool(rows),
+    )
 }
 
 /// Decode an adaptive payload produced by
@@ -999,39 +977,12 @@ pub fn decode_rows_u64_str_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, Strin
 }
 
 /// Encode `(u64, Option<&str>, bool)` rows into an NCB payload (auto delta).
+///
+/// # Panics
+/// Panics if the row count, string offsets or body exceed the wire or address limit.
 pub fn encode_ncb_u64_optstr_bool(rows: &[(u64, Option<&str>, bool)]) -> Vec<u8> {
-    let n = rows.len();
-    let use_delta = should_use_id_delta_opt(rows);
-    let values: Vec<Option<&str>> = rows.iter().map(|(_, s, _)| *s).collect();
-    let (col_bytes, _present) = encode_opt_str_column(&values);
-    let bit_bytes = n.div_ceil(8);
-    let estimated = 4 + 1 + n.saturating_mul(8 + 5) + col_bytes.len() + bit_bytes + 32;
-    let mut sink = ByteSink::with_headroom(estimated, 0);
-    sink.write_u32_le(n as u32);
-    sink.write_u8(if use_delta {
-        DESC_U64_DELTA_OPTSTR_BOOL
-    } else {
-        DESC_U64_OPTSTR_BOOL
-    });
-
-    let row_columns = IdFlagRows::OptStr(rows);
-    write_id_column(&mut sink, row_columns, use_delta);
-    sink.write_bytes(&col_bytes);
-    write_flag_column(&mut sink, row_columns);
-    sink.into_inner()
-}
-
-fn should_use_id_delta_opt(rows: &[(u64, Option<&str>, bool)]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
+    try_encode_optional_rows(rows)
+        .expect("NCB row count, string offsets or body exceed the wire or address limit")
 }
 
 pub struct NcbU64OptStrBoolView<'a> {
@@ -1076,38 +1027,11 @@ pub fn view_ncb_u64_optstr_bool(bytes: &[u8]) -> Result<NcbU64OptStrBoolView<'_>
 }
 
 /// Encode `(u64, Option<u32>, bool)` rows into an NCB payload (auto delta).
+///
+/// # Panics
+/// Panics if the row count or body exceed the wire or address limit.
 pub fn encode_ncb_u64_optu32_bool(rows: &[(u64, Option<u32>, bool)]) -> Vec<u8> {
-    let n = rows.len();
-    let use_delta = should_use_id_delta_optu32(rows);
-    let values: Vec<Option<u32>> = rows.iter().map(|(_, v, _)| *v).collect();
-    let (col_bytes, _present) = encode_opt_u32_column(&values);
-    let bit_bytes = n.div_ceil(8);
-    let estimated = 4 + 1 + n.saturating_mul(8 + 5) + col_bytes.len() + bit_bytes + 32;
-    let mut sink = ByteSink::with_headroom(estimated, 0);
-    sink.write_u32_le(n as u32);
-    sink.write_u8(if use_delta {
-        DESC_U64_DELTA_OPTU32_BOOL
-    } else {
-        DESC_U64_OPTU32_BOOL
-    });
-    let row_columns = IdFlagRows::OptU32(rows);
-    write_id_column(&mut sink, row_columns, use_delta);
-    sink.write_bytes(&col_bytes);
-    write_flag_column(&mut sink, row_columns);
-    sink.into_inner()
-}
-
-fn should_use_id_delta_optu32(rows: &[(u64, Option<u32>, bool)]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
+    try_encode_optional_rows(rows).expect("NCB row count or body exceed the wire or address limit")
 }
 
 pub struct NcbU64OptU32BoolView<'a> {
@@ -1152,23 +1076,14 @@ pub fn view_ncb_u64_optu32_bool(bytes: &[u8]) -> Result<NcbU64OptU32BoolView<'_>
 
 /// Adaptive AoS/NCB for `(u64, Option<&str>, bool)`
 pub fn encode_rows_u64_optstr_bool_adaptive(rows: &[(u64, Option<&str>, bool)]) -> Vec<u8> {
-    let small_n = small_smart_n();
-    if rows.len() <= small_n {
-        let timer = probe_start();
-        let ncb = encode_ncb_u64_optstr_bool(rows);
-        let ncb_ns = probe_elapsed(timer);
-
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_optstr_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_optstr_bool", aos, ncb, aos_ns, ncb_ns);
-    }
-    let (tag, payload) = if should_use_columnar(rows.len()) {
-        (ADAPTIVE_TAG_NCB, encode_ncb_u64_optstr_bool(rows))
-    } else {
-        (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_optstr_bool(rows))
-    };
-    finish_selection(tag, payload)
+    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    select_adaptive(
+        "u64_optstr_bool",
+        timer,
+        try_encode_optional_rows(rows),
+        false,
+        || aos::encode_rows_u64_optstr_bool(rows),
+    )
 }
 
 pub fn decode_rows_u64_optstr_bool_adaptive(
@@ -1197,23 +1112,14 @@ pub fn decode_rows_u64_optstr_bool_adaptive(
 
 /// Adaptive AoS/NCB for `(u64, Option<u32>, bool)`
 pub fn encode_rows_u64_optu32_bool_adaptive(rows: &[(u64, Option<u32>, bool)]) -> Vec<u8> {
-    let small_n = small_smart_n();
-    if rows.len() <= small_n {
-        let timer = probe_start();
-        let ncb = encode_ncb_u64_optu32_bool(rows);
-        let ncb_ns = probe_elapsed(timer);
-
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_optu32_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_optu32_bool", aos, ncb, aos_ns, ncb_ns);
-    }
-    let (tag, payload) = if should_use_columnar(rows.len()) {
-        (ADAPTIVE_TAG_NCB, encode_ncb_u64_optu32_bool(rows))
-    } else {
-        (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_optu32_bool(rows))
-    };
-    finish_selection(tag, payload)
+    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    select_adaptive(
+        "u64_optu32_bool",
+        timer,
+        try_encode_optional_rows(rows),
+        false,
+        || aos::encode_rows_u64_optu32_bool(rows),
+    )
 }
 
 pub fn decode_rows_u64_optu32_bool_adaptive(
@@ -1290,7 +1196,7 @@ fn try_encode_ncb_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Option<Vec<u8>>
         && (rows.len() > h.combo_no_delta_small_n_if_empty
             || rows.iter().all(|row| !row.1.is_empty()));
     let delta_bytes = if allow_delta {
-        smaller_delta_column_len(rows.iter().map(|row| i128::from(row.0)), 8)
+        smaller_delta_ids(rows)
     } else {
         None
     };
@@ -1300,19 +1206,15 @@ fn try_encode_ncb_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Option<Vec<u8>>
     let body_len =
         8 + id_bytes.next_multiple_of(4) + 4 * (n + 1) + u64::from(blob_len) + n.div_ceil(8);
     let capacity = isize::try_from(body_len).ok()? as usize;
-    let mut sink = ByteSink::with_headroom(capacity, 0);
-    sink.write_u32_le(count);
-    sink.write_u8(if delta_bytes.is_some() {
+    let desc = if delta_bytes.is_some() {
         DESC_U64_DELTA_BYTES_BOOL
     } else {
         DESC_U64_BYTES_BOOL
+    };
+    let body = write_block(rows, desc, delta_bytes.is_some(), capacity, |sink| {
+        sink.align_to(4);
+        write_offset_blobs(sink, rows.iter().map(|row| row.1));
     });
-    let row_columns = IdFlagRows::Bytes(rows);
-    write_id_column(&mut sink, row_columns, delta_bytes.is_some());
-    sink.align_to(4);
-    write_offset_blobs(&mut sink, rows.iter().map(|row| row.1));
-    write_flag_column(&mut sink, row_columns);
-    let body = sink.into_inner();
     debug_assert_eq!(body.len(), capacity);
     Some(body)
 }
@@ -1338,17 +1240,13 @@ pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, 
 
 pub fn encode_rows_u64_bytes_bool_adaptive(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
-    let Some(ncb) = try_encode_ncb_u64_bytes_bool(rows) else {
-        return finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_bool(rows));
-    };
-    if let Some(timer) = timer {
-        let ncb_ns = probe_elapsed(timer);
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_bytes_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_bytes_bool", aos, ncb, aos_ns, ncb_ns);
-    }
-    finish_selection(ADAPTIVE_TAG_NCB, ncb)
+    select_adaptive(
+        "u64_bytes_bool",
+        timer,
+        try_encode_ncb_u64_bytes_bool(rows),
+        false,
+        || aos::encode_rows_u64_bytes_bool(rows),
+    )
 }
 
 pub fn decode_rows_u64_bytes_bool_adaptive(
@@ -1403,68 +1301,32 @@ pub fn encode_ncb_u64_u32_bool(
     use_id_delta: bool,
     use_u32_delta: bool,
 ) -> Vec<u8> {
-    let n = rows.len();
-    let mut use_id_delta = use_id_delta;
-    if use_id_delta && n >= 2 {
-        let mut prev = rows[0].0 as i128;
-        for &(id, _, _) in rows.iter().skip(1) {
-            let d = (id as i128) - prev;
-            if d < i64::MIN as i128 || d > i64::MAX as i128 {
-                use_id_delta = false;
-                break;
-            }
-            prev = id as i128;
-        }
-    }
+    encode_integer_rows(rows, use_id_delta && id_deltas_fit(rows), use_u32_delta)
+}
+
+fn encode_integer_rows(
+    rows: &[(u64, u32, bool)],
+    use_id_delta: bool,
+    use_u32_delta: bool,
+) -> Vec<u8> {
     let desc = match (use_id_delta, use_u32_delta) {
         (false, false) => DESC_U64_U32_BOOL,
         (true, false) => DESC_U64_DELTA_U32_BOOL,
         (false, true) => DESC_U64_U32DELTA_BOOL,
         (true, true) => DESC_U64_DELTA_U32DELTA_BOOL,
     };
-    let bit_bytes = n.div_ceil(8);
-    let id_estimate = n.saturating_mul(8 + 5);
-    let value_estimate = if use_u32_delta {
-        // Initial value (if any) + varint deltas (at most 5 bytes each)
-        n.saturating_mul(5) + 4
-    } else {
-        n.saturating_mul(4)
-    };
-    let estimated = 4 + 1 + id_estimate + value_estimate + bit_bytes + 32;
-    let mut sink = ByteSink::with_headroom(estimated, 0);
-    sink.write_u32_le(n as u32);
-    sink.write_u8(desc);
-    let row_columns = IdFlagRows::U32(rows);
-    write_id_column(&mut sink, row_columns, use_id_delta);
-    sink.align_to(4);
-    if use_u32_delta && n > 0 {
-        sink.write_u32_le(rows[0].1);
-        let mut prev = rows[0].1 as i64;
-        for &(_, v, _) in rows.iter().skip(1) {
-            let d = (v as i64) - prev;
-            prev = v as i64;
-            sink.write_var_u64(zigzag_encode(d));
-        }
-    } else {
-        for &(_, v, _) in rows {
-            sink.write_u32_le(v);
-        }
-    }
-    write_flag_column(&mut sink, row_columns);
-    sink.into_inner()
+    let capacity = integer_block_capacity(rows.len(), use_id_delta, rows.len(), use_u32_delta);
+    write_block(rows, desc, use_id_delta, capacity, |sink| {
+        write_u32_values(sink, rows.iter().map(|row| row.1), use_u32_delta);
+    })
 }
 
-fn should_use_u32_delta(rows: &[(u64, u32, bool)]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].1), rows.len(), 4);
-    for &(_, v, _) in &rows[1..] {
-        if !delta_size.push(i128::from(v)) {
-            return false;
-        }
-    }
-    true
+// Include the aligned header and flag bytes. Each ZigZag delta needs at
+// most ten bytes for IDs or five for u32 values. Both bases fit those bounds.
+fn integer_block_capacity(n: usize, delta_ids: bool, values: usize, delta_values: bool) -> usize {
+    let id_width = if delta_ids { 10 } else { 8 };
+    let value_width = if delta_values { 5 } else { 4 };
+    8 + (n * id_width).next_multiple_of(4) + values * value_width + n.div_ceil(8)
 }
 
 pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Error> {
@@ -1483,45 +1345,17 @@ pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Erro
 }
 
 pub fn encode_rows_u64_u32_bool_adaptive(rows: &[(u64, u32, bool)]) -> Vec<u8> {
-    let small_n = small_smart_n();
-    if rows.len() <= small_n {
-        let timer = probe_start();
-        let ncb = encode_ncb_u64_u32_bool(
-            rows,
-            should_use_id_delta_u64_only(rows),
-            should_use_u32_delta(rows),
-        );
-        let ncb_ns = probe_elapsed(timer);
-
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_u32_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_u32_bool", aos, ncb, aos_ns, ncb_ns);
-    }
-    let (tag, payload) = if should_use_columnar(rows.len()) {
-        let use_id_delta = should_use_id_delta_u64_only(rows);
-        let use_u32_delta = should_use_u32_delta(rows);
-        (
-            ADAPTIVE_TAG_NCB,
-            encode_ncb_u64_u32_bool(rows, use_id_delta, use_u32_delta),
-        )
-    } else {
-        (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_u32_bool(rows))
-    };
-    finish_selection(tag, payload)
-}
-
-fn should_use_id_delta_u64_only(rows: &[(u64, u32, bool)]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
+    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let delta_ids = smaller_delta_ids(rows).is_some();
+    let delta_values =
+        smaller_delta_column_len(rows.iter().map(|row| i128::from(row.1)), 4).is_some();
+    select_adaptive(
+        "u64_u32_bool",
+        timer,
+        Some(encode_integer_rows(rows, delta_ids, delta_values)),
+        false,
+        || aos::encode_rows_u64_u32_bool(rows),
+    )
 }
 
 pub fn decode_rows_u64_u32_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
@@ -1546,55 +1380,18 @@ pub fn decode_rows_u64_u32_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, u32, 
 // ===== New combo shapes: (u64, &str, u32, bool) and (u64, &[u8], u32, bool) =====
 
 // Heuristics for 4-column combos
-fn should_use_id_delta_str_u32(rows: &[(u64, &str, u32, bool)]) -> bool {
-    let h = crate::core::heuristics::get();
-    if !h.combo_enable_id_delta || rows.len() < h.combo_id_delta_min_rows {
-        return false;
-    }
-    // Keep offsets goldens stable: avoid deltas on tiny inputs with empties
-    if rows.len() <= h.combo_no_delta_small_n_if_empty
-        && rows.iter().any(|(_, s, _, _)| s.is_empty())
-    {
-        return false;
-    }
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
-}
-
-fn should_use_u32_delta_str_u32(rows: &[(u64, &str, u32, bool)]) -> bool {
-    should_use_u32_delta_str_u32_with(rows, crate::core::heuristics::get())
+fn allow_combo_deltas(rows: &[(u64, &str, u32, bool)], h: core::heuristics::Heuristics) -> bool {
+    rows.len() > h.combo_no_delta_small_n_if_empty || rows.iter().all(|row| !row.1.is_empty())
 }
 
 fn should_use_u32_delta_str_u32_with(
     rows: &[(u64, &str, u32, bool)],
     h: crate::core::heuristics::Heuristics,
 ) -> bool {
-    if !h.combo_enable_u32_delta_names || rows.len() < h.combo_u32_delta_min_rows {
-        return false;
-    }
-    if rows.len() <= h.combo_no_delta_small_n_if_empty
-        && rows.iter().any(|(_, s, _, _)| s.is_empty())
-    {
-        return false;
-    }
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].2), rows.len(), 4);
-    for &(_, _, v, _) in &rows[1..] {
-        if !delta_size.push(i128::from(v)) {
-            return false;
-        }
-    }
-    true
+    h.combo_enable_u32_delta_names
+        && rows.len() >= h.combo_u32_delta_min_rows
+        && allow_combo_deltas(rows, h)
+        && smaller_delta_column_len(rows.iter().map(|row| i128::from(row.2)), 4).is_some()
 }
 
 struct NameDictionary<'a> {
@@ -1715,12 +1512,40 @@ fn build_name_dictionary<'a>(
     Some(dict)
 }
 
-impl NameDictionary<'_> {
-    fn write_to(self, sink: &mut ByteSink) {
-        sink.write_u32_le(self.names.len() as u32);
-        write_offset_blobs(sink, self.names.iter().map(|name| name.as_bytes()));
+enum EncodedStrNames<'a> {
+    Offsets(u32),
+    Dictionary(NameDictionary<'a>),
+}
+
+impl<'a> EncodedStrNames<'a> {
+    fn select(dictionary: Option<NameDictionary<'a>>, plain_len: Option<u32>) -> Option<Self> {
+        dictionary
+            .map(Self::Dictionary)
+            .or_else(|| plain_len.map(Self::Offsets))
+    }
+
+    fn byte_len(&self, count: usize) -> u64 {
+        match self {
+            Self::Offsets(len) => 4 * (count as u64 + 1) + u64::from(*len),
+            Self::Dictionary(dict) => {
+                4 * (dict.names.len() as u64 + 2)
+                    + u64::from(dict.blob_len).next_multiple_of(4)
+                    + dict.codes.len() as u64
+            }
+        }
+    }
+
+    fn write_to(self, sink: &mut ByteSink, names: impl Iterator<Item = &'a str> + Clone) {
         sink.align_to(4);
-        sink.write_bytes(&self.codes);
+        match self {
+            Self::Offsets(_) => write_offset_blobs(sink, names.map(str::as_bytes)),
+            Self::Dictionary(dict) => {
+                sink.write_u32_le(dict.names.len() as u32);
+                write_offset_blobs(sink, dict.names.iter().map(|name| name.as_bytes()));
+                sink.align_to(4);
+                sink.write_bytes(&dict.codes);
+            }
+        }
     }
 }
 
@@ -1765,20 +1590,22 @@ fn try_encode_ncb_str_u32(
     plain_blob_len: Option<u32>,
 ) -> Option<Vec<u8>> {
     let n = rows.len();
-    let wire_count = u32::try_from(n).ok()?;
+    u32::try_from(n).ok()?;
     let dictionary = build_dict_str_u32(rows, plain_blob_len, policy.force_dictionary);
+    let h = core::heuristics::get();
     let use_id_delta = match policy.force_id_delta {
-        // Automatic selection already checked representability while sizing
-        // the deltas. An explicit request must also fit the signed wire delta.
-        None => should_use_id_delta_str_u32(rows),
-        Some(true) => rows
-            .windows(2)
-            .all(|pair| i64::try_from(i128::from(pair[1].0) - i128::from(pair[0].0)).is_ok()),
+        None => {
+            h.combo_enable_id_delta
+                && n >= h.combo_id_delta_min_rows
+                && allow_combo_deltas(rows, h)
+                && smaller_delta_ids(rows).is_some()
+        }
+        Some(true) => id_deltas_fit(rows),
         Some(false) => false,
     };
     let use_u32_delta = policy
         .force_u32_delta
-        .unwrap_or_else(|| should_use_u32_delta_str_u32(rows));
+        .unwrap_or_else(|| should_use_u32_delta_str_u32_with(rows, h));
 
     let desc = match (dictionary.is_some(), use_id_delta, use_u32_delta) {
         (false, false, false) => DESC_U64_STR_U32_BOOL,
@@ -1790,45 +1617,14 @@ fn try_encode_ncb_str_u32(
         (false, true, true) => DESC_U64_DELTA_STR_U32DELTA_BOOL,
         (true, true, true) => DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL,
     };
-    let bit_bytes = n.div_ceil(8);
-    let id_estimate = n.saturating_mul(8 + 5);
-    let name_bytes = match &dictionary {
-        Some(dict) => 4 * (dict.names.len() + 2) + dict.blob_len as usize + dict.codes.len(),
-        None => 4 * (n + 1) + plain_blob_len? as usize,
-    };
-    let value_estimate = if use_u32_delta {
-        n.saturating_mul(5) + 4
-    } else {
-        n.saturating_mul(4)
-    };
-    let estimated = 4 + 1 + id_estimate + name_bytes + value_estimate + bit_bytes + 64;
-    let mut sink = ByteSink::with_headroom(estimated, 0);
-    sink.write_u32_le(wire_count);
-    sink.write_u8(desc);
-    let row_columns = IdFlagRows::StrU32(rows);
-    write_id_column(&mut sink, row_columns, use_id_delta);
-    sink.align_to(4);
-    if let Some(dict) = dictionary {
-        dict.write_to(&mut sink);
-    } else {
-        write_offset_blobs(&mut sink, rows.iter().map(|row| row.1.as_bytes()));
-    }
-    sink.align_to(4);
-    if use_u32_delta && n > 0 {
-        sink.write_u32_le(rows[0].2);
-        let mut prev = rows[0].2 as i64;
-        for &(_, _, v, _) in rows.iter().skip(1) {
-            let d = (v as i64) - prev;
-            prev = v as i64;
-            sink.write_var_u64(zigzag_encode(d));
-        }
-    } else {
-        for &(_, _, v, _) in rows {
-            sink.write_u32_le(v);
-        }
-    }
-    write_flag_column(&mut sink, row_columns);
-    Some(sink.into_inner())
+    let names = EncodedStrNames::select(dictionary, plain_blob_len)?;
+    let base = integer_block_capacity(n, use_id_delta, n, use_u32_delta);
+    let capacity =
+        isize::try_from(base as u64 + names.byte_len(n).next_multiple_of(4)).ok()? as usize;
+    Some(write_block(rows, desc, use_id_delta, capacity, |sink| {
+        names.write_to(sink, rows.iter().map(|row| row.1));
+        write_u32_values(sink, rows.iter().map(|row| row.2), use_u32_delta);
+    }))
 }
 
 pub struct NcbU64StrU32BoolView<'a> {
@@ -1896,26 +1692,14 @@ pub fn view_ncb_u64_str_u32_bool(bytes: &[u8]) -> Result<NcbU64StrU32BoolView<'_
 
 pub fn encode_rows_u64_str_u32_bool_adaptive(rows: &[(u64, &str, u32, bool)]) -> Vec<u8> {
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
-    let plain_blob_len = combo_plain_blob_len(rows);
-    let Some(ncb) = try_encode_ncb_str_u32(rows, ComboPolicy::default(), plain_blob_len) else {
-        // AoS has individual u64 lengths and no u32 offset table.
-        let payload = aos::encode_rows_u64_str_u32_bool(rows);
-        return finish_selection(ADAPTIVE_TAG_AOS, payload);
-    };
-    if let Some(timer) = timer {
-        // The AoS body contains every name verbatim. A dictionary block that
-        // fits u32 already beats an overflowing plain name blob.
-        if plain_blob_len.is_none() && u32::try_from(ncb.len()).is_ok() {
-            return finish_selection(ADAPTIVE_TAG_NCB, ncb);
-        }
-        let ncb_ns = probe_elapsed(timer);
-
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_str_u32_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_str_u32_bool", aos, ncb, aos_ns, ncb_ns);
-    }
-    finish_selection(ADAPTIVE_TAG_NCB, ncb)
+    let plain_len = combo_plain_blob_len(rows);
+    select_adaptive(
+        "u64_str_u32_bool",
+        timer,
+        try_encode_ncb_str_u32(rows, ComboPolicy::default(), plain_len),
+        plain_len.is_none(),
+        || aos::encode_rows_u64_str_u32_bool(rows),
+    )
 }
 
 pub fn decode_rows_u64_str_u32_bool_adaptive(
@@ -1999,7 +1783,7 @@ impl BytesU32Columns {
             || rows.iter().all(|row| !row.1.is_empty());
         let id_bytes =
             if allow_deltas && h.combo_enable_id_delta && rows.len() >= h.combo_id_delta_min_rows {
-                smaller_delta_column_len(rows.iter().map(|row| i128::from(row.0)), 8)
+                smaller_delta_ids(rows)
             } else {
                 None
             };
@@ -2068,27 +1852,11 @@ impl BytesU32Columns {
             (false, true) => DESC_U64_BYTES_U32DELTA_BOOL,
             (true, true) => DESC_U64_DELTA_BYTES_U32DELTA_BOOL,
         };
-        let mut sink = ByteSink::with_headroom(self.body_len, 0);
-        sink.write_u32_le(self.count);
-        sink.write_u8(desc);
-        let columns = IdFlagRows::BytesU32(rows);
-        write_id_column(&mut sink, columns, self.delta_ids);
-        sink.align_to(4);
-        write_offset_blobs(&mut sink, rows.iter().map(|row| row.1));
-        sink.align_to(4);
-        if self.delta_values {
-            sink.write_u32_le(rows[0].2);
-            for pair in rows.windows(2) {
-                let delta = i64::from(pair[1].2) - i64::from(pair[0].2);
-                sink.write_var_u64(zigzag_encode(delta));
-            }
-        } else {
-            for row in rows {
-                sink.write_u32_le(row.2);
-            }
-        }
-        write_flag_column(&mut sink, columns);
-        let body = sink.into_inner();
+        let body = write_block(rows, desc, self.delta_ids, self.body_len, |sink| {
+            sink.align_to(4);
+            write_offset_blobs(sink, rows.iter().map(|row| row.1));
+            write_u32_values(sink, rows.iter().map(|row| row.2), self.delta_values);
+        });
         debug_assert_eq!(body.len(), self.body_len);
         body
     }
@@ -2141,12 +1909,9 @@ pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)])
         return finish_selection(ADAPTIVE_TAG_AOS, aos::encode_rows_u64_bytes_u32_bool(rows));
     };
     if let Some(timer) = timer {
-        let ncb = columns.encode(rows);
-        let ncb_ns = probe_elapsed(timer);
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_bytes_u32_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_bytes_u32_bool", aos, ncb, aos_ns, ncb_ns);
+        return compare_layouts("u64_bytes_u32_bool", timer, columns.encode(rows), || {
+            aos::encode_rows_u64_bytes_u32_bool(rows)
+        });
     }
     let flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
     if let Some(capacity) = columns.smaller_aos_capacity(rows, flags) {
@@ -2458,7 +2223,7 @@ pub enum RowEnumOwned {
 /// Encode `(u64, enum{Name(String)|Code(u32)}, bool)` rows using an adaptive payload.
 /// Rows are provided with borrowed enum payloads.
 pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
-    let use_delta_ids = should_use_id_delta_enum(rows);
+    let use_delta_ids = smaller_delta_ids(rows).is_some();
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
     let Some((ncb, plain_blob_len)) = try_encode_enum_columns(rows, use_delta_ids, None, None)
     else {
@@ -2469,11 +2234,9 @@ pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) 
         if plain_blob_len.is_none() && u32::try_from(ncb.len()).is_ok() {
             return tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb);
         }
-        let ncb_ns = probe_elapsed(timer);
-        let timer = probe_start();
-        let aos = aos::encode_rows_u64_enum_bool(rows);
-        let aos_ns = probe_elapsed(timer);
-        return finish_two_pass("u64_enum_bool", aos, ncb, aos_ns, ncb_ns);
+        return compare_layouts("u64_enum_bool", timer, ncb, || {
+            aos::encode_rows_u64_enum_bool(rows)
+        });
     }
     tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb)
 }
@@ -2512,6 +2275,61 @@ pub fn decode_rows_u64_enum_bool_adaptive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_tag_reuses_planned_space_without_retaining_excess_capacity() {
+        for capacity in [3, 4, 1024] {
+            let mut body = Vec::with_capacity(capacity);
+            body.extend_from_slice(&[2, 3, 4]);
+            let start = body.as_ptr();
+            let tagged = tagged_payload(ADAPTIVE_TAG_NCB, body);
+            assert_eq!(tagged, [ADAPTIVE_TAG_NCB, 2, 3, 4]);
+            assert_eq!(tagged.capacity(), tagged.len());
+            if capacity == 4 {
+                assert_eq!(tagged.as_ptr(), start);
+            }
+        }
+    }
+
+    #[test]
+    fn optional_string_offsets_are_checked_before_copying() {
+        let field = "a".repeat(1 << 16);
+        let rows = vec![(0, Some(field.as_str()), false); 1 << 16];
+        assert!(try_encode_optional_rows(&rows).is_none());
+        // A final field one byte shorter puts the last offset exactly at u32::MAX.
+        let values = std::iter::repeat_n(field.as_str(), rows.len() - 1).chain([&field[1..]]);
+        assert_eq!(
+            <&str>::dense_size(values),
+            Some((
+                rows.len(),
+                u64::from(u32::MAX) + 4 * (rows.len() as u64 + 1)
+            ))
+        );
+    }
+
+    #[test]
+    fn forced_id_deltas_respect_both_signed_limits() {
+        let high = 1_u64 << 63;
+        for (first, second, fits) in [
+            (0, high - 1, true),
+            (0, high, false),
+            (high, 0, true),
+            (high + 1, 0, false),
+            (high - 1, high, true),
+        ] {
+            let rows = [(first, 0, false), (second, u32::MAX, true)];
+            let body = encode_ncb_u64_u32_bool(&rows, true, true);
+            let expected = if fits {
+                DESC_U64_DELTA_U32DELTA_BOOL
+            } else {
+                DESC_U64_U32DELTA_BOOL
+            };
+            assert_eq!(body[4], expected);
+            let view = view_ncb_u64_u32_bool(&body).unwrap();
+            assert_eq!((view.id(0), view.id(1)), (first, second));
+            assert_eq!(view.val(1), u32::MAX);
+        }
+    }
 
     #[test]
     fn byte_columns_reject_overflowing_offsets_before_copying_payloads() {
@@ -2758,20 +2576,6 @@ mod tests {
     include!("columnar_adaptive_test.rs");
 }
 
-#[inline]
-fn should_use_id_delta_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut delta_size = DeltaSizeTracker::new(i128::from(rows[0].0), rows.len(), 8);
-    for &(id, _, _) in &rows[1..] {
-        if !delta_size.push(i128::from(id)) {
-            return false;
-        }
-    }
-    true
-}
-
 fn should_use_code_delta_enum(codes: &[u32]) -> bool {
     let Some((_, tail)) = codes.split_first() else {
         return false;
@@ -2786,7 +2590,7 @@ fn should_use_code_delta_enum(codes: &[u32]) -> bool {
             .zip(next)
             .map(|(&a, &b)| {
                 let delta = i64::from(b) - i64::from(a);
-                crate::core::varint_encoded_len_u64(zigzag_encode(delta)) as i64
+                crate::core::varint_encoded_len(zigzag_encode(delta)) as i64
             })
             .sum();
         let count = next.len() as i64;
@@ -2834,32 +2638,6 @@ fn zigzag_encode(x: i64) -> u64 {
 #[inline]
 fn zigzag_decode(u: u64) -> i64 {
     ((u >> 1) as i64) ^ (-((u & 1) as i64))
-}
-
-fn read_varint_u64(bytes: &[u8]) -> Result<(u64, usize), Error> {
-    let mut shift = 0u32;
-    let mut value: u64 = 0;
-    let mut i = 0usize;
-    loop {
-        let b = *bytes.get(i).ok_or_else(|| Error::LengthMismatch)?;
-        i += 1;
-        let payload = (b & 0x7f) as u64;
-        if shift == 63 && payload > 1 {
-            return Err(Error::LengthMismatch);
-        }
-        value |= payload << shift;
-        if (b & 0x80) == 0 {
-            if i != crate::core::varint_encoded_len_u64(value) {
-                return Err(Error::LengthMismatch);
-            }
-            break;
-        }
-        shift += 7;
-        if shift >= 70 {
-            return Err(Error::LengthMismatch);
-        }
-    }
-    Ok((value, i))
 }
 
 /// A lightweight row reference over the NCB view.
@@ -3468,30 +3246,25 @@ pub fn encode_ncb_u64_str_bool_delta(rows: &[(u64, &str, bool)]) -> Vec<u8> {
 
 // Includes the base ID and padding before the following u32 offset table.
 fn str_delta_id_bytes(rows: &[(u64, &str, bool)]) -> Option<usize> {
-    smaller_delta_column_len(rows.iter().map(|row| i128::from(row.0)), 8)
-        .map(|len| len.next_multiple_of(4))
+    smaller_delta_ids(rows).map(|len| len.next_multiple_of(4))
 }
 
 fn smaller_delta_column_len(
     mut values: impl ExactSizeIterator<Item = i128>,
     width: usize,
 ) -> Option<usize> {
-    let count = values.len();
-    if count < 2 {
-        return None;
-    }
-    let mut tracker = DeltaSizeTracker::new(values.next()?, count, width);
+    let fixed_bytes = width.checked_mul(values.len())?;
+    let mut previous = values.next()?;
+    let mut bytes = width;
     for value in values {
-        if !tracker.push(value) {
+        let delta = i64::try_from(value - previous).ok()?;
+        bytes += core::varint_encoded_len(zigzag_encode(delta));
+        if bytes >= fixed_bytes {
             return None;
         }
+        previous = value;
     }
-    Some(width + tracker.encoded_bytes)
-}
-
-enum EncodedStrNames<'a> {
-    Offsets(u32),
-    Dictionary(NameDictionary<'a>),
+    (bytes < fixed_bytes).then_some(bytes)
 }
 
 fn write_str_columns(
@@ -3500,164 +3273,122 @@ fn write_str_columns(
     names: EncodedStrNames<'_>,
 ) -> Option<Vec<u8>> {
     let n = u32::try_from(rows.len()).ok()?;
-    let (desc, name_bytes) = match &names {
-        EncodedStrNames::Dictionary(dict) => (
-            DESC_U64_DICT_STR_BOOL,
-            4 * (dict.names.len() as u64 + 2)
-                + u64::from(dict.blob_len).next_multiple_of(4)
-                + dict.codes.len() as u64,
-        ),
-        EncodedStrNames::Offsets(len) => (
-            if delta_bytes.is_some() {
-                DESC_U64_DELTA_STR_BOOL
-            } else {
-                DESC_U64_STR_BOOL
-            },
-            4 * (u64::from(n) + 1) + u64::from(*len),
-        ),
+    let desc = match &names {
+        EncodedStrNames::Dictionary(_) => DESC_U64_DICT_STR_BOOL,
+        EncodedStrNames::Offsets(_) if delta_bytes.is_some() => DESC_U64_DELTA_STR_BOOL,
+        EncodedStrNames::Offsets(_) => DESC_U64_STR_BOOL,
     };
     let id_bytes = delta_bytes.map_or(8 * u64::from(n), |bytes| bytes as u64);
-    let capacity = usize::try_from(8 + id_bytes + name_bytes + u64::from(n.div_ceil(8))).ok()?;
-    let mut sink = ByteSink::with_headroom(capacity, 0);
-    sink.write_u32_le(n);
-    sink.write_u8(desc);
-    let row_columns = IdFlagRows::Str(rows);
-    write_id_column(&mut sink, row_columns, delta_bytes.is_some());
-    sink.align_to(4);
-    match names {
-        EncodedStrNames::Dictionary(dict) => dict.write_to(&mut sink),
-        EncodedStrNames::Offsets(_) => {
-            write_offset_blobs(&mut sink, rows.iter().map(|row| row.1.as_bytes()))
-        }
-    }
-    write_flag_column(&mut sink, row_columns);
-    let bytes = sink.into_inner();
+    let body_len = 8 + id_bytes + names.byte_len(rows.len()) + u64::from(n.div_ceil(8));
+    let capacity = isize::try_from(body_len).ok()? as usize;
+    let bytes = write_block(rows, desc, delta_bytes.is_some(), capacity, |sink| {
+        names.write_to(sink, rows.iter().map(|row| row.1));
+    });
     debug_assert_eq!(bytes.len(), capacity);
     Some(bytes)
 }
 
-struct DeltaSizeTracker {
-    previous: i128,
-    encoded_bytes: usize,
-    fixed_bytes: usize,
+// Both row shapes start with the ID and end with the flag. The columns
+// between them have their own layout and alignment rules.
+trait ColumnRow {
+    fn id(&self) -> u64;
+    fn flag(&self) -> bool;
 }
 
-#[derive(Clone, Copy)]
-enum IdFlagRows<'rows, 'payload> {
-    Str(&'rows [(u64, &'payload str, bool)]),
-    OptStr(&'rows [(u64, Option<&'payload str>, bool)]),
-    OptU32(&'rows [(u64, Option<u32>, bool)]),
-    Bytes(&'rows [(u64, &'payload [u8], bool)]),
-    U32(&'rows [(u64, u32, bool)]),
-    StrU32(&'rows [(u64, &'payload str, u32, bool)]),
-    BytesU32(&'rows [(u64, &'payload [u8], u32, bool)]),
-    Enum(&'rows [(u64, EnumBorrow<'payload>, bool)]),
-}
-
-impl IdFlagRows<'_, '_> {
-    #[inline(always)]
-    fn len(self) -> usize {
-        match self {
-            Self::Str(rows) => rows.len(),
-            Self::OptStr(rows) => rows.len(),
-            Self::OptU32(rows) => rows.len(),
-            Self::Bytes(rows) => rows.len(),
-            Self::U32(rows) => rows.len(),
-            Self::StrU32(rows) => rows.len(),
-            Self::BytesU32(rows) => rows.len(),
-            Self::Enum(rows) => rows.len(),
-        }
+impl<T> ColumnRow for (u64, T, bool) {
+    fn id(&self) -> u64 {
+        self.0
     }
-
-    #[inline(always)]
-    fn id(self, index: usize) -> u64 {
-        match self {
-            Self::Str(rows) => rows[index].0,
-            Self::OptStr(rows) => rows[index].0,
-            Self::OptU32(rows) => rows[index].0,
-            Self::Bytes(rows) => rows[index].0,
-            Self::U32(rows) => rows[index].0,
-            Self::StrU32(rows) => rows[index].0,
-            Self::BytesU32(rows) => rows[index].0,
-            Self::Enum(rows) => rows[index].0,
-        }
-    }
-
-    #[inline(always)]
-    fn flag(self, index: usize) -> bool {
-        match self {
-            Self::Str(rows) => rows[index].2,
-            Self::OptStr(rows) => rows[index].2,
-            Self::OptU32(rows) => rows[index].2,
-            Self::Bytes(rows) => rows[index].2,
-            Self::U32(rows) => rows[index].2,
-            Self::StrU32(rows) => rows[index].3,
-            Self::BytesU32(rows) => rows[index].3,
-            Self::Enum(rows) => rows[index].2,
-        }
+    fn flag(&self) -> bool {
+        self.2
     }
 }
 
-#[inline(always)]
-fn write_id_column(sink: &mut ByteSink, rows: IdFlagRows<'_, '_>, delta: bool) {
-    let n = rows.len();
+impl<T> ColumnRow for (u64, T, u32, bool) {
+    fn id(&self) -> u64 {
+        self.0
+    }
+    fn flag(&self) -> bool {
+        self.3
+    }
+}
+
+// A forced delta column still needs a signed difference for every pair.
+fn id_deltas_fit(rows: &[impl ColumnRow]) -> bool {
+    rows.windows(2)
+        .all(|pair| i64::try_from(i128::from(pair[1].id()) - i128::from(pair[0].id())).is_ok())
+}
+
+fn smaller_delta_ids(rows: &[impl ColumnRow]) -> Option<usize> {
+    smaller_delta_column_len(rows.iter().map(|row| i128::from(row.id())), 8)
+}
+
+fn write_block(
+    rows: &[impl ColumnRow],
+    descriptor: u8,
+    delta_ids: bool,
+    capacity: usize,
+    write_columns: impl FnOnce(&mut ByteSink),
+) -> Vec<u8> {
+    let count = u32::try_from(rows.len()).expect("NCB row count exceeds u32");
+    // Leave room for the adaptive tag so selecting NCB can reuse this allocation.
+    let mut sink = ByteSink::with_capacity(capacity + usize::from(capacity < isize::MAX as usize));
+    sink.write_u32_le(count);
+    sink.write_u8(descriptor);
     sink.align_to(8);
-    if delta && n > 0 {
-        let first = rows.id(0);
-        sink.write_u64_le(first);
-        let mut previous = i128::from(first);
-        for index in 1..n {
-            let id = rows.id(index);
-            let difference = i128::from(id) - previous;
-            previous = i128::from(id);
-            let delta = if difference < i128::from(i64::MIN) || difference > i128::from(i64::MAX) {
-                0
-            } else {
-                difference as i64
-            };
+    if delta_ids && let Some((first, rest)) = rows.split_first() {
+        sink.write_u64_le(first.id());
+        let mut previous = i128::from(first.id());
+        for row in rest {
+            let id = i128::from(row.id());
+            let delta = i64::try_from(id - previous).expect("checked NCB ID delta");
             sink.write_var_u64(zigzag_encode(delta));
+            previous = id;
         }
     } else {
-        for index in 0..n {
-            sink.write_u64_le(rows.id(index));
+        for row in rows {
+            sink.write_u64_le(row.id());
         }
+    }
+    write_columns(&mut sink);
+    write_bitmap(&mut sink, rows.iter().map(ColumnRow::flag));
+    let body = sink.into_inner();
+    debug_assert!(body.len() <= capacity);
+    body
+}
+
+// Pack directly into the destination. The unused high bits of the final
+// byte stay zero for both flags and optional-field presence.
+fn write_bitmap(sink: &mut ByteSink, bits: impl ExactSizeIterator<Item = bool>) {
+    let partial = !bits.len().is_multiple_of(8);
+    let mut byte = 0;
+    for (i, bit) in bits.enumerate() {
+        byte |= u8::from(bit) << (i % 8);
+        if i % 8 == 7 {
+            sink.write_u8(byte);
+            byte = 0;
+        }
+    }
+    if partial {
+        sink.write_u8(byte);
     }
 }
 
-#[inline(always)]
-fn write_flag_column(sink: &mut ByteSink, rows: IdFlagRows<'_, '_>) {
-    let n = rows.len();
-    let mut bits = vec![0; n.div_ceil(8)];
-    for index in 0..n {
-        if rows.flag(index) {
-            bits[index / 8] |= 1 << (index % 8);
+fn write_u32_values(sink: &mut ByteSink, mut values: impl Iterator<Item = u32>, delta: bool) {
+    sink.align_to(4);
+    if delta {
+        let Some(first) = values.next() else { return };
+        sink.write_u32_le(first);
+        let mut previous = i64::from(first);
+        for value in values {
+            let current = i64::from(value);
+            sink.write_var_u64(zigzag_encode(current - previous));
+            previous = current;
         }
-    }
-    sink.write_bytes(&bits);
-}
-
-impl DeltaSizeTracker {
-    #[inline]
-    fn new(first: i128, rows: usize, bytes_per_delta: usize) -> Self {
-        Self {
-            previous: first,
-            encoded_bytes: 0,
-            fixed_bytes: bytes_per_delta.saturating_mul(rows.saturating_sub(1)),
+    } else {
+        for value in values {
+            sink.write_u32_le(value);
         }
-    }
-
-    #[inline]
-    fn push(&mut self, value: i128) -> bool {
-        let delta = value - self.previous;
-        if delta < i128::from(i64::MIN) || delta > i128::from(i64::MAX) {
-            return false;
-        }
-        self.encoded_bytes += crate::core::varint_encoded_len_u64(zigzag_encode(delta as i64));
-        if self.encoded_bytes >= self.fixed_bytes {
-            return false;
-        }
-        self.previous = value;
-        true
     }
 }
 
@@ -3751,40 +3482,97 @@ impl<'a> OptStrColView<'a> {
     }
 }
 
-/// Encode an optional string column into presence bitset + dense offsets/blob.
-/// Returns the encoded bytes and the count of present rows.
-pub fn encode_opt_str_column(values: &[Option<&str>]) -> (Vec<u8>, usize) {
-    let n = values.len();
-    let mut buf = Vec::new();
-    // Presence bitset
-    let bit_bytes = n.div_ceil(8);
-    let start = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, bit_bytes));
-    let mut present = 0usize;
-    for (i, v) in values.iter().enumerate() {
-        if v.is_some() {
-            buf[start + (i / 8)] |= 1u8 << (i % 8);
-            present += 1;
+// Optional columns use the same encoding on their own and after an ID column.
+// The bitmap padding is relative to the column, even after unaligned deltas.
+trait OptionalValue: Copy {
+    const FIXED_IDS: u8;
+    const DELTA_IDS: u8;
+    fn dense_size(values: impl Iterator<Item = Self>) -> Option<(usize, u64)>;
+    fn write_dense(sink: &mut ByteSink, values: impl Iterator<Item = Self> + Clone);
+}
+
+impl OptionalValue for &str {
+    const FIXED_IDS: u8 = DESC_U64_OPTSTR_BOOL;
+    const DELTA_IDS: u8 = DESC_U64_DELTA_OPTSTR_BOOL;
+
+    fn dense_size(values: impl Iterator<Item = Self>) -> Option<(usize, u64)> {
+        let mut count = 0;
+        let blob = plain_name_bytes(values.inspect(|_| count += 1))?;
+        Some((count, 4 * (count as u64 + 1) + u64::from(blob)))
+    }
+
+    fn write_dense(sink: &mut ByteSink, values: impl Iterator<Item = Self> + Clone) {
+        write_offset_blobs(sink, values.map(str::as_bytes));
+    }
+}
+
+impl OptionalValue for u32 {
+    const FIXED_IDS: u8 = DESC_U64_OPTU32_BOOL;
+    const DELTA_IDS: u8 = DESC_U64_DELTA_OPTU32_BOOL;
+
+    fn dense_size(values: impl Iterator<Item = Self>) -> Option<(usize, u64)> {
+        let count = values.count();
+        Some((count, 4 * count as u64))
+    }
+
+    fn write_dense(sink: &mut ByteSink, values: impl Iterator<Item = Self> + Clone) {
+        for value in values {
+            sink.write_u32_le(value);
         }
     }
-    // Offsets + data for present values (aligned to 4)
-    pad_to(&mut buf, 4);
-    let offs_base = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, 4 * (present + 1)));
-    let mut acc = 0u32;
-    let mut offs = Vec::with_capacity(present + 1);
-    offs.push(0);
-    for v in values.iter().filter_map(|o| o.as_ref().copied()) {
-        let b = v.as_bytes();
-        acc = acc.wrapping_add(b.len() as u32);
-        offs.push(acc);
-        buf.extend_from_slice(b);
-    }
-    for (i, vv) in offs.iter().enumerate() {
-        let p = offs_base + i * 4;
-        buf[p..p + 4].copy_from_slice(&vv.to_le_bytes());
-    }
-    (buf, present)
+}
+
+fn write_optional<T: OptionalValue>(
+    sink: &mut ByteSink,
+    values: impl ExactSizeIterator<Item = Option<T>> + Clone,
+) {
+    let bytes = values.len().div_ceil(8);
+    write_bitmap(sink, values.clone().map(|v| v.is_some()));
+    sink.write_bytes(&[0; 3][..bytes.next_multiple_of(4) - bytes]);
+    T::write_dense(sink, values.flatten());
+}
+
+fn encode_optional_column<T: OptionalValue>(values: &[Option<T>]) -> (Vec<u8>, usize) {
+    let (present, dense) = T::dense_size(values.iter().copied().flatten())
+        .expect("optional string offsets exceed u32");
+    let bytes = values.len().div_ceil(8).next_multiple_of(4) as u64 + dense;
+    let capacity = isize::try_from(bytes).expect("optional column exceeds address limit") as usize;
+    let mut sink = ByteSink::with_capacity(capacity);
+    write_optional(&mut sink, values.iter().copied());
+    (sink.into_inner(), present)
+}
+
+fn try_encode_optional_rows<T: OptionalValue>(rows: &[(u64, Option<T>, bool)]) -> Option<Vec<u8>> {
+    let n = u64::from(u32::try_from(rows.len()).ok()?);
+    let values = rows.iter().map(|row| row.1);
+    let (_, dense) = T::dense_size(values.clone().flatten())?;
+    let (descriptor, ids) = match smaller_delta_ids(rows) {
+        Some(len) => (T::DELTA_IDS, len as u64),
+        None => (T::FIXED_IDS, 8 * n),
+    };
+    let flags = n.div_ceil(8);
+    let bytes = 8 + ids + flags.next_multiple_of(4) + dense + flags;
+    let capacity = isize::try_from(bytes).ok()? as usize;
+    let body = write_block(
+        rows,
+        descriptor,
+        descriptor == T::DELTA_IDS,
+        capacity,
+        |sink| {
+            write_optional(sink, values);
+        },
+    );
+    debug_assert_eq!(body.len(), capacity);
+    Some(body)
+}
+
+/// Encode an optional string column into presence bitset + dense offsets/blob.
+/// Returns the encoded bytes and the count of present rows.
+///
+/// # Panics
+/// Panics if the combined string bytes exceed the u32 offset limit.
+pub fn encode_opt_str_column(values: &[Option<&str>]) -> (Vec<u8>, usize) {
+    encode_optional_column(values)
 }
 
 /// Construct a borrowed optional string column view from `bytes`.
@@ -3832,23 +3620,7 @@ fn take_optional_values<'a>(
 
 /// Encode an optional u32 column: [bitset ceil(n/8)] [pad→4] [u32; present]
 pub fn encode_opt_u32_column(values: &[Option<u32>]) -> (Vec<u8>, usize) {
-    let n = values.len();
-    let mut buf = Vec::new();
-    let bit_bytes = n.div_ceil(8);
-    let start = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, bit_bytes));
-    let mut present = 0usize;
-    for (i, v) in values.iter().enumerate() {
-        if v.is_some() {
-            buf[start + (i / 8)] |= 1u8 << (i % 8);
-            present += 1;
-        }
-    }
-    pad_to(&mut buf, 4);
-    for v in values.iter().filter_map(|o| *o) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    (buf, present)
+    encode_optional_column(values)
 }
 
 /// View an optional u32 column from bytes and logical row count.
@@ -4377,10 +4149,7 @@ pub fn encode_ncb_u64_enum_bool(
     use_name_dict: bool,
     use_code_delta: bool,
 ) -> Vec<u8> {
-    let use_delta_ids = use_delta_ids
-        && rows
-            .windows(2)
-            .all(|pair| i64::try_from(i128::from(pair[1].0) - i128::from(pair[0].0)).is_ok());
+    let use_delta_ids = use_delta_ids && id_deltas_fit(rows);
     try_encode_enum_columns(
         rows,
         use_delta_ids,
@@ -4398,26 +4167,23 @@ fn try_encode_enum_columns(
     force_code_delta: Option<bool>,
 ) -> Option<(Vec<u8>, Option<u32>)> {
     let n = rows.len();
-    let row_count = u32::try_from(n).ok()?;
-    let mut names = Vec::new();
-    let mut codes = Vec::new();
-    let mut tags = Vec::with_capacity(n);
-    let mut name_bytes = 0u64;
+    u32::try_from(n).ok()?;
+    // Size both dense columns before collecting either. A block of only
+    // names or only codes then needs no buffer for the absent variant.
+    let name_count = rows
+        .iter()
+        .filter(|row| matches!(row.1, EnumBorrow::Name(_)))
+        .count();
+    let mut names = Vec::with_capacity(name_count);
+    let mut codes = Vec::with_capacity(n - name_count);
     for (_, variant, _) in rows {
         match variant {
-            EnumBorrow::Name(name) => {
-                tags.push(TAG_NAME);
-                names.push(*name);
-                name_bytes = name_bytes.saturating_add(name.len() as u64);
-            }
-            EnumBorrow::Code(code) => {
-                tags.push(TAG_CODE);
-                codes.push(*code);
-            }
+            EnumBorrow::Name(name) => names.push(*name),
+            EnumBorrow::Code(code) => codes.push(*code),
         }
     }
     let use_code_delta = force_code_delta.unwrap_or_else(|| should_use_code_delta_enum(&codes));
-    let plain_blob_len = u32::try_from(name_bytes).ok();
+    let plain_blob_len = plain_name_bytes(names.iter().copied());
     let dictionary = if force_name_dict == Some(false) {
         None
     } else {
@@ -4426,12 +4192,6 @@ fn try_encode_enum_columns(
             .map(|len| len.div_ceil(4) as usize);
         build_name_dictionary(names.iter().copied(), 0, limit)
     };
-    let blob_bytes = dictionary
-        .as_ref()
-        .map(|dict| dict.blob_len)
-        .or(plain_blob_len)? as usize;
-    let mut sink = ByteSink::with_headroom(4 + 1 + n * (8 + 1 + 4) + blob_bytes + 64, 0);
-    sink.write_u32_le(row_count);
     let desc = match (use_delta_ids, dictionary.is_some(), use_code_delta) {
         (false, false, false) => DESC_U64_ENUM_BOOL,
         (true, false, false) => DESC_U64_DELTA_ENUM_BOOL,
@@ -4442,48 +4202,34 @@ fn try_encode_enum_columns(
         (false, true, true) => DESC_U64_ENUM_BOOL_DICT_CODEDELTA,
         (true, true, true) => DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA,
     };
-    sink.write_u8(desc);
-
-    let row_columns = IdFlagRows::Enum(rows);
-    write_id_column(&mut sink, row_columns, use_delta_ids);
-
-    sink.write_bytes(&tags);
-    sink.align_to(4);
-    if let Some(dict) = dictionary {
-        dict.write_to(&mut sink);
-    } else {
-        write_offset_blobs(&mut sink, names.iter().map(|name| name.as_bytes()));
-    }
-
-    // codes subcolumn
-    sink.align_to(4);
-    if use_code_delta && !codes.is_empty() {
-        // Base + varint zigzag deltas
-        let base = codes[0] as i64;
-        sink.write_u32_le(codes[0]);
-        let mut prev = base;
-        for &c in &codes[1..] {
-            let d = (c as i64) - prev;
-            prev = c as i64;
-            let encoded = zigzag_encode(d);
-            if encoded < 0x80 {
-                sink.write_u8(encoded as u8);
-            } else {
-                sink.write_var_u64(encoded);
+    let name_column = EncodedStrNames::select(dictionary, plain_blob_len)?;
+    let base = integer_block_capacity(n, use_delta_ids, codes.len(), use_code_delta);
+    let tags = (n as u64).next_multiple_of(4);
+    let capacity =
+        isize::try_from(base as u64 + tags + name_column.byte_len(name_count).next_multiple_of(4))
+            .ok()? as usize;
+    let body = write_block(rows, desc, use_delta_ids, capacity, |sink| {
+        for (_, variant, _) in rows {
+            sink.write_u8(match variant {
+                EnumBorrow::Name(_) => TAG_NAME,
+                EnumBorrow::Code(_) => TAG_CODE,
+            });
+        }
+        name_column.write_to(sink, names.into_iter());
+        if use_code_delta {
+            write_u32_values(sink, codes.iter().copied(), true);
+        } else {
+            sink.align_to(4);
+            let (blocks, tail) = codes.as_chunks::<32>();
+            for block in blocks {
+                sink.write_bytes(block.map(u32::to_le_bytes).as_flattened());
+            }
+            for &v in tail {
+                sink.write_u32_le(v);
             }
         }
-    } else {
-        let (blocks, tail) = codes.as_chunks::<32>();
-        for block in blocks {
-            sink.write_bytes(block.map(u32::to_le_bytes).as_flattened());
-        }
-        for &v in tail {
-            sink.write_u32_le(v);
-        }
-    }
-
-    write_flag_column(&mut sink, row_columns);
-    Some((sink.into_inner(), plain_blob_len))
+    });
+    Some((body, plain_blob_len))
 }
 
 /// Parse a byte slice into an enum NCB view.

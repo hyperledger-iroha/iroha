@@ -623,9 +623,7 @@ impl GlobalControl {
         })
     }
 
-    fn fund(&self, network: &Network) -> Result<()> {
-        let sponsor = network.client();
-        let account = sponsor.account_client();
+    fn fund(&self, mut commit: impl FnMut(InstructionBox) -> Result<()>) -> Result<()> {
         for source in &self.sources {
             let mut amount = Quantity::from(8_u64);
             for movement in self
@@ -636,15 +634,8 @@ impl GlobalControl {
             {
                 amount = amount.checked_add(&movement.quantity)?;
             }
-            let instruction = Mint::asset_quantity(amount, source.clone());
-            let transaction = account
-                .prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                    [InstructionBox::from(instruction)],
-                    bounded_nexus_fee(),
-                    Metadata::default(),
-                ))
-                .and_then(|payload| account.sign_transaction(payload))?;
-            sponsor.submit_transaction_and_wait(&transaction)?;
+            commit(payer_fee_transfer(source.account()))?;
+            commit(Mint::asset_quantity(amount, source.clone()).into())?;
         }
         Ok(())
     }
@@ -699,6 +690,18 @@ fn single_route_control_separates_assets_and_preserves_owners_and_reimbursement(
         workload.settlement(id, 42)?.intent_hash()?
     );
     assert_eq!(transparent_control_permissions(&instruction)?.len(), 3);
+    let mut setup = Vec::new();
+    control.fund(|instruction| {
+        setup.push(instruction);
+        Ok(())
+    })?;
+    assert_eq!(setup.len(), 6);
+    for (ordinal, source) in control.sources.iter().enumerate() {
+        assert_eq!(setup[2 * ordinal], payer_fee_transfer(source.account()));
+        let amount = workload.payments[ordinal].amount + 8 + if ordinal == 0 { 5 } else { 0 };
+        let mint: InstructionBox = Mint::asset_quantity(amount, source.clone()).into();
+        assert_eq!(setup[2 * ordinal + 1], mint);
+    }
     assert!(control.settlement(id, 0).is_err());
     assert!(GlobalControl::new(&matrix(2, 1)?[0]).is_err());
     Ok(())
@@ -821,7 +824,7 @@ fn run(participants: usize, bundles: usize, profile: Profile) -> Result<()> {
         ensure!(network.all_peers().count() == shape.process_count());
         prepare_participant_assets(&network, shape)?;
         if let Some(control) = &global {
-            control.fund(&network)?;
+            control.fund(paid_setup(&network))?;
         } else if matches!(&basis, WorkloadBasis::Matched(_)) {
             matched_benchmark_workload::prepare_matched_assets(&network, &workloads)?;
         }

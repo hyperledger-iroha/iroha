@@ -10,7 +10,7 @@ mod native_read;
 
 use std::{
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -61,6 +61,18 @@ use iroha_sccp::{
 use iroha_test_network::{Network, NetworkBuilder, init_instruction_registry};
 use iroha_test_samples::ALICE_ID;
 use iroha_torii_shared::route_catalog::sccp as routes;
+
+/// Keep all public exports from a concurrent qualification run in its own directory.
+fn evidence_directory() -> PathBuf {
+    std::env::var_os("IROHA_TEST_SCCP_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root")
+                .join("target/sccp-continuation")
+        })
+}
 
 fn builder() -> NetworkBuilder {
     configured_builder(
@@ -344,10 +356,7 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
             "initial_generation": initial_generation,
             "certificate": certificate,
         });
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root")
-            .join("target/sccp-continuation");
+        let directory = evidence_directory();
         std::fs::create_dir_all(&directory)?;
         let temporary = directory.join("live-fourpeer-sccp.json.tmp");
         std::fs::write(&temporary, norito::json::to_vec(&export)?)?;
@@ -591,10 +600,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
     init_instruction_registry();
     let mut parameters = SccpParametersV1::taira_default();
     parameters.committee_heartbeat_ms = SCCP_MIN_HEARTBEAT_MS_V1;
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .join("target/sccp-continuation");
+    let directory = evidence_directory();
     std::fs::create_dir_all(&directory)?;
     write_heartbeat_observation(
         &directory,

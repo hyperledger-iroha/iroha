@@ -53,6 +53,15 @@ theorem rotation_succeeds :
   decide +kernel
 witness "iroha.sccp.prove_rotation.v1" := rotation_succeeds
 
+/-- An installation at the outgoing pin's deadline is live. A different
+root or the first millisecond after expiry invalidates the same pair. -/
+example : [⟨1, 1, 24, 4000⟩, ⟨1, 1, 25, 4000⟩, ⟨1, 1, 24, 3999⟩].map
+    (fun (pin : Rotation.Pin) =>
+      (Rotation.exec alice handoff).succeeds
+        ⟨(w s0).ledger, (w s0).authz,
+          { rotationState with proven := fun _ => some (2, pin) }⟩) = [true, false, false] := by
+  decide +kernel
+
 /-- Matching coordinates on a resynchronization cannot authenticate a handoff. -/
 example : (Rotation.exec alice handoff).succeeds
     ⟨(w s0).ledger, (w s0).authz,

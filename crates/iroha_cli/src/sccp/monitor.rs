@@ -15,6 +15,7 @@ use iroha::data_model::{
         registry::SccpRouteRevisionV1,
     },
 };
+use iroha_sccp::light_client::proof::SccpRotationObservationV1;
 use iroha_sccp::v1::{
     committee::CommitteeStateV1,
     evm_abi::PauseViewV1,
@@ -45,15 +46,29 @@ pub struct Args {
     ton_cursor: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, norito::json::JsonSerialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EvmCursor {
     pub block: u64,
     pub log_index: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, norito::json::JsonSerialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TonCursor {
     pub lt: u64,
     pub hash: [u8; 32],
+}
+
+// Print complete flag arguments. In particular the EVM end-of-range sentinel
+// and TON logical times can lose precision as JSON numbers.
+impl EvmCursor {
+    fn argument(self) -> String {
+        format!("{}:{}", self.block, self.log_index)
+    }
+}
+
+impl TonCursor {
+    fn argument(self) -> String {
+        format!("{}:{}", self.lt, hex::encode(self.hash))
+    }
 }
 
 pub struct Observation {
@@ -67,6 +82,11 @@ pub struct Observation {
 #[derive(Default)]
 pub struct Discovery {
     pub certificates: Vec<SubmitSccpForgeryEvidenceV1>,
+    // Oldest first, including cached installations with no new certificate event.
+    pub rotations: Vec<SccpRotationObservationV1>,
+    // Only check an endpoint when the page actually spans it.
+    pub includes_deployment: bool,
+    pub includes_tip: bool,
     pub next_evm: Option<EvmCursor>,
     pub next_ton: Option<TonCursor>,
     pub ton_history_complete: bool,
@@ -81,12 +101,78 @@ struct Report {
     warnings: Vec<String>,
     candidates: Vec<evidence::Candidate>,
     suggested_action: Option<SccpGovernanceActionV1>,
-    next_evm: Option<EvmCursor>,
-    next_ton: Option<TonCursor>,
+    next_evm: Option<String>,
+    next_ton: Option<String>,
+    // RPC observations compared to original native results, never source proofs.
+    observed_rotation_pairs_matching_native_history: Option<usize>,
     // Reaching the oldest transaction from a supplied cursor says nothing about
     // omitted newer history or the completeness of Parliament's review.
     ton_history_end_reached: bool,
 }
+
+impl Report {
+    fn new(
+        network: SccpNetworkV1,
+        revision: u32,
+        original_height: u64,
+        after_evm: Option<EvmCursor>,
+        after_ton: Option<TonCursor>,
+    ) -> Self {
+        Self {
+            network,
+            revision,
+            original_height,
+            observation: None,
+            warnings: Vec::new(),
+            candidates: Vec::new(),
+            suggested_action: None,
+            // Transport or parsing can fail before certificate inspection.
+            next_evm: after_evm.map(EvmCursor::argument),
+            next_ton: after_ton.map(TonCursor::argument),
+            observed_rotation_pairs_matching_native_history: None,
+            ton_history_end_reached: false,
+        }
+    }
+
+    // A failed inspection must not hide other evidence on the same page.
+    fn inspect_certificates(
+        &mut self,
+        discovery: &mut Discovery,
+        mut inspect: impl FnMut(SubmitSccpForgeryEvidenceV1) -> Result<Option<evidence::Candidate>>,
+    ) -> bool {
+        let mut verified = true;
+        for certificate in discovery.certificates.drain(..) {
+            match inspect(certificate) {
+                Ok(Some(candidate)) => self.candidates.push(candidate),
+                Ok(None) => {}
+                Err(error) => {
+                    verified = false;
+                    self.warnings.push(format!(
+                        "Published certificate refused before evidence authority; retain discovery cursor for retry: {error}"
+                    ));
+                }
+            }
+        }
+        verified
+    }
+
+    // Publish a new position only after every page check has succeeded. Preserve
+    // independently verified evidence even when a subsequent comparison fails.
+    fn finish_page(&mut self, page: Result<Option<Discovery>>) {
+        match page {
+            Ok(Some(discovery)) => {
+                self.next_evm = discovery.next_evm.map(EvmCursor::argument);
+                self.next_ton = discovery.next_ton.map(TonCursor::argument);
+                self.ton_history_end_reached = discovery.ton_history_complete;
+            }
+            Ok(None) => {}
+            Err(error) => self
+                .warnings
+                .push(format!("Observation unavailable: {error}")),
+        }
+    }
+}
+
 #[derive(norito::json::JsonSerialize)]
 struct Observed {
     generation: u64,
@@ -229,6 +315,92 @@ fn checkpoint_matches(
         })
 }
 
+// Compare only the contiguous installations visible in this bounded page. Either
+// end can be partial. A gap inside the page, or an unavailable native decision,
+// must not advance a retry cursor or establish deployment progress.
+fn check_installations(
+    page: &Discovery,
+    initial: SccpCommitteePinV1,
+    current: &CommitteeStateV1,
+    destination_time_ms: u64,
+    mut original: impl FnMut(u64) -> Result<SccpFinalityHeaderV1>,
+) -> Result<()> {
+    // Only a latch can clear a deadline. A page from a later RPC read must
+    // not smuggle an installation past the observed destination cut.
+    ensure!(
+        current.equivocated == (current.until_ms == 0),
+        "destination latch conflicts with its committee deadline"
+    );
+    let start_height = current.start;
+    let matches_current = |pin: &SccpCommitteePinV1| {
+        (current.generation, current.root, start_height)
+            == (pin.generation, pin.committee_root, pin.start_height)
+            && (current.equivocated || current.until_ms == pin.until_ms)
+    };
+    ensure!(
+        matches_current(&initial)
+            || (current.generation > initial.generation && start_height > initial.start_height),
+        "observed committee predates or conflicts with the deployment pin"
+    );
+    let pairs = &page.rotations;
+    if page.includes_deployment
+        && let Some(first) = pairs.first()
+    {
+        ensure!(
+            initial.generation.checked_add(1) == Some(first.installed.generation),
+            "missing first deployment rotation"
+        );
+    }
+    if page.includes_tip {
+        if let Some(last) = pairs.last() {
+            ensure!(
+                last.installed.generation == current.generation,
+                "missing latest deployment rotation"
+            );
+        } else if page.includes_deployment {
+            ensure!(
+                current.generation == initial.generation,
+                "rotated committee has no installation history"
+            );
+        }
+    }
+    let mut previous: Option<&SccpRotationObservationV1> = None;
+    for pair in pairs {
+        let pin = pair.installed;
+        ensure!(
+            pair.source_time_ms <= destination_time_ms
+                && pin.generation > initial.generation
+                && pin.start_height > initial.start_height
+                && ((pin.generation < current.generation && pin.start_height < start_height)
+                    || matches_current(&pin)),
+            "rotation outside the observed deployment history"
+        );
+        if let Some(prior) = previous {
+            ensure!(
+                prior.installed.generation.checked_add(1) == Some(pin.generation)
+                    && prior.installed.start_height < pin.start_height
+                    && prior.source_time_ms <= pair.source_time_ms
+                    && prior.installed.until_ms >= pair.source_time_ms,
+                "missing, reordered or expired installation before generation {}",
+                pin.generation
+            );
+        }
+        let header = original(pin.start_height - 1)?;
+        ensure!(
+            pair.matches_handoff(&header)
+                && (header.generation() != initial.generation
+                    || (header.committee_root() == initial.committee_root
+                        && pair.source_time_ms <= initial.until_ms))
+                && previous
+                    .is_none_or(|prior| prior.installed.committee_root == header.committee_root()),
+            "checkpoint/rotation pair differs from original native handoff at height {}",
+            pin.start_height - 1
+        );
+        previous = Some(pair);
+    }
+    Ok(())
+}
+
 impl Run for Args {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let client = blocking(context)?;
@@ -280,40 +452,30 @@ impl Run for Args {
         let registry = client.sccp().registry()?;
         let mut reports = Vec::with_capacity(selected.len());
         for (network, number, pinned) in selected {
-            let route = registry
-                .iter()
-                .find(|route| route.network == network)
-                .ok_or_else(|| eyre!("pinned route is absent"))?;
-            original.verify_route(network, route)?;
-            let revision = route
-                .revisions
-                .get(&number)
-                .ok_or_else(|| eyre!("pinned revision is absent"))?;
-            ensure!(
-                revision.deployment == pinned,
-                "registered deployment differs from the configured pin"
-            );
-            let destination = DestinationV1 {
-                network,
-                route_revision: number,
-                destination_word: revision.destination_word,
-            };
-            let mut report = Report {
-                network,
-                revision: number,
-                original_height: original.height(),
-                observation: None,
-                warnings: Vec::new(),
-                candidates: Vec::new(),
-                suggested_action: None,
-                // Transport and parsing errors can precede certificate inspection.
-                // Keep the exact starting position until the whole page verifies.
-                next_evm: after_evm,
-                next_ton: after_ton,
-                ton_history_end_reached: false,
-            };
-            let result = (|| -> Result<()> {
-                let (observed, discovery) = match pinned {
+            // Keep a missing or changed pin local to its deployment. Otherwise
+            // one unavailable route would discard earlier verified evidence.
+            let mut report = Report::new(network, number, original.height(), after_evm, after_ton);
+            let result = (|| -> Result<Option<Discovery>> {
+                let route = registry
+                    .iter()
+                    .find(|route| route.network == network)
+                    .ok_or_else(|| eyre!("pinned route is absent"))?;
+                original.verify_route(network, route)?;
+                let revision = route
+                    .revisions
+                    .get(&number)
+                    .ok_or_else(|| eyre!("pinned revision is absent"))?;
+                ensure!(
+                    revision.deployment == pinned,
+                    "registered deployment differs from the configured pin"
+                );
+                let destination = DestinationV1 {
+                    network,
+                    route_revision: number,
+                    destination_word: revision.destination_word,
+                };
+                let mut discovery = Discovery::default();
+                let (observed, page_result) = match pinned {
                     SccpDeploymentV1::Evm(deployment) => {
                         let reader = super::evm::EvmDestination::monitor_connect(
                             &config,
@@ -326,7 +488,7 @@ impl Run for Args {
                             reader.monitor_observe_with_pin(Some(
                                 revision.initial_committee.generation,
                             ))?,
-                            reader.monitor_certificates(after_evm)?,
+                            reader.monitor_certificates(after_evm, &mut discovery),
                         )
                     }
                     SccpDeploymentV1::Ton(deployment) => {
@@ -337,7 +499,7 @@ impl Run for Args {
                         )?;
                         (
                             reader.monitor_observe()?,
-                            reader.monitor_certificates(after_ton)?,
+                            reader.monitor_certificates(after_ton, &mut discovery),
                         )
                     }
                 };
@@ -345,6 +507,18 @@ impl Run for Args {
                     observed.network == original.network && observed.instance == original.instance,
                     "destination identity differs from the selected original native root"
                 );
+                // A forged handoff can install a successor absent from the original
+                // cut. Inspect the outgoing signatures before looking up that successor.
+                let certificates_verified = report
+                    .inspect_certificates(&mut discovery, |certificate| {
+                        evidence::inspect(&client, &original, certificate)
+                    });
+                if !report.candidates.is_empty() {
+                    report.suggested_action = recommendation(network, revision, maximum, false);
+                }
+                // A missing pair or receipt does not invalidate an independently
+                // verified signature, but it must stop the page and cursor.
+                page_result?;
                 let now_ms = observed.now_ms.max(super::wall_clock_ms());
                 let default_send_until_ms =
                     parameters.default_send_until_ms(observed.committee.until_ms);
@@ -388,30 +562,34 @@ impl Run for Args {
                     observed.checkpoints.len() <= 64,
                     "destination checkpoint observation exceeds bound"
                 );
+                // Reopen the exact Global decision even when its outgoing generation
+                // has been pruned. Neither the current root nor a new signature suffices.
+                let original_header = |height| -> Result<SccpFinalityHeaderV1> {
+                    ensure!(
+                        height <= original.height(),
+                        "checkpoint newer than the selected cut"
+                    );
+                    let proof = client.client().get_sumeragi_finality_proof(
+                        NonZeroU64::new(height).ok_or_else(|| eyre!("zero checkpoint"))?,
+                        iroha::data_model::block::consensus::SumeragiRootScope::Global,
+                    )?;
+                    let block = original.verify_retained_block(&proof)?;
+                    let x = *block.certified_result().header();
+                    ensure!(
+                        block.height() == height
+                            && x.height() == height
+                            && x.network_id() == original.network,
+                        "checkpoint response coordinates differ"
+                    );
+                    Ok(x)
+                };
                 for (&height, &header) in &observed.checkpoints {
                     let installing = (observed.committee.generation
                         > revision.initial_committee.generation
                         && height.checked_add(1) == Some(observed.committee.start))
                     .then_some(&observed.committee);
-                    // Reopen the signed native decision in our authenticated prefix. The
-                    // outgoing generation may have been pruned since installing a live pin.
-                    let matches = if height <= original.height() {
-                        let proof = client.client().get_sumeragi_finality_proof(
-                            NonZeroU64::new(height).ok_or_else(|| eyre!("zero checkpoint"))?,
-                            iroha::data_model::block::consensus::SumeragiRootScope::Global,
-                        )?;
-                        let block = original.verify_retained_block(&proof)?;
-                        let x = block.certified_result().header();
-                        ensure!(
-                            block.height() == height
-                                && x.height() == height
-                                && x.network_id() == original.network,
-                            "checkpoint response coordinates differ"
-                        );
-                        checkpoint_matches(x, header, installing)
-                    } else {
-                        false
-                    };
+                    let matches = height <= original.height()
+                        && checkpoint_matches(&original_header(height)?, header, installing);
                     if !matches {
                         matches_original = false;
                         report.warnings.push(format!("Checkpoint {height} differs from the selected original native cut; seek its published certificate"));
@@ -447,22 +625,26 @@ impl Run for Args {
                 {
                     report.warnings.push("Destination pause differs from the selected latest control; inspect and apply that control".into());
                 }
-                let mut page_verified = true;
-                for certificate in discovery.certificates {
-                    match evidence::inspect(context, &client, &self.origin, certificate) {
-                        Ok(Some(candidate)) => {
-                            matches_original = false;
-                            report.candidates.push(candidate);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            page_verified = false;
-                            report.warnings.push(format!(
-                                "Published certificate refused before evidence authority; retain discovery cursor for retry: {error}"
-                            ));
-                        }
+                let page_verified = match check_installations(
+                    &discovery,
+                    revision.initial_committee,
+                    &observed.committee,
+                    observed.now_ms,
+                    original_header,
+                ) {
+                    Ok(()) => {
+                        report.observed_rotation_pairs_matching_native_history =
+                            Some(discovery.rotations.len());
+                        certificates_verified
                     }
-                }
+                    Err(error) => {
+                        report.warnings.push(format!(
+                            "Cannot reconcile rotation history. Retain the discovery cursor and investigate: {error}"
+                        ));
+                        false
+                    }
+                };
+                matches_original &= report.candidates.is_empty();
                 let held = revision.forgery_held(maximum)
                     && revision.quarantine.is_none()
                     && matches_original;
@@ -486,7 +668,7 @@ impl Run for Args {
                     recommendation(network, revision, maximum, matches_original);
                 if held {
                     let warning = if !page_verified {
-                        "Finish verifying the published certificates before seeking release."
+                        "Finish verifying the published certificates and rotation history before seeking release."
                     } else if live && revision.destination_frozen {
                         "The destination appears live despite a proven frozen void. Investigate before seeking release."
                     } else if !live && !revision.destination_frozen {
@@ -514,11 +696,6 @@ impl Run for Args {
                     };
                     report.warnings.push(warning.into());
                 }
-                if page_verified {
-                    report.next_evm = discovery.next_evm;
-                    report.next_ton = discovery.next_ton;
-                    report.ton_history_end_reached = discovery.ton_history_complete;
-                }
                 report.observation = Some(Observed {
                     generation: observed.committee.generation,
                     committee_root: observed.committee.root,
@@ -534,13 +711,9 @@ impl Run for Args {
                     fast_pause_until_ms: observed.pause.fast_pause_until_ms,
                     effective_pause: observed.pause.effective,
                 });
-                Ok(())
+                Ok(page_verified.then_some(discovery))
             })();
-            if let Err(error) = result {
-                report
-                    .warnings
-                    .push(format!("Observation unavailable: {error}"));
-            }
+            report.finish_page(result);
             reports.push(report);
         }
         context.print_data(&reports)
@@ -550,6 +723,131 @@ impl Run for Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_page_requires_ordered_live_installations_and_original_native_headers() {
+        use iroha_sccp::v1::finality::{FLAG_ACTIVE, FLAG_ROTATION, SccpFinalityHeaderFieldsV1};
+        let initial = SccpCommitteePinV1 {
+            generation: 1,
+            committee_root: [1; 32],
+            start_height: 1,
+            until_ms: 10_000,
+        };
+        let header = |generation: u64| {
+            SccpFinalityHeaderV1::from_fields(&SccpFinalityHeaderFieldsV1 {
+                network_id: [7; 32],
+                height: 100 * generation,
+                timestamp_ms: generation * 10_000,
+                flags: FLAG_ACTIVE | FLAG_ROTATION,
+                generation,
+                committee_root: [generation as u8; 32],
+                next_committee_root: [(generation + 1) as u8; 32],
+                validity_ms: 1_209_600_000,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let pairs = [1, 2, 3].map(|g| {
+            let x = header(g);
+            SccpRotationObservationV1 {
+                installed: SccpCommitteePinV1 {
+                    generation: g + 1,
+                    start_height: x.height() + 1,
+                    committee_root: x.next_committee_root(),
+                    until_ms: x.timestamp_ms() + x.validity_ms(),
+                },
+                checkpoint_id: checkpoint_id(x.as_bytes()),
+                source_time_ms: x.timestamp_ms(),
+            }
+        });
+        let latest = pairs[2].installed;
+        let now = pairs[2].source_time_ms;
+        let current = CommitteeStateV1::from_pin(4, [4; 32], 301, latest.until_ms).unwrap();
+        let original = |height| Ok(header(height / 100));
+        let page = |pairs: &[SccpRotationObservationV1]| Discovery {
+            rotations: pairs.to_vec(),
+            ..Discovery::default()
+        };
+        let check = |pairs: &[SccpRotationObservationV1]| {
+            check_installations(&page(pairs), initial, &current, now, original)
+        };
+        check(&pairs).unwrap();
+        check(&pairs[1..]).unwrap(); // A partial page need not reach deployment.
+        check(&pairs[..2]).unwrap();
+        assert!(check(&[pairs[0], pairs[2]]).is_err());
+        assert!(check(&[pairs[1], pairs[0]]).is_err());
+        assert!(check(&[pairs[1], pairs[1]]).is_err());
+        let complete = Discovery {
+            includes_deployment: true,
+            includes_tip: true,
+            ..page(&pairs)
+        };
+        check_installations(&complete, initial, &current, now, original).unwrap();
+        assert!(check_installations(&complete, initial, &current, now - 1, original).is_err());
+        for partial in [&pairs[1..], &pairs[..2], &[]] {
+            let missing = Discovery {
+                includes_deployment: true,
+                includes_tip: true,
+                ..page(partial)
+            };
+            assert!(check_installations(&missing, initial, &current, now, original).is_err());
+        }
+        assert!(
+            check_installations(&complete, initial, &current, now, |_| Err(eyre!("pruned")))
+                .is_err()
+        );
+        assert!(check_installations(&complete, initial, &current, now, |_| Ok(header(1))).is_err());
+        for field in 0..7 {
+            let mut changed = pairs;
+            match field {
+                0 => changed[1].checkpoint_id[0] ^= 1,
+                1 => changed[1].installed.committee_root[0] ^= 1,
+                2 => changed[1].installed.start_height += 1,
+                3 => changed[1].installed.until_ms -= 1,
+                4 => changed[0].source_time_ms += 1, // expired initial pin
+                5 => changed[1].source_time_ms = changed[0].installed.until_ms + 1,
+                _ => changed[1].source_time_ms = 1,
+            }
+            assert!(check(&changed).is_err());
+        }
+        let stale = CommitteeStateV1 {
+            generation: 3,
+            ..current
+        };
+        assert!(check_installations(&complete, initial, &stale, now, original).is_err());
+        let conflict = CommitteeStateV1 {
+            root: [9; 32],
+            ..current
+        };
+        assert!(check_installations(&complete, initial, &conflict, now, original).is_err());
+        assert!(check_installations(&page(&[]), latest, &stale, now, original).is_err());
+        let unrotated = |state| check_installations(&page(&[]), latest, &state, now, original);
+        unrotated(current).unwrap();
+        assert!(unrotated(conflict).is_err());
+        let wrong_start = CommitteeStateV1 {
+            start: current.start - 1,
+            ..current
+        };
+        assert!(unrotated(wrong_start).is_err());
+        assert!(check_installations(&complete, initial, &wrong_start, now, original).is_err());
+        // A newer generation must advance the height even on a partial page.
+        let same_start = CommitteeStateV1 {
+            generation: current.generation + 1,
+            ..current
+        };
+        assert!(unrotated(same_start).is_err());
+        assert!(check_installations(&page(&pairs), initial, &same_start, now, original).is_err());
+        let mut changed = current;
+        changed.until_ms += 1;
+        assert!(unrotated(changed).is_err());
+        changed.equivocated = true;
+        assert!(unrotated(changed).is_err());
+        changed.until_ms = 0;
+        unrotated(changed).unwrap();
+        check_installations(&complete, initial, &changed, now, original).unwrap();
+        changed.equivocated = false;
+        assert!(unrotated(changed).is_err());
+    }
 
     #[test]
     fn only_the_original_rotation_can_install_the_observed_committee() {
@@ -716,6 +1014,104 @@ mod tests {
         assert_ne!(send_warning(Some(last), last + 1), Some(warning));
         assert_eq!(send_warning(Some(last), last + 1), send_warning(None, 0));
         assert!(!expiry_warning(until, last + 1));
+    }
+
+    #[test]
+    fn failed_page_keeps_verified_candidates_and_the_exact_retry_position() {
+        let start = TonCursor {
+            lt: u64::MAX,
+            hash: [0xab; 32],
+        };
+        for failed_certificate in [true, false] {
+            let mut report = Report::new(SccpNetworkV1::TonMainnet, 1, 100, None, Some(start));
+            let mut discovery = Discovery {
+                certificates: [1, 2, 3]
+                    .map(|tag| SubmitSccpForgeryEvidenceV1 {
+                        qc: [tag; 116],
+                        header: [0; 221],
+                        aggregate_signature: [0; 96],
+                        anchor: None,
+                    })
+                    .into(),
+                ton_history_complete: true,
+                ..Discovery::default()
+            };
+            // Stand in for evidence inspection. A refusal in the middle of the
+            // page must not suppress the following candidate.
+            let verified = report.inspect_certificates(&mut discovery, |evidence| {
+                let tag = evidence.qc[0];
+                if tag == 2 {
+                    ensure!(!failed_certificate, "unavailable signing generation");
+                    return Ok(None);
+                }
+                Ok(Some(evidence::Candidate {
+                    network_id: [4; 32],
+                    consensus_instance: [5; 32],
+                    observed_at_height: 100,
+                    evidence_id: [tag; 32],
+                    rule: iroha::data_model::sccp::native::SccpForgeryRuleV1::E2,
+                    evidence,
+                }))
+            });
+            assert_eq!(verified, !failed_certificate);
+            if failed_certificate {
+                report.finish_page(Ok(verified.then_some(discovery)));
+            } else {
+                report.finish_page(Err(eyre!("unavailable installed successor")));
+            }
+            assert_eq!(report.warnings.len(), 1);
+            assert_eq!(report.candidates.len(), 2);
+            assert_eq!(report.candidates[0].evidence_id, [1; 32]);
+            assert_eq!(report.candidates[1].evidence_id, [3; 32]);
+            assert!(!report.ton_history_end_reached);
+            let json = norito::json::to_value(&report).unwrap();
+            let argument = json["next_ton"].as_str().unwrap();
+            assert_eq!(
+                argument,
+                format!("18446744073709551615:{}", "ab".repeat(32))
+            );
+            assert_eq!(ton_cursor(argument).unwrap(), start);
+        }
+    }
+
+    #[test]
+    fn verified_page_prints_exact_cursor_arguments_including_the_end_of_range() {
+        let start = evm_cursor("12:7").unwrap();
+        let mut report = Report::new(SccpNetworkV1::EthereumMainnet, 1, 100, Some(start), None);
+        report.finish_page(Err(eyre!("transport unavailable")));
+        assert_eq!(report.next_evm.as_deref(), Some("12:7"));
+        let end = EvmCursor {
+            block: 20,
+            log_index: u64::MAX,
+        };
+        report.finish_page(Ok(Some(Discovery {
+            next_evm: Some(end),
+            ..Discovery::default()
+        })));
+        let json = norito::json::to_value(&report).unwrap();
+        let argument = json["next_evm"].as_str().unwrap();
+        assert_eq!(argument, "20:18446744073709551615");
+        assert_eq!(evm_cursor(argument).unwrap(), end);
+
+        let cursor = TonCursor {
+            lt: u64::MAX - 1,
+            hash: [0xf0; 32],
+        };
+        let mut report = Report::new(SccpNetworkV1::TonTestnet, 1, 100, None, None);
+        report.finish_page(Ok(Some(Discovery {
+            next_ton: Some(cursor),
+            ..Discovery::default()
+        })));
+        assert_eq!(
+            ton_cursor(report.next_ton.as_deref().unwrap()).unwrap(),
+            cursor
+        );
+        report.finish_page(Ok(Some(Discovery {
+            ton_history_complete: true,
+            ..Discovery::default()
+        })));
+        assert!(report.next_ton.is_none());
+        assert!(report.ton_history_end_reached);
     }
 
     #[test]

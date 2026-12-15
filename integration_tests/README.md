@@ -27,7 +27,7 @@ This crate hosts cross-component tests for Iroha.
   second operator's local store after the first peer stops. The
   [opt-in FFmpeg test](../specs/taikai_ingest_plan.md#decode-a-mirrored-stream-after-losing-the-first-operator)
   runs two CLI watchers and decodes both renditions from the surviving shards.
-- Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay.
+- Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay. For concurrent runs set `IROHA_TEST_SCCP_EVIDENCE_DIR` to a fresh private directory per invocation. The checkpoint, heartbeat progress, rotation and forgery exports use the same directory.
 - Native payment receipt and customer credit: `cargo test -p integration_tests --test core_api native_payment_receipt:: -- --nocapture` joins actual Core execution and nonzero fees to independently genesis-pinned SDK verification and the durable bank inbox/outbox. It covers distinct carriers for one payer-owned intent, insufficient funds, rejection of the duplicate as a successful receipt, recovery after certified replay, and credit recovery at the final block without successor traffic. A separately finalized full return uses one receiver-owned identity across gateways and restart, charges once, and preserves the original successful receipt. Its four fixture validators certify execution in process; it does not qualify a deployed four-peer network.
 - Real native payment recovery: `cargo test -p integration_tests --test core_api native_payment_network:: -- --nocapture` requires four live validator processes, a funded payer and a nonzero fee. It restarts all validators and the payment/inbox owners, reauthenticates the final payment from independent genesis pins, retries from a second gateway journal and checks one monetary effect and one customer credit without producing a successor block. A skipped network startup fails this acceptance scenario.
 - The explicit KAGEMUSHA network setup exporter is
@@ -171,28 +171,35 @@ last administrative role is irreversible through ordinary genesis-only issuance.
 Run this ignored case with the same three-root permit settings below, replacing
 the test filter. It requires the current full-World disclosure containment gate.
 
-Build the same-source daemon first. Run with an isolated permit directory and
-three available network slots; the tests fail immediately when the permit
-prerequisite is absent. They never change process-global environment settings or
-skip failed startup:
+Build the ordinary validator and the disposable crash probe from the same
+source. Run with three network slots and an isolated permit directory. The
+Unix crash cases require the probe. Failed startup fails the test.
 
 ```sh
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- build -p irohad --bin iroha3d
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --locked -p irohad --bin iroha3d
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  build --locked -p irohad --bin iroha_test_amx_crash --features test-network-disposable-broker
 amx_run=$(mktemp -d)
 mkdir "$amx_run/permits" "$amx_run/networks"
 env -u IROHA_TEST_SERIALIZE_NETWORKS \
   IROHA_TEST_NETWORK_PARALLELISM=3 \
   IROHA_TEST_NETWORK_PERMIT_DIR="$amx_run/permits" \
-  TEST_NETWORK_TMP_DIR="$amx_run/networks" IROHA_TEST_NETWORK_KEEP_DIRS=1 \
+  TEST_NETWORK_TMP_DIR="$amx_run/networks" \
   TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
+  TEST_NETWORK_BIN_IROHAD_AMX_CRASH="$PWD/target/debug/iroha_test_amx_crash" \
   IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 \
   scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  test -p integration_tests --test core_api native_amx_network:: \
+  test --locked -p integration_tests --test core_api native_amx_network:: \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-The isolated network directory preserves peer logs and prevents this run's
-temporary-directory pruning from touching another test's files.
+Each `native_amx_network::crashes::` case commits Begin with the Global relay
+paused. One disposable Global validator then exits at the selected publication
+of Bank A's Prepare. The harness requires exit 71, an owner-only workflow ID
+receipt and the expected on-disk journal state. It resumes with the ordinary
+validator, checks the original identity and any retained signed wire against
+the certified Prepare, and reconciles the three roots' fees and balances.
+Each of the ten cuts uses new roots and ends without successor traffic.
 
 The healthy case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
@@ -353,6 +360,9 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   three pools. Wallet steps and payment preparation give SDK context reads an
   absolute deadline capped by the remaining case budget and the 300 s finality
   timeout. A rate-limited read can honor `Retry-After` within that deadline.
+  Before approving each leg the auditor waits for all four committee members
+  to present the same signed view at the selected height, then checks each
+  member's audited proof. This observation uses the original payment deadline.
   Eleven `APS_N16_V1` records report reopened wallet positions.
   Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
   effects. Require the test to pass after the final recipient scans the history.

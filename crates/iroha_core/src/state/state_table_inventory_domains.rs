@@ -672,6 +672,38 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Test,
+        reason: "Unrelated parameter name used to verify that the FX corridor registry ignores other parameters",
+        literals: &[r"iroha:fx_corridor_policies_other"],
+    },
+    OtherDomains {
+        usage: Use::ResultBinding,
+        reason: "ML-DSA witness message for a certified global execution and its proposed key transition. It carries the original result identity without computing another State root",
+        literals: &[r"iroha:sumeragi-global-execution:ml-dsa-65:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Stock application identifier, gameplay checkpoint message and additional validator witness over one session record, certified block identity and roster. The witness binds the supplied record to a result and cannot establish State inclusion on its own",
+        literals: &[
+            r"sora-cars/iroha/stock/checkpoint/v1\0",
+            r"sora-cars/iroha/stock/finalized-state/v1\0",
+            r"sora-cars/iroha/stock/v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Precondition,
+        reason: "Stock settlement source digest of the exact pre-settlement game session. Verification selects the original session independently and checks this single expected value",
+        literals: &[r"sora-cars/iroha/stock/source/v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "RAM-LFE identifiers for the affine public key without an evaluation key and for a network-bound BFV program commitment",
+        literals: &[
+            r"iroha:ram-lfe:taira:v1:affine-no-evaluation-key\0",
+            r"iroha:ram-lfe:taira:v1:bfv-program\0",
+        ],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Role-specific signing contexts for supplied execution, opening, identifier resolution and phone canonicality attestations. Each signature binds a record without committing State or selecting an authority",
         literals: &[

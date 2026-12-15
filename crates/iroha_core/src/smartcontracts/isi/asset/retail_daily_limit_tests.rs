@@ -13,7 +13,8 @@ fn retail_test_reserve_account() -> AccountId {
     AccountId::new(key.public_key().clone())
 }
 
-fn retail_cap_test_state() -> (State, AssetDefinitionId, AssetId, AssetId, AccountId) {
+pub(in crate::smartcontracts::isi::asset) fn retail_cap_test_state()
+-> (State, AssetDefinitionId, AssetId, AssetId, AccountId) {
     let domain_id = wonderland_domain_id();
     let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
     let carol_key = KeyPair::try_from_seed(vec![0xC1; 32], Algorithm::Ed25519)
@@ -62,7 +63,7 @@ fn retail_cap_test_state() -> (State, AssetDefinitionId, AssetId, AssetId, Accou
     )
 }
 
-fn seed_test_retail_policy(
+pub(in crate::smartcontracts::isi::asset) fn seed_test_retail_policy(
     stx: &mut StateTransaction<'_, '_>,
     definition_id: &AssetDefinitionId,
     cap: u32,

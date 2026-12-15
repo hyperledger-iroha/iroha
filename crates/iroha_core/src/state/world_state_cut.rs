@@ -98,7 +98,10 @@ impl PendingCutCapsule {
             Err(error) => return Err((self, error.into())),
         };
         let Self { capsule, budget } = self;
-        ChargedShared::from_reservation(capsule, &mut reservation).map_err(|(capsule, error)| {
+        let allocate = || ChargedShared::from_reservation(capsule, &mut reservation);
+        #[cfg(test)]
+        let allocate = || completion_observer::allocate_control(allocate);
+        allocate().map_err(|(capsule, error)| {
             let error = match error {
                 original @ iroha_allocation::PrepaidSharedError::Allocator { .. } => {
                     CutError::Deferred(
@@ -604,11 +607,11 @@ impl CutCapsule {
     }
 }
 
-/// Thread-local real-pool refusal only after actual tail reconstruction succeeds.
+/// Thread-local pool and allocator refusals after actual tail reconstruction.
 #[cfg(test)]
 pub mod completion_observer {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     struct Original {
         budget: AllocationBudget,
@@ -618,6 +621,36 @@ pub mod completion_observer {
     }
     thread_local! {
         static ORIGINAL: RefCell<Option<Original>> = const { RefCell::new(None) };
+        static DENY_CONTROL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Target the final shared control alone. Other allocations during publication
+    /// can have the same layout and may use infallible allocation APIs.
+    pub(crate) fn refuse_control_during<R>(action: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DENY_CONTROL.set(false);
+            }
+        }
+        assert!(!DENY_CONTROL.replace(true), "nested World cut refusal");
+        let _reset = Reset;
+        let result = action();
+        assert!(
+            !DENY_CONTROL.get(),
+            "publisher never attempted the World cut control"
+        );
+        result
+    }
+
+    pub(super) fn allocate_control<R>(allocate: impl FnOnce() -> R) -> R {
+        if !DENY_CONTROL.take() {
+            return allocate();
+        }
+        let (result, denied) =
+            crate::test_allocations::refuse_one_layout_during(control_layout(), allocate);
+        assert!(denied, "actual World cut control must reach the allocator");
+        result
     }
 
     /// Exact native shell size without exposing the private capsule type.

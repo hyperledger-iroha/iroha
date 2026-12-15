@@ -1693,6 +1693,24 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, BLOCK_HASH),
     ),
     function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "original_proof",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "sign",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq/transport.rs",
+        "sign_frame",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/sumeragi/genesis_meta.rs",
         "staged_genesis_execution_policy_hash",
         1,

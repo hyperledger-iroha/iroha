@@ -1022,6 +1022,22 @@ pub mod isi {
             Some(&state_transaction.world),
         )
     }
+    /// Both preflight and persistence need the writer's or canonical parser's
+    /// original refusal before formatting a deterministic control error.
+    fn encode_asset_transfer_control_store(
+        world: &WorldTransaction<'_, '_>,
+        store: &AssetTransferControlStoreV1,
+    ) -> Result<Json, Error> {
+        norito::core::classify_decode_attempt(|| Json::try_new(store)).map_err(|error| {
+            world.attempt_error_to_instruction_error(
+                crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+                    Error::InvariantViolation(
+                        format!("asset transfer control encoding failed: {error}").into(),
+                    )
+                }),
+            )
+        })
+    }
     fn persist_asset_transfer_control_store(
         state_transaction: &mut StateTransaction<'_, '_>,
         account_id: &AccountId,
@@ -1037,8 +1053,8 @@ pub mod isi {
                 )
             })?;
         }
-        let account = state_transaction.world.account_mut(account_id)?;
         if store.controls.is_empty() {
+            let account = state_transaction.world.account_mut(account_id)?;
             if let Some(value) = account.remove(&ASSET_TRANSFER_CONTROL_KEY) {
                 state_transaction
                     .world
@@ -1050,7 +1066,8 @@ pub mod isi {
             }
             return Ok(());
         }
-        let value = Json::new(store.clone());
+        let value = encode_asset_transfer_control_store(&state_transaction.world, store)?;
+        let account = state_transaction.world.account_mut(account_id)?;
         account.insert(ASSET_TRANSFER_CONTROL_KEY.clone(), value.clone());
         state_transaction
             .world
@@ -5579,6 +5596,173 @@ pub mod isi {
         use iroha_model_base::domain::DomainId;
 
         #[test]
+        fn sccp_batch_uid_and_day_scratch_refusals_leave_the_original_rows_untouched() {
+            use super::super::query::tests::{retail_cap_test_state, seed_test_retail_policy};
+            use iroha_data_model::block::BlockHeader;
+            use iroha_primitives::nonzero;
+            use iroha_test_samples::{ALICE_ID, BOB_ID};
+            use std::alloc::Layout;
+            enum Scratch {
+                Uid,
+                Moderation,
+                Controls,
+                Day,
+            }
+            let _pin = crossbeam_epoch::pin();
+            let (state, definition, source, alternate, carol) = retail_cap_test_state();
+            let space = DataSpaceId::new(7);
+            let destination = AssetId::with_scope(
+                definition.clone(),
+                BOB_ID.clone(),
+                AssetBalanceScope::Dataspace(space),
+            );
+            let mut block =
+                state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+            let pool = block
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            block.world.policy_decode_controls =
+                Some(crate::execution_attempt::PolicyDecodeControls::try_new(&pool).unwrap());
+            let daily = Layout::array::<BatchSlot<'_, &RetailDailyUsageKeyV1>>(3).unwrap();
+            let controls =
+                Layout::array::<BatchSlot<'_, (&AccountId, &AssetDefinitionId)>>(3).unwrap();
+            let updates = Layout::array::<BatchControlUpdate>(2).unwrap();
+            let digits =
+                iroha_primitives::numeric::QuantityAccumulator::from_quantity(&Quantity::one())
+                    .admission_layout()
+                    .unwrap();
+            for (scratch, layout, prefix) in [
+                (
+                    Scratch::Uid,
+                    Layout::array::<asset_uid::Movement<'_>>(3).unwrap(),
+                    0,
+                ),
+                (
+                    Scratch::Moderation,
+                    Layout::array::<&AssetId>(3).unwrap(),
+                    0,
+                ),
+                (Scratch::Controls, controls, 0),
+                (Scratch::Controls, updates, controls.size()),
+                (Scratch::Controls, digits, controls.size() + updates.size()),
+                (Scratch::Day, daily, 0),
+                (
+                    Scratch::Day,
+                    Layout::array::<PreparedRetailDailyUsageUpdate>(2).unwrap(),
+                    daily.size(),
+                ),
+            ] {
+                for physical in [false, true] {
+                    let mut tx = block.transaction();
+                    tx.current_dataspace_id = Some(space);
+                    tx.world.current_dataspace_id = Some(space);
+                    tx.tx_call_hash = Some(Hash::prehashed([0xE5; Hash::LENGTH]));
+                    seed_test_retail_policy(
+                        &mut tx,
+                        &definition,
+                        5,
+                        &[
+                            (ALICE_ID.clone(), [0xA1; 32]),
+                            (carol.clone(), [0x81; 32]),
+                            (BOB_ID.clone(), [0xB1; 32]),
+                        ],
+                    );
+                    let plans = [&source, &alternate, &source].map(|from| {
+                        PreparedNumericTransferPlan::prepare_user(
+                            &mut tx,
+                            from.account(),
+                            from.clone(),
+                            destination.clone(),
+                            Quantity::one(),
+                        )
+                        .unwrap()
+                    });
+                    let check = || {
+                        match scratch {
+                            Scratch::Uid => {
+                                return PreparedNumericAssetMovementBatch::precheck_uid(
+                                    &tx, &plans,
+                                );
+                            }
+                            Scratch::Moderation => {
+                                let ids = PreparedNumericAssetMovementBatch::moderation_sources(
+                                    &tx, &plans,
+                                )?;
+                                assert!(ids.belongs_to(&pool));
+                                let mut expected = [&source, &alternate, &source];
+                                expected.sort_unstable();
+                                assert_eq!(ids.as_slice(), expected.as_slice());
+                                return Ok(());
+                            }
+                            Scratch::Controls => {
+                                let updates = PreparedNumericAssetMovementBatch::prepare_controls(
+                                    &tx, &plans,
+                                )?;
+                                assert!(updates.belongs_to(&pool));
+                                assert_eq!(updates.capacity(), 2);
+                                let [first, second] = updates.as_slice() else {
+                                    panic!("two distinct control keys")
+                                };
+                                assert!(first.0 < second.0);
+                                assert_eq!((&first.1, &second.1), (&definition, &definition));
+                                return Ok(());
+                            }
+                            Scratch::Day => {}
+                        }
+                        let updates =
+                            PreparedNumericAssetMovementBatch::prepare_retail(&tx, &plans)?;
+                        assert!(updates.belongs_to(&pool));
+                        assert_eq!(updates.capacity(), 2);
+                        let rows = updates.as_slice();
+                        assert_eq!(rows.len(), 2);
+                        assert_eq!(rows[0].after.key().identity.digest, [0x81; 32]);
+                        assert_eq!(rows[1].after.key().identity.digest, [0xA1; 32]);
+                        Ok(())
+                    };
+                    check().unwrap();
+                    let baseline = pool.reserved_bytes();
+                    if physical {
+                        let (result, refused) =
+                            crate::test_allocations::refuse_one_layout_during(layout, check);
+                        assert!(refused && result.is_err());
+                        assert!(
+                            tx.borrow_execution_deferral()
+                                .unwrap()
+                                .allocator_refusal()
+                                .is_some()
+                        );
+                    } else {
+                        let held = pool
+                            .try_reserve_bytes(pool.limit_bytes() - baseline - prefix)
+                            .unwrap();
+                        assert!(check().is_err());
+                        assert!(matches!(
+                            tx.borrow_execution_deferral().unwrap().allocation_refusal(),
+                            Some(iroha_allocation::AllocationRefusal::Capacity { release, requested_bytes, .. })
+                                if pool.is_source_of(release) && *requested_bytes == layout.size()
+                        ));
+                        drop(held);
+                    }
+                    assert!(tx.is_execution_deferred());
+                    assert_eq!(pool.reserved_bytes(), baseline);
+                    for id in [&source, &alternate] {
+                        assert_eq!(
+                            tx.world.assets.get(id).unwrap().as_ref(),
+                            &Quantity::from(10_u32)
+                        );
+                    }
+                    assert!(
+                        tx.world.smart_contract_state.iter().all(|(path, _)| {
+                            !path.as_ref().starts_with(retail_state::USAGE_ROOT)
+                        })
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn sccp_global_release_checks_the_physical_policy_before_rejecting_the_scope() {
             use crate::smartcontracts::isi::sccp::test_support::authority_key;
             let _pin = crossbeam_epoch::pin();
@@ -6124,6 +6308,60 @@ pub mod isi {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn sccp_control_write_defers_writer_and_parser_before_mutating_the_account() {
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let mut record = AssetTransferControlRecord::new(
+                iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+            );
+            record.blacklisted = true;
+            let store = AssetTransferControlStoreV1 {
+                controls: vec![record],
+            };
+            let max = usize::MAX;
+            let meter = norito::core::DecodeBudgetContext::try_new_owned(
+                norito::DecodeLimits::new(max, max, max, max, max),
+                &iroha_allocation::AllocationBudget::new(1 << 20),
+            )
+            .unwrap();
+            meter
+                .with(|| {
+                    norito::json::to_json_bounded(&store, iroha_primitives::json::MAX_JSON_BYTES)
+                })
+                .unwrap();
+            let writer_bytes = usize::try_from(meter.consumed_allocated_bytes()).unwrap();
+            assert!(writer_bytes > 0);
+            for limit in [0, writer_bytes] {
+                let mut tx = block.transaction();
+                let result = norito::core::with_decode_limits_scope(
+                    norito::DecodeLimits::new(max, max, max, limit, max),
+                    || persist_asset_transfer_control_store(&mut tx, &holder, &store),
+                );
+                assert!(result.is_err());
+                assert!(
+                    tx.borrow_execution_deferral()
+                        .unwrap()
+                        .decode_refusal()
+                        .is_some()
+                );
+                assert!(
+                    load_asset_transfer_control_store(&tx, &holder)
+                        .unwrap()
+                        .controls
+                        .is_empty()
+                );
+            }
+            let mut tx = block.transaction();
+            persist_asset_transfer_control_store(&mut tx, &holder, &store).unwrap();
+            assert_eq!(
+                load_asset_transfer_control_store(&tx, &holder).unwrap(),
+                store
+            );
+            assert!(!tx.is_execution_deferred());
         }
 
         #[test]
@@ -7522,8 +7760,8 @@ pub mod isi {
                     &amount,
                     control_policy,
                 )?;
-            asset_uid::prepare_movements(
-                state_transaction.world(),
+            asset_uid::precheck_movements(
+                state_transaction,
                 &[asset_uid::Movement {
                     source: &source_id,
                     destination: &destination_id,
@@ -7723,19 +7961,190 @@ pub mod isi {
             Ok(())
         }
     }
+    type BatchSlot<'a, K> = (
+        K,
+        Option<&'a AssetId>,
+        iroha_primitives::numeric::QuantityAccumulator,
+    );
+    type BatchControlUpdate = (
+        AccountId,
+        AssetDefinitionId,
+        Option<AssetTransferControlRecord>,
+        Option<AssetTransferControlRecord>,
+    );
     struct PreparedNumericAssetMovementBatch {
         plans: Vec<PreparedNumericTransferPlan>,
         initial_balances: BTreeMap<AssetId, Quantity>,
-        control_updates: Vec<(
-            AccountId,
-            AssetDefinitionId,
-            Option<AssetTransferControlRecord>,
-            Option<AssetTransferControlRecord>,
-        )>,
-        retail_usage_updates: Vec<PreparedRetailDailyUsageUpdate>,
+        control_updates: iroha_allocation::ChargedBuffer<BatchControlUpdate>,
+        retail_usage_updates: iroha_allocation::ChargedBuffer<PreparedRetailDailyUsageUpdate>,
         authorization: NumericAssetMovementAuthorization,
     }
     impl PreparedNumericAssetMovementBatch {
+        /// Check the complete ordered prefix without encoding unused calendar writes.
+        /// The consuming movement rechecks the current row and owns the actual write.
+        fn precheck_uid(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<(), Error> {
+            let mut movements = iroha_allocation::ChargedBuffer::new(
+                plans.len(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for plan in plans {
+                movements.push_reserved(asset_uid::Movement {
+                    source: &plan.source_id,
+                    destination: &plan.destination_id,
+                    amount: &plan.amount,
+                    activity: plan.source_policy.uid_activity(),
+                });
+            }
+            asset_uid::precheck_movements(tx, movements.as_slice(), tx.block_unix_timestamp_ms())
+        }
+
+        /// Moderation checks use one representative of each exact bucket, in key order.
+        fn moderation_sources<'a>(
+            tx: &StateTransaction<'_, '_>,
+            plans: &'a [PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<&'a AssetId>, Error> {
+            let mut ids = iroha_allocation::ChargedBuffer::new(
+                plans.len(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for plan in plans {
+                ids.push_reserved(&plan.source_id);
+            }
+            ids.as_mut_slice().sort_unstable();
+            Ok(ids)
+        }
+
+        /// Build the ordered index before folding in plan order. The first
+        /// source for each key remains its representative for the recheck.
+        fn totals<'a, K: Ord + Copy>(
+            tx: &StateTransaction<'_, '_>,
+            rows: impl Iterator<Item = (K, &'a PreparedNumericTransferPlan)> + Clone,
+        ) -> Result<iroha_allocation::ChargedBuffer<BatchSlot<'a, K>>, Error> {
+            use iroha_primitives::numeric::QuantityAccumulator;
+            let mut totals = iroha_allocation::ChargedBuffer::new(
+                rows.clone().count(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for (key, _) in rows.clone() {
+                totals.push_reserved((key, None::<&AssetId>, QuantityAccumulator::zero()));
+            }
+            // In-place sorting needs no allocator scratch. Duplicate keys are
+            // interchangeable here, before any amounts or sources are attached.
+            let slots = totals.as_mut_slice();
+            slots.sort_unstable_by_key(|slot| slot.0);
+            let mut distinct = 0;
+            for index in 0..slots.len() {
+                if distinct == 0 || slots[distinct - 1].0 != slots[index].0 {
+                    slots[distinct] = slots[index];
+                    distinct += 1;
+                }
+            }
+            let slots = &mut slots[..distinct];
+            for (key, plan) in rows {
+                let index = slots
+                    .binary_search_by(|slot| slot.0.cmp(&key))
+                    .expect("all batch movements were indexed");
+                slots[index].1.get_or_insert(&plan.source_id);
+                slots[index]
+                    .2
+                    .try_add(&plan.amount)
+                    .map_err(|_| MathError::Overflow)?;
+            }
+            totals.truncate(distinct);
+            Ok(totals)
+        }
+
+        /// Outbound controls group by account and definition across balance scopes.
+        fn prepare_controls(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<BatchControlUpdate>, Error> {
+            let pool = crate::execution_attempt::policy_decode_pool(&tx.world);
+            let refuse = |error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            };
+            let totals = Self::totals(
+                tx,
+                plans.iter().map(|plan| {
+                    (
+                        (plan.source_id.account(), plan.source_id.definition()),
+                        plan,
+                    )
+                }),
+            )?;
+            let mut updates = iroha_allocation::ChargedBuffer::new(totals.as_slice().len(), &pool)
+                .map_err(refuse)?;
+            for &((account, definition), source, amount) in totals.as_slice() {
+                let source = source.expect("each indexed control has an original movement");
+                let before = active_control_record(tx, account, definition)?;
+                let amount =
+                    iroha_primitives::numeric::ChargedQuantity::try_from_accumulator(amount, &pool)
+                        .map_err(refuse)?;
+                let after =
+                    prepare_outbound_asset_transfer_control_update(tx, source, amount.get())?;
+                updates.push_reserved((account.clone(), definition.clone(), before, after));
+            }
+            Ok(updates)
+        }
+
+        fn prepare_retail(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<PreparedRetailDailyUsageUpdate>, Error>
+        {
+            use iroha_allocation::ChargedBuffer;
+            use iroha_primitives::numeric::ChargedQuantity;
+            let pool = crate::execution_attempt::policy_decode_pool(&tx.world);
+            let refuse = |error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            };
+            let totals = Self::totals(
+                tx,
+                plans.iter().filter_map(|plan| {
+                    plan.retail_usage_update
+                        .as_ref()
+                        .map(|update| (update.after.key(), plan))
+                }),
+            )?;
+            let mut updates = ChargedBuffer::new(totals.as_slice().len(), &pool).map_err(refuse)?;
+            for &(expected_key, source, amount) in totals.as_slice() {
+                let source = source.expect("each indexed identity has an original movement");
+                let amount =
+                    ChargedQuantity::try_from_accumulator(amount, &pool).map_err(refuse)?;
+                let update = prepare_retail_daily_usage_update(
+                    tx,
+                    source,
+                    source,
+                    amount.get(),
+                    NumericAssetTransferSourcePolicy::User,
+                )?
+                .ok_or_else(|| {
+                    InstructionExecutionError::InvariantViolation(
+                        "retail DAY policy disappeared during batch preparation".into(),
+                    )
+                })?;
+                if update.after.key() != expected_key {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "retail identity changed during batch aggregation".into(),
+                    ));
+                }
+                updates.push_reserved(update);
+            }
+            Ok(updates)
+        }
+
         fn prepare_user(
             state_transaction: &mut StateTransaction<'_, '_>,
             authority: &AccountId,
@@ -7798,19 +8207,7 @@ pub mod isi {
                 authorization
                     .ensure_admits_bond_units(state_transaction, plan.source_id.definition())?;
             }
-            asset_uid::prepare_movements(
-                state_transaction.world(),
-                &plans
-                    .iter()
-                    .map(|plan| asset_uid::Movement {
-                        source: &plan.source_id,
-                        destination: &plan.destination_id,
-                        amount: &plan.amount,
-                        activity: plan.source_policy.uid_activity(),
-                    })
-                    .collect::<Vec<_>>(),
-                state_transaction.block_unix_timestamp_ms(),
-            )?;
+            Self::precheck_uid(state_transaction, &plans)?;
             let mut initial_balances = BTreeMap::<AssetId, Quantity>::new();
             for plan in &plans {
                 for id in [&plan.source_id, &plan.destination_id] {
@@ -7887,19 +8284,16 @@ pub mod isi {
                 .source_policy
                 .is_moderation_challenge_settlement()
             {
-                let source_ids = plans
-                    .iter()
-                    .map(|plan| plan.source_id.clone())
-                    .collect::<BTreeSet<_>>();
-                for source_id in source_ids {
+                let source_ids = Self::moderation_sources(state_transaction, &plans)?;
+                for group in source_ids.as_slice().chunk_by(|left, right| left == right) {
+                    let source_id = group[0];
                     let balance_after = virtual_balances
-                        .get(&source_id)
-                        .cloned()
-                        .unwrap_or_else(Quantity::zero);
+                        .get(source_id)
+                        .expect("every batch source has a virtual balance");
                     crate::smartcontracts::isi::sorafs_moderation::ensure_moderation_bond_reserve_after_debit_in_transaction(
                         state_transaction.world(),
-                        &source_id,
-                        &balance_after,
+                        source_id,
+                        balance_after,
                     )?;
                 }
             }
@@ -7919,76 +8313,8 @@ pub mod isi {
                     })?;
                 }
             }
-            let mut aggregate_outbound =
-                BTreeMap::<(AccountId, AssetDefinitionId), (AssetId, Quantity)>::new();
-            for plan in &plans {
-                let key = (
-                    plan.source_id.account().clone(),
-                    plan.source_id.definition().clone(),
-                );
-                let entry = aggregate_outbound
-                    .entry(key)
-                    .or_insert_with(|| (plan.source_id.clone(), Quantity::zero()));
-                entry.1 = entry
-                    .1
-                    .checked_add(&plan.amount)
-                    .map_err(|_| MathError::Overflow)?;
-            }
-            let mut control_updates = Vec::with_capacity(aggregate_outbound.len());
-            for ((account, definition), (source, amount)) in aggregate_outbound {
-                let before = active_control_record(state_transaction, &account, &definition)?;
-                let after = prepare_outbound_asset_transfer_control_update(
-                    state_transaction,
-                    &source,
-                    &amount,
-                )?;
-                control_updates.push((account, definition, before, after));
-            }
-            use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator};
-            let mut aggregate_retail =
-                BTreeMap::<RetailDailyUsageKeyV1, (AssetId, QuantityAccumulator)>::new();
-            for plan in &plans {
-                if let Some(update) = &plan.retail_usage_update {
-                    let entry = aggregate_retail
-                        .entry(update.after.key().clone())
-                        .or_insert_with(|| (plan.source_id.clone(), QuantityAccumulator::zero()));
-                    entry
-                        .1
-                        .try_add(&plan.amount)
-                        .map_err(|_| MathError::Overflow)?;
-                }
-            }
-            let mut retail_usage_updates = Vec::with_capacity(aggregate_retail.len());
-            for (expected_key, (source, amount)) in aggregate_retail {
-                let amount = ChargedQuantity::try_from_accumulator(
-                    amount,
-                    &crate::execution_attempt::policy_decode_pool(&state_transaction.world),
-                )
-                .map_err(|error| {
-                    crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(
-                        state_transaction,
-                        error,
-                    )
-                })?;
-                let update = prepare_retail_daily_usage_update(
-                    state_transaction,
-                    &source,
-                    &source,
-                    amount.get(),
-                    NumericAssetTransferSourcePolicy::User,
-                )?
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvariantViolation(
-                        "retail DAY policy disappeared during batch preparation".into(),
-                    )
-                })?;
-                if update.after.key() != &expected_key {
-                    return Err(InstructionExecutionError::InvariantViolation(
-                        "retail identity changed during batch aggregation".into(),
-                    ));
-                }
-                retail_usage_updates.push(update);
-            }
+            let control_updates = Self::prepare_controls(state_transaction, &plans)?;
+            let retail_usage_updates = Self::prepare_retail(state_transaction, &plans)?;
             for plan in &mut plans {
                 plan.control_before = PreparedTransferControl::NotRequired;
                 plan.control_update = None;
@@ -8002,7 +8328,7 @@ pub mod isi {
             })
         }
         fn apply(
-            self,
+            mut self,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<Vec<AppliedNumericTransfer>, Error> {
             let bindings = self
@@ -8032,7 +8358,7 @@ pub mod isi {
                     ));
                 }
             }
-            for (account, definition, before, _) in &self.control_updates {
+            for (account, definition, before, _) in self.control_updates.as_slice() {
                 if active_control_record(state_transaction, account, definition)? != *before {
                     return Err(InstructionExecutionError::InvariantViolation(
                         format!(
@@ -8056,7 +8382,7 @@ pub mod isi {
                     ));
                 }
             }
-            for update in &self.retail_usage_updates {
+            for update in self.retail_usage_updates.as_slice() {
                 if retail_state::usage_for_exact_in_transaction(
                     &state_transaction.world,
                     update.after.key(),
@@ -8067,20 +8393,7 @@ pub mod isi {
                     ));
                 }
             }
-            asset_uid::prepare_movements(
-                state_transaction.world(),
-                &self
-                    .plans
-                    .iter()
-                    .map(|plan| asset_uid::Movement {
-                        source: &plan.source_id,
-                        destination: &plan.destination_id,
-                        amount: &plan.amount,
-                        activity: plan.source_policy.uid_activity(),
-                    })
-                    .collect::<Vec<_>>(),
-                state_transaction.block_unix_timestamp_ms(),
-            )?;
+            Self::precheck_uid(state_transaction, &self.plans)?;
             // Aggregation has replaced every delta with its exact ordered virtual balance
             // transition. Prepare one whole occurrence before applying the first batch leg.
             let deltas = self
@@ -8113,12 +8426,12 @@ pub mod isi {
                             for plan in self.plans {
                                 applied.push(plan.apply_after_batch_preflight(state_transaction)?);
                             }
-                            for (account, _, _, after) in self.control_updates {
+                            for (account, _, _, after) in self.control_updates.drain_all() {
                                 if let Some(record) = after {
                                     update_control_record(state_transaction, &account, record)?;
                                 }
                             }
-                            for update in self.retail_usage_updates {
+                            for update in self.retail_usage_updates.as_slice() {
                                 retail_state::put_usage(
                                     &mut state_transaction.world,
                                     &update.after,
@@ -8258,7 +8571,7 @@ pub mod isi {
         // balance is touched. Apply revalidates the same retained records under
         // the exclusive transaction borrow; no late account creation is allowed.
         let mut stores = BTreeMap::<AccountId, AssetTransferControlStoreV1>::new();
-        for (account, _, _, after) in &batch.control_updates {
+        for (account, _, _, after) in batch.control_updates.as_slice() {
             if let Some(record) = after {
                 let store = match stores.entry(account.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -8278,14 +8591,9 @@ pub mod isi {
                                 .into(),
                         )
                     })?;
-                    // The shared persistence owner uses Json::new. Prove its
-                    // bounded encoding is accepted before any earlier payment
-                    // can mutate state, including the combined record store.
-                    Json::try_new(store.clone()).map_err(|error| {
-                        InstructionExecutionError::InvariantViolation(
-                            format!("atomic settlement control encoding failed: {error}").into(),
-                        )
-                    })?;
+                    // Check the combined store with the same writer and refusal
+                    // ownership as persistence before any payment can mutate State.
+                    encode_asset_transfer_control_store(&state_transaction.world, store)?;
                 }
             }
         }
@@ -11995,7 +12303,7 @@ pub mod query {
         }
     }
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use super::*;
         use crate::{
             kura::Kura,

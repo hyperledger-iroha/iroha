@@ -938,7 +938,7 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
         assert_eq!(retention["hot_retention_secs"].as_integer(), Some(20));
         assert_eq!(retention["cold_retention_secs"].as_integer(), Some(60));
         retention["hot_retention_secs"] = 1_i64.into();
-        retention["cold_retention_secs"] = (RETENTION as i64).into();
+        retention["cold_retention_secs"] = i64::try_from(RETENTION)?.into();
     }
     let builder = streaming_network()?.with_config_layer(move |layer| {
         layer

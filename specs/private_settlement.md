@@ -891,8 +891,10 @@ The table key is the route-scoped pool and governance revision.
 (governance digest, policy digest, epoch and lifecycle) and class. Rotation
 appends a row in the same transaction as the frontier and governance writes,
 leaving the superseded row intact. Snapshot restore checks both current and
-undo cuts for complete lineage with no extra rows. Every row present in
-the undo cut must survive unchanged, including its class. The certified complete
+undo cuts for complete lineage with no extra rows. The route and pool ID
+must match their storage key at both cuts. Every row present in
+the undo cut must survive unchanged, including its class, and a rotation
+must preserve the pool's asset-binding commitment. The certified complete
 World proof already commits the table key and value hashes. Both the pool
 and multi-pool context publishers check the current and archived rows against
 the certified cut before exposing any borrowed proof.
@@ -3652,6 +3654,22 @@ Each distinct target still requires its own native finality response,
 original quorum and signed transport observations. The private wallet return times use
 the same origin. These exploratory observations are excluded from registered
 latency percentiles, throughput and release qualification.
+
+Both registered profiles register the source and recipient accounts in genesis.
+Before timing, the sponsor transfers one signed fee maximum in XOR to each
+source for its consent, then registers the asset and mints the scoped balance.
+Each step is a separate paid transaction. The reimbursement uses the first
+source's original consent. This keeps per-attempt fee mints out of genesis.
+With three participants, five generated network inputs, three universal
+entries and three domain batches fit the eleven-input bootstrap limit.
+This only addresses the input count. The mixed topology still requires
+restricted-home registration on a global root, which the
+[root scope rules](sumeragi.md) currently refuse. An all-public run cannot
+establish the registered result.
+Four and eight participants still require too many separate routes. At sixteen
+participants even the universal validator funding and stake entries exceed
+the remaining bootstrap capacity. These profiles need a bounded setup that
+preserves routing, funding, visibility and validator independence.
 
 Each registered private attempt runs the public wallet operation once for all matched
 legs, including the three legs in the primary profile. It stages the funded wallet authorizations before the ready boundary.

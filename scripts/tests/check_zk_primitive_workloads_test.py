@@ -372,6 +372,22 @@ class ScannerUnits(unittest.TestCase):
         self.assertEqual(files[path], primitives)
         self.assertNotIn("crates/ivm/src/game_unit_step.rs", files)
 
+    def test_stock_replay_and_wallet_evidence_have_distinct_scan_scopes(self) -> None:
+        scan = load_spec()["scan"]
+        replay = "crates/iroha_core_privacy/src/execution_proofs/stock.rs"
+        primitives = self.scanner.primitives_in((ROOT / replay).read_bytes(), replay)
+        self.assertEqual(primitives, ["iroha-hash"])
+        self.assertEqual(self.scanner.consumer_of(replay), "execution-proofs")
+        self.assertEqual(self.scanner.unit_of(replay, primitives), ("crates/iroha_core_privacy#zk", "file"))
+        self.assertEqual(scan["files"].get(replay), primitives)
+
+        wallet = "crates/iroha_wallet/src/stock_evidence.rs"
+        primitives = self.scanner.primitives_in((ROOT / wallet).read_bytes(), wallet)
+        unit, scope = self.scanner.unit_of(wallet, primitives)
+        self.assertEqual((unit, scope), ("crates/iroha_wallet#other", "tree"))
+        self.assertIn("sha3", primitives)
+        self.assertTrue(set(primitives) <= set(scan["tree_units"][unit]))
+
     def test_tokens_respect_their_boundaries(self) -> None:
         cases = {
             "use sha2::Sha256;": ["sha2-256"],

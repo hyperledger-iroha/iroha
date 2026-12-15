@@ -118,15 +118,20 @@ pub(crate) fn schema_for(
 fn schema_for_world(
     world: &impl WorldReadOnly,
     budget: &iroha_allocation::AllocationBudget,
+    prior: Option<&SelectedSchemaHandle>,
 ) -> Result<SelectedSchemaHandle, CutError> {
+    use crate::execution_attempt::ExecutionAttemptError;
     let selection = world.runtime_selection();
-    if selection.commitment_profile != iroha_data_model::runtime::carrier::keyed::profile_id() {
-        return schema_for(selection)
-            .map(SelectedSchemaHandle::Native)
-            .map_err(CutError::Invalid);
-    }
     let catalog =
         runtime::release_catalog().map_err(|error| CutError::Invalid(error.to_string()))?;
+    let refusal = |error| match error {
+        ExecutionAttemptError::Rejected(error) => CutError::Invalid(error),
+        ExecutionAttemptError::Deferred(original) => CutError::Deferred(original),
+    };
+    if selection.commitment_profile != iroha_data_model::runtime::carrier::keyed::profile_id() {
+        return SelectedStateSchema::resolve_native_funded(catalog, selection, budget, prior)
+            .map_err(refusal);
+    }
     let profile = catalog
         .generic_carriers
         .ok_or_else(|| CutError::Invalid("carrier profile has no source owner".into()))?;
@@ -141,17 +146,8 @@ fn schema_for_world(
         ));
     }
     let published = runtime::change_set::PublishedDefinitions(world.runtime_definitions());
-    let schema =
-        SelectedStateSchema::resolve_carrier_funded(catalog, selection, &published, budget)
-            .map_err(|error| match error {
-                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                    CutError::Invalid(error)
-                }
-                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                    CutError::Deferred(original)
-                }
-            })?;
-    Ok(schema)
+    SelectedStateSchema::resolve_carrier_funded(catalog, selection, &published, budget)
+        .map_err(refusal)
 }
 
 /// A response retaining the producer's original memory reservation until encoding finishes.
@@ -380,8 +376,12 @@ impl StateBlockFields<'_> {
     }
 
     fn keyed_execution(&self) -> Result<ExecutionVersion, CutError> {
-        let schema = schema_for_world(&self.world, &self.state_ref.ivm_execution_budget())?;
         let predecessor = self.keyed_predecessor()?;
+        let schema = schema_for_world(
+            &self.world,
+            &self.state_ref.ivm_execution_budget(),
+            predecessor.as_ref().map(|cut| &cut.schema),
+        )?;
         let parent = if let Some(cut) = &predecessor {
             cut.published.root().into()
         } else if self._curr_block.is_genesis()
@@ -425,7 +425,11 @@ impl StateBlockFields<'_> {
                 "keyed publication differs from its execution header".into(),
             ));
         }
-        let schema = schema_for_world(&self.world, &self.state_ref.ivm_execution_budget())?;
+        let schema = schema_for_world(
+            &self.world,
+            &self.state_ref.ivm_execution_budget(),
+            Some(&execution.schema),
+        )?;
         if execution.schema.digest != schema.digest {
             return Err(CutError::Invalid(
                 "keyed schema changed after execution was sealed".into(),

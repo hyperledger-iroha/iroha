@@ -349,6 +349,16 @@ The leader reserves capacity for lane blocks first, lanes taking turns (rotating
 none starves, and fills the rest with lane-0 transactions. A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+Each certified frame requires authentication even when stale. In view zero the
+local builder uses the full per-lane limit. In a later view `v`, a fresh build
+additionally limits the total selected frames across lanes to
+`max(1, floor(max_merge_blocks / 2^v))`. This bounds repeated verification
+as the backlog grows. The rotating first lane still has the full transaction
+capacity for its first readable frame. Empty lanes consume no frame allowance.
+The same request keeps its bound through retries, and the next height starts
+with the ordinary view-zero policy. This choice applies only to fresh proposals.
+Locked proposals, incoming verification and replay keep the exact certified ranges.
+
 The section also declares a **time floor**: one millisecond after the latest creation time among
 the transactions of its fresh merged blocks. The block's canonical time is at least the floor
 (besides the parent-plus-cadence rule and its own transactions), so every merged transaction
@@ -605,6 +615,33 @@ same-owner retry, and completed evidence rejoins the directory before attributio
 inspection and evidence readers hold a shared lock on the first immutable frame throughout
 the read. Store readers retain the original writer lock, including delayed body reads.
 
+An authenticated Global validator can miss an entire public incarnation while offline.
+After retirement, a peer still applying a Global carrier may need its first lane
+certificate to start catch-up. A separate read-only worker answers unrouted control
+frames from the current Global committee. A live driver's decision takes precedence.
+The worker checks the authenticated Global root, the original universal data space,
+the serving member's original committee, the contiguous merged range and retirement
+in certified history. Reusing a lane number grants no access to a different incarnation.
+Neither a physical file nor a data space catalog entry establishes authority.
+
+Each lookup retains a single funded archive scan across local refusals. It
+processes one Global carrier per turn and rejoins the verified tip of its
+original prefix to the committed journal. Later appends can proceed during
+that scan. Only an authenticated retirement and positive merged frontier
+qualify. The worker refreshes the reader set on publication and checks it
+again after preparing each row, immediately before sending or retrying.
+It releases an idle reader’s cached schedule after five seconds. The
+per-peer serving budget, metadata and payload queue limits still apply.
+
+For a Status at a missing height the worker sends the original CommitQC at that
+height. A sync request can fetch one matching entry. A payload request must name
+the exact block hash and receives the original manifest and actual signed RS16 rows.
+The historical reader holds the first-frame lock through delivery. Each admitted
+request retains its own read, row cursor and transport receipt through local refusal.
+Only admitted bytes consume the peer's serving credit. Committee changes invalidate
+old recipients. The worker has no signing or voting path and creates no store.
+Missing or reclaimed history cannot be synthesized from a successor incarnation.
+
 Physical cleanup is confined to private startup after complete-State restoration authenticated
 by the certified successor, replay, the archive barrier and cold verification. Genesis replay
 retains every frame. The governed history boundary must already be covered by the restored
@@ -815,6 +852,8 @@ exercises lifecycle transitions separately from its timed workload.
 
 The disjoint fixture checks the execution context at each original paid input's
 canonical index, the merged suffix, the fee receipt and both payer balances.
+The stopped committee rejoins concurrently under individual readiness deadlines.
+The payment retains its original expiry. The later all-seat restart remains serial.
 Each stopped seat must report one successful terminal event for its original
 boot. The separate N=3 read-only restart fixture checks the original settlement
 and fee on all sixteen replacements without an idempotency submission.
@@ -825,7 +864,16 @@ the fixed committee. Reanalysis follows the receipted collector journal from
 preflight through the last scheduled drain sample and finish. Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
+The collector awaits the account-bound SDK's signed parameter and baseline
+queries before starting its clock. After drain it reads each signer's account
+again, one at a time, and compares the complete canonical account with the
+expected effects. A failed read leaves the run unqualified.
 The probe requests JSON from `/status` and `text/plain` from `/metrics`.
 The exposition version parameter is optional on the renderer's response.
-The probe still checks the returned media type, body bounds and exact Kura
-projection. An unavailable response leaves that sample incomplete.
+The probe checks the returned media type, body bounds and exact Kura projection.
+During State publication, a fully framed HTTP 503 on `/status` with one
+`x-iroha-reject-code: status_state_busy` permits another read of that same peer
+within the original sample, up to 32 attempts. The absolute deadline, wire
+budget and process identity bracket cover every attempt. Only a fresh success
+can supply the queue size. An exhausted refusal, any other HTTP failure or an
+unavailable Kura observation leaves the sample incomplete.

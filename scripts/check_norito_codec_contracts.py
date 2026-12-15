@@ -276,6 +276,8 @@ def encoding_roles(sources: dict[str, str]) -> dict[str, Function]:
         "count_destination": lambda item: "length:usize)->Result<bool,Error>" in item.signature and "EncoderSink::Counting" in item.code,
         "count_kind": lambda item: "->bool" in item.signature and "EncoderSink::Counting" in item.code,
         "count_constructor": lambda item: "LengthCountingWriter" in item.signature and "->Self" in item.signature,
+        "buffer_constructor": lambda item: "mutVec<u8>" in item.signature and "->Self" in item.signature,
+        "byte_sink_constructor": lambda item: "mutByteSink" in item.signature and "->Self" in item.signature,
         "exact_scope": lambda item: "FnOnce(&mutSelf)->Result<(),Error>" in item.signature,
         # Single-pass framing: a child serialized once into the destination, prefix patched after.
         # It takes the prefix rule; a staged child of a measured field takes its measured length.
@@ -344,6 +346,10 @@ def validate_encoding(sources: dict[str, str]) -> None:
     require(kind.code == "matches!(self.sink,EncoderSink::Counting(_))" and re.match(rf"super::encode_work::\w+\(0\)\?;if!self\.{kind.name}\(\)\{{returnOk\(false\);\}}", skip.code) is not None, "encoding.count_destination_isolation")
     factory_call = re.fullmatch(r"Self::(\w+)\(EncoderSink::Counting\(counter\)\)", constructor.code)
     require(factory_call is not None, "encoding.count_constructor_destination")
+    # Bare and framed payloads must reach the same buffer arm that patches the prefix.
+    buffer = owners["buffer_constructor"]
+    require(buffer.code == f"Self::{factory_call.group(1)}(EncoderSink::Buffer(buffer))", "encoding.buffer_constructor_destination")
+    require(owners["byte_sink_constructor"].code == f"Self::{buffer.name}(&mutsink.buf)", "encoding.byte_sink_uses_buffer")
     # A single-pass child declines every destination whose bytes it cannot place and patch:
     # rejected or work-accounted writes, enclosing bounds, and streams.
     child = owners["framed_child"]
@@ -354,8 +360,8 @@ def validate_encoding(sources: dict[str, str]) -> None:
     require(child.code.count("value.serialize(self)?;") == 1, "encoding.framed_child_single_emission")
     after_child = child.code.split("value.serialize(self)?;", 1)[1]
     require(after_child.startswith("ifself.rejected_write{returnErr(Error::LengthMismatch);}"), "encoding.framed_child_rejects_overrun")
-    patch_call = re.search(r"EncoderSink::Buffer\(buffer\)=>(\w+)\(buffer,prefix_at,reserved,compact\)\?", child.code)
-    require(patch_call is not None and f"{patch_call.group(1)}(&mutsink.buf,prefix_at,reserved,compact)?" in child.code, "encoding.framed_child_patches_written_length")
+    patch_call = re.search(r"EncoderSink::Buffer\(buffer\)=>(\w+)\(buffer,prefix_at,reserved,compact\)\?", after_child)
+    require(patch_call is not None, "encoding.framed_child_patches_written_length")
     patch = operation(sources, ENCODER, patch_call.group(1))
     require(".filter(|body_at|*body_at<=buffer.len())" in patch.code and "letlength=buffer.len()-body_at;" in patch.code, "encoding.prefix_patch_uses_written_length")
     require("letlength=counter.len.checked_sub(prefix_at)" in child.code and "counter.add(prefix_len)?;" in child.code, "encoding.framed_child_counts_counted_length")

@@ -36,7 +36,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (x.target != d.version) .policy
   let cur ← expect (w.fam.activeBundle d) .notFound
   let b ← expect (w.fam.svc.revisions d.service x.target) .notFound
-  require b.supported .policy
+  require (b.supported w.fam.svc.taira) .policy
   require (targetAllowed (w.authz.holds a manage) cur b) .policy
   require (b.materialsOk d.configs d.secrets) .malformed
   let p ← expect (Upgrade.nextProcess d.process) .policy
@@ -52,7 +52,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   serviceOp w a x.service .release = true ∧ x.signed a = true ∧
   ∃ d, w.fam.deployment x.service = some d ∧ x.fmtOk = true ∧ (x.target != d.version) = true ∧
   ∃ cur, w.fam.activeBundle d = some cur ∧ ∃ b, w.fam.svc.revisions d.service x.target = some b ∧
-  b.supported = true ∧ targetAllowed (w.authz.holds a manage) cur b = true ∧
+  (b.supported w.fam.svc.taira) = true ∧ targetAllowed (w.authz.holds a manage) cur b = true ∧
   b.materialsOk d.configs d.secrets = true ∧
   ∃ p, Upgrade.nextProcess d.process = some p ∧ ∃ n, w.fam.next = some n ∧
   ∃ l, Upgrade.switchLease w.fam d b false = some l ∧

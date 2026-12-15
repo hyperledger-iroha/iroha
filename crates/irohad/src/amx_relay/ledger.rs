@@ -835,6 +835,26 @@ impl RelayLedger {
         }
         Ok(())
     }
+    // Called only by the original runner before invoking the signer. A refused
+    // Prepare owns its durable unsigned payload but has no finality walk yet.
+    // Return just its unused slot, under the native observation lease and CAS,
+    // so even a one-slot destination can admit an earlier transfer's Settle.
+    fn defer_unsigned_prepare_native(&self) -> Result<()> {
+        if locked(&self.approval)?.is_none() {
+            return Ok(());
+        }
+        let key = self.carrier_key()?;
+        let saved = self
+            .custody
+            .load(&Slot::Pending(key.clone()))?
+            .ok_or_else(|| eyre!("AMX original Prepare reservation is missing"))?;
+        if key.can_defer_unsigned_prepare(&saved.progress) {
+            self.custody
+                .retire_after_durable_route_result(&key, &saved.digest)?;
+        }
+        Ok(())
+    }
+
     fn check_signed(
         &self,
         bytes: &[u8],
@@ -1296,7 +1316,20 @@ impl WorkflowAccount for RelayAccount {
             if !cfg!(all(test, sumeragi_daemon_mutation = "HC489")) {
                 self.ledger.authorize_new_identity().await?;
             }
-            self.ledger.authorize_debit(&payload).await?;
+            if let Err(refusal) = self.ledger.authorize_debit(&payload).await {
+                // A later retry must reacquire capacity before checking the grant
+                // again. Never infer an unsigned attempt from a generic Sign error.
+                if !cfg!(all(test, sumeragi_daemon_mutation = "HC882"))
+                    && let Err(error) = self
+                        .ledger
+                        .native(|ledger| ledger.defer_unsigned_prepare_native())
+                        .await
+                        .and_then(|result| result)
+                {
+                    iroha_logger::warn!(%error, "AMX unused Prepare reservation needs reconciliation");
+                }
+                return Err(refusal);
+            }
             self.account.sign(unsigned_payload).await
         })
     }

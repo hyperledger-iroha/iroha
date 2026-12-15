@@ -67,7 +67,7 @@
     "crates/irohad/src/amx_relay/ledger.rs::fn dispatch<'a>(": "4ba04a7a2fc1916a49d87ebb4321be534fab4401a6be91a9b29d49d386b94c3a",
     "crates/irohad/src/amx_relay/ledger.rs::fn prepare_dispatch<'a>(": "a335ba8430c681a9a407f38c07d075e4b0ff2914edb8545594ab3bc26f977a8b",
     "crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(": "baa9466e852756de572322b0b05061dbc3f926a1a89a719eec7134daa45f583b",
-    "crates/irohad/src/amx_relay/ledger.rs::fn sign<'a>(": "2a7849ae9823c6e63f0e48512472a2ab7bbe394dcb331ab2e46eefe38fcbfa3a",
+    "crates/irohad/src/amx_relay/ledger.rs::fn sign<'a>(": "dd9fb0883a355c6ce2fad18355f63cf171c2dfbf4755bc752556132108476e88",
     "crates/irohad/src/amx_relay/ledger.rs::fn verified_outcome(": "59f6767b217a1d09ad6a11096fb5efe60e99defcbcee7dd4ed972444bde297a1",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(": "25e191794d5cb8a66c4207b1f08eeff4e91edf7299ad280693353ba8ae79072a",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(": "302c0f34329d5a6324e4d082b57cf2f4a8a4c875fd28414f869255dfefc6a207"
@@ -102,6 +102,7 @@
     "crates/irohad/src/amx_relay.rs::fn awaiting_resident(": "41e8b8d8cc56de795aa6e53583feca00873c761d342086063ff563a9dd4cf5bd",
     "crates/irohad/src/amx_relay.rs::fn permits_visit(": "237f7f67ca302c53a149e6935aa7286c63a4035423b27ded4afbac64f2e38785",
     "crates/irohad/src/amx_relay.rs::fn refused(": "3c8b610af1ea5de6b64d1be362fbc61f49d5c94ab131401e05eb517659582758",
+    "crates/irohad/src/amx_relay/ledger.rs::fn defer_unsigned_prepare_native(": "416993c198bfebebe4b0000fc1bf9615b3b0fb3d6871dd7a0188618dd3365b26",
     "crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(": "89f42c46ec3971898ca3453a8e8f4cae71c8779141836abd044b55f8fb05abd1",
     "crates/irohad/src/amx_relay/ledger.rs::pub(super) fn has_pending(": "23c139bc6f1c97bb5c7824bf4c492c6d24fd7483986af8a9b61b215a20edb978",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(&self)": "3ca6622f86e6c25a84d3fb82253363c1cb06607a8613d93e5dee6470f6c3fddb",
@@ -113,10 +114,13 @@
     "crates/irohad/src/amx_relay/pending_custody.rs::fn read_body(": "a5912812656872ae5d3d8b39b034ccf0df99d4d40f30ed9e383a4672e2fa12c7",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn reserve_member(": "cf90189ff7a2b3f5c6c640b6f6b3d41eff947bace098b592f4360595848adaae",
     "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum PendingKind {": "3fa63211aadc564c0b59b03ebb97c4896ed7dd9405fbc4d351603c15175253ed",
+    "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum Progress {": "6c7b1ce6fa13910ea081d021aa6ec1a6cf21164f6675cc91ee7ad2c43bae1a56",
     "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn acquire_observation(": "b790a656568eb45334df8a86693c36abe06b49acf9332a9634fe6e2ffbeade6c",
     "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn bind_signed_identity(": "65755a553363c1ac7fdef58b37bc8fcc0ccff544bb61532cde18762b90630c30",
+    "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn can_defer_unsigned_prepare(": "c8864763da0fb0566064a9575a391392754379710b333430fad527818e55f5b5",
     "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn reserve(": "374d817e17007bfe690b56a1d3fa8eab13636f6304c99f7e013fab78b51cfe0e",
-    "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn reserve_group(": "9553a280d1e8469ed7a523a2e4d2a9e6da656277b8a43140e634d0c981b9629a"
+    "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn reserve_group(": "9553a280d1e8469ed7a523a2e4d2a9e6da656277b8a43140e634d0c981b9629a",
+    "crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn retire_after_durable_route_result(": "16e411849d150a2b1bf09c42644358c63fdf094396e50bd24bfcfe1a202a2af5"
   },
   "Amx.RelayRestart": {
     "crates/iroha_fs/src/unix.rs::pub(super) fn reconcile_atomic_staging(": "0fa854818865b62237a54839eb720f06bb952b23b541b937dcd118ec4a7ebe91",

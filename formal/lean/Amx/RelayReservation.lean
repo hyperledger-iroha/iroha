@@ -17,7 +17,11 @@ can refuse are input boundaries. A failed visit grants no authority to dispatch.
 -- Rust: crates/irohad/src/amx_relay.rs::fn refused(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn has_pending(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn defer_unsigned_prepare_native(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum PendingKind {
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum Progress {
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn can_defer_unsigned_prepare(
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn retire_after_durable_route_result(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn handoff_group(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn admit(&mut self, key:
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn acquire_observation(
@@ -750,5 +754,91 @@ theorem from_absence_to_history (s : Source) (cap : Nat) (space : 0 < cap)
     RelayHistory.history_window (o := o) (p := p) (a := a)
       (s := ⟨reservedEnvelope o (encode (.ordinary s)),⟨o.route,o.slot,.signed id,none,true,0⟩⟩)
       (Or.inr ⟨.select id,bind⟩) events⟩
+
+/-- After a Prepare grant refusal in the first unsigned signing step, only the
+ordinary reservation has neither a carrier identity nor a handoff obligation. -/
+def canDeferUnsignedPrepare (k : Key) (observed : Record) : Bool :=
+  (groupOf k).isNone && isReserved observed
+
+theorem can_defer_iff (k : Key) (observed : Record) :
+    canDeferUnsignedPrepare k observed = true ↔
+      ∃ s n, k = .ordinary s ∧ observed = .reserved n := by
+  cases k <;> cases observed <;> simp [canDeferUnsignedPrepare, groupOf, isReserved]
+
+/-- Inventory after a confirmed removal with the matching digest. -/
+def deferInventory (inv : List Key) (k : Key) (observed : Record) : List Key :=
+  if canDeferUnsignedPrepare k observed then inv.filter (· != k) else inv
+
+structure PreSign where
+  pending : Files
+  journals : Source → Option Nat
+  approvalFloor : Option Nat
+
+/-- Under the runner and observation leases, a refused pre-sign Prepare still
+requires an exact authenticated match in the freshly synced inventory. The two
+images represent a crash across unlink and its directory barrier. -/
+def deferUnsigned (s : PreSign) (k : Key) (observed : Record)
+    (prepareRefused synced : Bool) : RelayHistory.Store PreSign :=
+  if prepareRefused ∧ canDeferUnsignedPrepare k observed ∧ s.pending k = some observed then
+    RelayHistory.rename (RelayHistory.closed s) {s with pending := put s.pending k none} synced
+  else RelayHistory.closed s
+
+/-- Neither recoverable image can change a journal, the live proof floor, another
+member, either handoff slot, or a signed or proven predecessor at the same key. -/
+theorem defer_preserves (s : PreSign) (k : Key) (observed : Record)
+    (prepareRefused synced : Bool) :
+    let d := deferUnsigned s k observed prepareRefused synced
+    ∀ image ∈ [d.durable, d.visible], image.journals = s.journals ∧
+      image.approvalFloor = s.approvalFloor ∧ ∀ x, image.pending x = s.pending x ∨
+        (x = k ∧ prepareRefused ∧ s.pending x = some observed ∧
+          (∃ src n, x = .ordinary src ∧ observed = .reserved n) ∧ image.pending x = none) := by
+  unfold deferUnsigned
+  split
+  next ok =>
+    obtain ⟨src, n, key, reserved⟩ := (can_defer_iff k observed).mp ok.2.1
+    cases synced <;> simp [RelayHistory.rename, RelayHistory.closed] <;>
+      intro x <;> by_cases eq : x = k <;> simp [put, eq, ok.1, ok.2.2] <;>
+      exact ⟨⟨src, key⟩, ⟨n, reserved⟩⟩
+  next => simp [RelayHistory.closed]
+
+/-- With a single ordinary slot, an unrelated waiting source fails admission
+until the refused reservation is durably removed. All handoff slots survive.
+One completed visit then reserves the waiting key under the same quota. -/
+theorem single_slot_progress (s : PreSign) (blocked waiting : Source) (n : Nat)
+    (exactSlot : s.pending (.ordinary blocked) = some (.reserved n))
+    (other : waiting ≠ blocked) (fresh : s.pending (.ordinary waiting) = none)
+    (inv : List Key) (quota : Quota 1 inv) (noOrdinary : ordinaryCount inv = 0)
+    (encode : Key → Nat) :
+    let before := Key.ordinary blocked :: inv
+    let after := deferInventory before (.ordinary blocked) (.reserved n)
+    let d := deferUnsigned s (.ordinary blocked) (.reserved n) true true
+    let result := visit 1 after (.ordinary waiting) encode (RelayHistory.closed d.durable.pending)
+      .complete (.stop 0)
+    stage 1 before (.ordinary waiting) = none ∧ after = inv ∧
+      d.durable.pending (.ordinary blocked) = none ∧
+      stage 1 after (.ordinary waiting) = some (.ordinary waiting :: inv) ∧
+      Quota 1 (.ordinary waiting :: inv) ∧
+      result.durable (.ordinary waiting) = some (.reserved (encode (.ordinary waiting))) := by
+  have absent (src : Source) : Key.ordinary src ∉ inv := fun h =>
+    List.countP_eq_zero.mp noOrdinary _ h rfl
+  have kept : inv.filter (· != Key.ordinary blocked) = inv := by
+    apply List.filter_eq_self.mpr
+    intro x hx
+    exact bne_iff_ne.mpr (fun eq => absent blocked (eq ▸ hx))
+  have after : deferInventory (.ordinary blocked :: inv) (.ordinary blocked) (.reserved n) = inv := by
+    simp [deferInventory, canDeferUnsignedPrepare, groupOf, isReserved, kept]
+  have full : ordinaryCount (.ordinary blocked :: inv) = 1 := by
+    simpa [ordinaryCount, List.countP_cons, groupOf] using congrArg Nat.succ noOrdinary
+  have ok : stage 1 inv (.ordinary waiting) = some (.ordinary waiting :: inv) := by
+    simp [stage, keys, admit, groupOf, absent, noOrdinary]
+  dsimp only
+  rw [after]
+  refine ⟨?_, rfl, ?_, ok, batch_quota quota ok, ?_⟩
+  · simp [stage, keys, admit, groupOf, other, absent, full]
+  · simp [deferUnsigned, canDeferUnsignedPrepare, groupOf, isReserved, exactSlot,
+      RelayHistory.rename, put]
+  · rw [(completed_exact ok encode _ (.stop 0) (.ordinary waiting)).2]
+    simp [deferUnsigned, canDeferUnsignedPrepare, groupOf, isReserved, exactSlot,
+      RelayHistory.rename, RelayHistory.closed, keys, put, other, fresh]
 
 end Amx.RelayReservation

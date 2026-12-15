@@ -235,8 +235,9 @@ and the list of successes. Each §13.3 scenario
 report 10,000 successful seeds in its own captured output. Fixed regressions
 do not contribute to that count. The 100,000-interval F22 control and the
 complete discovered set of durable signer tests run separately. Discovery must
-include refusal of Proposal, Prepare, Commit and Timeout signatures and the
-first-signature clock check after a cached execution waits for its stage. The idle run
+include refusal of Proposal, Prepare, Commit and Timeout signatures, the
+first-signature clock check after a cached execution waits for its stage and
+the actual Prepare request after restart from an unsigned reservation. The idle run
 must contain the named test's successful terminal and its captured observation
 of zero committed idle heights and bounded live state.
 

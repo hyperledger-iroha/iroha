@@ -47,12 +47,12 @@ pub fn populate_sccp_world(world: World) -> World {
     let budget = world.sccp_committee_generations.allocation_budget().clone();
     {
         let mut block = world.block();
-        populate_every_sccp_map(&mut block, 1, &budget);
+        populate_every_sccp_map(&mut block, 1, &DEFAULT_TEST_NETWORK_ID, &budget);
         block.commit();
     }
     {
         let mut block = world.block();
-        populate_every_sccp_map(&mut block, 2, &budget);
+        populate_every_sccp_map(&mut block, 2, &DEFAULT_TEST_NETWORK_ID, &budget);
         block.commit();
     }
     world
@@ -345,6 +345,103 @@ fn risk_snapshot_binds_frozen_void_to_the_deployment_and_client_in_each_cut() {
 }
 
 #[test]
+fn risk_snapshot_binds_grace_and_first_pricing_to_the_parent_client() {
+    use iroha_data_model::sccp::{
+        light_client::SccpLcPointV1,
+        params::SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1 as GRACE,
+        reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
+        risk::{SccpProofWindowV1, SccpRiskV1, risk_key},
+    };
+    let key = (SccpNetworkV1::EthereumMainnet, 1);
+    let id = risk_key(key.0, key.1);
+    let subject = SccpGovernanceSubjectV1::LightClient(key.0);
+    let now = 1 + GRACE;
+    let row = |light_client_revision, start_lc| SccpRiskV1 {
+        proof_window: Some(SccpProofWindowV1 {
+            source: SccpLcPointV1 {
+                source_height: 3,
+                block_hash: [4; 32],
+                source_time_ms: now,
+            },
+            light_client_revision,
+            start_lc,
+            window_ms: GRACE,
+            refund_shortfall: None,
+        }),
+        ..SccpRiskV1::default()
+    };
+    let open = SccpReconciliationStateV1 {
+        opened_at_ms: 1,
+        closes_at_ms: now + GRACE,
+        forged_supply: 0,
+        rho: None,
+        settled_face: 0,
+    };
+    let with_open_window = |parent| {
+        world_with(|block| {
+            block.sccp_routes.insert(
+                key.0,
+                crate::smartcontracts::isi::sccp::test_support::sample_route(key.0),
+            );
+            block.sccp_governance_revisions.insert(subject, parent);
+            *block.sccp_liability_clock.get_mut() = now - 1;
+            block.sccp_risk.insert(id, row(1, 1));
+            block
+                .sccp_reconciliations
+                .try_insert_admitted(key, open)
+                .unwrap();
+        })
+    };
+    // Both cases end with client two. Only a replacement after G2a
+    // allows a window bound to client one to close in this block.
+    for parent in [1, 2] {
+        let mut world = with_open_window(parent);
+        let mut block = world.block();
+        *block.sccp_liability_clock.get_mut() = now;
+        block.sccp_governance_revisions.insert(subject, 2);
+        block
+            .sccp_reconciliations
+            .try_insert_admitted(
+                key,
+                SccpReconciliationStateV1 {
+                    rho: Some(SccpReconciliationRatioV1 {
+                        backing: 0,
+                        denominator: 1,
+                    }),
+                    ..open
+                },
+            )
+            .unwrap();
+        block.commit();
+        assert_eq!(validate_risk_cuts(&mut world).is_ok(), parent == 1);
+        if parent == 1 {
+            world.block().commit();
+            validate_risk_cuts(&mut world).expect("later replacement preserves an old price");
+        }
+    }
+    for (parent, revision, start, valid) in [
+        (2, 1, 1, true),        // still waiting for a due check
+        (2, 1, now, true),      // unavailable client restarts grace
+        (2, 1, now - 1, false), // retries use the executing clock
+        (2, 2, 1, false),       // replacement cannot inherit elapsed grace
+        (2, 2, now, true),
+        (1, 2, now, false), // replacement occurred after G2a
+    ] {
+        let mut world = with_open_window(parent);
+        let mut block = world.block();
+        *block.sccp_liability_clock.get_mut() = now;
+        block.sccp_governance_revisions.insert(subject, 2);
+        block.sccp_risk.insert(id, row(revision, start));
+        block.commit();
+        assert_eq!(
+            validate_risk_cuts(&mut world).is_ok(),
+            valid,
+            "{parent} -> {revision}, {start}"
+        );
+    }
+}
+
+#[test]
 fn risk_snapshot_matches_the_release_cap_and_original_clock_in_both_cuts() {
     use crate::smartcontracts::isi::sccp::risk::DAY_MS;
     use iroha_data_model::sccp::{
@@ -388,6 +485,13 @@ fn risk_snapshot_matches_the_release_cap_and_original_clock_in_both_cuts() {
         },
         SccpRiskV1 {
             release_day: 2,
+            ..exact
+        },
+        SccpRiskV1 {
+            proof_window: Some(SccpProofWindowV1 {
+                light_client_revision: 0,
+                ..window
+            }),
             ..exact
         },
         SccpRiskV1 {
@@ -469,8 +573,12 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
     let network = SccpNetworkV1::EthereumMainnet;
     let pair = (network, 1);
     let key = risk_key(network, 1);
-    let id = [0xAB; 32];
-    for (paid, booked) in [(3_u128, 3_u128), (3, 2), (2, 2)] {
+    for (paid, booked, wrong_id) in [
+        (3_u128, 3_u128, false),
+        (3, 2, false),
+        (2, 2, false),
+        (3, 3, true),
+    ] {
         let world = World::default();
         activate_additions_for_testing(&world, SCCP_RISK.module).unwrap();
         let mut route = sample_route(network);
@@ -478,8 +586,23 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         revision.activation = SccpRouteActivationV1::InboundOnly;
         revision.ever_activated = true;
         revision.liability = 3;
+        route.escrow = iroha_data_model::sccp::escrow::sccp_xor_route_escrow_account_id_v1(
+            &DEFAULT_TEST_NETWORK_ID,
+            network,
+        )
+        .unwrap();
         let mut claim = held_burn(network, 3);
+        let mut id = iroha_sccp::v1::payload::SccpTransferPayloadV1::decode(&claim.payload)
+            .unwrap()
+            .message_id(DEFAULT_TEST_NETWORK_ID.as_bytes())
+            .unwrap();
+        // Change the key in both images and in the unlock index while
+        // preserving the amount, the settlement and both daily buckets.
+        id[0] ^= u8::from(wrong_id);
         let mut parent = world.block();
+        parent
+            .sccp_destination_words
+            .insert(route.revisions[&1].destination_word, pair);
         parent.sccp_routes.insert(network, route.clone());
         parent.sccp_pending_counts.insert(pair, (1, 0));
         parent.sccp_inbound_messages.insert(id, claim.clone());
@@ -538,6 +661,13 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
             telemetry: Default::default(),
         }
         .into_state_from_json_str(&snapshot);
+        if wrong_id {
+            let error = result
+                .err()
+                .expect("a different replay key must fail restore");
+            assert!(error.to_string().contains("burn identity"), "{error}");
+            continue;
+        }
         if booked != 3 {
             let error = result
                 .err()
@@ -778,6 +908,7 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
 
 fn replay_releases(world: &mut WorldData, lc: u64) -> Result<(), SccpRestoreError> {
     let budget = world.sccp_committee_generations.allocation_budget().clone();
+    transfers::check_burn_changes(&mut world.sccp_inbound_messages)?;
     validate_release_history(
         &mut world.sccp_inbound_messages,
         &mut world.sccp_risk,
@@ -1031,6 +1162,7 @@ fn restore_rejects_unbacked_or_retired_obligations_in_either_image() {
             let mut route = sample_route(network);
             let r = route.revisions.get_mut(&1).unwrap();
             r.activation = SccpRouteActivationV1::Retired;
+            r.ever_activated = true;
             match bad {
                 "missing" | "retired" => {
                     block.sccp_pending_counts.insert((network, 1), (0, 1));
@@ -1056,13 +1188,215 @@ fn restore_rejects_unbacked_or_retired_obligations_in_either_image() {
         assert!(check(&mut world).is_err(), "current {bad}");
         let mut block = world.block();
         let mut route = sample_route(network);
-        route.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Retired;
+        let retired = route.revisions.get_mut(&1).unwrap();
+        retired.activation = SccpRouteActivationV1::Retired;
+        retired.ever_activated = true;
         block.sccp_routes.insert(network, route);
         block.sccp_pending_counts.remove((network, 1));
         block.commit();
         assert!(check(&mut world).is_err(), "predecessor {bad}");
         world.block().commit();
         check(&mut world).expect("drained and retired");
+    }
+}
+
+#[test]
+fn sccp_destinations_restore_dense_permanent_reservations_even_after_removal() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_route;
+    let network = SccpNetworkV1::EthereumMainnet;
+    let registered = sample_route(network);
+    let mut removed = registered.clone();
+    let first = removed.revisions.remove(&1).unwrap().destination_word;
+    let mut other = first;
+    other[31] ^= 1;
+    for case in [
+        "removed",
+        "next removed",
+        "unreserved",
+        "deleted",
+        "reassigned",
+        "duplicate",
+        "gap",
+        "parent gap",
+        "resurrected",
+        "wrong deployment",
+    ] {
+        let mut world = World::default();
+        let mut parent = world.block();
+        parent.sccp_routes.insert(network, removed.clone());
+        if case == "parent gap" {
+            parent.sccp_destination_words.insert(other, (network, 2));
+        } else if !matches!(case, "unreserved" | "wrong deployment") {
+            parent.sccp_destination_words.insert(first, (network, 1));
+        }
+        parent.commit();
+        let mut block = world.block();
+        match case {
+            "removed" => {}
+            "next removed" => {
+                block.sccp_destination_words.insert(other, (network, 2));
+            }
+            "deleted" => {
+                block.sccp_destination_words.remove(first);
+            }
+            "reassigned" => {
+                block.sccp_destination_words.insert(first, (network, 2));
+                block.sccp_destination_words.insert(other, (network, 1));
+            }
+            "duplicate" => {
+                block.sccp_destination_words.insert(other, (network, 1));
+            }
+            "gap" => {
+                block
+                    .sccp_destination_words
+                    .insert(other, (network, u32::MAX));
+            }
+            "parent gap" => {
+                block.sccp_destination_words.insert(first, (network, 1));
+            }
+            "unreserved" | "resurrected" | "wrong deployment" => {
+                block.sccp_routes.insert(network, registered.clone());
+                if case == "wrong deployment" {
+                    block.sccp_destination_words.insert(other, (network, 1));
+                }
+            }
+            _ => unreachable!(),
+        }
+        block.commit();
+        let mut restored = World::default();
+        let original = encoded(&restored);
+        let image = encoded(&world);
+        let result = restore(&image, &mut restored);
+        if matches!(case, "removed" | "next removed") {
+            result.unwrap();
+            assert_eq!(encoded(&restored), image);
+            let state: &mut WorldData = &mut world;
+            let budget = AllocationBudget::new(4096);
+            let held = budget.try_reserve_bytes(4096).unwrap();
+            let error = destinations::validate(
+                &mut state.sccp_routes,
+                &mut state.sccp_destination_words,
+                &budget,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                SccpRestoreError::Admission(AllocationRefusal::Capacity {
+                    reserved_bytes: 4096,
+                    limit_bytes: 4096,
+                    release,
+                    ..
+                }) if budget.is_source_of(&release)
+            ));
+            drop(held);
+            destinations::validate(
+                &mut state.sccp_routes,
+                &mut state.sccp_destination_words,
+                &budget,
+            )
+            .unwrap();
+            assert_eq!(budget.reserved_bytes(), 0);
+        } else {
+            let error = result.expect_err(case);
+            assert!(
+                error.to_string().contains("sccp_destination_words"),
+                "{case}: {error}"
+            );
+            assert_eq!(encoded(&restored), original);
+        }
+    }
+}
+
+#[test]
+fn sccp_snapshot_preserves_permanent_obligations_across_undo() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_route;
+    use iroha_data_model::sccp::{native::SccpQuarantineV1, registry::SccpRouteActivationV1};
+    let network = SccpNetworkV1::EthereumMainnet;
+    let quarantine = SccpQuarantineV1 {
+        certificate_id: [0x51; 32],
+        since_height: 3,
+    };
+    for change in [
+        "same",
+        "quarantine",
+        "remove staged",
+        "remove held",
+        "remove live",
+        "drop quarantine",
+        "rewrite quarantine",
+        "activation history",
+        "drain",
+        "unwind drain",
+        "frozen live",
+        "two live",
+        "revive retired",
+    ] {
+        let world = World::default();
+        let mut route = sample_route(network);
+        let prior = route.revisions.get_mut(&1).unwrap();
+        match change {
+            "remove held" | "drop quarantine" | "rewrite quarantine" => {
+                prior.quarantine = Some(quarantine)
+            }
+            "remove live" | "activation history" | "drain" | "frozen live" | "two live" => {
+                prior.activation = SccpRouteActivationV1::Bidirectional;
+                prior.ever_activated = true;
+            }
+            "unwind drain" => {
+                prior.activation = SccpRouteActivationV1::InboundOnly;
+                prior.ever_activated = true;
+            }
+            "revive retired" => {
+                prior.activation = SccpRouteActivationV1::Retired;
+                prior.ever_activated = true;
+            }
+            _ => {}
+        }
+        let mut parent = world.block();
+        parent
+            .sccp_destination_words
+            .insert(route.revisions[&1].destination_word, (network, 1));
+        parent.sccp_routes.insert(network, route.clone());
+        parent.commit();
+        let next = route.revisions.get_mut(&1).unwrap();
+        match change {
+            "same" => {}
+            "quarantine" => next.quarantine = Some(quarantine),
+            "remove staged" | "remove held" | "remove live" => {
+                route.revisions.remove(&1);
+            }
+            "drop quarantine" => next.quarantine = None,
+            "rewrite quarantine" => next.quarantine.as_mut().unwrap().certificate_id[0] ^= 1,
+            "activation history" => next.ever_activated = false,
+            "drain" => next.activation = SccpRouteActivationV1::InboundOnly,
+            "unwind drain" => next.activation = SccpRouteActivationV1::Paused,
+            "frozen live" => next.destination_frozen = true,
+            "two live" => {
+                let mut second = *next;
+                second.revision = 2;
+                second.activation = SccpRouteActivationV1::Paused;
+                route.revisions.insert(2, second);
+            }
+            "revive retired" => next.activation = SccpRouteActivationV1::InboundOnly,
+            _ => unreachable!(),
+        }
+        let mut block = world.block();
+        block.sccp_routes.insert(network, route);
+        block.commit();
+        let mut restored = World::default();
+        let original = encoded(&restored);
+        let image = encoded(&world);
+        let result = restore(&image, &mut restored);
+        if matches!(change, "same" | "quarantine" | "remove staged" | "drain") {
+            result.unwrap();
+            assert_eq!(encoded(&restored), image, "{change}");
+        } else {
+            assert!(
+                result.unwrap_err().to_string().contains("sccp_routes"),
+                "{change}"
+            );
+            assert_eq!(encoded(&restored), original, "{change}");
+        }
     }
 }
 
@@ -1136,7 +1470,16 @@ fn sccp_review_restore_joins_both_images_and_never_rolls_back_a_floor() {
         check(&mut world).expect("backed frozen review");
     }
 
-    for change in ["lower", "deployment", "initial", "thaw"] {
+    for change in [
+        "lower",
+        "deployment",
+        "initial",
+        "thaw",
+        "cap",
+        "word",
+        "registration",
+        "escrow",
+    ] {
         let mut world = world_with(|block| {
             block
                 .sccp_routes
@@ -1157,6 +1500,10 @@ fn sccp_review_restore_joins_both_images_and_never_rolls_back_a_floor() {
                 deployment.address[0] ^= 1;
             }
             "initial" => revision.initial_committee.until_ms += 1,
+            "cap" => revision.max_wrapped_supply += 1,
+            "word" => revision.destination_word[31] ^= 1,
+            "registration" => revision.registered_at_height += 1,
+            "escrow" => next.escrow = crate::smartcontracts::isi::sccp::test_support::authority(7),
             _ => {}
         }
         let mut block = world.block();
@@ -1700,6 +2047,9 @@ fn reconciliation_snapshot_preserves_original_current_undo_and_rebuilds_due_orde
             since_height: 1,
         });
         revision.liability = 8;
+        block
+            .sccp_destination_words
+            .insert(revision.destination_word, key);
         block.sccp_routes.insert(key.0, route);
         block
             .sccp_reconciliations
@@ -1972,6 +2322,9 @@ fn sccp_snapshot_preserves_every_current_and_undo_envelope() {
             1
         );
         assert_eq!(replacement.sccp_block_commitments.len(), 1);
+        assert_eq!(replacement.sccp_history.get().size, 1);
+        let first = replacement.sccp_history_leaves.get(&0).unwrap().1;
+        assert_eq!(replacement.sccp_history.get().peaks.as_slice(), &[first]);
         assert_eq!(replacement.sccp_light_client_checkpoints.len(), 1);
         assert_eq!(
             replacement.sccp_anchor_open.get().as_slice()[0].core_hash,
@@ -1992,7 +2345,17 @@ fn sccp_snapshot_preserves_every_current_and_undo_envelope() {
         assert_eq!(view.sccp_pause_panel().as_ref().unwrap().panel_seq, 2);
         assert_eq!(view.sccp_block_commitments().len(), 2);
         assert_eq!(view.sccp_history_leaves().len(), 2);
-        assert_eq!(view.sccp_history().size, 1);
+        let history = view.sccp_history();
+        assert_eq!(history.size, 2);
+        let leaves = [0, 1].map(|index| view.sccp_history_leaves().get(&index).unwrap().1);
+        assert_eq!(
+            iroha_sccp::v1::history::HistoryAccumulatorV1::root_from_parts(
+                history.size,
+                &history.peaks,
+            )
+            .unwrap(),
+            iroha_sccp::v1::history::history_root(&leaves).unwrap()
+        );
         assert!(view.sccp_parameters().is_some());
         assert_eq!(view.sccp_anchor_open().as_slice()[0].core_hash, [2; 32]);
         assert_eq!(view.sccp_anchor_chunks().len(), 2);
@@ -2069,7 +2432,8 @@ fn sccp_snapshot_rejects_retired_and_unknown_members_without_publication() {
     let budget = AllocationBudget::new(16 * 1024 * 1024);
     let source = sccp_world();
     let value: json::Value = json::from_json(&encoded(&source)).expect("envelope JSON");
-    let mut target = world_with(|block| populate_every_sccp_map(block, 3, &budget));
+    let mut target =
+        world_with(|block| populate_every_sccp_map(block, 3, &DEFAULT_TEST_NETWORK_ID, &budget));
     let before = encoded(&target);
     assert_ne!(
         before,
@@ -2208,7 +2572,11 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
                     .insert(SccpNetworkV1::BscMainnet, sample_route(network));
             }),
             world_with(|block| {
-                block.sccp_routes.insert(network, sample_route(network));
+                let route = sample_route(network);
+                block
+                    .sccp_destination_words
+                    .insert(route.revisions[&1].destination_word, (network, 1));
+                block.sccp_routes.insert(network, route);
             }),
         ),
         (
@@ -2230,7 +2598,11 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
                 block.sccp_pending_counts.insert((network, 1), (0, 0));
             }),
             world_with(|block| {
-                block.sccp_routes.insert(network, sample_route(network));
+                let route = sample_route(network);
+                block
+                    .sccp_destination_words
+                    .insert(route.revisions[&1].destination_word, (network, 1));
+                block.sccp_routes.insert(network, route);
                 block.sccp_pending_counts.insert((network, 1), (0, 1));
                 block
                     .sccp_outbound_messages
@@ -2371,7 +2743,8 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
 fn generation_and_anchor_snapshot_refusals_preserve_distinct_destination_state() {
     use crate::smartcontracts::isi::sccp::test_support::sample_generation;
     let budget = AllocationBudget::new(16 * 1024 * 1024);
-    let mut target = world_with(|block| populate_every_sccp_map(block, 3, &budget));
+    let mut target =
+        world_with(|block| populate_every_sccp_map(block, 3, &DEFAULT_TEST_NETWORK_ID, &budget));
     let before = encoded(&target);
     let source: json::Value = json::from_json(&encoded(&sccp_world())).unwrap();
     fn record(key: u64, value: &impl norito::codec::Encode) -> json::Value {
@@ -2442,7 +2815,9 @@ fn generation_and_anchor_snapshot_refusals_preserve_distinct_destination_state()
 fn snapshot_original_pool_refusal_preserves_destination_and_retries_exact_envelope() {
     let source = encoded(&sccp_world());
     let source_budget = AllocationBudget::new(16 * 1024 * 1024);
-    let mut target = world_with(|block| populate_every_sccp_map(block, 3, &source_budget));
+    let mut target = world_with(|block| {
+        populate_every_sccp_map(block, 3, &DEFAULT_TEST_NETWORK_ID, &source_budget)
+    });
     let before = encoded(&target);
     let budget = AllocationBudget::new(16 * 1024 * 1024);
     let blocker = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
@@ -2486,7 +2861,8 @@ fn pause_snapshot_rejects_malformed_current_and_undo_without_publication() {
     let original = encoded(&sccp_world());
     let source: json::Value = json::from_json(&original).unwrap();
     let budget = AllocationBudget::new(16 * 1024 * 1024);
-    let mut target = world_with(|block| populate_every_sccp_map(block, 3, &budget));
+    let mut target =
+        world_with(|block| populate_every_sccp_map(block, 3, &DEFAULT_TEST_NETWORK_ID, &budget));
     let before = encoded(&target);
     let mut pause = sample_fast_pause(1);
     pause.until_ms = pause.enacted_at_ms;

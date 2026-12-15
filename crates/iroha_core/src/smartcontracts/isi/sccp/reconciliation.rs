@@ -18,7 +18,6 @@ use iroha_data_model::{
             SccpEvent, SccpForgedMintProvenV1, SccpReconciledClaimSettledV1,
             SccpReconciliationOpenedV1, SccpReconciliationSettledV1,
         },
-        governance::SccpGovernanceSubjectV1,
         light_client::SccpLcPointV1,
         params::{SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1, SCCP_MIN_HEARTBEAT_MS_V1},
         reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
@@ -459,8 +458,10 @@ fn proof_grace(
                 && checkpoint_agrees(&light_clients::WorldLightClientView(world), key.0, cut)
         });
     let lc = *store::liability_clock::get(world);
-    let revision = store::governance_revision(world, &SccpGovernanceSubjectV1::LightClient(key.0));
-    let wait = if let Some(point) = point {
+    // A profile enacted in this block owns the new subject revision, but the
+    // outgoing verifier still executes. Neither can start or finish grace yet.
+    let revision = light_clients::progress_revision(state, key.0);
+    let wait = if let Some((point, revision)) = point.zip(revision) {
         let parameters = store::parameters::get(world)
             .as_ref()
             .ok_or_else(|| refuse("missing proof window parameters"))?;

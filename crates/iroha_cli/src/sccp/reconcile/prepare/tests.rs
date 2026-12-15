@@ -326,7 +326,10 @@ fn signed_handoff_requires_the_exact_original_anchor_and_successor() {
         x.height(),
     );
     assert!(staged.forgery_held(Some(x.generation())));
-    check_progress(&staged, None, &x).unwrap();
+    assert_eq!(
+        check_progress(&staged, None, &x).unwrap(),
+        staged.initial_committee
+    );
     let proven = Some(SccpCommitteePinV1 {
         generation: x.generation() + 1,
         committee_root: x.next_committee_root(),

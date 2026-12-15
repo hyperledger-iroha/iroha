@@ -6,25 +6,20 @@ from pathlib import Path
 import re
 
 from sumeragi_mutation_gate import (
-    SCENARIOS,
+    SWEEPS,
     TEST_COMPLETION,
     TEST_LIST,
     TEST_RUNNING,
+    captured_seed_counts,
     serial_test_terminals,
 )
 
 IDLE = "sim::tests::f22_idle_chain_100k_intervals"
 IGNORED = {IDLE, "sim::tests::report"}
 SIGNING = "machine::tests::signing::"
-SWEEPS = {
-    **{f"F{i}": SCENARIOS[f"f{i:02}"] for i in range(1, 40) if i != 37},
-    "exact-quorum": SCENARIOS["exact-quorum"],
-    "F9r": SCENARIOS["f09r"],
-    "F21+O3": SCENARIOS["f21h"],
-    "F32s": SCENARIOS["f32s"],
-}
 REGRESSIONS = {
     "sim::tests::f01_crash_rotation_includes_large_committee_and_demoted_slot",
+    "sim::tests::f01_demoted_successor_withholds_its_own_votes",
     "sim::tests::f01_seed7_finishes_eight_post_crash_heights_within_original_deadline",
     "sim::byz::tests::f06_filters_only_the_selected_phases_of_the_senders_own_votes",
     "sim::tests::f06_large_committee_exercises_one_and_all_faulty_withholders",
@@ -44,6 +39,7 @@ SIGNER_CONTROLS = {
         "det_ct5_unsigned_prepare_reservation_restart_never_synthesizes_first_signature",
         "det_ct5_cached_execution_waits_for_stage_and_checks_actual_first_signing_time",
         "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
+        "det_prepare_context_restart_reservation_alone_is_uncertified",
     )
 }
 
@@ -107,15 +103,7 @@ def check_receipt(text: str, inventory: str, signing: bool = False, *, idle: boo
                 and f"{header}\n{marker[0]}\n" in text):
             errors.append("missing or misplaced 100,000-interval F22 observation")
     elif not signing:
-        counts = {}
-        owner = None
-        for line in text.splitlines():
-            if header := re.fullmatch(r"---- (\S+) stdout ----", line):
-                owner = header[1]
-            elif line == "successes:" or line.startswith("test result:"):
-                owner = None
-            elif count := re.match(r"(F\d+[\w+]*|exact-quorum): (\d+) seeds passed, (\d+) failed\b", line):
-                counts.setdefault(count[1], []).append((owner, int(count[2]), int(count[3])))
+        counts = captured_seed_counts(text)
         for label in sorted(counts.keys() | SWEEPS.keys()):
             if label not in SWEEPS or counts.get(label) != [(SWEEPS[label], 10_000, 0)]:
                 errors.append(f"{label}={counts.get(label, [])}")

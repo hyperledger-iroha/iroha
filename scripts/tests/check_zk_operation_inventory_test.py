@@ -409,7 +409,11 @@ class Status(Base):
                           "operations[kaigi::RecordKaigiUsage]: test_evidence is `not_default`")
 
         def note_dropped(inventory: dict) -> None:
-            del operation(inventory, "game::SettleGameSessionV1")["test_note"]
+            # Model the refusal-only record without the Stock settlement case.
+            item = operation(inventory, "game::SettleGameSessionV1")
+            item["tests"] = [case for case in item["tests"] if case.get("covers")]
+            item["test_evidence"] = "none"
+            del item["test_note"]
         self.assert_fails(run("check_registry", edited(note_dropped)),
                           "operations[game::SettleGameSessionV1]: test_evidence `none` needs test_note")
 
@@ -675,7 +679,8 @@ class ClosedLists(Base):
         overrides = replaced(path, "        Self::KaigiUsage,\n", "        Self::KaigiUsage,\n        Self::VoteBallot,\n")
         self.assert_fails(run("check_generic", overrides=overrides), "native_circuits: ALL lists")
         path = "crates/iroha_core_privacy/src/execution_proofs/registry.rs"
-        overrides = replaced(path, "enum CompiledAdapterV1 {\n    RaceV1,\n}", "enum CompiledAdapterV1 {\n    RaceV1,\n    ClassedRaceV1,\n}")
+        adapters = "enum CompiledAdapterV1 {\n    RaceV1,\n    StockReplayV1,\n"
+        overrides = replaced(path, adapters + "}", adapters + "    ClassedRaceV1,\n}")
         self.assert_fails(run("check_generic", overrides=overrides), "generic_relations.execution_adapters: CompiledAdapterV1 has variants")
 
     def test_ram_lfe_class_backend_and_opening_drift_fail(self) -> None:
@@ -1725,6 +1730,22 @@ class EntryPoints(Base):
         errors = run("check_admission_routes",
                      overrides=replaced(restore, "    verifying_key_index::validate_verifying_key_index(&world)?;\n", ""))
         self.assert_fails(errors, f"`validate_verifying_key_index` in {restore} no longer occurs")
+
+    def test_stock_settlement_and_restored_history_are_separate_admission_sites(self) -> None:
+        settlement = operation(INVENTORY, "game::SettleGameSessionV1")
+        self.assertEqual(settlement["relations"], ["race.race_v1", "race.stock_replay_v1"])
+        self.assertEqual([check["symbol"] for check in settlement["authority"]], ["check_authority"])
+        self.assertIn("game.sessions.proof", settlement["routes"])
+        self.assertEqual(settlement["test_evidence"], "default")
+        rows = INVENTORY["admission_routes"]["entry_point_census"]["occurrences"]
+        for token, path, route in (
+            ("stock_settlement", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
+            ("stock_settlement", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
+            ("validate_restored_game_history", "crates/iroha_core/src/state.rs", "restore"),
+        ):
+            with self.subTest(token=token, path=path):
+                matches = [row for row in rows if row.get("name", row["token"]) == token and row["path"] == path]
+                self.assertEqual([(row["count"], row["route"]) for row in matches], [(1, route)])
 
     def test_the_hosted_parliament_lineage_check_is_a_restore_site(self) -> None:
         restore = "crates/iroha_core/src/state/deserialize_world.rs"

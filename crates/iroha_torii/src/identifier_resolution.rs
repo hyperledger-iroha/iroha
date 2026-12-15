@@ -299,8 +299,8 @@ impl IdentifierResolutionService {
             || opening.output_ciphertext_hash != draft.output_ciphertext_hash
             || opening.parameter_digest != draft.parameter_digest
             || opening.evaluation_key_digest != draft.evaluation_key_digest
-            || opening.opened_output_hash != draft.output_hash
-            || opening.opened_at_ms != draft.resolved_at_ms
+            || (opening.opened_output_hash, opening.opened_at_ms)
+                != (draft.output_hash, draft.resolved_at_ms)
             || opening.expires_at_ms != draft.expires_at_ms
         {
             return Err(IdentifierResolutionError::InvalidOutputOpening(
@@ -1115,6 +1115,18 @@ mod tests {
         assert_eq!(receipt.payload.uaid, claim.uaid);
         assert_eq!(receipt.payload.account_id, owner);
         assert_eq!(receipt.payload.opening, draft.opening);
+
+        // Keep the signed opening intact while changing one public draft field.
+        let mut wrong_hash = draft.clone();
+        wrong_hash.output_hash = draft.output_ciphertext_hash;
+        let mut wrong_time = draft;
+        wrong_time.resolved_at_ms ^= 1;
+        for changed in [wrong_hash, wrong_time] {
+            assert!(matches!(
+                service.sign_receipt(&policy, &program_policy, &changed, &claim),
+                Err(IdentifierResolutionError::InvalidOutputOpening(_))
+            ));
+        }
     }
 
     #[test]

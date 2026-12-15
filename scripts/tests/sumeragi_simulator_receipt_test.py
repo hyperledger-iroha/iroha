@@ -42,11 +42,16 @@ def transcript(signing=False, *, omit=None):
     return lines, inventory
 
 
-def test_discovery_cannot_omit_the_dual_record_loss_regression():
-    name = "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders"
-    lines, inventory = transcript(omit=name)
+@pytest.mark.parametrize("name", [
+    "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
+    "sim::tests::f01_demoted_successor_withholds_its_own_votes",
+    "machine::tests::signing::det_prepare_context_restart_reservation_alone_is_uncertified",
+])
+def test_discovery_cannot_omit_required_regressions(name):
+    signing = name.startswith(receipt.SIGNING)
+    lines, inventory = transcript(signing, omit=name)
     with pytest.raises(SystemExit, match=name):
-        receipt.check_receipt("\n".join(lines), inventory)
+        receipt.check_receipt("\n".join(lines), inventory, signing)
 
 
 @pytest.mark.parametrize("signing", [False, True])

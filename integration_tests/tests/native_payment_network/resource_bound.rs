@@ -29,14 +29,52 @@ const BLOCK_PAYLOAD_CAP: usize = 16_777_216;
 const SOURCE_SLACK: usize = 8_192;
 const CASE_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[track_caller]
 fn bounded<F: std::future::Future>(
     runtime: &tokio::runtime::Runtime,
     deadline: Instant,
     future: F,
 ) -> Result<F::Output> {
-    Ok(runtime.block_on(async {
-        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await
-    })?)
+    // Tokio polls a ready future before its timer. Never start an expired
+    // phase, and identify the call site without logging any payment material.
+    let site = std::panic::Location::caller();
+    let expired = || eyre!("maximum payment deadline elapsed at {site}");
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let result = runtime
+        .block_on(async {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await
+        })
+        .map_err(|_| expired())?;
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    Ok(result)
+}
+
+#[test]
+fn native_payment_deadline_refuses_expired_dispatch_and_identifies_the_phase() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let mut dispatched = false;
+    let error = bounded(&runtime, Instant::now(), async { dispatched = true }).unwrap_err();
+    assert!(!dispatched);
+    assert!(error.to_string().contains(file!()));
+    let pending = std::future::pending::<()>();
+    let error = bounded(
+        &runtime,
+        Instant::now() + Duration::from_millis(10),
+        pending,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains(file!()));
+    assert_eq!(
+        bounded(&runtime, Instant::now() + CASE_TIMEOUT, async { 3 })?,
+        3
+    );
+    Ok(())
 }
 
 fn fees() -> FeePaymentIntent {
@@ -235,11 +273,10 @@ fn native_payment_exact_fixed_frame_and_first_excess_byte_use_real_signed_terms(
 
 async fn refuse_one_over_http(
     peer: &iroha_test_network::NetworkPeer,
-    transaction: &SignedTransaction,
+    signed_wire: &[u8],
     deadline: Instant,
 ) -> Result<()> {
     const MAX_ERROR_BYTES: usize = 65_536;
-    ensure!(shape(transaction)?.0 == SIGNED_FRAME_CAP + 1);
     // Send the actual SDK-signed V1 wire directly to preserve the structured HTTP
     // refusal. The public SDK submit report erases that envelope into display text.
     let client = reqwest::Client::builder()
@@ -252,7 +289,7 @@ async fn refuse_one_over_http(
             .post(format!("{}/v1/pipeline/transactions", peer.torii_url()))
             .header("Content-Type", "application/x-norito")
             .header("Accept", "application/x-norito")
-            .body(transaction.encode_wire_v1()?)
+            .body(signed_wire.to_vec())
             .send(),
     )
     .await??;
@@ -455,9 +492,18 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             250_000,
             SIGNED_FRAME_CAP + 1,
         )?;
+        // sized_request already verified the exact signed frame and signature.
+        // Exercise all four ingress paths with the very same V1 bytes.
+        let over_wire = over.encode_wire_v1()?;
+        drop(over);
         for peer in network.validators() {
-            bounded(&rt, deadline, refuse_one_over_http(peer, &over, deadline))??;
+            bounded(
+                &rt,
+                deadline,
+                refuse_one_over_http(peer, &over_wire, deadline),
+            )??;
         }
+        drop(over_wire);
         for peer in network.validators() {
             ensure!(bounded(&rt, deadline, peer.status())??.blocks == 1);
         }
@@ -495,6 +541,9 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             rejected_payment::paid_rejection(&rejected_operation, &options),
         )??;
         let identity = rejected_payment::rejected_identity(&failed)?;
+        // The proof reader can be a different validator from the submitter.
+        bounded(&rt, deadline, network.ensure_blocks(2))??;
+        bounded(&rt, deadline, wait_for_applied_height(&network, 2))??;
         let rejected_hash = bounded(
             &rt,
             deadline,
@@ -502,8 +551,6 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
                 &network, &wire, &selected, &rejected, identity, 2,
             ),
         )??;
-        bounded(&rt, deadline, network.ensure_blocks(2))??;
-        bounded(&rt, deadline, wait_for_applied_height(&network, 2))??;
         check_balances(&network, &payer, &recipient, 1, 0, deadline)?;
         let (request, _) = sized_request(
             gateway.account_client(),
@@ -548,17 +595,20 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
         bounded(&rt, deadline, network.ensure_blocks(3))??;
         bounded(&rt, deadline, wait_for_applied_height(&network, 3))??;
         let mut contexts = [None; 2];
+        let mut histories = Vec::with_capacity(network.validators().len());
         for (index, peer) in network.validators().iter().enumerate() {
             let client = peer.client().with_request_deadline(deadline)?;
             let mut trusted = verifier(&wire, &selected)?;
             // A fresh verifier admits only the height after its prefix: this peer's
             // genesis decision is authenticated before either payment.
             for (height, hash) in [(1, None), (2, Some(rejected_hash)), (3, Some(success_hash))] {
-                let proof = client.client().get_sumeragi_finality_proof(
-                    NonZeroU64::new(height).unwrap(),
-                    SumeragiRootScope::Global,
-                )?;
-                let verified = trusted.verify(&proof)?;
+                let (_, verified) = client
+                    .client()
+                    .read_sumeragi_finality_proof_response(
+                        NonZeroU64::new(height).unwrap(),
+                        SumeragiRootScope::Global,
+                    )?
+                    .verify_next(&mut trusted)?;
                 let Some(hash) = hash else {
                     continue;
                 };
@@ -574,6 +624,7 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
                 }
                 transport::verify_rows(&network, peer, original_pids[index], &verified, deadline)?;
             }
+            histories.push(trusted);
         }
         check_balances(&network, &payer, &recipient, 2, 250_000, deadline)?;
         drop(inbox);
@@ -612,10 +663,26 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
                 .zip(&original_pids)
                 .all(|(now, old)| now != old)
         );
-        for peer in network.validators() {
+        for (peer, history) in network.validators().iter().zip(histories) {
             let resumed = peer
                 .client_for(&payer, key(0x76).private_key().clone())
                 .with_request_deadline(deadline)?;
+            // SDK recovery may be satisfied from its durable finality store.
+            // Challenge each restarted validator independently and authenticate
+            // its current decision against the original verified history.
+            {
+                let signed = resumed
+                    .client()
+                    .get_latest_sumeragi_finality_attestation(
+                        rand::random(),
+                        &peer.id(),
+                        SumeragiRootScope::Global,
+                    )?
+                    .into_attestation();
+                let tip = history.verify_retained_decision(&signed.body.finality_proof)?;
+                ensure!(tip.height() == 3 && tip.context_id() == success_context);
+                exact_payment(&tip, success_hash)?;
+            }
             let success = resumed.account_client().native_payment(
                 request.clone(),
                 Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),

@@ -389,6 +389,101 @@ struct BootRecord {
     log: Option<PathBuf>,
 }
 
+/// A validator with no first QC for the retired incarnation must catch up while the
+/// original committee is already running a different instance under the same lane ID.
+#[test]
+fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Result<()> {
+    init_instruction_registry();
+    let builder =
+        super::zero_fee_lane_network_builder().with_genesis_post_topology_isi_from(|topology| {
+            let mut policy = lane_policy(topology);
+            // Keep the signed closing interval short. A full window of fixed work
+            // closes the lane even on hosts where a three-voter commit takes seconds.
+            policy.anchor_freshness = 4;
+            let scale = policy.autoscale.as_mut().expect("elastic policy");
+            scale.scale_in_permille = 1;
+            scale.scale_out_permille = 2;
+            vec![SetParameter::new(Parameter::Custom(policy.into_custom_parameter())).into()]
+        });
+    let Some((network, rt)) = sandbox::start_network_blocking_or_skip(
+        builder,
+        stringify!(late_peer_replays_retired_elastic_lane_after_same_number_recreation),
+    )?
+    else {
+        return Ok(());
+    };
+    let result = (|| -> Result<()> {
+        wait_until(network.sync_timeout(), "missing genesis", || {
+            Ok(min_committed_height(&network)? == 1)
+        })?;
+        let peers = network.peers();
+        let source = &peers[0];
+        let returning = &peers[3];
+        rt.block_on(returning.shutdown());
+        let (fixed_id, fixed_key) = fixed_lane_account();
+        let (elastic_id, elastic_key) = elastic_lane_account();
+        for account in [&fixed_id, &elastic_id] {
+            source.client().submit(
+                Register::account(Account::new(account.clone())),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+        }
+        let fixed = source.client_for(&fixed_id, fixed_key.private_key().clone());
+        let elastic = source.client_for(&elastic_id, elastic_key.private_key().clone());
+        let open = |round: u8| -> Result<_> {
+            for index in 0..16 {
+                let hash = elastic.submit(
+                    Log::new(Level::INFO, format!("elastic {round} {index}")),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )?;
+                let applied =
+                    elastic.wait_for_transaction_applied_local(hash, Default::default())?;
+                if let Some(record) = lane_records(source)?.remove(&ELASTIC_LANE)
+                    && record.merged.height > 0
+                    && record.closing.is_none()
+                    && record.merged_at > record.active_from
+                    && Some(record.merged_at) == applied.block_height
+                {
+                    return Ok((record, hash));
+                }
+            }
+            bail!("no newly merged elastic work in round {round}")
+        };
+        let (original, hash) = open(0)?;
+        let mut retirement = None;
+        for index in 0..16 {
+            let fixed_hash = fixed.submit(
+                Log::new(Level::INFO, format!("fixed {index}")),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+            let applied =
+                fixed.wait_for_transaction_applied_local(fixed_hash, Default::default())?;
+            let records = lane_records(source)?;
+            let Some(record) = records.get(&ELASTIC_LANE) else {
+                ensure!(retirement.is_some() && applied.block_height == retirement);
+                break;
+            };
+            ensure!(record.incarnation == original.incarnation);
+            retirement = record.retirement_height();
+        }
+        ensure!(!lane_records(source)?.contains_key(&ELASTIC_LANE));
+        let (replacement, _) = open(1)?;
+        ensure!(replacement.incarnation != original.incarnation);
+        ensure!(replacement.created_at > retirement.ok_or_else(|| eyre!("no closing interval"))?);
+
+        // The only activity from here on is catch-up and local observation.
+        rt.block_on(super::restart_peer(&network, returning))?;
+        agree(&network)?;
+        let reader = returning.client_for(&elastic_id, elastic_key.private_key().clone());
+        let recovered = reader.wait_for_transaction_applied_local(hash, Default::default())?;
+        ensure!(recovered.block_height == Some(original.merged_at));
+        ensure!(min_committed_height(&network)? == replacement.merged_at);
+        Ok(())
+    })();
+    rt.block_on(network.shutdown());
+    result
+}
+
 #[test]
 #[ignore = "long-running P2P lane soak; length from SUMERAGI_LANES_SOAK_SECS"]
 fn lanes_progress_merge_and_agree_under_load_and_restarts() -> Result<()> {
@@ -519,7 +614,7 @@ fn soak(
             }
             thread::sleep(DOWNTIME);
             let restart_begin_ms = now_ms();
-            let started = super::restart_peer(network, rt, peer);
+            let started = rt.block_on(super::restart_peer(network, peer));
             let restart_ms = now_ms();
             windows.push((stop_ms, restart_ms, victim));
             let index = boots.iter().filter(|boot| boot.peer == victim).count();
@@ -624,7 +719,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         let records = lane_records(peer)?;
         let height = min_committed_height(network)?;
         rt.block_on(peer.shutdown());
-        super::restart_peer(network, rt, peer)?;
+        rt.block_on(super::restart_peer(network, peer))?;
         // No successor traffic may help this peer replay its original certified history.
         agree(network)?;
         ensure!(

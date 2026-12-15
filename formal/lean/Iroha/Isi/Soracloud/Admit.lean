@@ -115,12 +115,12 @@ def preflight (upgrade : Bool) (a : AccountId) (x : Args) : Prog State Unit := d
   let w ← view
   require (authorized upgrade w a x) .unauthorized
   require (x.signed a) .verification
-  require (x.bundle.supported && x.secrets.all (·.2.2.supported)) .policy
+  require (x.bundle.supported w.fam.svc.taira && x.secrets.all (·.2.2.supported w.fam.svc.taira)) .policy
   require x.bundle.admissible .malformed
 
 def Preflight (upgrade : Bool) (a : AccountId) (x : Args) (w : W) : Prop :=
-  authorized upgrade w a x = true ∧ x.signed a = true ∧ x.bundle.supported = true ∧
-  x.secrets.all (·.2.2.supported) = true ∧ x.bundle.admissible = true
+  authorized upgrade w a x = true ∧ x.signed a = true ∧ x.bundle.supported w.fam.svc.taira = true ∧
+  x.secrets.all (·.2.2.supported w.fam.svc.taira) = true ∧ x.bundle.admissible = true
 
 theorem preflight_ok (upgrade a x) (w w' : W) {u : Unit} :
     (preflight upgrade a x).run w = .ok (u, w') ↔ Preflight upgrade a x w ∧ w' = w := by

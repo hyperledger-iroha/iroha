@@ -332,10 +332,19 @@ def terminal_success(output: str, *, kind: str = "smoke") -> None:
             "experiment lacks one ordered exact native header and success summary")
     require(re.search(r"\bskip(?:ped|ping)?\b|\bretrying\b|fresh startup attempt [2-9]", output,
                       re.IGNORECASE) is None, "smoke reported a skip or retry")
-    require(output.count(f"APS {kind} completed:") == 1, "missing unique Rust experiment completion")
+    completion = f"APS {kind} completed:"
+    require(output.count(completion) == 1, "missing unique Rust experiment completion")
     require(all(f"APS {other} completed:" not in output
                 for other in _EXPERIMENTS if other != kind),
             "another experiment completion was mixed into the stream")
+    # The exploratory one-second test also uses the happy_day request. The
+    # correctness harness emits its cadence on stderr before starting peers,
+    # sometimes immediately after the serial libtest owner on the same line.
+    cadence = re.search(rf"^(?:test {re.escape(selected)} \.\.\. )?APS_N3_CADENCE_MS 4000$",
+                        output, re.MULTILINE)
+    require(output.count("APS_N3_CADENCE_MS") == 1 and cadence is not None
+            and terminals[0][2] <= cadence.start() < output.index(completion) < summaries[0].start(),
+            "expected one exact 4000 ms correctness cadence before the selected test's completion")
     if kind == "read_only_restart":
         _read_only_restart_receipts(output)
 

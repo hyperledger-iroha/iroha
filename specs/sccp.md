@@ -176,7 +176,7 @@ enacts, and the fast pause panel for pauses only.
 | Storage and pruning | Messages, control messages, inbound records, consumed sets, history leaves, per-block commitments and SCCP governance revisions are permanent. Generation records and anchor chunk roots are pruned once no longer liable (§4.11). Light-client checkpoints keep one permanent entry per stride (§4.13.1) | Old messages stay provable through the history root under any newer certificate; old burns stay provable through retained checkpoints |
 | Long-range attacks, weak subjectivity | Trust deadlines anchored at certified generation starts (14 d default, 30 d immutable maximum), heartbeat renewal, and exit delay plus slashing. A destination that is not rotated in time freezes, and its in-flight value is refunded through voids (§5.1.2, §9.9) | Validators exit freely, so departed keys are bounded by time and made accountable by stake; voids make a freeze lossless |
 | Old messages | Append-only **history accumulator** over SCCP-bearing blocks; every `X` carries its root, so any later certificate proves any older message (§3.5) | Destinations need only a current certificate |
-| Failed transfers | Outbound: each message carries a destination-time `deadline_ms`. After it, or once the destination is frozen, anyone voids the nonce on the destination, and Taira refunds on proof of the void (§4.16, §5.1.8). Inbound: prove, then settle; a proof is recorded whenever the revision is not `Staged`, and settlement retries without a proof (§4.12). Undecodable or uncreditable recipients bounce | No value is stranded by a paused, held, retired or frozen destination, or by a temporarily unsettleable claim |
+| Failed transfers | Anyone can void an unminted nonce after its destination-time deadline or when the destination freezes. Prove the void on Taira for a refund (§4.16, §5.1.8). Enroll burns and voids on an activated revision before retirement and before reconciliation prices the pool. A temporary hold allows settlement retries without resubmitting the proof (§4.12). | Pending claims remain visible. The record identifies a payout, bounce or transfer to stranded funds. |
 | New-user claims | Settlement registers a missing recipient account. A recipient with no XOR self-claims fee-exempt, and the fee is deducted from the proceeds (§4.12.4) | No faucet, sponsor program or hosted onboarding |
 | Light-client liveness | Permissionless proof-carrying advances; the in-node keeper, enabled by default, with compiled default public RPC lists; Parliament re-initialization and trusted checkpoints as a last resort (§4.13.4) | Light clients have weak-subjectivity bounds that idle lanes would otherwise exceed. The keeper adds liveness, never trust |
 | Escrow | One core-created escrow account per route, derived without the revision, created at genesis. Core rejects every non-SCCP debit, credit, registration or unregistration of it. `balance(escrow(route)) = Σ_r liability(r) + stranded(route)` (§4.15) | Registration cannot be front-run, and upgradable executor code cannot drain escrow |
@@ -768,7 +768,7 @@ is present; no compiled chain id gates it.
 
 | Field | Default (Taira genesis value) | Rule |
 |---|---|---|
-| `enabled` | `true` | When false, only value-moving effects stop. `RecordSccpMessage` and `FundSccpReconciliationV1` fail, and inbound settlement and outbound refunds stay `Pending`. Generations, finality headers, anchors, keepalives, forgery evidence, light-client advances, inbound and void proof recording, Parliament enactment, fast pauses and control messages keep running, so re-enabling needs no recovery and destinations keep receiving rotations and controls. Per-route stops use `Paused` (§4.14.2) |
+| `enabled` | `true` | When false, only value-moving effects stop. `RecordSccpMessage` and `FundSccpReconciliationV1` fail, and inbound records stay `Pending` while deferred refunds stay `Voided`. Generations, finality headers, anchors, keepalives, forgery evidence, light-client advances, inbound and void proof recording, Parliament enactment, fast pauses and control messages keep running, so re-enabling needs no recovery and destinations keep receiving rotations and controls. Per-route stops use `Paused` (§4.14.2) |
 | `committee_validity_ms` | 1 209 600 000 (14 d) | `fast_pause_hold_ms + 2·committee_heartbeat_ms + 86 400 000 ≤ v ≤ MAX_VALIDITY_MS`, and `v + forgery_evidence_grace_ms ≤ unbonding_delay_ms` of the pinned staking policy (§4.8 L1) |
 | `committee_heartbeat_ms` | 86 400 000 (1 d) | `≥ SCCP_MIN_HEARTBEAT_MS` (1 h) |
 | `forgery_evidence_grace_ms` | 604 800 000 (7 d) | `86 400 000 ..= 2 592 000 000` |
@@ -1724,8 +1724,8 @@ SccpRouteRevisionV1 gains:
   evidence for a lower generation cannot affect `r`.
 - **Effect.** While `forgery_held(r) ∨ r.quarantine.is_some()`, and until `r`
   is reconciled (R3), `r` is held on Taira whatever its activation (§4.14.2):
-  `RecordSccpMessage` to `r` is refused with `SccpForgeryHold`, and inbound
-  settlement and outbound refunds of `r` stay `Pending`. This covers
+  Core refuses `RecordSccpMessage` to `r` with `SccpForgeryHold`. Unsettled
+  inbound records stay `Pending` and deferred refunds stay `Voided`. This covers
   `InboundOnly` revisions, which `SetTairaPaused` cannot pause. Proofs, inbound
   proving, light clients, destination voids and governance continue.
 - **Prove a live rotation.** Anyone may submit `ProveSccpRotationV1`
@@ -1749,7 +1749,11 @@ SccpRouteRevisionV1 gains:
   `(X.generation + 1, X.next_committee_root, X.height + 1, until)`, where
   `until = saturating_add(min(X.timestamp_ms, source_time_ms), X.validity_ms)`.
   The EVM clock uses block seconds and TON uses transaction seconds, both
-  converted to milliseconds. An already expired installation, a duplicate
+  converted to milliseconds. When the prior pin for this verifier (or the
+  initial pin on first proof) names the outgoing generation, its root must
+  match `X.committee_root` and the source clock must be at or before that
+  pin's deadline. A later generation has its own validity interval.
+  An already expired installation, a duplicate
   or a regression within one light-client revision is refused. The highest
   verified pin and the authenticating light client's nonzero governance
   revision are retained in `world.sccp_risk`. A client revision change
@@ -1849,8 +1853,17 @@ An unchanged root requires a heartbeat and different roots require a key
 change. Registration and native rotation readers enforce the same rule.
 Pruning may leave a historical pin, which cannot authorize a fresh review
 without the retained successor. Verifier provenance cannot regress.
-For a retained revision, the deployment and initial pin are immutable, a
-destination freeze cannot be undone and the reviewed floor cannot fall.
+Both images must retain each existing route's identity and escrow. Only an
+unused staged revision with no quarantine, pending settlement or liability
+may disappear. A retained revision keeps its deployment, derived destination
+word, initial pin, registration height and positive supply cap. The TON cap
+must fit the contract amount bound. Activation history, retirement, quarantine
+and a destination freeze cannot be undone. The reviewed floor cannot fall.
+Each retained deployment must own its exact destination word in both images
+where it appears. Reservations survive staged removal. Their revision numbers
+form a gapless prefix from 1 on each network, and a word cannot be reassigned
+or used to recreate a removed revision. The check sorts one entry per actual
+reservation in the original allocation pool, independent of the largest id.
 With risk accounting selected, a floor above the initial pin requires
 installation evidence reaching that floor or, for the maximum floor, a
 frozen destination with frozen-void provenance in that same image. A later
@@ -1862,9 +1875,20 @@ full grace period on its own liability clock. Both rates, the window and its
 evidence total then remain fixed. A retired revision must have zero liability
 and no pending settlements.
 
-An enrolled proof keeps its original unlock time across retries. Its fee due
-can only increase and stays below face. The highest accepted source height
-cannot fall. Restore decodes the original burns discharged in the latest block
+The State reader derives each route escrow from the enclosing network id
+and recomputes each permanent transfer id from its original payload and lane.
+Both images must map the dense outbound nonces and transfer leaf positions
+one-to-one to their records. Each record binds the original sender, amount,
+deadline and destination commitment. A deferred refund may change its hold
+reason. Its void kind and proof height stay fixed until discharge, and a
+completed refund or stranded transfer cannot reopen. Every bounce creates
+one fresh escrow transfer to the burn sender for the actual payout. Neither
+another burn nor a later block can reuse that transfer.
+
+New enrollments must fall within the protocol grace bounds measured from
+the block's liability clock. An enrolled proof keeps its original unlock
+time across retries. Its fee due can only increase and stays below face.
+The highest accepted source height cannot fall. Restore decodes the original burns discharged in the latest block
 and recomputes their payouts at face or at the rate fixed before transactions.
 The increase in settled face must include every priced burn, even one that
 rounds to zero. Only a release can record a zero payout.
@@ -1877,6 +1901,15 @@ images omit transaction order. After rotating the prior buckets, even the
 most favorable ordering must fit the reduced allowance. Prior usage plus
 all payouts before unlock must fit one tenth of the cap whenever any such
 payout occurs. A proof first enrolled in this block is still within grace.
+
+At first pricing, restore derives both rates from the predecessor's
+liability and complete pending populations. The verifier revision bound
+at the start of a window and at first pricing must match the parent
+client, since governance can replace it later in that block. Restarting
+grace uses the current liability clock. No new burns or voids can enter a
+priced pool, including in its closing block. Restore subtracts the gross
+burn payouts and each individually rounded refund from the previous
+liability. Rounding the combined refund face could overstate the debit.
 
 For a pool priced at `B / D` with `P` face still pending, at most
 `floor(B × (D − P) / D)` has been paid. Restore requires at least
@@ -1906,12 +1939,17 @@ counter. `⊖` is saturating subtraction.
 
 | # | Requirement |
 |---|---|
-| R1 | **Held and Reconciling.** Quarantine holds every pending and future inbound claim and outbound refund of `r` (`Pending{Held}`). Inbound proving and void proofs continue, so claims and refunds are recorded and wait. |
+| R1 | **Held and Reconciling.** Quarantine holds settlement on `r`. Eligible burn and void proofs can still enter during enrollment. Burns remain `Pending` and voids remain `Voided` with a refund reason. |
 | R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. An earlier event or client head cannot postdate the cut, and a later head cannot predate it. Any retained checkpoint at the pinned height must match the original hash and timestamp even after the client advances. Admission checks the signed advances and proof as one overlay. A contradictory checkpoint blocks enrollment and restarts grace. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
 | R3 | **Pricing.** The rank-three due item closes the population in constant work. Let `L` be remaining liability, `R` pending refund face and `P` total pending burn face. Fix `rho = (min(L ⊖ R, P), max(P, 1))`. Refunds have priority. If `L < R`, fix their separate ratio `(L, R)`. A distinct authenticated forged mint contributes once to evidence total `F`. Unburned mints do not enlarge the denominator. New claims, voids and mint evidence are refused once closed. |
 | R4 | **Settlement.** A registered claim of face `a` receives `floor(a × backing / denominator)` with exact 256-bit intermediates, independent of retries and settlement order. A missing reserve is an invariant error. Registered refunds use their priority rate, or full face if covered. A zero payout completes without credit, fee or bounce. Only terminal outcomes advance settled face. Normal enabled, pause, fee, release and bounce rules still apply. |
 | R5 | **Residuals.** Once both pending populations and their amounts are zero, move unused backing, including rounding dust, to the route's stranded reserve. Only then may the reconciled revision retire under the ordinary retirement checks. No late claimant receives this residual. |
 | R6 | **Limits.** A holder must burn and prove by the cutoff and enrollment deadline. A captured deployment may have already censored burns or issued fraudulent ones. The fixed rate protects order independence among admitted claims. It cannot establish beneficial ownership, replace missing backing or make absent holders whole. |
+
+Only a nonzero light-client revision whose verifier is executing may start
+or complete R2 grace. During a pending profile change, retain any existing
+source cut and retry in one hour. A local verifier resource refusal defers
+the positioned pass with its original refusal and leaves the due item live.
 
 **Voluntary restitution.** `FundSccpReconciliationV1`
 (`iroha.sccp.fund_reconciliation.v1`) debits only the signing authority's
@@ -2028,9 +2066,11 @@ SubmitSccpInboundMessageV1 {
 
 Validation:
 
-1. SCCP exists. Revision `r` of the route exists and is not `Staged`:
-   `Bidirectional`, `Paused`, `InboundOnly` and `Retired` accept proofs.
-   `enabled`, holds and quarantine do not affect proving.
+1. SCCP exists and revision `r` is `Bidirectional`, `Paused` or `InboundOnly`.
+   Enrollment remains possible with `enabled = false` or a settlement hold.
+   Quarantine subjects proofs to the source cutoff and enrollment window of
+   §4.10 R1–R3. A retired revision or one with a fixed `rho` refuses new
+   claims with `SccpClaimsClosed` and creates no pending record or replay marker.
 2. The payload decodes (§3.2) with `source_domain` = the network's domain,
    `dest_domain = 0`, `route_revision = r`, `route_id` of the route and
    `deadline_ms = 0`.
@@ -2039,6 +2079,8 @@ Validation:
    normalized source event `{ kind: TransferToTaira, emitter, message_id,
    sender, nonce, payload_hash }`. Its `emitter` equals revision `r`'s
    deployment address, and its fields equal those recomputed from `payload`.
+   Its authenticated finality point must pass §4.10 R2 when a reconciliation
+   window is open. The eventual cut must cover every accepted proof height.
 5. Verifier work is estimated from the frame alone (`SccpVerifierWorkV1`)
    and reserved under the committed `sccp` transaction and block limits before any
    cryptography runs; advances and equivocation evidence are reserved the same
@@ -2073,11 +2115,13 @@ changes nothing, so retry spam pays: a failed exempt settle is charged too
 Settlement proceeds only when SCCP is enabled, revision `r` is `Bidirectional`
 or `InboundOnly`, and `hold(r, t)` is false (§4.14.2). Otherwise the record
 stays `Pending` with reason `Disabled`, `RevisionNotSettleable` or `Held`.
-`Paused` holds it; `Retired` cannot hold one (§4.14.2). A quarantined revision
-settles only once reconciled, with step 1 replaced by the payout of §4.10 R4
-and steps 2–7 run on that payout. The steps run in this order,
-and each refusal is checked without mutating state before the effects that
-follow it:
+`Paused` holds it. A revision cannot retire with pending claims (§4.14.2).
+A quarantined revision settles only after pricing. Use its §4.10 R4 payout
+as `amount` throughout settlement, including fees and bounces. A zero payout
+immediately completes as `Released { height, payout: 0 }` without a credit,
+fee, bounce or charge to gross usage. Every terminal reconciled outcome
+retires the full original face. For a positive payout or an ordinary claim,
+apply these steps in order.
 
 1. If `liability(r) < amount`, the record stays `Pending{LiabilityShortfall}`
    and core emits `SccpInboundLiabilityShortfall`. A shortfall means the
@@ -2129,7 +2173,7 @@ follow it:
 7. Transfer `amount − fee` XOR from the route escrow to the recipient and `fee`
    to the fee sink (one combined credit when the sink is the recipient; a zero
    credit is skipped). Set `liability(r) −= amount` and `status = Released {
-   height }`. Emit `SccpInboundReleased`.
+   height, payout: amount }`. Emit `SccpInboundReleased`.
 
 A retry by `SettleSccpV1::Inbound` reruns these steps; it changes something
 when the reason changes, a registration happens, or the message settles.
@@ -2155,6 +2199,7 @@ hold against the committed parent state (the state the block executes on,
 - for a settle, the record is `Pending` and settlement can progress: SCCP is
   enabled, the revision settles, it is not held, and `liability(r) ≥ amount`
   (for a reconciled revision, the payout of §4.10 R4 is positive instead).
+  The actual payout must also pass the gross release limit (§9.11).
   Holds that only the release decides (`CreditRefused`, `FeeSinkUnavailable`,
   `BlockLeavesFull`) are not predicted; a settle that meets one and changes
   nothing fails and is charged.
@@ -2187,25 +2232,33 @@ funded account can claim for it.
 
 #### 4.12.5 Bounce
 
-If settlement step 2 or 3 bounces, the value returns to the source-chain
-sender. A bounce requires `liability(r) ≥ amount` (settlement step 1) and a
-free commitment leaf in the executing block; when the block already holds its
-512 SCCP leaves the record stays `Pending{BlockLeavesFull}` and a later
-`SettleSccpV1::Inbound` bounces it. The target revision `r'` is the route's
-`Bidirectional` revision if one exists, was never quarantined, `hold(r', t)` is
-false and `liability(r') + amount ≤ max_wrapped_supply(r')`; otherwise `r' =
-r`. A quarantined revision is never a bounce target, in any phase (§4.10): if
-`r'` would be quarantined, the bounce strands instead (`liability(r) −=
-amount`, `stranded(route) += amount`, the record becomes `Stranded`, and
-`SccpInboundStranded` is emitted), and only a Parliament `ReleaseStranded`
-moves that value. Otherwise set `liability(r) −= amount` and `liability(r') +=
-amount`. Record an outbound
-message per §4.4 steps 9–14 on `r'` with `amount` = the inbound amount,
-`sender` = the escrow account's `AccountAddress` and `recipient` = the inbound
-`sender`. The activation, pause, liveness, minimum-amount and cap checks of
-§4.4 steps 1–6 are skipped (the cap of `r'` was checked above). The inbound
-record becomes `Bounced { bounce_message_id }`. Emit `SccpInboundBounced`. A
-bounce that is later voided moves its amount to `stranded(route)` (§4.16).
+When step 2 or 3 calls for a bounce, use the positive payout that passed
+step 1. First check for a free commitment leaf. If the block already has
+512 SCCP leaves, keep the claim `Pending{BlockLeavesFull}` for a later
+`SettleSccpV1::Inbound`.
+
+Start with the inbound revision `r` as the target. Move coverage to a
+different `Bidirectional` revision `r'` only if it is free of quarantine and
+Taira holds, `liability(r') + amount ≤ max_wrapped_supply(r')`, and it passes
+the new exposure checks of §4.4 step 7 (`risk::check_new_exposure`). These
+include a usable light client and an executing verifier whose
+`supported_until_ms` is strictly greater than
+`t + outbound_ttl_ms + forgery_evidence_grace_ms`. A failed exposure check
+leaves `r` as the target. A local execution deferral aborts the attempt.
+
+If the target is quarantined, debit `liability(r)` by `amount`, add that
+amount to `stranded(route)`, set `Stranded { height, payout: amount }` and
+emit `SccpInboundStranded`. Only Parliament can move that reserve through
+`ReleaseStranded`. Otherwise transfer the liability to the selected target.
+On the same revision this leaves liability unchanged, so no new exposure
+check applies. A destination-only pause or short verifier horizon does
+not prevent recording that bounce. A later void still needs a verifiable
+source proof (§4.16).
+
+Record the outbound message under §4.4 steps 9–14 using the payout, the
+escrow account's `AccountAddress` as sender and the inbound sender as
+recipient. Set `Bounced { bounce_message_id, payout: amount }` and emit
+`SccpInboundBounced`. A voided bounce strands its eventual refund (§4.16).
 
 ### 4.13 Inbound light clients
 
@@ -2668,7 +2721,7 @@ phase (§4.4 step 1).
 |---|---|---|---|---|---|
 | `Staged` | no | no | no | no | no |
 | `Bidirectional` | yes, unless held | yes | yes, unless held | yes | yes, unless held |
-| `Paused` | no | yes | held `Pending` | yes | held `Pending` |
+| `Paused` | no | yes | held `Pending` | yes | held `Voided` |
 | `InboundOnly` | no | yes | yes, unless held | yes | yes, unless held |
 | `Retired` | no | no | no | no | no |
 
@@ -3827,13 +3880,19 @@ Taira observing an absence.
   }`: `SccpVoided` logs on ETH and BSC, and `sccp_voided` external-out messages
   on TON.
 
+  The same revision and enrollment checks as §4.12.1 apply, including the
+  source cutoff of §4.10 R2. Retirement or pricing closes void proofs
+  (`SccpClaimsClosed`). Pricing leaves already registered refunds eligible
+  for settlement.
+
   The range is bounded per destination before any effect: an `Expired` void
   names exactly one nonce, and a `Frozen` range is `1..=256` nonces on ETH and
   BSC and `1..=512` (one bucket) on TON
   (`iroha_sccp::v1::network::max_void_frozen_range`). For each nonce whose
   record is `Recorded`: if `message_id ≠ 0`, it MUST equal the record's; the
-  record becomes `Voided`; a refund is attempted; and `SccpOutboundVoided {
-  refund_pending }` reports whether it still waits after that attempt.
+  record becomes `Voided` and its full amount joins pending refund face.
+  Attempt a refund and emit `SccpOutboundVoided { refund_pending }` reporting
+  whether it still waits after that attempt.
 
   Every escrow release is one FASTPQ transfer transcript, and a transaction
   that exceeds its per-entry FASTPQ source limits is rejected as a whole. A
@@ -3852,24 +3911,29 @@ Taira observing an absence.
   so a full 512-nonce frozen void still completes in one transaction.
 
   A `Frozen` void also sets `destination_frozen` and moves `r` to
-  `InboundOnly`. This freeze persists across light-client changes. A replacement
-  client may verify the same frozen void once to refresh the proof required
-  for progress review. Only `Recorded` nonces can acquire a refund, so this
+  `InboundOnly` after the inline attempts. This freeze persists across
+  light-client changes. While enrollment remains open, a replacement client
+  may verify the same frozen void once to refresh the proof required for
+  progress review. Only `Recorded` nonces can acquire a refund, so this
   refresh cannot pay twice. A void that changes neither a nonce, the revision
   nor proof provenance fails as a replay.
-- **Refund.** A refund proceeds when SCCP is enabled and `hold(r, t)` is false
-  (§4.14.2); otherwise it waits in `Pending` for `SettleSccpV1::Refund`. A
-  quarantined revision reserves registered refunds first. If the total
-  exceeds backing, all such refunds use the same fixed priority rate
-  (§4.10 R3–R4). The payment credits
-  the record's `sender` under the rules of §4.12.3 steps 3, 5 and 6,
-  registering the account if it is absent:
-  - if the sender is the escrow (a bounce) or can never be credited (a
-    permanent identity refusal of §4.12.3 step 3), the amount moves to
-    `stranded(route)` and the status becomes `Stranded`;
-  - if the release movement refuses the credit now (§4.12.3 step 6), the record
-    stays `Voided` with its refund pending for `SettleSccpV1::Refund`;
-  - otherwise the sender is credited and the status becomes `Refunded`.
+- **Refund.** A refund requires SCCP enabled, a `Bidirectional` or
+  `InboundOnly` revision and `hold(r, t)` false (§4.14.2). Otherwise the record
+  remains `Voided` with a reason in `refund_pending` for `SettleSccpV1::Refund`.
+  Every stored `Voided` record must carry a reason. Completion replaces the
+  status with `Refunded` or `Stranded`.
+
+  Refund the original face unless §4.10 R3 fixes a priority shortfall rate.
+  In that case round down each refund separately under R4. An ordinary refund
+  exceeding liability waits with `LiabilityShortfall`. Apply the credit rules
+  of §4.12.3 steps 3, 5 and 6 to the record's `sender`, registering a missing
+  account when crediting it.
+  - A zero payout completes as `Stranded` without registration or credit.
+    If the sender is the escrow (a bounce) or can never be credited, the
+    payout moves to `stranded(route)` and the status becomes `Stranded`.
+  - If inline credit is deferred, the reason is `RefundDeferred`. If the release
+    movement refuses credit (§4.12.3 step 6), the reason is `CreditRefused`.
+  - Otherwise the sender is credited and the status becomes `Refunded`.
 
   If the multisig sender's account is absent, SCCP registers it using the
   controller record retained after account removal
@@ -3877,11 +3941,12 @@ Taira observing an absence.
   apply. Registration charges no implicit-creation fee and reuses the
   existing controller record.
 
-  A refund or strand reduces liability by the actual payment and pending
-  refund face by the original amount. No refusal of one nonce
-  aborts the other nonces of a void range or the frozen transition. A
-  Parliament-enacted `ReleaseStranded` (§4.14.3) is the only way out of
-  `stranded`.
+  A refund or strand reduces liability by the actual payout and pending
+  refund face by the original amount. After the final discharge of both
+  priced populations, any residual liability moves to `stranded(route)`
+  (§4.10 R5). A hold on one nonce leaves the other nonces and the frozen
+  transition free to proceed. Only a Parliament-enacted `ReleaseStranded`
+  (§4.14.3) can move funds out of `stranded`.
 - A paused destination keeps `voidExpired` open, so messages that cannot be
   minted while it is paused are refunded after their deadlines.
 - **Wallets** refuse to record when the destination's `untilMs` comes before
@@ -5814,8 +5879,8 @@ the control step of step 5.
    or the TON `sccp_voided` external-out), and submit
    `SubmitSccpOutboundVoidV1`. The same builders and anchors apply, so void
    evidence ages like a burn: the §4.13.5 windows hold, and an older void is
-   proven from a checkpoint with backfills. If the refund is left `Pending`
-   (the revision is held), retry with `SettleSccpV1::Refund`.
+   proven from a checkpoint with backfills. A `Voided` record carries the
+   reason its refund is waiting. Retry with `SettleSccpV1::Refund`.
 
 ### 7.4 Destination upkeep, deployment and registration
 
@@ -5854,21 +5919,52 @@ the control step of step 5.
   clean review, including pending TON mints (§4.10). The CLI makes one bounded
   read-only pass over at most 64 configured pinned deployments, using the
   independently selected original native cut and configured RPC transports.
-  EVM discovery covers at most 2,048 blocks and consumes 16 certificates per
-  pass. The printed exclusive `BLOCK:LOG_INDEX` cursor resumes a page only
-  when its certificate position is present, except for the end-of-range
-  sentinel `LOG_INDEX = 2^64 − 1`. Removed, reordered, duplicate and
-  conflicting positions invalidate the page. TON discovery consumes one
-  linked page of 16 transactions and prints the next older `LT:HASH` cursor.
-  A rotation observation requires its preceding checkpoint in the same
-  successful transaction. `ton_history_end_reached` records only that this
+  To resume, select one deployment with `--network` and `--revision` and pass
+  the matching report string unchanged. The cursor flags are mutually exclusive.
+  - EVM reads at most 2,048 blocks and 16 certificates per pass. Supply
+    `next_evm` as `--evm-cursor BLOCK:LOG_INDEX` (both decimal). The cursor
+    is exclusive. Its certificate must still be present unless the index
+    is `18446744073709551615`, which marks the end of the entire queried
+    range, including an empty range. Removed, reordered, duplicate or
+    conflicting positions invalidate the page.
+  - TON discovery reads up to 16 linked transactions, newest first, one
+    distinct root per transaction in a single bag of cells. The account
+    cursor lookup accepts at most two distinct roots. These bounds apply
+    only to discovery. Single-root proof verification remains strict.
+    Keeper catch-up must link to the saved logical time and transaction
+    hash, even inside a page. A skipped or conflicting link, a regressing
+    tip or a malformed trailing root prevents that page from advancing
+    the cursor or updating the observed deadline.
+    Supply `next_ton`
+    as `--ton-cursor LT:HASH` for the next older transaction (positive
+    decimal logical time and a nonzero 32-byte hexadecimal hash).
+
+  The monitor checks published certificates independently before looking up
+  the installed successor. It reports verified evidence candidates even if a
+  different certificate fails inspection or the successor is unavailable.
+  Each observed rotation requires its immediately preceding checkpoint in
+  the same successful transaction. Check the EVM receipt and block, or the
+  TON transaction clock, and match the pair to the original Global X and
+  successor deadline. Check generation, root and time continuity between
+  successive pairs. The cursor advances only when the page comparison
+  completes, every certificate can be inspected and every rotation pair
+  passes. Finding evidence alone does not block progress. On failure the
+  report retains the supplied cursor (or no cursor on a first pass) and
+  leaves `ton_history_end_reached` false.
+  `observed_rotation_pairs_matching_native_history` counts matches in the
+  inspected page. This count proves neither source finality nor a complete
+  history of effects. `ton_history_end_reached` records only that this
   page reached the oldest transaction from its starting cursor. An observation
   or unsigned suggested action never establishes Parliament authority.
-  Only a signature verified against the original generation plus an E1–E4
-  mismatch becomes a candidate accepted by `evidence submit`, which uses the
-  durable transaction journal and recovers its exact original envelope first.
-  Validator nodes do the
-  same through the keeper watch (§4.13.4).
+  Each deployment reports errors independently. An absent pin on one
+  route cannot erase evidence found on another. A candidate requires the
+  original committee root, a valid signature and an E1–E4 mismatch.
+  E1 and E2 need only the authenticated tenure and tip. E3 and E4 reopen
+  the exact retained Global decision under the same authenticated cut.
+  `evidence submit` recovers its original journal envelope first and
+  rechecks new submissions. Core checks liability and the mismatch again
+  at admission and execution (§4.9). Validator nodes also watch destination
+  certificates through the keeper (§4.13.4).
 - **Light-client keeper.** This runs in validator nodes by default (§4.13.4).
   Anyone may also run `iroha sccp light-client advance --network <p>`.
 - **Fast pause.** Panel members run `iroha sccp fast-pause
@@ -6026,6 +6122,11 @@ the control step of step 5.
   verify, lc-profile, deploy, deployment verify, governance propose|show|drive,
   evidence build|submit|status|anchor, fast-pause panel|accept|endorse|status,
   monitor, ton-retry, reconcile prove-mint|prove-rotation|fund|status}`.
+  - `monitor` requires the signed genesis and authenticated World snapshot
+    arguments. To continue a scan, use `--network <profile> --revision <n>`
+    with either `--evm-cursor <next_evm>` or `--ton-cursor <next_ton>` from
+    that deployment's report (§7.4). Both cursor fields are strings when
+    present, preserving the exact unsigned 64-bit values.
   - `reconcile status [--network <profile> --revision <n>] [--limit <1..64>]
     [--after-network <profile> --after-revision <n>]` reads one bounded page of effective
     holds, exact risk and pending-refund rows (null for absent records),
@@ -6257,11 +6358,11 @@ effect.
   exactly the blocks heartbeats and governance work need (§4.7). A missed key
   change degrades into a resync, and destinations at the old generation freeze
   safely (§4.6).
-- **Destination freeze, pause, hold or retirement never strands value.**
-  Unminted outbound messages are voided and refunded (§4.16), including on a
-  paused destination, where `voidExpired` stays open. Revision states admit
-  proofs everywhere except `Staged`. `Retired` requires zero liability. Held
-  settlement waits; quarantined settlement is reconciled (§4.10).
+- **Recovery during a freeze, pause or hold.** A paused destination still
+  permits `voidExpired` (§4.16). Submit burn and void proofs before pricing
+  or retirement. A hold defers settlement, and quarantine can lead to a
+  reduced payout (§4.10). Retirement requires zero liability and no pending
+  claims or refunds. A late proof cannot reopen a priced or retired revision.
 - **Pause latency.** A fast pause takes one endorsement window of a standing
   panel plus one block and a control delivery (§4.14.7); a full-track pause
   takes a full Parliament round (§4.14.5). Until a control is applied, the
@@ -7142,7 +7243,9 @@ UID/enrollment/FI, retail, FX custody, SoraFS reserve and moderation record read
 preserve original decoder refusals
 instead of returning a deterministic credit refusal. Canonical transaction reads
 of UID/enrollment/FI, retail and SoraFS policy state preserve the canonical header
-and scope rules. Native execution admits one shared pair of policy decoder
+and scope rules. Transfer-control persistence and composite batch preflight use
+the same checked Norito JSON writer. A local writer or canonical parser refusal
+defers the original attempt before the metadata update. Native execution admits one shared pair of policy decoder
 controls before opening World and reuses their physical backing with distinct
 attempt identities. Standalone transactions admit their pair after validating
 the frame header. Native UID binding reads retain an original-pool preparation
@@ -7180,18 +7283,23 @@ After JSON decoding, the FX reserve check consumes the ordered policy values
 and moves each policy name into its corridor. It writes the same bare Norito V1
 fields into bounded buffers (345 bytes for a corridor and 32 for an asset).
 The SNS data space scan and the SoraFS moderation bond scan borrow their
-lower bounds and stop at the first key outside the same prefix. Retail DAY
+lower bounds and stop at the first key outside the same prefix. Exact SNS
+reads and scanned-record identity checks use the same fixed 82-byte path
+buffer as the canonical write-key constructor. Retail DAY
 activation, policy, identity, usage and monetary replay lookups use bounded
-path buffers.
-The transaction retains the admitted cap and issuer key with the decoded
-policy. An invalid exception roster still requires complete ordered decoding.
+path buffers. The transaction retains the admitted cap and issuer key with
+the decoded policy and owns the identity domain and signature through issuer
+verification. An invalid exception roster still requires complete ordered
+decoding. UID preflight omits discarded writes. Movement descriptors, borrowed
+moderation sources, control and DAY aggregate indexes and distinct updates
+retain their original allocation owners through batch preparation.
 Retail usage reads and batch rechecks admit the original tuple's amount,
 then retain an inline accumulator. The prepared write owns the new digits
 until it encodes that same tuple. For a valid integer prefix followed by a
 trailing byte, both quantity decoders account for the prefix before rejecting
 the field length. Settlement qualification remains open for decoded JSON
-graphs, SNS resolution, SoraFS manifest checks, retail identity, batch
-collections and encoded write storage. The Sumeragi workstream owns generic
+graphs, SNS resolution, SoraFS manifest checks, remaining batch collections
+and encoded write storage. The Sumeragi workstream owns generic
 S8/H3 State custody.
 
 **Order of work.** Qualify the current combined candidate: workspace compilation/tests/lint,

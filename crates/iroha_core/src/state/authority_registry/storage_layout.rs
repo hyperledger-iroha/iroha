@@ -42,6 +42,13 @@ struct ChangedSincePin {
 /// changes a baseline layout adds its type here; a re-pin of `PINNED` empties the list.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
+        // f75448594b added the Stock replay prefix to the signed checkpoint.
+        name: "iroha_data_model::game::SignedGameCheckpointV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::game::SignedGameCheckpointV1,
+        >,
+    },
+    ChangedSincePin {
         // Validator staking candidate. Historical liability starts survive unbonding.
         name: "iroha_data_model::nexus::staking::PublicLaneStakeShare",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -264,6 +271,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
     let mut unchanged = 0;
     let mut reached_changes = BTreeSet::<&str>::new();
     for ((namespace, position), (codec, structure)) in rows {
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::game::SignedGameCheckpointV1>(),
+            (namespace, position) == ("world.game_sessions", "value"),
+            "only the game session value stores the signed checkpoint"
+        );
         let changes: Vec<&str> = CHANGED_SINCE_PIN
             .iter()
             .filter(|changed| (changed.reached_by)(&structure))

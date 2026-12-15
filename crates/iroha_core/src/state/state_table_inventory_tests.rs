@@ -853,7 +853,7 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_data_model/src/nexus/committee.rs",
-                "let mut bytes = b\"iroha:validator-committee-preparation:v1\".to_vec();",
+                "writer.write_all(b\"iroha:validator-committee-preparation:v1\")?;",
             ),
             (
                 "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs",
@@ -1929,6 +1929,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/read/history/funded.rs",
         uses: &[("HistoryAccumulator", 2)],
         owner: UseOwner::Accumulator("sccp_message_accumulator"),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/smartcontracts/isi/sccp/test_support.rs",
+        uses: &[("HistoryAccumulator", 2)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "SCCP snapshot and projection fixtures append one seeded message to the history peaks",
+        ),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/witness.rs",

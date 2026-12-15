@@ -1276,7 +1276,9 @@ impl Prepared {
         let _startup = node_gate
             .enter()
             .ok_or(NodeError::Driver(super::driver::DriverError::StorageClosed))?;
-        executor.attach_queue(Arc::clone(&queue));
+        executor
+            .attach_queue(Arc::clone(&queue))
+            .map_err(|error| NodeError::Input(error.into()))?;
         let shared: SharedCrypto = crypto.clone();
         // Records of the node's keys.
         let key =

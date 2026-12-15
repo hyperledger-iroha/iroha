@@ -1638,11 +1638,11 @@ mod tests {
             );
         }
         let requests = server.join().unwrap();
-        let expected = canonical_request_public_key_header(&config.public_key).unwrap();
-        assert_eq!(sent_public_keys(&requests[0]), [expected.clone()]);
+        let expected = [canonical_request_public_key_header(&config.public_key).unwrap()];
+        assert_eq!(sent_public_keys(&requests[0]), expected);
         // A multisig authority's request is signed by the same key, which it
         // names the same way.
-        assert_eq!(sent_public_keys(&requests[1]), [expected]);
+        assert_eq!(sent_public_keys(&requests[1]), expected);
     }
 
     fn publication_test_config() -> DeployClientConfig {

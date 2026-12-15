@@ -357,13 +357,10 @@ mod tests {
     fn world_with(controllers: &[&AccountController]) -> World {
         let mut world = World::with(
             [],
-            controllers
-                .iter()
-                .map(|controller| {
-                    let account = controller.account_id().unwrap();
-                    Account::new(account.clone()).build(&account)
-                })
-                .collect::<Vec<_>>(),
+            controllers.iter().map(|controller| {
+                let account = controller.account_id().unwrap();
+                Account::new(account.clone()).build(&account)
+            }),
             [],
         );
         world.record_account_controllers_for_tests(
@@ -537,12 +534,14 @@ mod tests {
             iroha_crypto::sm::encode_sm2_public_key_payload(&"x".repeat(8191), sec1).unwrap();
         let personalized_sm2 =
             iroha_crypto::PublicKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
-        for key in [ml_dsa.public_key(), &personalized_sm2] {
-            let controller = AccountController::single(key.clone());
+        let keys = [ml_dsa.public_key(), &personalized_sm2];
+        let controllers = keys.map(|key| AccountController::single(key.clone()));
+        let world = world_with(&controllers.each_ref());
+        for key in keys {
             let account = AccountId::new(key.clone());
             let literal = account.to_string();
             assert!(body(&network, &literal).len() <= MAX_REQUEST_BYTES);
-            let (json, _) = respond(&network, &literal, &world_with(&[&controller]));
+            let (json, _) = respond(&network, &literal, &world);
             assert_id_fields(&json, &account, &literal);
             assert_eq!(
                 json["algorithm"].as_str(),

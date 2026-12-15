@@ -51,6 +51,8 @@ use iroha_model_base::metadata::Metadata;
 use sha2::{Digest as _, Sha256};
 
 mod admission;
+#[cfg(any(test, feature = "test-network-disposable-broker"))]
+pub(crate) mod crash;
 mod expiry;
 mod ledger;
 mod pending_custody;
@@ -409,6 +411,8 @@ fn build_route(
         verifier.clone(),
         pending_walks,
     )?);
+    #[cfg(any(test, feature = "test-network-disposable-broker"))]
+    let storage = crash::scoped_storage(storage, &config.network_id.to_string(), custody.clone())?;
     let client = Arc::new(Client::builder(account_config).build()?);
     let account = client.account_client()?;
     let context = Arc::new(AccountWorkflowContext::new(account.clone())?);
@@ -688,6 +692,14 @@ pub fn start(
     validate_route_set(&config.routes)?;
     let storage: Arc<dyn WorkflowStorage> =
         Arc::new(FileWorkflowStorage::open_or_create(&config.journal_dir)?);
+    #[cfg(any(test, feature = "test-network-disposable-broker"))]
+    crash::validate_target(
+        &config.journal_dir,
+        config
+            .routes
+            .iter()
+            .map(|route| route.network_id.to_string()),
+    )?;
     let routes = config
         .routes
         .into_iter()

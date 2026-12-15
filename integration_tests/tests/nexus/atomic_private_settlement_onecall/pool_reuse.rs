@@ -653,7 +653,8 @@ impl Journey<'_> {
             store.reopen()?,
             terms,
             tempfile::tempdir_in(self.network.env_dir())?,
-        )?;
+        )?
+        .require_all_promotions();
         let applied = proof_owner.measure(
             self.network,
             &client,

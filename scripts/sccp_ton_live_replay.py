@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import ton_sccp_builder as ton
-from sccp_reference.common import MAX_VALIDITY_MS, U64_MAX
+from sccp_reference.common import MAX_VALIDITY_MS, U64_MAX, h_iroha
 from sccp_reference.finality import (
     FinalityHeader,
     checkpoint_id,
@@ -118,15 +118,17 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
     until_ms = uint(pin["deadline_ms"], "initial deadline")
     require(generation > 0 and start > 0, "generation and start must be positive")
     if "certificate" in source:
-        require("certificates" not in source, "ambiguous certificate sequences")
+        require(not {"certificates", "certificate_roles", "generations", "transition", "heartbeat", "idle", "destination_latch"}.intersection(source),
+                "ambiguous certificate sequences")
         rows, roles = [source["certificate"]], ("normal",)
     else:
-        rows, roles = source.get("certificates"), tuple(source.get("certificate_roles", ()))
+        require(isinstance(source.get("certificate_roles"), list), "named certificate sequence required")
+        rows, roles = source.get("certificates"), tuple(source["certificate_roles"])
         require(isinstance(rows, list) and len(rows) == 3 and roles in (ROLES, KEY_CHANGE_ROLES), "named normal/heartbeat/successor or normal/key_change/successor sequence required")
     successor_keys = ()
     transition = None
     if roles == KEY_CHANGE_ROLES:
-        require("heartbeat" not in source, "ambiguous heartbeat and key-change metadata")
+        require("heartbeat" not in source and "idle" not in source, "ambiguous heartbeat and key-change metadata")
         transition = source.get("transition")
         require(isinstance(transition, dict), "key-change transition metadata required")
         old_keys = tuple(raw_bytes(key, 48, "ordered old key") for key in transition["ordered_old_committee"])
@@ -175,6 +177,20 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
                 require(parsed.height == uint(transition["successor_height"], "transition successor height"), "transition successor height mismatch")
         certificates.append(Certificate(role, raw_bytes(row["aggregate_signature"], 96, "original signature"), qc, header, parsed, certificate_keys, next_keys))
         previous_height, previous_time = parsed.height, parsed.timestamp_ms
+    # Sumeragi §1.8. The Global kind and index are five zero bytes. The
+    # compiled minter verifies the QC under the resulting instance.
+    require(instance == h_iroha(b"sumeragi/instance", network, source["chain_id"].encode("utf-8"), bytes(5)),
+            "wrong Global consensus instance for this chain and network")
+    # The same initial trust window applies to a standalone checkpoint and to
+    # the predecessor of a handoff. A supplied deadline alone is not a pin.
+    require("end" in pin and pin["end"] is None, "the original pin must precede generation closure")
+    causes = ("genesis",) if generation == 1 else ("heartbeat", "key_change", "resync")
+    require(any(pin.get("cause") == {"cause": cause, "detail": None} for cause in causes)
+            and (generation == 1) == (start == 1), "invalid initial generation cause or start")
+    start_time = uint(pin.get("start_timestamp_ms"), "initial start timestamp")
+    validity = uint(pin.get("validity_ms"), "initial validity")
+    require(start_time <= certificates[0].parsed.timestamp_ms and 1 <= validity <= MAX_VALIDITY_MS, "invalid initial generation time or validity")
+    require(until_ms == min(U64_MAX, start_time + validity), "initial deadline differs from its start and validity")
     latch = None
     if roles == ROLES:
         require("destination_latch" in source, "heartbeat export requires explicit destination latch certificate")
@@ -205,11 +221,8 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
         require(isinstance(records, list) and len(records) == 2, "original ended and successor generation records required")
         ended, successor = records
         require(isinstance(ended, dict) and isinstance(successor, dict), "generation records required")
-        require("end" in pin and pin["end"] is None, "the original pin must precede generation closure")
-        start_time = uint(pin.get("start_timestamp_ms"), "initial start timestamp")
-        validity = uint(pin.get("validity_ms"), "initial validity")
-        require(start_time <= certificates[0].parsed.timestamp_ms and 1 <= validity <= MAX_VALIDITY_MS, "invalid initial generation time or validity")
-        require(until_ms == min(U64_MAX, start_time + validity), "initial deadline differs from its start and validity")
+        require(ended.get("cause") == pin["cause"], "ended generation cause differs from the pin")
+        require(successor.get("cause") == {"cause": roles[1], "detail": None}, "successor cause differs from the certified transition")
         require(uint(ended.get("start_timestamp_ms"), "ended start timestamp") == start_time and uint(ended.get("validity_ms"), "ended validity") == validity, "ended generation time or validity mismatch")
         boundary = certificates[1].parsed
         require(boundary.height == certificates[0].parsed.height + 1, "missing predecessor before handoff")

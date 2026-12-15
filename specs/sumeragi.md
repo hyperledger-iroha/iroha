@@ -3411,7 +3411,9 @@ it. The unchanged original source can finish the same backing without reencoding
   certificate remain pinned through reversible refusal. Preparation admits the ordered input
   hashes in the State execution pool before consuming the original witnessed block. That same
   journal releases Queue fees at State visibility and retires the entries from the same Queue
-  only after archive capture succeeds. A retry retains the original notification buffers.
+  only after archive capture succeeds. The executor accepts one Queue identity for its
+  lifetime. A different attachment is refused even while signing, validation or result
+  encoding waits for resources. A retry retains the original notification buffers.
   Restaging the same immutable block preserves its successful append receipt. State verifies
   the canonical executed wire of any independently restored Kura block against the witness,
   even when its header and certificate match. A `Retryable` refusal retains that owner.
@@ -4074,6 +4076,10 @@ Each mutation changes one rule in its owner's test build. Protocol switches use
 every selected test. For each mutant at least one declared deterministic control must
 fail. Where the registry specifies causes, every such control must fail at its own
 declared assertion. CI also runs each listed randomized scenario at 200 seeds.
+The gate verifies successful seed totals in the selected test's captured output.
+The ordered fold reports the first failing seed and the number of failures.
+An assertion that aborts a mutant before the fold completes leaves its seed
+totals unreported. Such a failure supplies no evidence of a complete sweep.
 Every named test was checked against the other guards of this specification so that the mutated
 rule is the only thing standing between the scenario and the failure; where an in-process guard
 masks a rule (noted in the table), the test uses a restart or a nested certificate instead.
@@ -4380,6 +4386,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC60 | Publication preparation drops the original local resource source at the scheduler handoff | `certificate_capacity_refusal_reaches_scheduler_with_original_release_and_execution` | Actual exhaustion of the original State pool at QC encoding, availability encoding and original shared-control admission retains the same execution, preimage and queued commit. The exact release observation survives the worker boundary and backoff; foreign-pool release grants no retry credit, while release of the actual occupied owner permits the unchanged prepare, append and apply. This source-retention control does not establish release-driven scheduling or complete graph funding. |
 | HC61 | Lane admission converts an original anchor-history capacity refusal into an invalid anchor verdict | `anchor_read_refusal_retains_original_lane_body_until_capacity_returns`, `anchor_history_refusal_retains_exact_source_through_lane_evidence_retry` | Admission, evidence verification and publication preserve the original anchor pool refusal without caching Invalid or changing the signed lane body. A foreign pool release grants no retry credit; releasing the actual occupied owner permits the unchanged body to reproduce its certified result. Component coverage does not qualify network scheduling. |
 | HC62 | Prepared publication accepts an independently allocated control containing identical certified bytes | `prepared_block_moves_original_graph_and_rejects_replaced_shared_control` | The original executed entrypoint graph moves without cloning into one fallibly prepaid immutable block control. Committed execution, staged publication and Kura retain the same pointer and original State pool; substituting a fully funded same-pool control with identical bytes requires recovery before State visibility. Nested graph allocation and whole-network qualification remain separate open work. |
+| HC885 | Replace the executor’s Queue after admission and before validation | `funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay` | The worker refuses the replacement and retains the original payment through the final publication. |
 | HC871 | Replace the original Queue between a State refusal and archive capture | `partial_archive_failure_retains_exact_decision_and_retries_without_reexecution_or_notifications` | Fee release and pending removal keep the same Queue and charged journal from the original publication attempt. A second attachment cannot take over either operation. |
 | HC870 | Accept a different durable output attachment under the same signed header and certificate | `publication_refuses_durable_substitution_with_identical_header_and_certificate` | State publication compares a restored Kura graph with the witnessed executed wire. |
 | HC63 | State publication replaces an original pool or physical-lock refusal with a retry string | `state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release`; `state_execution_and_membership_refusals_preserve_actual_release_owners` | The worker and scheduler retain the exact original State allocation, hash writer, publication participant or membership writer release observation. Unrelated releases cannot wake it, locks carry no invented allocation demand, and retry preserves the original queued execution, overlay, shared certified block and durable append before one successful application. Timer-based dispatch remains; retaining a release observation alone does not establish release-driven scheduling. |
@@ -4590,6 +4597,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC879 | Accept a non-owner under an installed executor | `permissive_executor_and_native_dispatch_cannot_issue_or_revoke_another_owners_amx_consent` | The private root enforces the debit owner for both Grant and Revoke before native execution. |
 | HC880 | Retransmit immediately when a carrier locator disappears | `pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk` | The original identity retains its bounded walk through available certified history across restart. |
 | HC881 | Authorize dispatch before asynchronous transport preflight | `prepare_rechecks_the_certified_grant_after_transport_preflight` | A revocation visible at the end of preflight must prevent transmission. |
+| HC882 | Let a refused unsigned Prepare consume the only settlement proof slot | `unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_identity` | A second carrier can reserve the slot across restart while the original unsigned workflow survives. |
 | HC488 | Reset a refused fresh-admission round after every source sweep | `completed_early_source_cannot_starve_later_pending_admission`, `same_height_original_ordinals_receive_fair_admission` | Earlier completed work cannot repeatedly consume capacity ahead of the exact waiting original. The finite round retains its source position through capacity refusal while admitted work continues; its cursor grants no outcome or retry authority. |
 | HC489 | Skip the original signed-custody gate before a fresh signature | `cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity` | A decoded journal reset cannot sign again while the original identity is unknown or successful. Cold custody must contain native rejection before the existing explicit retry path can request another signature; current source, fee and debit consent still apply. |
 | HC490 | Charge authority handoff recovery against a full ordinary pending pool | `cold_full_ordinary_custody_preserves_capacity_for_one_exact_handoff_group` | One exact handoff group has bounded reserved custody even after cold restart with all ordinary slots occupied. Admission preserves every unresolved ordinary identity and refuses a second handoff group. |
@@ -4821,6 +4829,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC873 | End an old lane scan with EMPTY despite later admissions | `lane_scan_retries_new_admissions_after_a_view_change` | A replacement build retries after reaching the old bound and carries the newly admitted input without another wakeup. |
 | HC877 | Sign a fresh lane proposal after withdrawing its original Queue input | `lane_first_signature_rechecks_original_admission_after_signed_row_authoring` | The author retains the funded selection across a refusal and rejects a byte-identical readmission before signing. |
 | HC878 | Keep a completed lane builder until the next leader turn | `builds_executes_commits_and_deduplicates` | A failed apply keeps the original admission. Successful apply releases the local builder and the outstanding signer remains charged until its final drop. |
+| HC883 | Repeat the full certified lane backlog on every fresh replacement view | `fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix` | The initial proposal authenticates both committed frames. A later fresh build reads a shorter contiguous prefix under the same applied parent. Retrying that request retains its original charged output. |
+| HC884 | Drop the first historical certificate request after lane retirement | `first_missing_height_requires_an_authenticated_historical_status` | A current Global voter that missed the entire public incarnation can obtain its first committed certificate via Status. Historical delivery remains bound to the original schedule, merged interval and signed rows. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
@@ -5347,6 +5357,14 @@ storage installed in the root's selection at that height (`live_runtime_upgrades
 every field compiled into the binary. Installing, retiring or re-typing storage changes the roots
 from the height of its certified transition on; storage that no selection has installed leaves
 every root unchanged, and earlier roots keep the schema they were computed under.
+
+State admits the native directory, descriptor text, installed storage IDs and shared
+owner from its execution pool before construction. A block can reuse its predecessor's
+directory and publish the sealed execution's directory only for the same native profile,
+ordered storage IDs and pool. Readers retain that charge until the last handle drops.
+Cold verification rebuilds the directory from the restored selection in its own pool.
+The digest streams the canonical bytes above. The release catalog's lookup cache grants
+no execution credit.
 
 ### 16.2 Key and value encodings
 

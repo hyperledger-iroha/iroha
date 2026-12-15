@@ -2,11 +2,19 @@
 
 use std::sync::Arc;
 
-use crate::runtime::ReleaseCatalog;
+use crate::{
+    execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
+    runtime::ReleaseCatalog,
+};
+use iroha_allocation::{AllocationBudget, ChargedShared};
 use iroha_data_model::runtime::definition::{
     DefinitionDescriptorV1, DefinitionId, DefinitionLookup, RootSelectionV1, SchemaV1,
+    StorageShapeV1,
 };
-use iroha_data_model::sumeragi_finality::{CarrierStateSchemaError, SelectedStateSchemaV1};
+use iroha_data_model::sumeragi_finality::{
+    CarrierStateSchemaError, SelectedStateSchemaV1,
+    keyed_schema::{NativeStateSchemaError, TableDescriptor},
+};
 
 /// Resolved schema of a keyed root. The digest binds both the selected commitment profile
 /// and the complete ordered descriptor, including codec identities at this height.
@@ -15,25 +23,14 @@ pub(crate) struct SelectedStateSchema {
     pub(crate) digest: [u8; 32],
     /// Present only for the new carrier profile; empty virtual tables still need one owner.
     pub(crate) carrier_tables: Option<usize>,
-    // Drops after the actual directory allocations. Native schemas retain their existing cache.
-    carrier_directory: Option<iroha_allocation::AllocationReservation>,
+    // Exact installed identities for reuse by the next native execution in this pool.
+    native_storage: Vec<DefinitionId>,
+    // Drops after the actual directory and identity allocations.
+    directory: Option<iroha_allocation::AllocationReservation>,
 }
 
-/// Native cache custody is unchanged; new dynamic schemas retain their exact original pool.
-#[derive(Clone)]
-pub(crate) enum SelectedSchemaHandle {
-    Native(Arc<SelectedStateSchema>),
-    Carrier(iroha_allocation::ChargedShared<SelectedStateSchema>),
-}
-impl std::ops::Deref for SelectedSchemaHandle {
-    type Target = SelectedStateSchema;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Native(schema) => schema,
-            Self::Carrier(schema) => schema,
-        }
-    }
-}
+/// Cloning an execution, cut or reader retains its original directory and pool charge.
+pub(crate) type SelectedSchemaHandle = ChargedShared<SelectedStateSchema>;
 
 impl SelectedStateSchema {
     /// Only installed storage participates. Runtime extensions can replace a value codec
@@ -48,7 +45,101 @@ impl SelectedStateSchema {
             digest: schema.digest(),
             schema,
             carrier_tables: None,
-            carrier_directory: None,
+            native_storage: Vec::new(),
+            directory: None,
+        })
+    }
+
+    /// Only a retained native cut in the same pool can supply the directory. In particular,
+    /// warming the release-catalog cache cannot pay for a node's restored State.
+    pub(crate) fn resolve_native_funded(
+        catalog: &ReleaseCatalog,
+        selection: &RootSelectionV1,
+        budget: &AllocationBudget,
+        prior: Option<&SelectedSchemaHandle>,
+    ) -> Result<SelectedSchemaHandle, ExecutionAttemptError<String>> {
+        let ids = &selection.installed_storage;
+        if selection.commitment_profile != iroha_data_model::runtime::keyed_state::profile_id()
+            || !catalog
+                .keyed_storage
+                .iter()
+                .all(|id| ids.binary_search(id).is_ok())
+        {
+            return Err(ExecutionAttemptError::Rejected(
+                "keyed profile requires every State-level storage owner".into(),
+            ));
+        }
+        if let Some(original) = prior
+            && original.belongs_to(budget)
+            && original.carrier_tables.is_none()
+            && original.native_storage == *ids
+        {
+            return Ok(original.clone());
+        }
+
+        let overflow = || {
+            ExecutionAttemptError::Rejected(
+                "native directory allocation is unrepresentable".to_owned(),
+            )
+        };
+        let id_layout =
+            std::alloc::Layout::array::<DefinitionId>(ids.len()).map_err(|_| overflow())?;
+        let tables =
+            std::alloc::Layout::array::<TableDescriptor>(ids.len()).map_err(|_| overflow())?;
+        let mut retained = id_layout
+            .size()
+            .checked_add(tables.size())
+            .ok_or_else(overflow)?;
+        let codec_len = |codec: &SchemaV1| match codec {
+            SchemaV1::Codec(name) => Ok(name.len()),
+            SchemaV1::Carrier(_) => Err(ExecutionAttemptError::Rejected(
+                "native storage requires a native codec".to_owned(),
+            )),
+        };
+        for id in ids {
+            let Some(DefinitionDescriptorV1::Storage(storage)) = catalog.definitions.get(id) else {
+                return Err(ExecutionAttemptError::Rejected(
+                    "missing native storage".into(),
+                ));
+            };
+            let key = match &storage.shape {
+                StorageShapeV1::Table { key } => codec_len(key)?,
+                StorageShapeV1::Cell => 0,
+            };
+            for bytes in [storage.namespace.len(), key, codec_len(&storage.value)?] {
+                retained = retained.checked_add(bytes).ok_or_else(overflow)?;
+            }
+        }
+        Self::resolve_funded(retained, 0, budget, || {
+            let schema = SelectedStateSchemaV1::try_from_selection(selection, &catalog.definitions)
+                .map_err(|error| match error {
+                    NativeStateSchemaError::Invalid(error) => {
+                        ExecutionAttemptError::Rejected(error.to_string())
+                    }
+                    NativeStateSchemaError::Codec(original) => {
+                        canonical_decode_attempt_error(original, |error| error.to_string())
+                    }
+                    NativeStateSchemaError::Allocator(original) => {
+                        ExecutionAttemptError::Deferred(original.into())
+                    }
+                })?;
+            let mut native_storage = Vec::new();
+            native_storage
+                .try_reserve_exact(ids.len())
+                .map_err(|original| {
+                    ExecutionAttemptError::Deferred(
+                        iroha_allocation::AllocatorRefusal::from_vec_reserve(original, id_layout)
+                            .into(),
+                    )
+                })?;
+            native_storage.extend_from_slice(ids);
+            Ok(Self {
+                digest: schema.digest(),
+                schema,
+                carrier_tables: None,
+                native_storage,
+                directory: None,
+            })
         })
     }
 
@@ -59,7 +150,6 @@ impl SelectedStateSchema {
         selection: &RootSelectionV1,
         published: &impl DefinitionLookup,
     ) -> Result<Self, crate::execution_attempt::ExecutionAttemptError<String>> {
-        use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
         let schema = SelectedStateSchemaV1::from_carrier_selection(selection, published).map_err(
             |error| match error {
                 CarrierStateSchemaError::Codec(original) => {
@@ -92,7 +182,8 @@ impl SelectedStateSchema {
             digest: schema.digest(),
             schema,
             carrier_tables: Some(carrier_tables),
-            carrier_directory: None,
+            native_storage: Vec::new(),
+            directory: None,
         })
     }
 
@@ -104,20 +195,27 @@ impl SelectedStateSchema {
         published: &impl DefinitionLookup,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<SelectedSchemaHandle, crate::execution_attempt::ExecutionAttemptError<String>> {
-        use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
-        use iroha_allocation::{ChargedShared, PrepaidSharedError};
         let (retained, scratch) =
             SelectedStateSchemaV1::carrier_selection_allocation_bytes(selection, published)
                 .map_err(|error| ExecutionAttemptError::Rejected(error.to_string()))?;
+        Self::resolve_funded(retained, scratch, budget, || {
+            Self::resolve_carrier(catalog, selection, published)
+        })
+    }
+
+    fn resolve_funded(
+        retained: usize,
+        scratch: usize,
+        budget: &AllocationBudget,
+        resolve: impl FnOnce() -> Result<Self, ExecutionAttemptError<String>>,
+    ) -> Result<SelectedSchemaHandle, ExecutionAttemptError<String>> {
+        use crate::execution_attempt::ExecutionDeferred;
+        use iroha_allocation::PrepaidSharedError;
         let payload = retained.checked_add(scratch).ok_or_else(|| {
-            ExecutionAttemptError::Rejected(
-                "carrier directory allocation is unrepresentable".into(),
-            )
+            ExecutionAttemptError::Rejected("keyed directory allocation is unrepresentable".into())
         })?;
         let layout = std::alloc::Layout::array::<u8>(payload).map_err(|_| {
-            ExecutionAttemptError::Rejected(
-                "carrier directory allocation is unrepresentable".into(),
-            )
+            ExecutionAttemptError::Rejected("keyed directory allocation is unrepresentable".into())
         })?;
         let mut reservation = budget
             .try_reserve_layouts([layout, ChargedShared::<Self>::allocation_layout()])
@@ -133,18 +231,18 @@ impl SelectedStateSchema {
                     ExecutionDeferred::from(ivm::error::ExecutionDeferral::LocalInvariantViolation),
                 ),
             })?;
-        let mut schema = Self::resolve_carrier(catalog, selection, published)?;
-        schema.carrier_directory = Some(
+        let mut schema = resolve()?;
+        schema.directory = Some(
             reservation
                 .try_partition_bytes(retained)
                 .expect("measured retained directory remainder"),
         );
-        Ok(SelectedSchemaHandle::Carrier(shell.initialize(schema)))
+        Ok(shell.initialize(schema))
     }
 }
 
-/// Cache only the last resolved schema. Restriction-only changes do not re-encode the
-/// complete schema on the consensus hot path.
+/// Release and governance queries cache their last immutable schema independently.
+/// State execution and publication use only the funded handles above.
 pub(crate) struct SelectedSchemaCache {
     last: parking_lot::Mutex<Option<(DefinitionId, Vec<DefinitionId>, Arc<SelectedStateSchema>)>>,
 }

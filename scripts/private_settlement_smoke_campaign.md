@@ -9,6 +9,11 @@ The source-coupled protocol lives in
 `integration_tests/tests/nexus/atomic_private_settlement_localnet.rs` and
 `atomic_private_settlement_real_process_harness.rs` in the same directory.
 
+The selected test must emit exactly one `APS_N3_CADENCE_MS 4000` record
+before its completion line. This checks the configured correctness cadence.
+The separate one-second diagnostic cannot supply a correctness run or a
+registered benchmark sample.
+
 The source checkout must be clean at the exact signed commit. The driver checks
 `git verify-commit` and reuses `compute_workspace_source_manifest.py`'s canonical
 `release_source_identity`, including actual tracked bytes hidden by Git index

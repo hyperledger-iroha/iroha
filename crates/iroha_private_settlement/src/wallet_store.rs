@@ -241,6 +241,7 @@ impl FilePrivateSettlementWallet {
     /// Repeating exactly the same authorization is idempotent. Another intent, leg, or round
     /// cannot acquire an overlapping active input, including after restart. The native codec
     /// validates the original note bindings and controller signatures before publication.
+    /// A foreign opening is refused before creating a lock or reconciling staging files.
     /// The supplied secret owner is consumed and wiped by its existing native Drop contract.
     /// # Errors
     /// Invalid original authorization/terms/openings, overlap, completed inputs, busy custody,
@@ -257,6 +258,7 @@ impl FilePrivateSettlementWallet {
         opening: PrivateSettlementRestrictedOpening,
         authorized: AtomicPrivateSettlementAuthorizedWalletLegV1,
     ) -> Result<(), Error> {
+        check_opening(intent, ordinal, terms, &opening)?;
         let lock = self.writer()?;
         let (mut state, exists) = self.load()?;
         if self.stage(&mut state, intent, ordinal, terms, &opening, &authorized)? {
@@ -265,7 +267,8 @@ impl FilePrivateSettlementWallet {
         Ok(())
     }
 
-    // Shared by external funding and received-note selection under the same writer lock.
+    // Both callers check the immutable opening first. Received-note selection
+    // does so before signing. All reservation decisions stay under the writer lock.
     fn stage(
         &self,
         state: &mut State,
@@ -276,7 +279,6 @@ impl FilePrivateSettlementWallet {
         authorized: &AtomicPrivateSettlementAuthorizedWalletLegV1,
     ) -> Result<bool, Error> {
         check_terms(terms, authorized.plaintext())?;
-        check_opening(intent, ordinal, terms, opening)?;
         let (material, inspection) =
             encode_atomic_private_settlement_reservation_v1(intent, ordinal, authorized)?;
         let opening_bytes = Zeroizing::new(norito::encode_canonical(&(

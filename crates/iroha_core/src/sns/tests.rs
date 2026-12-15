@@ -114,6 +114,27 @@ fn world_with_dataspace_record(selector: &NameSelectorV1, record: &NameRecordV1)
     world
 }
 #[test]
+fn sccp_sns_lookup_binds_both_direct_and_scanned_records_to_the_exact_path() {
+    let (selector, record) = dataspace_record("banking", &owner(), 110, 210, 310);
+    let other = selector_for_dataspace_alias("paynet").unwrap();
+    let world = world_with_dataspace_record(&other, &record);
+    let view = world.view();
+    assert!(record_by_selector(&view, &selector).unwrap().is_none());
+    assert!(matches!(
+        record_by_selector(&view, &other),
+        Err(SnsError::Internal(_))
+    ));
+    assert!(matches!(
+        resolve_active_dataspace_by_id(&view, &dataspace_catalog(), DataSpaceId::new(7), 20),
+        Err(SnsError::Internal(_))
+    ));
+    let valid = world_with_dataspace_record(&selector, &record);
+    assert_eq!(
+        record_by_selector(&valid.view(), &selector).unwrap(),
+        Some(record)
+    );
+}
+#[test]
 fn account_alias_selector_uses_canonical_literal() {
     let catalog = dataspace_catalog();
     let alias = AccountAlias::domainless("treasury".parse().expect("label"), DataSpaceId::new(7));

@@ -18421,19 +18421,21 @@ fn leakage_storage_charges_the_shared_archive_budget_before_retention() {
 #[cfg(unix)]
 #[test]
 fn leakage_processes_must_be_reaped_before_capture() {
-    let mut child = std::process::Command::new("/bin/sleep")
-        .arg("30")
+    // Keep the child alive for the whole probe, even if the parent is descheduled.
+    // Child::wait closes the stdin pipe so the child exits normally on EOF.
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let processes = vec![("test child".to_owned(), child.id())];
-    let failure =
-        ensure_leakage_processes_reaped(&processes, Duration::from_millis(300)).unwrap_err();
+    let live = ensure_leakage_processes_reaped(&processes, Duration::from_millis(300));
+    assert!(child.wait().unwrap().success());
+    let failure = live.unwrap_err();
     assert!(
         format!("{failure:#}").contains("still present: test child"),
         "{failure:#}"
     );
-    child.kill().unwrap();
-    child.wait().unwrap();
     ensure_leakage_processes_reaped(&processes, Duration::from_secs(5)).unwrap();
 }
 

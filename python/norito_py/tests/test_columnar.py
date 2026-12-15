@@ -1,14 +1,110 @@
 # Copyright 2026 Hyperledger Iroha Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared offset, UTF-8, and padding rules for NCB column readers."""
+"""Wire layouts, encoding choices, and validation for NCB columns."""
 
 import unittest
 
-from norito import columnar as col
+from norito import aos, columnar as col
 
 
 class ColumnarTests(unittest.TestCase):
+    def test_adaptive_decoders_require_a_known_layout(self) -> None:
+        for decode in (
+            col.decode_rows_u64_str_bool_adaptive,
+            col.decode_rows_u64_bytes_bool_adaptive,
+            col.decode_rows_u64_optstr_bool_adaptive,
+            col.decode_rows_u64_optu32_bool_adaptive,
+            col.decode_rows_u64_enum_bool_adaptive,
+        ):
+            for payload in (b"", b"\xff\x01"):
+                with self.subTest(decode=decode.__name__, payload=payload):
+                    with self.assertRaisesRegex(ValueError, "adaptive"):
+                        decode(payload)
+
+    def test_optional_columns_share_id_presence_and_flag_bytes(self) -> None:
+        # ID deltas -2 and 0. Presence bits are padded relative to the column start.
+        ids_and_presence = bytes.fromhex("0900000000000000 0300 05000000")
+        for encode, desc, values, fields in (
+            (col.encode_ncb_u64_optstr_bool, 0x5B, ("雪", ""), "000000000300000003000000e99baa"),
+            (col.encode_ncb_u64_optu32_bool, 0x5C, (3, 0), "03000000 00000000"),
+        ):
+            with self.subTest(descriptor=desc):
+                rows = [(9, values[0], True), (7, None, False), (7, values[1], True)]
+                header = bytes([3, 0, 0, 0, desc, 0, 0, 0])
+                expected = header + ids_and_presence + bytes.fromhex(fields) + b"\x05"
+                self.assertEqual(encode(rows), expected)
+
+    def test_enum_dictionary_preserves_first_occurrence_and_utf8_byte_lengths(self) -> None:
+        rows = [(10, "z", True), (11, 7, False), (9, "雪", True), (9, 6, True), (10, "z", False)]
+        body = col.encode_ncb_u64_enum_bool(
+            rows, use_delta_ids=True, use_name_dict=True, use_code_delta=True
+        )
+        expected = bytes.fromhex(
+            "05000000 e7000000 0a00000000000000 02030002 "  # header and IDs
+            "0001000100 000000 "  # tags and padding
+            "02000000 00000000 01000000 04000000 7ae99baa "  # dictionary
+            "00000000 01000000 00000000 07000000 01 0d"  # name indexes, codes, flags
+        )
+        self.assertEqual(body, expected)
+
+    def test_id_delta_requires_a_strict_size_saving_and_respects_empty_fields(self) -> None:
+        for encode, empty, field, fixed, delta in (
+            (col.encode_ncb_u64_str_bool, "", "x", 0x13, 0x53),
+            (col.encode_ncb_u64_bytes_bool, b"", b"x", 0x14, 0x54),
+        ):
+            with self.subTest(encoder=encode.__name__):
+                rows = [(0, empty, True), (1, field, True)]
+                self.assertEqual(encode(rows)[4], fixed)
+                self.assertEqual(encode(rows + [(2, field, False)])[4], delta)
+                # Zigzag first needs eight bytes at a positive gap of 2**48.
+                for gap, desc in [((1 << 48) - 1, delta), (1 << 48, fixed)]:
+                    self.assertEqual(encode([(0, field, True), (gap, field, False)])[4], desc)
+
+    def test_adaptive_ties_use_aos_and_large_blocks_skip_the_comparison(self) -> None:
+        rows = [(0, 5, True), (1, 5, True)]
+        aos_body = aos.encode_rows_u64_optu32_bool(rows)
+        self.assertEqual(len(aos_body), len(col.encode_ncb_u64_optu32_bool(rows)))
+        self.assertEqual(col.encode_rows_u64_optu32_bool_adaptive(rows), b"\0" + aos_body)
+
+        # Wide ID gaps make AoS shorter on both sides of the row threshold.
+        rows = [((i % 2) * (2**64 - 1), "x", True) for i in range(65)]
+        self.assertEqual(col.encode_rows_u64_str_bool_adaptive(rows[:64])[0], 0)
+        self.assertEqual(col.encode_rows_u64_str_bool_adaptive(rows)[0], 1)
+
+    def test_forced_id_delta_still_requires_a_signed_64_bit_gap(self) -> None:
+        for first, second, delta in (
+            (0, 2**63 - 1, True),
+            (2**63, 0, True),
+            (0, 2**63, False),
+            (0, 2**64 - 1, False),
+            (2**64 - 1, 0, False),
+        ):
+            with self.subTest(first=first, second=second):
+                rows = [(first, col.EnumName("a"), True), (second, col.EnumCode(2), False)]
+                body = col.encode_ncb_u64_enum_bool(rows, use_delta_ids=True)
+                self.assertEqual(bool(body[4] & 0x02), delta)
+                self.assertEqual(col.decode_ncb_u64_enum_bool(body), rows)
+
+    def test_id_and_code_delta_cannot_wrap(self) -> None:
+        for code, width, pos in [(False, 64, 16), (True, 32, -2)]:
+            for base, delta in [(0, 1), (2**width - 1, 2)]:
+                with self.subTest(width=width, base=base):
+                    rows = [(0, base, True) if code else (base, 0, True)] * 2
+                    body = col.encode_ncb_u64_enum_bool(
+                        rows, use_delta_ids=not code, use_code_delta=code
+                    )
+                    bad = bytearray(body)
+                    bad[pos] = delta  # Zigzag -1 at zero or +1 at the maximum.
+                    with self.assertRaisesRegex(ValueError, "delta out of range"):
+                        col.decode_ncb_u64_enum_bool(bytes(bad))
+
+    def test_id_deltas_require_canonical_varints(self) -> None:
+        body = col.encode_ncb_u64_optu32_bool([(0, None, True), (0, None, False)])
+        for delta in (b"\x80\x00", b"\x80" * 9 + b"\x00", b"\x80" * 9 + b"\x02"):
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "varint"):
+                col.decode_ncb_u64_optu32_bool(body[:16] + delta + body[17:])
+
     def test_id_count_must_fit_the_remaining_input(self) -> None:
         for desc, minimum in [(col.DESC_U64_STR_BOOL, 16), (col.DESC_U64_DELTA_STR_BOOL, 9)]:
             for count, size in [(2, minimum - 1), (4096, 8)]:

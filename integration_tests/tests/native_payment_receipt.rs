@@ -40,6 +40,9 @@ use iroha_model_base::{domain::DomainId, metadata::Metadata, name::Name};
 use iroha_primitives::numeric::Quantity;
 use sha2::{Digest as _, Sha256};
 
+#[path = "native_payment_receipt/sdk_vectors.rs"]
+mod sdk_vectors;
+
 fn payer_key() -> KeyPair {
     KeyPair::from_seed(vec![0x78; 32], Algorithm::Ed25519)
 }
@@ -121,6 +124,11 @@ fn funded_config(payer_fees: u32, recipient_fees: u32) -> TestChainConfig {
 }
 
 fn intent(chain: &CertifiedTestChain) -> SettleAtomic {
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        "payment_reference".parse().unwrap(),
+        iroha_primitives::json::Json::new("invoice-250000"),
+    );
     SettleAtomic::new(
         chain.network_id(),
         SettlementId::new(payer(), "customer-250000".parse().unwrap()),
@@ -132,7 +140,7 @@ fn intent(chain: &CertifiedTestChain) -> SettleAtomic {
         .unwrap(),
         AtomicSettlementEscrows::empty(),
         NonZeroU64::new(2).unwrap(),
-        Metadata::default(),
+        metadata,
     )
 }
 

@@ -118,6 +118,7 @@ struct RunningLane {
     retiring: bool,
 }
 
+mod history;
 mod startup;
 use startup::PendingLane;
 
@@ -136,6 +137,7 @@ struct Inner {
 pub struct LaneRunner {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
+    history: Option<JoinHandle<()>>,
 }
 
 impl core::fmt::Debug for LaneRunner {
@@ -265,6 +267,7 @@ impl LaneRunner {
     /// The thread cannot be spawned.
     pub fn spawn(inputs: LaneRunnerInputs) -> std::io::Result<Self> {
         let mut runner = Self::new(inputs);
+        runner.history = history::spawn(&runner.inner)?;
         runner.inner.reconcile();
         let thread = {
             let inner = Arc::clone(&runner.inner);
@@ -304,6 +307,7 @@ impl LaneRunner {
                 transactions_pending: AtomicBool::new(false),
             }),
             thread: None,
+            history: None,
         }
     }
 
@@ -359,6 +363,9 @@ impl LaneRunner {
             pending.cancel();
         }
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.history.take() {
             let _ = thread.join();
         }
         // The coordinator may have held one original outside the map when stop

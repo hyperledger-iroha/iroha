@@ -442,7 +442,7 @@ key.
 
 Facts it records about the current tree:
 
-- 81 instructions are registered in these families. Twelve operations have no
+- 90 instructions are registered in these families. Twelve operations have no
   instruction. Seven travel another way: a complete IVM proof is a separate
   executable variant, the ordinary FASTPQ artifact is produced and checked
   only by the node that proves it, RAM-LFE execution is a Torii route, the
@@ -490,25 +490,31 @@ Facts it records about the current tree:
   AXT FASTPQ proof is the fee-sponsor vault allocation. The accepted HKDF
   RAM-LFE backend has no consumer, and identifier claims rest on a resolver
   signature.
-- Fourteen operations have an `implemented` verifier. For ten a default test
-  calls it. For two only an ignored or feature-gated test does: RaceV1
-  verification and Kaigi usage recording with a proof. For two none does:
-  game settlement and committee validation of a settlement leg. Among the
-  twelve protocols no test calls the IVM private-note verifier, and the
-  default PQ-MASP test shows rejections only.
+- Sixteen operations have an `implemented` verifier. Thirteen cite default
+  tests. Recording Kaigi usage with a proof requires a feature-gated test.
+  Committee validation of a settlement leg and Ironwood proof submission
+  have no qualifying verifier test in the inventory. Among the twelve
+  protocols no test calls the IVM private-note verifier, and the default
+  PQ-MASP test shows rejections only.
+- Stock settlement replays authenticated public session history. Standalone
+  verification refuses Stock. The default settlement test exercises an
+  unfunded Stock session. RaceV1 tests verify a proof through the adapter
+  and reject a wrong profile through the registry. Settlement through the
+  history-bound RaceV1 verifier still lacks a successful test. Joining with
+  stakes or resources requires a qualified profile.
 - Kaigi creation and ending verify a host authorization proof in a private
   session, like joining and leaving. `VerifyProof` requires no relation: the
   circuit of the registered key selects it.
 - A contract can queue only `SubmitBallot` through the instruction bridge.
   The only other Kotodama bindings are the AXT builtins of the three AXT
   carriers.
-- World restore verifies no proof. It validates the RAM-LFE policies, the
+- World restore validates retained Stock history, the RAM-LFE policies, the
   six AXT counter, incarnation, budget and replay ledgers, the privacy
   consensus policy at the committed height, privacy activations and the
   qualification record, the persisted privacy and
   atomic-settlement state, the proof-tag and verifying-key indexes, identifier
   claims, the timed-OVN and Parliament records and the SoraCloud service
-  history; State construction rebuilds the proof-status index and validates
+  history. State construction rebuilds the proof-status index and validates
   standalone election state. The content of a verifying-key record is
   validated at use, not at restore.
 - Of 17 selection sites, a substituted Halo2 key, a generic STARK key under a
@@ -559,6 +565,9 @@ What the matrix records about the tree, each pinned by the checker:
 - FCMP++, PQ-MASP, Anonymous PGC and atomic-settlement pools are closed: no
   instruction moves a transparent unit for them. A wrongly accepted proof is
   hidden inflation confined to the pool.
+- Padded and unpadded settlement pool activation share the same issuance
+  checks. Policy rotation binds the selected padding class to the new
+  revision and preserves the pool frontier and replay state.
 - No pool has a turnstile counter or a committed supply cap. The genesis
   notes of a private-IVM pool are matched by no reserve deposit. The supply of
   an FCMP++, PQ-MASP or settlement pool is the hidden value of a genesis set

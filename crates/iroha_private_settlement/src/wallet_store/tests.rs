@@ -153,6 +153,29 @@ fn wallet_open_creates_no_record_and_refuses_zero_key_or_unbounded_allowance() {
 }
 
 #[test]
+fn foreign_funding_opening_cannot_create_or_acquire_wallet_custody() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    let refuse = || {
+        let (intent, terms, mut opening, authorized) = original();
+        opening.policy.policy_digest = Hash::new(b"another policy");
+        assert!(matches!(
+            wallet.stage_authorized(&intent, 0, &terms, opening, authorized),
+            Err(Error::Binding)
+        ));
+    };
+    refuse();
+    assert_eq!(
+        std::fs::read_dir(wallet.directory.path()).unwrap().count(),
+        0
+    );
+    let lock = wallet.writer().unwrap();
+    refuse();
+    assert!(!wallet.directory.path().join(STATE_NAME).exists());
+    drop(lock);
+}
+
+#[test]
 fn independent_wallet_handles_share_one_native_publication_lock() {
     let root = tempfile::tempdir().unwrap();
     let first = open_wallet(&root);

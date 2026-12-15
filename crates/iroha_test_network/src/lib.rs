@@ -8214,6 +8214,19 @@ pub struct NetworkPeer {
     port_p2p: Arc<AllocatedPort>,
     port_api: Arc<AllocatedPort>,
 }
+// A publication cut belongs to one disposable child. The recovering
+// validator must use its normal startup path on the original ports.
+struct AmxPublicationCut<'a> {
+    journal: &'a Path,
+    destination: NetworkId,
+    index: u8,
+}
+
+struct DevelopmentRestart<'a> {
+    daemon: &'a Path,
+    cut: Option<AmxPublicationCut<'a>>,
+}
+
 impl NetworkPeer {
     fn should_run_bind_preflight(&self) -> bool {
         should_run_bind_preflight_for_runs_started(self.runs_count.load(Ordering::Relaxed))
@@ -8309,22 +8322,59 @@ impl NetworkPeer {
         config_layers: impl Iterator<Item = T>,
         daemon: &Path,
     ) -> Result<()> {
-        if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
-            return Err(eyre!(
-                "a comparison daemon requires a stopped, previously started seat"
-            ));
-        }
-        let program = resolve_development_binary(daemon)?;
-        self.start_prepared(config_layers, None, Some(program))
-            .await
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart { daemon, cut: None }),
+        )
+        .await
+    }
+
+    /// Restart one stopped development seat with the disposable AMX publication probe.
+    /// Subscribe to [`Self::events`] before launching to observe its exact exit status.
+    ///
+    /// # Errors
+    /// Refuses a release invocation, fresh or running seat, invalid executable or failed launch.
+    pub async fn restart_with_amx_crash_daemon<T: AsRef<Table>>(
+        &self,
+        config_layers: impl Iterator<Item = T>,
+        daemon: &Path,
+        journal: &Path,
+        destination: NetworkId,
+        index: u8,
+    ) -> Result<()> {
+        let cut = AmxPublicationCut {
+            journal,
+            destination,
+            index,
+        };
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart {
+                daemon,
+                cut: Some(cut),
+            }),
+        )
+        .await
     }
 
     async fn start_prepared<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         genesis: Option<&PreparedPeerGenesis>,
-        comparison: Option<ResolvedProgram>,
+        comparison: Option<DevelopmentRestart<'_>>,
     ) -> Result<()> {
+        let comparison = if let Some(restart) = comparison {
+            if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
+                return Err(eyre!(
+                    "a comparison daemon requires a stopped, previously started seat"
+                ));
+            }
+            Some((resolve_development_binary(restart.daemon)?, restart.cut))
+        } else {
+            None
+        };
         let storage_layers: Vec<Table> =
             config_layers.map(|layer| layer.as_ref().clone()).collect();
         if self.should_run_bind_preflight() {
@@ -8393,12 +8443,15 @@ impl NetworkPeer {
             });
         }
         let explicit_comparison = comparison.is_some();
-        let irohad = if let Some(program) = comparison {
-            program
+        let (irohad, cut) = if let Some(launch) = comparison {
+            launch
         } else {
             let program = self.program.resolve_async().await?;
-            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &program)?
-                .unwrap_or(program)
+            let verified = revalidate_release_prebuilt_binary(
+                self.program.release_prebuilt_binary(),
+                &program,
+            )?;
+            (verified.unwrap_or(program), None)
         };
         #[cfg(unix)]
         let broker_child = self
@@ -8436,6 +8489,18 @@ impl NetworkPeer {
                 cmd.arg("--sumeragi-assert-fresh-key");
             }
             cmd.env("KURA_STORE_DIR", storage_dir.as_os_str());
+            for name in [
+                "IROHA_TEST_AMX_CRASH_CUT",
+                "IROHA_TEST_AMX_CRASH_JOURNAL",
+                "IROHA_TEST_AMX_CRASH_NETWORK",
+            ] {
+                cmd.env_remove(name);
+            }
+            if let Some(cut) = &cut {
+                cmd.env("IROHA_TEST_AMX_CRASH_CUT", cut.index.to_string())
+                    .env("IROHA_TEST_AMX_CRASH_JOURNAL", cut.journal)
+                    .env("IROHA_TEST_AMX_CRASH_NETWORK", cut.destination.to_string());
+            }
             cmd.env_remove(private_settlement_route_control::CONTROL_DIR_ENV);
             if let Some(control) = &self.private_settlement_route_control {
                 cmd.env(
@@ -11226,6 +11291,39 @@ mod tests {
         assert!(should_run_bind_preflight_for_runs_started(0));
         assert!(!should_run_bind_preflight_for_runs_started(1));
         assert!(!should_run_bind_preflight_for_runs_started(2));
+    }
+
+    #[tokio::test]
+    async fn development_restarts_reject_fresh_and_running_seats_before_binary_resolution() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        for running in [false, true] {
+            peer.runs_count
+                .store(usize::from(running), Ordering::Relaxed);
+            peer.is_running.store(running, Ordering::Relaxed);
+            let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+            let ordinary = peer
+                .restart_with_development_daemon(layers(), &missing)
+                .await;
+            let probe = peer
+                .restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await;
+            for result in [ordinary, probe] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stopped, previously started seat")
+                );
+            }
+        }
+        peer.is_running.store(false, Ordering::Relaxed);
     }
     #[test]
     fn startup_warn_gate_waits_for_grace() {

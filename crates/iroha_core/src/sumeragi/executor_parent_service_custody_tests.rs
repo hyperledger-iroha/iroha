@@ -1163,6 +1163,19 @@ fn parent_service_validation_busy_view_retains_original_receipts_before_parent_l
                     .unwrap(),
             );
             drop(occupied.borrow_mut().take());
+            // The first refusal waits on the pool and owns its rollback credits.
+            // A busy State view waits on the reader instead, returning exactly
+            // these credits while the decoded parent and receipts remain live.
+            let credits = worker
+                .signature_decode
+                .as_ref()
+                .unwrap()
+                .rollback_credits
+                .as_ref()
+                .unwrap();
+            assert!(credits.belongs_to(&budget));
+            let refunded = credits.retained_bytes();
+            assert!(refunded > 0);
             let baseline = budget.reserved_bytes();
             let state = worker.state;
             std::thread::scope(|scope| {
@@ -1200,7 +1213,8 @@ fn parent_service_validation_busy_view_retains_original_receipts_before_parent_l
                 std::ptr::from_ref(retained.decoded.as_ref().unwrap()),
                 decoded
             );
-            assert_eq!(budget.reserved_bytes(), baseline);
+            assert!(retained.rollback_credits.is_none());
+            assert_eq!(budget.reserved_bytes() + refunded, baseline);
             assert!(
                 worker.live.is_none() && worker.finishing.is_none() && worker.recovery.is_none()
             );

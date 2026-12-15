@@ -4,9 +4,12 @@
 // They do not claim native-network or signature qualification of those edits.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const m = require("./sccp_v1_model.js");
-const { certificate, decodeBundle, parseExport, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
-const { bytes } = require("./sccp_live_fourpeer.js");
+const { bytes, certificate, decodeBundle, parseExport, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
+const { decodeCheckpoint, replay } = require("./sccp_live_fourpeer.js");
 const vectors = require("../../../../fixtures/sccp/finality_v1.json");
 
 function row(label) {
@@ -25,8 +28,10 @@ function sequence(role) {
   const successor = { ...normal, height: normal.height + 2n, timestampMs: rotation.timestampMs + 1_000n,
     generation: normal.generation + 1n, committeeRoot: m.committeeRoot(next.keys) };
   const result = { version: 1, chain_id: "structural-test-only", signed_genesis_wire: [1],
-    network_id: normal.networkId, consensus_instance: vectors.verification_context.consensus_instance,
+    // Global instance for this synthetic scope. Its raw Blake2b digest ends in 00.
+    network_id: normal.networkId, consensus_instance: "0x5a3baf2f085f10bc775a6e51de4e18260c12edb284e7f28a6ebc1b9190b22701",
     initial_generation: { ...old.source.pin, deadline_ms: old.source.pin.until_ms, keys: old.keys,
+      cause: { cause: "heartbeat", detail: null },
       start_timestamp_ms: old.source.pin.until_ms - 1_209_600_000, validity_ms: 1_209_600_000, end: null },
     certificate_roles: ["normal", role, "successor"], certificates: [old.certificate,
       { ...old.certificate, height: Number(rotation.height), header: m.encodeHeader(rotation) },
@@ -36,6 +41,7 @@ function sequence(role) {
     { ...result.initial_generation, end: { end_height: boundary, end_timestamp_ms: Number(rotation.timestampMs),
       next_committee_root: rotation.nextCommitteeRoot, successor_validity_ms: Number(rotation.validityMs) } },
     { keys: next.keys, committee_root: successor.committeeRoot, generation: Number(successor.generation),
+      cause: { cause: role, detail: null },
       start_height: start, start_timestamp_ms: Number(rotation.timestampMs), validity_ms: Number(rotation.validityMs),
       deadline_ms: Number(rotation.timestampMs + rotation.validityMs), end: null },
   ];
@@ -76,6 +82,33 @@ test("signed block markers must be nonempty bytes", () => {
   }
 });
 
+test("standalone replay rejects incomplete pins, conflicting transitions and inexact coordinates", async (t) => {
+  const source = sequence("heartbeat");
+  const ordinary = {
+    version: source.version, chain_id: source.chain_id, signed_genesis_wire: source.signed_genesis_wire,
+    network_id: source.network_id, consensus_instance: source.consensus_instance,
+    initial_generation: source.initial_generation, certificate: source.certificates[0],
+  };
+  assert.deepEqual(decodeCheckpoint(ordinary).deployment, decodeBundle(source).deployment);
+  assert.throws(() => decodeCheckpoint({ ...ordinary, chain_id: "another-chain" }), /consensus instance/);
+  for (const field of ["certificates", "certificate_roles", "generations", "heartbeat", "idle", "transition", "destination_latch"]) {
+    assert.throws(() => decodeCheckpoint({ ...ordinary, [field]: null }), /discard handoff history/);
+  }
+  for (const field of ["validity_ms", "start_timestamp_ms", "deadline_ms", "cause", "end"]) {
+    const input = structuredClone(ordinary);
+    if (["cause", "end"].includes(field)) delete input.initial_generation[field];
+    else input.initial_generation[field]++;
+    assert.throws(() => decodeCheckpoint(input));
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "sccp-checkpoint-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "ambiguous.json");
+  fs.writeFileSync(file, JSON.stringify({ ...ordinary, generations: source.generations }));
+  await assert.rejects(replay(file), /discard handoff history/);
+  fs.writeFileSync(file, JSON.stringify(ordinary).replace(/"height":\d+/, "$&.0"));
+  await assert.rejects(replay(file), /unsigned integer required/);
+});
+
 for (const role of ["heartbeat", "key_change"]) {
   test(`accepts the original committees of a structurally valid ${role}`, () => {
     const decoded = decodeBundle(sequence(role));
@@ -86,6 +119,8 @@ for (const role of ["heartbeat", "key_change"]) {
   test(`rejects changed initial generation times and ambiguous ${role} source data`, () => {
     for (const mutate of [
       (input) => { input.generations[0].start_timestamp_ms += 1; },
+      (input) => { input.chain_id += "-different"; },
+      (input) => { input.consensus_instance = vectors.verification_context.consensus_instance; },
       (input) => { input.initial_generation.end = input.generations[0].end; },
       (input) => { input.initial_generation.validity_ms++; input.generations[0].validity_ms++; },
       (input) => { input.initial_generation.deadline_ms++; input.generations[0].deadline_ms++; },
@@ -102,9 +137,13 @@ for (const role of ["heartbeat", "key_change"]) {
   test(`rejects incomplete or conflicting ${role} generation records`, () => {
     for (const mutate of [
       (input) => { delete input.generations; },
+      (input) => { input.certificates = { ...input.certificates, length: 3 }; },
       (input) => input.generations.reverse(),
       (input) => { input.generations[0].end.end_height -= 1; },
       (input) => { input.generations[0].end.next_committee_root = m.ZERO32; },
+      (input) => { input.generations[0].cause = { cause: "resync", detail: null }; },
+      (input) => { input.generations[1].cause = { cause: "resync", detail: null }; },
+      (input) => { delete input.generations[1].cause; },
       (input) => { input.generations[1].deadline_ms += 1; },
       (input) => { input.generations[1].end = input.generations[0].end; },
       (input) => { input.certificate = input.certificates[0]; },
@@ -139,6 +178,7 @@ test("native handoff replay requires the original checkpoint immediately before 
 test("refuses role substitution", () => {
   const input = sequence("heartbeat"); input.certificate_roles[1] = "key_change";
   assert.throws(() => decodeBundle(input));
+  assert.throws(() => decodeBundle({ ...sequence("key_change"), idle: {} }));
 });
 test("refuses successor committee order substitution", () => {
   const input = sequence("key_change"); input.certificates[2].committee.reverse();

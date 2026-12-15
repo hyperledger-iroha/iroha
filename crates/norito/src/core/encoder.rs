@@ -28,7 +28,6 @@ pub(super) struct ChildLengths {
 }
 enum EncoderSink<'a> {
     Buffer(&'a mut Vec<u8>),
-    ByteSink(&'a mut ByteSink),
     Writer(&'a mut dyn Write),
     /// Bounded field scratch owned by an immutable stream.
     Scratch(FieldScratch<'a>),
@@ -194,7 +193,9 @@ impl<'a> Encoder<'a> {
         Self::with_sink(EncoderSink::Buffer(buffer))
     }
     pub(super) fn for_byte_sink(sink: &'a mut ByteSink) -> Self {
-        Self::with_sink(EncoderSink::ByteSink(sink))
+        // Framed writes append after the reserved header. The sink computes
+        // its checksum once the payload is complete.
+        Self::for_buffer(&mut sink.buf)
     }
     pub(super) fn for_counting(counter: &'a mut LengthCountingWriter) -> Self {
         Self::with_sink(EncoderSink::Counting(counter))
@@ -386,7 +387,6 @@ impl<'a> Encoder<'a> {
         }
         match &mut self.sink {
             EncoderSink::Buffer(buffer) => Some(buffer),
-            EncoderSink::ByteSink(sink) => Some(&mut sink.buf),
             EncoderSink::Writer(_)
             | EncoderSink::Scratch(_)
             | EncoderSink::Counting(_)
@@ -513,12 +513,6 @@ impl<'a> Encoder<'a> {
                 reserve_prefix(buffer, compact);
                 at
             }
-            EncoderSink::ByteSink(sink) => {
-                let at = sink.buf.len();
-                sink.ensure_capacity(reserved);
-                reserve_prefix(&mut sink.buf, compact);
-                at
-            }
             EncoderSink::Scratch(field) => {
                 let at = field.used;
                 field.append(&[0; FIXED_PREFIX_LEN][..reserved])?;
@@ -549,9 +543,6 @@ impl<'a> Encoder<'a> {
         }
         match &mut self.sink {
             EncoderSink::Buffer(buffer) => patch_prefix(buffer, prefix_at, reserved, compact)?,
-            EncoderSink::ByteSink(sink) => {
-                patch_prefix(&mut sink.buf, prefix_at, reserved, compact)?;
-            }
             EncoderSink::Scratch(field) => {
                 if field.used == usize::MAX
                     || measured.is_some_and(|len| len != field.used - prefix_at - reserved)
@@ -715,10 +706,6 @@ impl<'a> Encoder<'a> {
                 buffer.extend_from_slice(bytes);
                 Ok(())
             }
-            EncoderSink::ByteSink(sink) => {
-                sink.write_bytes(bytes);
-                Ok(())
-            }
             EncoderSink::Scratch(field) => field.append(bytes),
             EncoderSink::Writer(writer) => writer.write_all(bytes),
             EncoderSink::Counting(counter) => counter.write_all(bytes),
@@ -742,11 +729,6 @@ impl<'a> Encoder<'a> {
                     buffer.extend_from_slice(bytes);
                     return Ok(());
                 }
-                EncoderSink::ByteSink(sink) => {
-                    sink.ensure_capacity(N);
-                    sink.buf.extend_from_slice(bytes);
-                    return Ok(());
-                }
                 EncoderSink::Scratch(field) => return field.append(bytes),
                 EncoderSink::Writer(_) | EncoderSink::Counting(_) | EncoderSink::Compare(_) => {}
             }
@@ -758,10 +740,6 @@ impl<'a> Encoder<'a> {
         match &mut self.sink {
             EncoderSink::Buffer(buffer) => {
                 buffer.extend_from_slice(bytes);
-                self.written = end;
-            }
-            EncoderSink::ByteSink(sink) => {
-                sink.write_bytes(bytes);
                 self.written = end;
             }
             EncoderSink::Counting(counter) => {
@@ -799,10 +777,6 @@ impl<'a> Encoder<'a> {
                 buffer.extend_from_slice(bytes);
                 bytes.len()
             }
-            EncoderSink::ByteSink(sink) => {
-                sink.write_bytes(bytes);
-                bytes.len()
-            }
             EncoderSink::Scratch(field) => {
                 field.append(bytes)?;
                 bytes.len()
@@ -838,10 +812,6 @@ impl Write for Encoder<'_> {
                 buffer.extend_from_slice(bytes);
                 Ok(bytes.len())
             }
-            EncoderSink::ByteSink(sink) => {
-                sink.write_bytes(bytes);
-                Ok(bytes.len())
-            }
             EncoderSink::Scratch(field) => field.append(bytes).map(|()| bytes.len()),
             EncoderSink::Writer(writer) => writer.write(bytes),
             EncoderSink::Counting(counter) => counter.write(bytes),
@@ -858,7 +828,6 @@ impl Write for Encoder<'_> {
         super::encode_work::charge(0)?;
         match &mut self.sink {
             EncoderSink::Buffer(_)
-            | EncoderSink::ByteSink(_)
             | EncoderSink::Scratch(_)
             | EncoderSink::Counting(_)
             | EncoderSink::Compare(_) => Ok(()),

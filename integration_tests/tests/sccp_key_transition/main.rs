@@ -103,7 +103,7 @@ struct SccpObservations {
 fn read_sccp_committee(client: &Client, generation: u64) -> Result<SccpGenerationV1> {
     native_read::read(
         client,
-        iroha_torii_shared::route_catalog::sccp::COMMITTEE.stable_route_id(),
+        iroha_torii_shared::route_catalog::sccp::COMMITTEE,
         |bounded| bounded.sccp().committee(generation),
     )
 }

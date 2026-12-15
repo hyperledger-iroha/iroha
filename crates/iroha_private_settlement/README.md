@@ -102,7 +102,9 @@ removes spent notes, retains watched positive notes and consumes the original
 reservations in one write. Retry pending cleanup on the same wallet before
 scanning beyond that payment. See the [pool replay rules](../../specs/private_settlement.md#private-note-proof-profile).
 
-For initial funding, `stage_authorized` stores only authenticated encryption of the native witness
+For initial funding, `stage_authorized` rejects a substituted pool or policy
+opening before creating the wallet lock or reconciling any interrupted write.
+It stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
 original leg. Its `preflight_authorized` reads the staged authorization under

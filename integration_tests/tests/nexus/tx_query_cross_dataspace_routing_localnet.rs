@@ -58,8 +58,9 @@ use iroha_test_network::{
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, canonical_public_key_header_value,
+    signature_header_value,
 };
 use norito::{decode_from_bytes, json::Value as JsonValue};
 use reqwest::StatusCode as HttpStatusCode;
@@ -936,6 +937,46 @@ async fn torii_json_get(
         route_dataspace_id: routed_header_string(&headers, "x-iroha-route-dataspace-id"),
     })
 }
+fn signed_account_get(
+    network_id: &NetworkId,
+    signer: &KeyPair,
+    account: &AccountId,
+    url: reqwest::Url,
+) -> Result<reqwest::RequestBuilder> {
+    let uri: Uri = url
+        .as_str()
+        .parse()
+        .wrap_err("parse canonical app-api URI")?;
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .wrap_err("derive canonical auth timestamp")?
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    let nonce = format!("nexus-app-api-{timestamp_ms}-{}", Hash::new(url.as_str()));
+    let message = canonical_network_request_signature_message(
+        network_id,
+        &Method::GET,
+        &uri,
+        &[],
+        timestamp_ms,
+        &nonce,
+    )
+    .wrap_err("construct canonical app-api request")?;
+    let signature = Signature::try_new(signer.private_key(), &message)
+        .wrap_err("sign canonical app-api request")?;
+    Ok(routed_http_client()
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(HEADER_ACCOUNT, account.to_canonical_hex()?)
+        .header(
+            HEADER_PUBLIC_KEY,
+            canonical_public_key_header_value(signer.public_key())?,
+        )
+        .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
+        .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
+        .header(HEADER_NONCE, nonce))
+}
 async fn torii_json_get_as_account(
     client: &Client,
     account: &AccountId,
@@ -959,37 +1000,14 @@ async fn torii_json_get_as_account(
             query.append_pair(key, value);
         }
     }
-    let uri: Uri = url
-        .as_str()
-        .parse()
-        .wrap_err("parse canonical app-api URI")?;
-    let timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .wrap_err("derive canonical auth timestamp")?
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX);
-    let nonce = format!("nexus-app-api-{timestamp_ms}-{}", Hash::new(url.as_str()));
-    let message = canonical_network_request_signature_message(
+    let response = signed_account_get(
         client.client().network_id(),
-        &Method::GET,
-        &uri,
-        &[],
-        timestamp_ms,
-        &nonce,
-    )
-    .wrap_err("construct canonical app-api request")?;
-    let signature = Signature::try_new(client.client().key_pair().private_key(), &message)
-        .wrap_err("sign canonical app-api request")?;
-    let response = routed_http_client()
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(HEADER_ACCOUNT, account.to_canonical_hex()?)
-        .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
-        .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
-        .header(HEADER_NONCE, nonce)
-        .send()
-        .await?;
+        client.client().key_pair(),
+        account,
+        url,
+    )?
+    .send()
+    .await?;
     let status = response.status();
     let headers = response.headers().clone();
     let body = response.bytes().await?;
@@ -2988,6 +3006,47 @@ mod tests {
         assert_eq!(&encoded[1..], adaptive_payload.as_slice());
         assert_eq!(decoded_len, adaptive_payload.len());
         assert_eq!(decoded, transaction);
+    }
+    #[test]
+    fn routed_asset_get_authenticates_the_reader_independently_of_the_target() -> eyre::Result<()> {
+        let network_id = NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"cross-data-space-reader",
+            )),
+        );
+        // Both readers ask for Alice's assets. Bob's request must reach authorization
+        // under his own signing key so a failed authentication cannot pass for isolation.
+        let url = reqwest::Url::parse(&format!(
+            "http://127.0.0.1:8080/v1/accounts/{}/assets?limit=1",
+            *ALICE_ID
+        ))?;
+        for (reader, signer) in [
+            (&*ALICE_ID, &*ALICE_KEYPAIR),
+            (&*super::BOB_ID, &*super::BOB_KEYPAIR),
+        ] {
+            let request =
+                super::signed_account_get(&network_id, signer, reader, url.clone())?.build()?;
+            assert_eq!(request.url(), &url);
+            let headers = request.headers();
+            for name in [
+                super::HEADER_ACCOUNT,
+                super::HEADER_SIGNATURE,
+                super::HEADER_TIMESTAMP_MS,
+                super::HEADER_NONCE,
+                super::HEADER_PUBLIC_KEY,
+            ] {
+                assert_eq!(headers.get_all(name).iter().count(), 1, "{name}");
+            }
+            assert_eq!(
+                headers[super::HEADER_ACCOUNT].to_str()?,
+                reader.to_canonical_hex()?
+            );
+            assert_eq!(
+                headers[super::HEADER_PUBLIC_KEY].to_str()?,
+                iroha::client::canonical_request_public_key_header_value(signer.public_key())?
+            );
+        }
+        Ok(())
     }
     #[test]
     fn transaction_receipt_request_selects_only_norito_without_changing_submission() {

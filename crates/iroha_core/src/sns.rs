@@ -33,7 +33,7 @@ use iroha_data_model::{
         AuctionKind, ControllerType, NameAuctionStateV1, NameControllerV1, NameRecordV1,
         NameSelectorError, NameSelectorV1, NameStatus, NameTombstoneStateV1, PriceTierV1,
         ReservedNameV1, SuffixFeeSplitV1, SuffixId, SuffixPolicyV1, SuffixStatus, TokenValue,
-        fixtures,
+        fixtures, record_storage_lookup,
     },
 };
 use iroha_executor_data_model::permission::account::{
@@ -1172,8 +1172,8 @@ pub fn record_by_selector(
     world: &impl WorldReadOnly,
     selector: &NameSelectorV1,
 ) -> Result<Option<NameRecordV1>, SnsError> {
-    let key = record_storage_key(selector);
-    let Some(bytes) = world.smart_contract_state().get(&key) else {
+    let key = record_storage_lookup(selector);
+    let Some(bytes) = world.smart_contract_state().get(key.as_ref()) else {
         return Ok(None);
     };
     decode_record_for_selector(bytes, selector).map(Some)
@@ -3002,7 +3002,7 @@ fn resolve_active_dataspace_by_id(
             }
             if record.selector.suffix_id != DATASPACE_ALIAS_SUFFIX_ID
                 || record.name_hash != record.selector.name_hash()
-                || record_storage_key(&record.selector).as_ref() != storage_key.as_ref()
+                || record_storage_lookup(&record.selector).as_ref() != storage_key.as_ref()
             {
                 return Err(SnsError::Internal(
                     "dataspace SNS record identity mismatch".to_owned(),

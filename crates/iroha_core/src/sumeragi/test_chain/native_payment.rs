@@ -289,7 +289,7 @@ pub fn queued_payment() -> QueuedPayment {
     )
     .unwrap();
     queue.push(accepted, view).unwrap();
-    chain.executor.attach_queue(Arc::clone(&queue));
+    chain.executor.attach_queue(Arc::clone(&queue)).unwrap();
     let built = match chain.replay_worker(ExecOp::Build {
         req: 1,
         height: 2,
@@ -429,6 +429,40 @@ fn payment_replay_state(
     Arc::new(state)
 }
 
+// Capture every journal at one quiescent cut, including any auxiliary State records.
+// Strict opening determines the durable boundary independently of the forward State.
+fn strict_payment_store(
+    kura: &crate::kura::Kura,
+    state: &crate::state::State,
+) -> Arc<crate::kura::Kura> {
+    use iroha_config::parameters::defaults::kura as defaults;
+
+    let nexus = state.nexus_snapshot();
+    let config = iroha_config::parameters::actual::Kura {
+        init_mode: iroha_config::kura::InitMode::Strict,
+        store_dir: iroha_config::base::WithOrigin::inline(kura.store_root()),
+        max_disk_usage_bytes: defaults::MAX_DISK_USAGE_BYTES,
+        blocks_in_memory: defaults::BLOCKS_IN_MEMORY,
+        native_context_archive_max_bytes: defaults::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+        history_checkpoint_cache_capacity: defaults::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+        block_hash_history_bytes: defaults::BLOCK_HASH_HISTORY_BYTES,
+        transaction_history_bytes: defaults::TRANSACTION_HISTORY_BYTES,
+        membership_storage: defaults::MEMBERSHIP_STORAGE_POLICY,
+        fastpq_artifacts: defaults::FASTPQ_ARTIFACT_POLICY,
+        debug_output_new_blocks: false,
+        fsync_mode: iroha_config::kura::FsyncMode::Always,
+        fsync_interval: defaults::FSYNC_INTERVAL,
+    };
+    crate::sumeragi::node::replay_check::copy_store(
+        kura,
+        &config,
+        &nexus.lane_config,
+        &nexus.configured_lane_catalog,
+        &mut |_| {},
+    )
+    .unwrap()
+}
+
 /// Independently reopen the durable journals while Core still awaits application feedback.
 /// A fresh State and allocation pool replay the canonical genesis and paid block from disk.
 /// The returned node is ready to start a new Core without any in-memory acknowledgement.
@@ -439,12 +473,19 @@ pub fn assert_single_payment_replay(
     chain: CertifiedTestChain,
     original: &SignedTransaction,
 ) -> crate::sumeragi::node::Prepared {
+    replay_payment_cut(chain, original, None)
+}
+
+fn replay_payment_cut(
+    chain: CertifiedTestChain,
+    original: &SignedTransaction,
+    before_publication: Option<Arc<crate::kura::Kura>>,
+) -> crate::sumeragi::node::Prepared {
     use crate::{
         kura::{BlockIndex, BlockStore, Kura},
         state::StateReadOnly,
         sumeragi::node,
     };
-    use iroha_config::parameters::defaults::kura as defaults;
     use iroha_data_model::block::decode_framed_signed_block;
 
     let committed = chain.committed(2);
@@ -470,36 +511,15 @@ pub fn assert_single_payment_replay(
     let genesis = chain.genesis().hash();
     let genesis_account = chain.genesis_account().clone();
     let kura = Arc::clone(chain.kura());
-    // Drop the forward worker before copying the locked, quiescent store. The
-    // caller's expected height cannot authorize an unpublished journal suffix.
+    let paid_wire = block.encode_wire().unwrap();
+    // No live worker participates in cold replay. A pre-publication copy cannot
+    // acquire any subsequent writes made by the successful forward publisher.
     drop(committed);
     drop(chain);
     let restarted = CertifiedTestChain::prepare(queued_payment_config()).unwrap();
     assert_eq!(restarted.genesis.block().hash(), genesis);
-    let nexus = restarted.state.nexus_snapshot();
-    let config = iroha_config::parameters::actual::Kura {
-        init_mode: iroha_config::kura::InitMode::Strict,
-        store_dir: iroha_config::base::WithOrigin::inline(kura.store_root()),
-        max_disk_usage_bytes: defaults::MAX_DISK_USAGE_BYTES,
-        blocks_in_memory: defaults::BLOCKS_IN_MEMORY,
-        native_context_archive_max_bytes: defaults::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
-        history_checkpoint_cache_capacity: defaults::HISTORY_CHECKPOINT_CACHE_CAPACITY,
-        block_hash_history_bytes: defaults::BLOCK_HASH_HISTORY_BYTES,
-        transaction_history_bytes: defaults::TRANSACTION_HISTORY_BYTES,
-        membership_storage: defaults::MEMBERSHIP_STORAGE_POLICY,
-        fastpq_artifacts: defaults::FASTPQ_ARTIFACT_POLICY,
-        debug_output_new_blocks: false,
-        fsync_mode: iroha_config::kura::FsyncMode::Always,
-        fsync_interval: defaults::FSYNC_INTERVAL,
-    };
-    let strict = node::replay_check::copy_store(
-        &kura,
-        &config,
-        &nexus.lane_config,
-        &nexus.configured_lane_catalog,
-        &mut |_| {},
-    )
-    .unwrap();
+    let strict =
+        before_publication.unwrap_or_else(|| strict_payment_store(&kura, &restarted.state));
     drop(kura);
     let boundary = strict.exact_replay_boundary().unwrap();
     assert_eq!(boundary.count, 2);
@@ -513,6 +533,9 @@ pub fn assert_single_payment_replay(
         let decoded = decode_framed_signed_block(bytes).unwrap();
         assert_eq!(decoded.hash(), *expected);
         assert_eq!(decoded.encode_wire().unwrap(), bytes);
+        if *expected == tip.iroha_hash() {
+            assert_eq!(bytes, paid_wire.as_slice());
+        }
     }
     drop(disk);
     let state = payment_replay_state(restarted.state, Arc::clone(&strict));
@@ -552,17 +575,28 @@ fn funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay() {
                 false,
             );
             assert_eq!(admission.check(&signing), Ok(()));
+            let replacement = Arc::new(crate::queue::Queue::for_certified_fixture(
+                chain.execution_time_source(),
+            ));
+            assert!(
+                chain.executor.attach_queue(replacement).is_err(),
+                "the funded proposal must retain its original Queue before validation"
+            );
             let genesis = chain.committed(1);
             let kura = Arc::clone(chain.kura());
             let state = Arc::clone(chain.state());
             let mut pending = chain.begin_available_proposal(body).unwrap();
+            let overlay = pending
+                .inspect(|view| std::ptr::from_ref(view.state).addr())
+                .unwrap();
             pending.prepare(Signers::Quorum).unwrap();
-            pending
+            let frame = pending
                 .inspect_staged(|successor, _| {
                     crate::kura::BlockStore::check_canonical_append_crash_cuts(
                         genesis.block(),
                         successor,
                     );
+                    std::ptr::from_ref(successor).addr()
                 })
                 .unwrap();
             kura.fail_next_store_for_tests();
@@ -577,6 +611,13 @@ fn funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay() {
                 assert_eq!(queue.queued_len(), 1);
                 refusal
             });
+            pending.append_prepared().unwrap();
+            assert_eq!(kura.exact_durable_blocks_count().unwrap(), 2);
+            assert_eq!(state.committed_height(), 1);
+            assert_eq!(queue.queued_len(), 1);
+            // Preserve the exact disk image before the first State publication attempt.
+            let before_publication = strict_payment_store(&kura, &state);
+            assert_eq!(before_publication.exact_replay_boundary().unwrap().count, 2);
             let _retirement = crossbeam_epoch::pin();
             pending
                 .prepare_publication_for_inspection(Signers::Quorum)
@@ -589,6 +630,10 @@ fn funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay() {
                 )
             };
             let original_execution = pending.inspect_prepared(identity).unwrap();
+            assert_eq!(
+                (original_execution.0, original_execution.1),
+                (frame, overlay)
+            );
             let held = state.ivm_execution_budget().reserved_bytes();
             pending
                 .prepare_publication_for_inspection(Signers::Quorum)
@@ -605,8 +650,8 @@ fn funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay() {
             assert_eq!(pending.publish(Signers::Quorum).unwrap().result(), result);
             drop(pending);
             assert_eq!(queue.queued_len(), 0);
-            drop((state, admission, queue));
-            assert_single_payment_replay(chain, &original);
+            drop((state, admission, queue, kura, genesis));
+            replay_payment_cut(chain, &original, Some(before_publication));
         })
         .unwrap()
         .join()

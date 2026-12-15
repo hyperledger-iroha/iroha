@@ -307,6 +307,7 @@ impl RetailDailyLimitPolicyV1 {
     DeriveJsonDeserialize,
     norito::NoritoSchema,
 )]
+#[norito(decode_fields)]
 #[norito(deny_unknown_fields)]
 #[norito_schema(
     name = "iroha_data_model::asset::retail_daily_limit::RetailIdentityAttestationBodyV1"
@@ -344,6 +345,7 @@ pub struct RetailIdentityAttestationBodyV1 {
     DeriveJsonDeserialize,
     norito::NoritoSchema,
 )]
+#[norito(decode_fields)]
 #[norito(deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::asset::retail_daily_limit::RetailIdentityAttestationV1")]
 pub struct RetailIdentityAttestationV1 {
@@ -506,6 +508,11 @@ mod tests {
         let decoded = RetailIdentityAttestationV1::decode_all(&mut bytes.as_slice())
             .expect("canonical attestation roundtrip");
         assert_eq!(decoded, attestation);
+        let frame = norito::encode_canonical(&attestation).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<RetailIdentityAttestationV1>(&frame).unwrap(),
+            attestation
+        );
 
         let other = AccountId::new(
             KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)

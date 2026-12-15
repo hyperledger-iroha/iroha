@@ -18,7 +18,7 @@ use iroha_data_model::isi::retail_daily_limit::RetailMonetaryMovementV1;
 
 #[path = "retail_daily_limit_state/admitted.rs"]
 mod admitted;
-pub(crate) use admitted::{AdmittedPolicy, AdmittedUsage};
+pub(crate) use admitted::{AdmittedIdentity, AdmittedPolicy, AdmittedUsage};
 use iroha_primitives::numeric::QuantityAccumulator;
 
 pub const POLICY_ROOT: &str = RETAIL_POLICY_STATE_PREFIX_V1;
@@ -380,38 +380,24 @@ fn activation_for_definition(
 }
 
 /// Read an identity attestation while preserving original transaction-local decode failures.
-pub fn identity_for_exact_in_transaction(
+pub(crate) fn identity_for_exact_in_transaction(
     world: &WorldTransaction<'_, '_>,
     definition: &AssetDefinitionId,
     dataspace: DataSpaceId,
     account: &AccountId,
-) -> Result<Option<RetailIdentityAttestationV1>, InstructionExecutionError> {
-    identity_for_exact_attempt(world, Some(world), definition, dataspace, account)
-        .map_err(|error| error.into_instruction(world))
-}
-
-fn identity_for_exact_attempt(
-    world: &impl WorldReadOnly,
-    owner: Option<&WorldTransaction<'_, '_>>,
-    definition: &AssetDefinitionId,
-    dataspace: DataSpaceId,
-    account: &AccountId,
-) -> Result<Option<RetailIdentityAttestationV1>, ReadError> {
+) -> Result<Option<AdmittedIdentity>, InstructionExecutionError> {
     let path = identity_lookup(definition, dataspace, account);
     let Some(bytes) = world.smart_contract_state().get(path.as_str()) else {
         return Ok(None);
     };
-    let attestation: RetailIdentityAttestationV1 =
-        decode_attempt(owner, bytes, "identity attestation")?;
+    let attestation = admitted::read_identity(world, bytes)?;
     if &attestation.body.asset_definition_id != definition
         || attestation.body.physical_dataspace != dataspace
         || &attestation.body.account_id != account
     {
-        return Err(
-            "retail DAY identity payload differs from its exact native key"
-                .to_owned()
-                .into(),
-        );
+        return Err(InstructionExecutionError::InvariantViolation(
+            "retail DAY identity payload differs from its exact native key".into(),
+        ));
     }
     Ok(Some(attestation))
 }

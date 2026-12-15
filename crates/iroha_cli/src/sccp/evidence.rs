@@ -101,7 +101,7 @@ fn classify(
     tip: u64,
     block_hash: [u8; 32],
     result: [u8; 32],
-    anchor: Option<SccpAnchorV1>,
+    anchor: impl FnOnce() -> Result<SccpAnchorV1>,
 ) -> Result<Option<SccpForgeryRuleV1>> {
     if height < generation_start || generation_end.is_some_and(|end| height > end) {
         return Ok(Some(SccpForgeryRuleV1::E1));
@@ -109,8 +109,7 @@ fn classify(
     if height > tip {
         return Ok(Some(SccpForgeryRuleV1::E2));
     }
-    let anchor =
-        anchor.ok_or_else(|| eyre!("the original certified height anchor is unavailable"))?;
+    let anchor = anchor()?;
     if block_hash != anchor.core_hash {
         return Ok(Some(SccpForgeryRuleV1::E3));
     }
@@ -120,11 +119,10 @@ fn classify(
     Ok(None)
 }
 
-/// Reuse the exact native walk; endpoint-supplied committees and anchors never select authority.
-pub(super) fn inspect<C: RunContext>(
-    context: &C,
+/// Reopen the exact retained Global decision under the caller's authenticated cut.
+pub(super) fn inspect(
     client: &iroha::blocking::Client,
-    args: &origin::OriginArgs,
+    original: &origin::AuthenticatedOrigin,
     mut evidence: SubmitSccpForgeryEvidenceV1,
 ) -> Result<Option<Candidate>> {
     let header = SccpFinalityHeaderV1::parse(&evidence.header)?;
@@ -132,14 +130,13 @@ pub(super) fn inspect<C: RunContext>(
         header.is_active(),
         "NotEvidence: the certificate is inactive"
     );
-    let (original, anchor) =
-        origin::authenticate_origin_with_anchor(context, client, args, Some(header.height()))?;
     ensure!(
         header.network_id() == original.network,
         "NotEvidence: the certificate names another network"
     );
-    let generation = original.verify_generation(
+    let generation = original.evidence_generation(
         header.generation(),
+        header.committee_root(),
         client.sccp().committee(header.generation())?,
     )?;
     let certified = verify_certificate(
@@ -149,6 +146,9 @@ pub(super) fn inspect<C: RunContext>(
         &evidence.aggregate_signature,
         &generation.keys,
     )?;
+    // E1 and E2 are conclusive from the authenticated tenure and tip.
+    // An unavailable historical decision must not suppress either rule.
+    let mut anchor = None;
     let Some(rule) = classify(
         header.height(),
         generation.start_height,
@@ -156,7 +156,15 @@ pub(super) fn inspect<C: RunContext>(
         original.height(),
         certified.qc.block_hash,
         certified.result,
-        anchor,
+        || {
+            anchor = original.evidence_anchor(header.height(), |height| {
+                client.client().get_sumeragi_finality_proof(
+                    height,
+                    iroha::data_model::block::consensus::SumeragiRootScope::Global,
+                )
+            })?;
+            anchor.ok_or_else(|| eyre!("original native anchor unavailable"))
+        },
     )?
     else {
         return Ok(None);
@@ -183,13 +191,12 @@ pub(super) fn inspect<C: RunContext>(
     }))
 }
 
-fn build<C: RunContext>(
-    context: &C,
+fn build(
     client: &iroha::blocking::Client,
-    args: &origin::OriginArgs,
+    original: &origin::AuthenticatedOrigin,
     evidence: SubmitSccpForgeryEvidenceV1,
 ) -> Result<Candidate> {
-    inspect(context, client, args, evidence)?.ok_or_else(|| {
+    inspect(client, original, evidence)?.ok_or_else(|| {
         eyre!("NotEvidence: the certificate names the original native block and result")
     })
 }
@@ -198,12 +205,11 @@ impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let client = blocking(context)?;
         match self {
-            Self::Build(args) => context.print_data(&build(
-                context,
-                &client,
-                &args.origin,
-                read_json(&args.certificate)?,
-            )?),
+            Self::Build(args) => {
+                let certificate = read_json(&args.certificate)?;
+                let original = origin::authenticate_origin(context, &client, &args.origin)?;
+                context.print_data(&build(&client, &original, certificate)?)
+            }
             Self::Submit(args) => {
                 let offered: Candidate = read_json(&args.candidate)?;
                 ensure!(
@@ -225,7 +231,7 @@ impl Run for Command {
                 )? {
                     return Ok(());
                 }
-                let checked = build(context, &client, &args.origin, offered.evidence)?;
+                let checked = build(&client, &original, offered.evidence)?;
                 ensure!(
                     offered.network_id == checked.network_id
                         && offered.consensus_instance == checked.consensus_instance
@@ -270,21 +276,68 @@ mod tests {
     }
 
     #[test]
+    fn standalone_build_and_monitor_require_active_headers_from_the_original_network() {
+        use iroha::data_model::{
+            sumeragi_finality::WorldStateSnapshotV1,
+            testing::native_finality::NativeFinalityFixture,
+        };
+        use iroha_sccp::v1::finality::{FLAG_ACTIVE, SccpFinalityHeaderFieldsV1};
+        let snapshot = WorldStateSnapshotV1 {
+            schema_hash: iroha::crypto::Hash::new(b"evidence inspection fixture"),
+            entries: Vec::new(),
+        };
+        let mut native = NativeFinalityFixture::new();
+        let block = native.block_with_submitted_work(native.next_header());
+        let proof = native.certify_with_world_root(block, snapshot.root().unwrap());
+        let original = origin::test_cut(&native, &snapshot, &proof);
+        let client = iroha::blocking::Client::new(crate::fallback_config()).unwrap();
+        let certificate = |x: SccpFinalityHeaderV1| SubmitSccpForgeryEvidenceV1 {
+            qc: [0; 116],
+            header: *x.as_bytes(),
+            aggregate_signature: [0; 96],
+            anchor: None,
+        };
+        let inactive = SccpFinalityHeaderV1::inactive(original.network, 2, 100).unwrap();
+        let error = inspect(&client, &original, certificate(inactive)).unwrap_err();
+        assert!(error.to_string().contains("inactive"));
+        let mut foreign = original.network;
+        foreign[0] ^= 1;
+        let other = SccpFinalityHeaderV1::from_fields(&SccpFinalityHeaderFieldsV1 {
+            network_id: foreign,
+            height: 2,
+            flags: FLAG_ACTIVE,
+            generation: 1,
+            committee_root: [1; 32],
+            ..Default::default()
+        })
+        .unwrap();
+        let error = build(&client, &original, certificate(other)).unwrap_err();
+        assert!(error.to_string().contains("another network"));
+    }
+
+    #[test]
     fn original_mismatch_rules_preserve_order_and_never_label_a_genuine_anchor() {
-        let anchor = Some(SccpAnchorV1 {
-            core_hash: [1; 32],
-            result: [2; 32],
-        });
+        let anchor = || {
+            Ok(SccpAnchorV1 {
+                core_hash: [1; 32],
+                result: [2; 32],
+            })
+        };
+        let no_lookup = || panic!("tenure and future-height rules require no anchor");
         assert_eq!(
-            classify(4, 5, None, 3, [1; 32], [2; 32], None).unwrap(),
+            classify(4, 5, None, 9, [1; 32], [2; 32], no_lookup).unwrap(),
             Some(SccpForgeryRuleV1::E1)
         );
         assert_eq!(
-            classify(8, 5, Some(7), 6, [1; 32], [2; 32], None).unwrap(),
+            classify(4, 5, None, 3, [1; 32], [2; 32], no_lookup).unwrap(),
             Some(SccpForgeryRuleV1::E1)
         );
         assert_eq!(
-            classify(8, 5, None, 7, [1; 32], [2; 32], None).unwrap(),
+            classify(8, 5, Some(7), 6, [1; 32], [2; 32], no_lookup).unwrap(),
+            Some(SccpForgeryRuleV1::E1)
+        );
+        assert_eq!(
+            classify(8, 5, None, 7, [1; 32], [2; 32], no_lookup).unwrap(),
             Some(SccpForgeryRuleV1::E2)
         );
         assert_eq!(
@@ -300,7 +353,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(classify(7, 5, None, 7, [9; 32], [9; 32], None).is_err());
+        assert!(classify(7, 5, None, 7, [9; 32], [9; 32], || Err(eyre!("missing"))).is_err());
         assert!(
             classify(5, 5, Some(5), 7, [1; 32], [2; 32], anchor)
                 .unwrap()

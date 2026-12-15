@@ -198,10 +198,9 @@ async fn fin_drains_a_whole_repaired_window_and_keeps_the_response_open() {
                     request.len(),
                     CONSTANT_RATE_DELIVERY_WINDOW * CONSTANT_RATE_MAX_PAYLOAD_BYTES
                 );
-                for (index, payload) in request
-                    .chunks_exact(CONSTANT_RATE_MAX_PAYLOAD_BYTES)
-                    .enumerate()
-                {
+                let (payloads, remainder) = request.as_chunks::<CONSTANT_RATE_MAX_PAYLOAD_BYTES>();
+                assert!(remainder.is_empty());
+                for (index, payload) in payloads.iter().enumerate() {
                     assert!(payload.iter().all(|&byte| usize::from(byte) == index));
                 }
                 io.write_all(b"complete").await

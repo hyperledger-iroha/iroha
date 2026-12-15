@@ -1821,6 +1821,9 @@ impl KuraSeed {
             take_required(&mut map, "nexus_runtime")?;
         let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
         let network_id: NetworkId = take_required(&mut map, "network_id")?;
+        // The SCCP envelope cannot authenticate message IDs without the enclosing
+        // network identity. Check both cuts while World is still private.
+        sccp_snapshot_state::transfers::validate(&mut world, &network_id)?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no

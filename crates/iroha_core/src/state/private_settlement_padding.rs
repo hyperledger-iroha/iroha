@@ -14,6 +14,28 @@ use iroha_data_model::{
     },
     runtime::definition::RootSelectionV1,
 };
+use mv::storage::CommittedStorageView;
+
+/// Check the append-only rows and the pool binding omitted from revision values.
+pub(super) fn valid_padding_transition(
+    selection: &RootSelectionV1,
+    governance: &CommittedStorageView<'_, PoolKey, Pool>,
+    rows: &CommittedStorageView<'_, Key, Row>,
+) -> bool {
+    // A digest cannot reveal a class change. Keep every previous row verbatim.
+    rows.undo()
+        .iter()
+        .all(|(key, prior)| prior.as_ref().is_none_or(|old| rows.get(key) == Some(old)))
+        && valid_padding_cut(selection, governance, rows)
+        && (rows.is_empty()
+            || governance.undo().iter().all(|(key, prior)| {
+                prior.as_ref().is_none_or(|old| {
+                    governance.get(key).is_some_and(|current| {
+                        current.asset_binding_commitment == old.asset_binding_commitment
+                    })
+                })
+            }))
+}
 
 /// Require one immutable row for every projected revision, with no orphan rows.
 pub(super) fn valid_padding_cut(
@@ -28,7 +50,10 @@ pub(super) fn valid_padding_cut(
     }
     let mut remaining = rows.len();
     for (pool, projection) in governance.iter() {
-        if projection.validate_public_lineage().is_err() {
+        if projection.route != pool.route
+            || projection.pool_id != pool.pool_id
+            || projection.validate_public_lineage().is_err()
+        {
             return false;
         }
         for revision in projection

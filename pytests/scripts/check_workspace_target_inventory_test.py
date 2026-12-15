@@ -86,6 +86,26 @@ def test_external_software_signer_is_declared_but_never_default() -> None:
     assert target not in TARGET_INVENTORY.resolved_default_bins(metadata)
 
 
+def test_native_amx_crash_launcher_requires_explicit_disposable_selection() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("irohad", "iroha_test_amx_crash")
+    package = next(row for row in metadata["packages"] if row["name"] == owner[0])
+    target = next(row for row in package["targets"] if row["name"] == owner[1])
+    assert target["required-features"] == ["test-network-disposable-broker"]
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    launcher = Path(target["src_path"])
+    assert launcher == ROOT / "crates/irohad/bins/src/bin/iroha_test_amx_crash.rs"
+    assert "install_test_amx_crash" in launcher.read_text()
+    for name in ("iroha3d.rs", "iroha3d_taira.rs"):
+        stock = launcher.with_name(name).read_text()
+        assert "install_test_amx_crash" not in stock
+        assert "IROHA_TEST_AMX_CRASH_" not in stock
+    target["required-features"] = []
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
+
+
 def test_disposable_beacon_conductor_requires_explicit_dev_tools_opt_in() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     owner = ("iroha_test_network", "taira_beacon_bootstrap")

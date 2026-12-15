@@ -324,97 +324,58 @@ fn native_payment_returns_refuse_reverse_and_delegated_originals() {
     assert!(partial(delegated, 2, 50_000).is_err());
 }
 
-const VECTORS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/sdk/native_payment_v1.json"
-);
+#[test]
+fn native_payment_sdk_vectors_bind_signed_inputs_to_executed_effects() {
+    use iroha_data_model::{block::BlockHeader, isi::project_atomic_payment_receipt_unverified};
+    use norito::json::Value;
 
-// Rust owns every Norito preimage. Consumers independently reproduce the hashes and
-// payment effects. These synthetic certified outputs do not establish World execution.
-fn effect_vector(intent: &SettleAtomic, receipt: &VerifiedPaymentReceipt) -> norito::json::Value {
-    let movement = receipt.settlement().details.movements().next().unwrap();
-    let fee = receipt.nexus_fee_receipt().unwrap();
-    assert_eq!(movement.source.scope(), &AssetBalanceScope::Global);
-    assert_eq!(movement.destination.scope(), &AssetBalanceScope::Global);
-    assert_eq!(fee.source_id, *receipt.transaction_hash().as_ref());
-    assert_eq!(fee.fee_amount, Quantity::one());
-    assert_eq!(
-        fee.settlement,
-        iroha_data_model::block::consensus::NexusFeeSettlementV1::Burn
-    );
-    norito::json!({
-        "network": (hex::encode(receipt.network().as_bytes())),
-        "transaction": (hex::encode(receipt.transaction_hash().as_ref())),
-        "reference": (receipt.settlement_id().reference().to_string()),
-        "source": (movement.source.account().to_string()),
-        "recipient": (movement.destination.account().to_string()),
-        "asset": (movement.source.definition().to_string()),
-        "scope": "Global",
-        "quantity": (movement.quantity.to_string()),
-        "fee_asset": (fee.fee_asset_id.to_string()),
-        "burn": (fee.fee_amount.to_string()),
-        "intent_frame_hex": (hex::encode(norito::encode_canonical(intent).unwrap())),
-        "intent_hash": (hex::encode(intent.intent_hash().unwrap().as_ref())),
-        "receipt_frame_hex": (hex::encode(norito::encode_canonical(receipt.settlement()).unwrap())),
-        "fee_frame_hex": (hex::encode(norito::encode_canonical(fee).unwrap()))
-    })
-}
-
-fn return_vector(
-    native: &mut NativeFinalityFixture,
-    request: NativePaymentReturnRequest,
-    part: Option<NonZeroU64>,
-) -> norito::json::Value {
-    let link = request.link();
-    let id = link.original_settlement_id.clone();
-    let identity = if let Some(part) = part {
-        norito::encode_canonical(&(link.network, id, link.original_transaction, part))
-    } else {
-        norito::encode_canonical(&(link.network, id, link.original_transaction))
-    }
+    // These public fixtures are not a trust anchor. Core independently checks
+    // finality and the complete World effects when producing and verifying them.
+    let vectors: Value = norito::json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sdk/native_payment_v1.json"
+        ))
+        .unwrap(),
+    )
     .unwrap();
-    let intent = request.payment().intent();
-    let reverse = certified_reverse(native, intent, false).unwrap();
-    let checked = request.verify_return(reverse).unwrap();
-    norito::json!({
-        "part": (part.map(NonZeroU64::get)),
-        "identity_frame_hex": (hex::encode(identity)),
-        "effect": (effect_vector(intent, checked.reverse()))
-    })
-}
-
-fn payment_vectors() -> String {
-    let (mut full_chain, payment) = original();
-    let (mut partial_chain, same_payment) = original();
-    assert_eq!(payment.transaction_hash(), same_payment.transaction_hash());
-    let (_, intent, _) =
-        super::super::verified_payment::payment_operation_fixture_for_testing(false);
-    let full = return_vector(&mut full_chain, request(payment.clone()).into(), None);
-    let mut parts = Vec::new();
-    for (part, amount) in [(1, 150_000), (2, 100_000)] {
-        let request = partial(same_payment.clone(), part, amount).unwrap();
-        parts.push(return_vector(
-            &mut partial_chain,
-            request.into(),
-            NonZeroU64::new(part),
-        ));
+    let payment = vectors.get("payment").unwrap();
+    let full = vectors.get("full_return").unwrap();
+    let parts = vectors.get("partial_returns").unwrap().as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    for effect in std::iter::once(payment).chain(
+        std::iter::once(full)
+            .chain(parts)
+            .map(|item| item.get("effect").unwrap()),
+    ) {
+        let bytes =
+            |field: &str| hex::decode(effect.get(field).unwrap().as_str().unwrap()).unwrap();
+        let input: CommittedTransaction =
+            norito::decode_canonical(&bytes("evidence_frame_hex")).unwrap();
+        let header: BlockHeader = norito::decode_canonical(&bytes("header_frame_hex")).unwrap();
+        let intent: SettleAtomic = norito::decode_canonical(&bytes("intent_frame_hex")).unwrap();
+        assert_eq!(input.block_hash(), &header.hash());
+        let TransactionEntrypoint::External(signed) = input.entrypoint() else {
+            panic!("native payment requires a signed transaction")
+        };
+        signed.verify_signature().unwrap();
+        assert_eq!(signed.hash().as_ref(), bytes("transaction").as_slice());
+        let projected = project_atomic_payment_receipt_unverified(
+            intent.network_id,
+            &intent,
+            &header,
+            input.entrypoint(),
+            input.result(),
+        )
+        .unwrap();
+        assert_eq!(
+            norito::encode_canonical(&projected).unwrap(),
+            bytes("receipt_frame_hex")
+        );
+        let fee = input.result().nexus_fee_receipt().unwrap();
+        assert_eq!(
+            norito::encode_canonical(fee).unwrap(),
+            bytes("fee_frame_hex")
+        );
     }
-    let vectors = norito::json!({
-        "version": 1,
-        "payment": (effect_vector(&intent, &payment)),
-        "full_return": full,
-        "partial_returns": parts
-    });
-    format!("{}\n", norito::json::to_string_pretty(&vectors).unwrap())
-}
-
-#[test]
-fn native_payment_sdk_vectors_bind_certified_effects_and_return_identities() {
-    assert_eq!(std::fs::read_to_string(VECTORS).unwrap(), payment_vectors());
-}
-
-#[test]
-#[ignore = "explicit regeneration of the shared native payment SDK vectors"]
-fn write_native_payment_sdk_vectors() {
-    std::fs::write(VECTORS, payment_vectors()).unwrap();
 }

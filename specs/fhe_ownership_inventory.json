@@ -12556,6 +12556,12 @@
      "test_only": true
     },
     {
+     "path": "formal/lean/Iroha/Isi/Identity/Catalog.lean",
+     "kind": "source_anchor",
+     "literals": ["theorem ClaimId.production", "g.backend = .hkdf ∧ g.valid = true"],
+     "note": "The Lean catalog requires a valid production HKDF program for identifier claims, including on Taira."
+    },
+    {
      "path": "formal/lean/Iroha/Isi/Identity/Claim.lean",
      "kind": "source_anchor",
      "literals": ["x.backend == .hkdf"],
@@ -16651,7 +16657,7 @@
    "summary": "Lean models of the instruction handlers (formal/lean/Iroha): the SoraCloud FHE service, permission and witness models, the privacy world-key, BFV parameter and MKHE registry models, the Bootle-Lantern witness that names its negacyclic matrix, and the RAM-LFE identity program models whose hkdf backend constructor stands for HkdfSha3_512PrfV1. They state and prove handler effects on State and execute no FHE, ring or HKDF arithmetic.",
    "files": [
     {"path": "formal/lean/Iroha.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Identity/Catalog.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/Claim.lean", "patterns": ["hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/Policy.lean", "patterns": ["hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Identity/State.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
@@ -16668,17 +16674,17 @@
     {"path": "formal/lean/Iroha/Isi/Soracloud/Deploy.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Family.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/FamilyReach.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/Fhe.lean", "patterns": ["bfv", "fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/HostingTypes.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/LeaseRules.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Materials.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Reach.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/ServiceTypes.lean", "patterns": ["bfv", "fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/StateMutation.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Upgrade.lean", "patterns": ["fhe"]},
     {"path": "formal/lean/Iroha/Isi/Soracloud/Witness.lean", "patterns": ["fhe"]},
-    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["hkdf"]},
-    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["hkdf", "ram_lfe"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["bfv", "hkdf"]},
+    {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]},
     {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
    ]
@@ -16690,8 +16696,8 @@
    "tasks": [],
    "summary": "Handler anchors and the statement report that scripts/formal/isi_catalog.py keeps for the Lean instruction catalog. They quote handler paths and theorem statements that name SoraCloud FHE, MKHE, RAM-LFE and the HKDF identity backend.",
    "files": [
-    {"path": "formal/lean/anchors.json", "patterns": ["fhe", "mkhe", "ram_lfe"]},
-    {"path": "formal/lean/report.json", "patterns": ["fhe", "hkdf", "mkhe", "ram_lfe"]}
+    {"path": "formal/lean/anchors.json", "patterns": ["bfv", "fhe", "mkhe", "ram_lfe"]},
+    {"path": "formal/lean/report.json", "patterns": ["bfv", "fhe", "hkdf", "mkhe", "ram_lfe"]}
    ]
   }
  ]

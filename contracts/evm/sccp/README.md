@@ -197,9 +197,13 @@ bash scripts/sccp_evm_contract_smoke.sh                  # all of the above, fai
 After the real `sccp_lanes` integration test exports
 `target/sccp-continuation/live-fourpeer-sccp.json`, run
 `node contracts/evm/sccp/test/sccp_live_fourpeer.js target/sccp-continuation/live-fourpeer-sccp.json`.
-The replay checks the original generation and exact native quorum on Ethereum chain 1
-under Prague and Osaka, then submits the genuine checkpoint to the locked CREATE2
-deployment. It rejects signature and network substitutions, duplicate progress and an
+Both the EVM and Acton replays derive the Global consensus instance from
+the chain and network IDs before verifying the certificate. They check
+the open pin's start, cause, validity and deadline. A standalone checkpoint export
+carrying handoff history is rejected. The EVM replay checks the exact native
+quorum on Ethereum chain 1 under Prague and Osaka and compares the complete
+certificate and checkpoint log sequence at the locked CREATE2 address.
+It rejects signature and network substitutions, duplicate progress and an
 expired generation. It keeps supply and operation count at zero: route activation and
 a genuine monetary corridor still require the Parliament launch gate. Monetary component
 qualification remains in the separate fixture and behaviour suites.
@@ -208,7 +212,8 @@ For the heartbeat and four-to-seven key change exports, run
 `node contracts/evm/sccp/test/sccp_live_heartbeat.js <export>` and
 `python3 scripts/sccp_ton_live_replay.py <export> --output target/<new-directory>` for the equivalent Acton
 replay. Both consumers require the original open pin and check its creation
-time, validity and deadline against the ended generation. They verify the
+time, validity, cause and deadline against the ended generation. The successor's
+cause must match the heartbeat or key change in the signed handoff. They verify the
 handoff and successor against three consecutive certified headers with
 increasing timestamps. The adapters require the corresponding block bytes
 and reject mixed heartbeat and key-change records. The native producer

@@ -159,10 +159,10 @@
   },
   {
    "id": "race",
-   "title": "RaceV1 and classed RaceV1 execution proofs",
+   "title": "RaceV1 proofs and Stock replay",
    "requirements": ["REQ-016", "REQ-068"],
    "owner_tasks": ["B.3"],
-   "summary": "Game settlement and standalone verification of the RaceV1 execution relation. The classed relation is compiled and not registered."
+   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement replays retained public history. The classed RaceV1 adapter remains unregistered."
   },
   {
    "id": "exact12_admission",
@@ -488,13 +488,27 @@
    "owner_tasks": ["B.3"]
   },
   {
+   "id": "race.stock_replay_v1",
+   "family": "deterministic public replay",
+   "status": "implemented",
+   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. The profile is unqualified for funding.",
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "tests": [
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "all_signers_must_authenticate_the_exact_certified_prefix"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["B.3"]
+  },
+  {
    "id": "race.classed_race_v1",
    "family": "native STARK (privacy execution fork)",
    "status": "unavailable",
    "guarantee": "Classed RaceV1 replay. Its prover and verifier are compiled; no adapter is registered, so no instruction reaches it.",
    "refusal": {
     "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs",
-    "symbol": "const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] = &[CompiledAdapterV1::RaceV1];"
+    "symbol": "const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] =\n    &[CompiledAdapterV1::RaceV1, CompiledAdapterV1::StockReplayV1];"
    },
    "references": [
     {"inventory": "fastpq", "key": "consumers/classed-race-v1"}
@@ -918,7 +932,7 @@
    "game": {
     "scope": "partial",
     "pattern": "ExecutionProof|^SettleGameSessionV1$",
-    "reason": "RaceV1 execution-proof profile, verification and settlement. The other game instructions manage sessions, inputs and payouts without a proof."
+    "reason": "RaceV1 execution proofs and Stock settlement by public replay. Other game instructions manage sessions, inputs and payouts."
    },
    "game_partition": {
     "scope": "out",
@@ -1289,15 +1303,22 @@
     "defined_in": {"path": "crates/iroha_data_model/src/isi/game.rs", "symbol": "pub struct SettleGameSessionV1"}
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
-   "relation": "race.race_v1",
+   "relations": ["race.race_v1", "race.stock_replay_v1"],
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "symbol": "pub fn verify_game_proof_for_history_v1("},
-   "authority": [],
-   "authority_note": "None: any signed account; the proof binds the session history and outcome.",
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "symbol": "check_authority",
+     "what": "Stock requires a single-key ML-DSA-65 authority. Nonparticipants may relay. Other profiles impose no additional key restriction."
+    }
+   ],
    "kotodama": {"binding": "none"},
-   "routes": ["game.sessions.get", "game.sessions.list", "game.verifications.get"],
+   "routes": ["game.sessions.get", "game.sessions.list", "game.sessions.proof", "game.verifications.get"],
    "sdk": {
     "rust": [
-     {"path": "crates/iroha_cli/src/execution_finality.rs", "via": ["type_name"]}
+     {"path": "crates/iroha_cli/src/execution_finality.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_wallet/src/stock.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_wallet/src/stock_evidence.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["type_name", "wire_id"]}
@@ -1307,7 +1328,10 @@
      {"path": "javascript/iroha_js/game.d.ts", "via": ["type_name"]},
      {"path": "javascript/iroha_js/src/noritoGameInstructionCodecs.js", "via": ["type_name"]},
      {"path": "javascript/iroha_js/src/noritoGameRegistry.js", "via": ["type_name"]},
-     {"path": "javascript/iroha_js/src/transactionCodec.js", "via": ["type_name", "wire_id"]}
+     {"path": "javascript/iroha_js/src/stockSettlement.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/src/transactionCodec.js", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/transactionReview.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/stock-settlement.d.ts", "via": ["type_name"]}
     ],
     "python": [],
     "csharp": []
@@ -1322,10 +1346,14 @@
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
      "test": "funding_profile_is_fail_closed_before_release_qualification",
      "covers": "The funding profile gate; no proof is verified."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier"
     }
    ],
-   "test_evidence": "none",
-   "test_note": "No test in the tree calls `verify_game_proof_for_history_v1` or settles a session with a proof. The history-bound verifier shares its STARK with `verify_race_proof_v1`, whose only real-proof tests are #[ignore]d (relation race.race_v1).",
+   "test_evidence": "default",
+   "test_note": "The Stock test executes settlement from genesis and a signed frontier and rejects a wrong authority, a changed source and repeated settlement. RaceV1 adapter tests do not cover settlement through verify_game_proof_for_history_v1.",
    "status": {
     "presence": "registered",
     "verification": "implemented",
@@ -1334,7 +1362,7 @@
     "missing": "Removal of the compiled qualification flag in favour of the genuine relation (F.4, B.3); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["B.3"],
-   "note": "Staked or resource-carrying sessions are refused at open while the compiled profile is marked unqualified (`race_profile_is_qualified_v1` is false), so only unfunded sessions settle.",
+   "note": "The session profile selects either Stock replay against retained State or the RaceV1 history verifier. JoinGameSessionV1 refuses stake and resources while the compiled profile is unqualified.",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ]
@@ -7603,7 +7631,8 @@
    "what": "The closed list of compiled execution-proof adapters. Registration resolves this list; no caller uploads a relation.",
    "source": {"path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "enum": "CompiledAdapterV1"},
    "list": [
-    {"variant": "RaceV1", "relation": "race.race_v1"}
+    {"variant": "RaceV1", "relation": "race.race_v1"},
+    {"variant": "StockReplayV1", "relation": "race.stock_replay_v1"}
    ],
    "compiled_but_unregistered": [
     {
@@ -9219,7 +9248,16 @@
     "operations": ["game::SettleGameSessionV1"],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_game_get("},
     "sdk_literal": "/v1/games/sessions/",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/stockSession.js", "via": ["route_path"]}
+     ],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "game.sessions.list",
@@ -9234,6 +9272,29 @@
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_game_list("},
     "sdk_literal": "/v1/games/sessions",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "game.sessions.proof",
+    "method": "GET",
+    "path": "/v1/games/sessions/{session_id}/proof",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "race",
+    "does": "Read the public session and its keyed Global State inclusion proof. The SDK literal matches the shared session path prefix.",
+    "operations": ["game::SettleGameSessionV1"],
+    "handler": {"path": "crates/iroha_torii/src/game/proof.rs", "symbol": "pub(crate) async fn handler("},
+    "sdk_literal": "/v1/games/sessions/",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/stockSession.js", "via": ["route_path"]}
+     ],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "game.verifications.get",
@@ -11139,6 +11200,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for BootstrapPrivacyPgcAccountsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for VerifyExecutionProofV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
@@ -11284,6 +11346,11 @@
      "note": "Host hydration of verifying keys (not at restore)."
     },
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_election_state_for_restore_v1(election_id, election, \"current\")?;"},
+    {
+     "path": "crates/iroha_core/src/state.rs",
+     "symbol": "crate::smartcontracts::isi::game::validate_restored_game_history(session)?;",
+     "note": "Validate retained Stock checkpoints, forced history and the frontier. Other profiles refuse unexpected checkpoint replay."
+    },
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "pub fn validate_restored_governance(",
@@ -11547,6 +11614,12 @@
      "needle": "verify_game_proof_for_history_v1",
      "pattern": "\\bverify_game_proof_for_history_v1\\s*\\(",
      "what": "The history-bound execution-proof verifier of game settlement."
+    },
+    {
+     "id": "stock_settlement",
+     "needle": "verify_stock_settlement_v1",
+     "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
+     "what": "Replay retained Stock history for the selected game settlement."
     },
     {
      "id": "axt_fastpq",
@@ -11959,6 +12032,13 @@
     },
     {
      "token": "restore_rebuild",
+     "name": "validate_restored_game_history",
+     "path": "crates/iroha_core/src/state.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_rebuild",
      "name": "validate_restored_governance",
      "path": "crates/iroha_core/src/state.rs",
      "count": 1,
@@ -12163,6 +12243,13 @@
      "route": "not_admission",
      "note": "Wallet proof self-check in the received_proof module. Its parent preparation.rs gates the module with #[cfg(test)]."
     },
+    {
+     "token": "stock_settlement",
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "count": 1,
+     "route": "direct_protocol_instructions"
+    },
+    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},

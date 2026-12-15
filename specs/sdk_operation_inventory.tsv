@@ -417,6 +417,7 @@ fees.quote	POST	/v1/fees/quote	public	canonical_account_signature	authenticated_
 game.capabilities	GET	/v1/games/capabilities	public	torii_default	public	read	http	always	true	true	false	false
 game.sessions.get	GET	/v1/games/sessions/{session_id}	public	torii_default	public	read	http	always	true	true	false	false
 game.sessions.list	GET	/v1/games/sessions	public	torii_default	public	read	http	always	true	true	false	false
+game.sessions.proof	GET	/v1/games/sessions/{session_id}/proof	public	torii_default	public	read	http	always	true	true	false	true
 game.verifications.get	GET	/v1/games/verifications/{verification_id}	public	torii_default	public	read	http	always	false	false	false	false
 game_partition.export_proof.read	GET	/v1/game-partitions/{world}/exports/{receipt}/proof	public	torii_default	public	read	http	always	true	false	false	false
 game_partition.state.read	GET	/v1/game-partitions/{world}/state	public	torii_default	public	read	http	always	true	false	false	false

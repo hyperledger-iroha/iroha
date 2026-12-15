@@ -204,7 +204,7 @@ impl Worker<'_> {
             self.cancel_proposal_reads();
         }
         self.proposal_reads
-            .get_or_insert_with(|| (request, lanes::ProposalReadScope::new()));
+            .get_or_insert_with(|| (request, lanes::ProposalReadScope::for_build(request.view)));
     }
 
     /// Resume a partial or completed job only under its fresh physical parent, exact current lane
@@ -1775,9 +1775,12 @@ mod tests {
                 other_budget.payload.as_slice().as_ptr(),
                 other_limit.payload.as_slice().as_ptr()
             );
-            worker.serve(Request::AttachQueue(Arc::clone(
-                worker.queue.as_ref().unwrap(),
-            )));
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            worker.serve(Request::AttachQueue(
+                Arc::clone(worker.queue.as_ref().unwrap()),
+                reply,
+            ));
+            assert_eq!(result.recv().unwrap(), Ok(()));
             assert!(
                 worker.completed_payload.is_none(),
                 "even same-object explicit queue attachment retires original custody"
@@ -2428,6 +2431,61 @@ mod tests {
             assert_eq!(worker.state.view().height(), 1);
             drop(original);
         });
+    }
+
+    #[test]
+    fn fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix() {
+        lanes::merge::with_original_lane_merge_fixture(
+            |chain, lane_blocks, certify, [first, second]| {
+                super::super::publication_tests::with_worker_chain(
+                    chain,
+                    ConsensusMode::Permissioned,
+                    lane_blocks,
+                    |chain, worker, _blocks, _events| {
+                        let parent = chain.height();
+                        let height = parent + 1;
+                        let (_, time) = iroha_primitives::time::TimeSource::new_mock(
+                            Duration::from_millis(2_001),
+                        );
+                        worker.queue = Some(Arc::new(Queue::test(
+                            iroha_config::parameters::actual::Queue::default(),
+                            &time,
+                        )));
+                        let head = certify(1, parent, vec![first]);
+                        let tip = certify(2, parent, vec![second]);
+                        advance_custody_fixture_clock(chain, worker, time.now());
+                        let original = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                        let decoded = payload::decode(original.payload.as_slice()).unwrap();
+                        let full = &decoded.lane_merge().unwrap().merges[0];
+                        assert_eq!((full.from, full.to, full.tip_hash), (1, 2, tip.0));
+
+                        // The signed per-lane limit is eight. After three view changes,
+                        // authenticate only the rotating head on a fresh build. A locked
+                        // proposal keeps the complete section it already certified.
+                        let replacement = worker.build(height, 3, 1 << 20, 100).unwrap().unwrap();
+                        let block = payload::decode(replacement.payload.as_slice()).unwrap();
+                        let prefix = &block.lane_merge().unwrap().merges[0];
+                        assert_eq!(
+                            (prefix.from, prefix.to, prefix.tip_hash),
+                            (1, 1, head.0),
+                            "a fresh replacement must bound the certified backlog"
+                        );
+                        assert_eq!(prefix.incarnation, full.incarnation);
+                        let retry = worker.build(height, 3, 1 << 20, 100).unwrap().unwrap();
+                        assert!(std::ptr::eq(
+                            replacement.payload.as_slice().as_ptr(),
+                            retry.payload.as_slice().as_ptr()
+                        ));
+                        assert!(
+                            retry
+                                .payload
+                                .admitted_to(&worker.state.ivm_execution_budget())
+                        );
+                        assert_eq!(chain.height(), parent);
+                    },
+                );
+            },
+        );
     }
 
     #[test]

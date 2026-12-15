@@ -212,8 +212,14 @@ independently verified block. The selected height cannot move below the route's 
 retained live approval prefix. An earlier pending carrier's replay cannot lower that
 floor. A historical proof, including one fetched after restart,
 cannot establish that no later revoke exists; the native use-time check remains decisive.
-Evidence unavailability or original memory refusal preserves the unsigned reservation or
-exact signed identity for retry. Read-only recovery of an already finalized carrier does
+Evidence unavailability or original memory refusal preserves the unsigned workflow
+reservation or exact signed identity for retry. If debit authorization fails before
+the first signature, the runner returns only the unused ordinary finality slot under
+the original observation lease and a digest comparison. Even a one-slot destination
+can then admit a Settle for an earlier Yes. The original journal and live approval
+floor survive. A retry must reacquire capacity and verify the grant again. Signed
+or proven custody, including a rejected predecessor, cannot yield through this path.
+Read-only recovery of an already finalized carrier does
 not require a still-live grant. Permission comparison streams canonical original payloads
 with exact funded I105 scratch, without constructing another permission or parsed JSON graph.
 
@@ -258,7 +264,9 @@ effect is checked before recovery reports success. Another carrier's successful 
 any original local signed carrier before pending slots retire. Restart reconstructs
 the same source deliveries and reauthenticates their bounded progress.
 
-TODO: qualify the complete two-bank loop on the current node candidate.
+The two-bank acceptance cases run one four-validator Global root and two
+independent four-validator bank roots. Run the [network checks](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+on the same source as the daemons and their audited fee policy.
 Consensus deadline progress must be carried by real committed obligation work;
 local polling is never permission to release escrow or produce empty blocks.
 
@@ -313,6 +321,16 @@ them through different funded participant accounts, replays the participant from
 genesis, and recovers both effects with a fresh verifier at the final tip. Its DKG sessions
 are explicitly proved component prestate. These tests do not establish whole-network
 payment qualification.
+
+The Unix `native_amx_network::crashes::` cases exercise those ten publication
+boundaries on a validator of the Global root. Each starts with fresh roots and a
+certified Begin. The disposable launcher exits during the first Prepare workflow
+for the selected bank. The exit receipt identifies one local workflow and proves
+no execution result. The ordinary daemon resumes from its own State and original
+journal. The test compares the surviving identity and retained wire to the
+independently certified Prepare, requires exactly one finalized attempt, audits
+principal and fees on the three roots and checks that the tips remain idle.
+The ordinary daemon has no crash selector.
 
 
 ### AMX approval read observations

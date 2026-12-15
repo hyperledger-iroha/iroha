@@ -3805,7 +3805,7 @@
    }
   },
   "execution-proofs": {
-   "description": "Execution proofs: the RaceV1 adapter over iroha_execution_stark, and the classed Race and IVM step relations on the fork of the transparent STARK substrate.",
+   "description": "Execution proofs include Stock public replay, the RaceV1 adapter over iroha_execution_stark and the classed Race and IVM step relations on the fork of the transparent STARK substrate.",
    "uses": {
     "blake2b": {
      "class": "label-only",
@@ -5308,6 +5308,7 @@
    "crates/iroha_core_privacy/src/execution_proofs/stark/proof_managed_note_stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_privacy/src/execution_proofs/stark/transparent_stark.rs": ["digest384", "poseidon", "sha2-512"],
    "crates/iroha_core_privacy/src/execution_proofs/stark/transparent_stark_digest_tests.rs": ["digest384", "shake"],
+   "crates/iroha_core_privacy/src/execution_proofs/stock.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/ironwood_replay.rs": ["lthash"],
    "crates/iroha_core_privacy/src/ironwood_state_rows.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark.rs": ["keccak", "sha3"],
@@ -6867,7 +6868,7 @@
    "crates/iroha_test_samples#other": ["iroha-hash"],
    "crates/iroha_torii#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "crates/iroha_torii_shared#other": ["argon2", "blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3", "sm3"],
-   "crates/iroha_wallet#other": ["iroha-hash", "scrypt", "sha2-256"],
+   "crates/iroha_wallet#other": ["iroha-hash", "scrypt", "sha2-256", "sha3"],
    "crates/irohad#other": ["blake3", "iroha-hash", "sha2-256", "sha3"],
    "crates/ivm_artifact_admission#other": ["iroha-hash"],
    "crates/izanami#other": ["iroha-hash", "sha3"],

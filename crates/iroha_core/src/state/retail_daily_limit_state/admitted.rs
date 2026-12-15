@@ -22,6 +22,11 @@ use norito::{
     },
 };
 
+#[path = "identity.rs"]
+mod identity;
+pub(crate) use identity::AdmittedIdentity;
+pub(super) use identity::read_identity;
+
 /// Immutable, move-only policy. Drop the canonical graph before returning either charge.
 #[derive(Debug)]
 pub(crate) struct AdmittedPolicy {

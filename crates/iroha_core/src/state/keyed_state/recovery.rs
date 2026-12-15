@@ -191,13 +191,12 @@ impl State {
                 "State changed while rebuilding its committed keyed publication".into(),
             ));
         }
-        let schema =
-            schema_for_world(&fields.world, &self.ivm_execution_budget()).map_err(|error| {
-                match error {
-                    CutError::Invalid(reason) => Error::Capture(reason),
-                    CutError::Deferred(original) => Error::KeyedDeferred(original),
-                }
-            })?;
+        let schema = schema_for_world(&fields.world, &self.ivm_execution_budget(), None).map_err(
+            |error| match error {
+                CutError::Invalid(reason) => Error::Capture(reason),
+                CutError::Deferred(original) => Error::KeyedDeferred(original),
+            },
+        )?;
         let cold =
             capture_committed_keyed_image(fields, &schema).map_err(|error| match capture_error(
                 error,
@@ -685,6 +684,69 @@ mod tests {
     }
 
     #[test]
+    fn native_schema_is_funded_once_by_its_original_pool_until_the_last_reader() {
+        use iroha_allocation::AllocationBudget;
+        use iroha_data_model::runtime::definition::DefinitionId;
+        let mut world = World::new();
+        runtime::keyed_state::install_for_test(&mut world);
+        let view = world.view();
+        let selection = view.runtime_selection();
+        let cached = schema_for(selection).unwrap();
+        let tables = cached.schema.tables();
+        let retained = SelectedSchemaHandle::allocation_layout().size()
+            + std::mem::size_of_val(tables)
+            + std::mem::size_of_val(selection.installed_storage.as_slice())
+            + tables
+                .iter()
+                .map(|table| {
+                    table.id().len() + table.key_schema().len() + table.value_schema().len()
+                })
+                .sum::<usize>();
+        let budget = AllocationBudget::new(retained);
+        let blocker = budget.try_reserve_bytes(1).unwrap();
+        assert!(matches!(
+            schema_for_world(&view, &budget, None),
+            Err(CutError::Deferred(_))
+        ));
+        assert_eq!(budget.reserved_bytes(), 1);
+        drop(blocker);
+        let original = schema_for_world(&view, &budget, None).unwrap();
+        assert_eq!(original.digest, cached.digest);
+        assert_eq!(budget.reserved_bytes(), retained);
+        let reader = schema_for_world(&view, &budget, Some(&original)).unwrap();
+        assert!(SelectedSchemaHandle::ptr_eq(&original, &reader));
+        assert!(matches!(
+            schema_for_world(&view, &AllocationBudget::new(0), Some(&original)),
+            Err(CutError::Deferred(_))
+        ));
+        let catalog = runtime::release_catalog().unwrap();
+        let mut missing = selection.clone();
+        missing
+            .installed_storage
+            .retain(|id| *id != catalog.keyed_storage[0]);
+        assert!(matches!(
+            SelectedStateSchema::resolve_native_funded(catalog, &missing, &budget, Some(&original)),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        let mut substituted = selection.clone();
+        substituted.installed_storage.push(DefinitionId([0xff; 32]));
+        substituted.installed_storage.sort_unstable();
+        assert!(matches!(
+            SelectedStateSchema::resolve_native_funded(
+                catalog,
+                &substituted,
+                &budget,
+                Some(&original)
+            ),
+            Err(ExecutionAttemptError::Rejected(_))
+        ));
+        drop(original);
+        assert_eq!(budget.reserved_bytes(), retained);
+        drop(reader);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn funded_queue_payment_recovers_from_the_authenticated_publication() {
         use crate::sumeragi::test_chain::{
             Signers,
@@ -697,9 +759,24 @@ mod tests {
             body,
             admission: _admission,
         } = queued_payment();
+        let directory = |state: &State| {
+            state
+                .keyed_versions
+                .lock()
+                .current
+                .as_ref()
+                .unwrap()
+                .schema
+                .clone()
+        };
+        let genesis_schema = directory(chain.state());
         let mut pending = chain.begin_available_proposal(body).unwrap();
         pending.publish(Signers::Quorum).unwrap();
         drop(pending);
+        assert!(SelectedSchemaHandle::ptr_eq(
+            &genesis_schema,
+            &directory(chain.state())
+        ));
         assert_eq!(queue.queued_len(), 0);
         assert_single_effect(chain.state(), &original, 2);
         let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
@@ -716,12 +793,22 @@ mod tests {
             paid
         );
         assert!(restored.authenticate_restored_keyed_state().unwrap());
+        let restored_schema = directory(&restored);
+        assert!(restored_schema.belongs_to(&restored.ivm_execution_budget()));
+        assert!(!SelectedSchemaHandle::ptr_eq(
+            &restored_schema,
+            &genesis_schema
+        ));
         assert_eq!(
             CapturedStateSnapshot::capture(&restored).unwrap().as_json(),
             snapshot.as_json()
         );
         assert_single_effect(&restored, &original, 2);
         let _prepared = replay_successors(&chain, &restored);
+        assert!(SelectedSchemaHandle::ptr_eq(
+            &restored_schema,
+            &directory(&restored)
+        ));
         // The signed clock input advances history. Neither forward execution nor
         // promotion of H2 membership during replay may debit the payment again.
         assert_single_effect(chain.state(), &original, 3);

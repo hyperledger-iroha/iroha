@@ -9733,7 +9733,7 @@ mod tests {
                 let mut next = fold_fri_layer_v1(&word, beta, shift, step).unwrap();
                 let half = next.len();
                 for i in 0..half {
-                    weights[i] = weights[i] + weights[i + half];
+                    weights[i] += weights[i + half];
                 }
                 weights.truncate(half);
                 if half >= 4 {

@@ -310,7 +310,7 @@ fn check_progress(
     revision: &SccpRouteRevisionV1,
     proven: Option<SccpCommitteePinV1>,
     x: &SccpFinalityHeaderV1,
-) -> Result<()> {
+) -> Result<SccpCommitteePinV1> {
     let previous = proven.unwrap_or(revision.initial_committee);
     ensure!(
         !revision.destination_frozen
@@ -318,7 +318,7 @@ fn check_progress(
             && rotation_advances(x, &previous, revision.forgery_floor),
         "handoff does not advance a registered, unfrozen deployment"
     );
-    Ok(())
+    Ok(previous)
 }
 
 impl Run for ProveRotationArgs {
@@ -348,7 +348,7 @@ impl Run for ProveRotationArgs {
             &view.light_client,
             &client.sccp().governance_revisions()?,
         )?;
-        check_progress(&revision, progress.rotation, &x)?;
+        let previous = check_progress(&revision, progress.rotation, &x)?;
         let next = x
             .generation()
             .checked_add(1)
@@ -384,7 +384,7 @@ impl Run for ProveRotationArgs {
         ensure!(
             verified
                 .event
-                .rotation_installation(&revision.deployment, &x)
+                .rotation_installation(&revision.deployment, &x, &previous)
                 .is_some(),
             "destination event does not install the original handoff on this revision"
         );

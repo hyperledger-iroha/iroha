@@ -34,6 +34,7 @@ MAX_LINE_BYTES = 8192
 MAX_HEADER_ROWS = 128
 MAX_CHUNKS = 4096
 MAX_JSON_DEPTH = 64
+MAX_STATUS_ATTEMPTS = 32
 _TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
@@ -283,9 +284,12 @@ class _Reader:
         return result
 
 
-def _response(reader: _Reader, route: str, cap: int) -> tuple[bytes, str]:
+def _response(reader: _Reader, route: str, cap: int,
+              request_headers: tuple[tuple[str, str], ...] = ()) -> tuple[bytes, str]:
     status = reader.line()
-    _require(re.fullmatch(rb"HTTP/1\.[01] 200(?: [\x20-\x7e]*)?", status) is not None,
+    unavailable = (route == "/status"
+                   and re.fullmatch(rb"HTTP/1\.[01] 503(?: [\x20-\x7e]*)?", status) is not None)
+    _require(unavailable or re.fullmatch(rb"HTTP/1\.[01] 200(?: [\x20-\x7e]*)?", status) is not None,
              "http_status_invalid")
     total, rows, headers = len(status) + 2, 0, {}
     while True:
@@ -309,6 +313,8 @@ def _response(reader: _Reader, route: str, cap: int) -> tuple[bytes, str]:
         name = name.lower()
         _require(name not in headers, "http_headers_duplicate")
         headers[name] = value.strip(b" \t")
+    if unavailable:
+        _require(headers.get(b"x-iroha-reject-code") == b"status_state_busy", "http_status_invalid")
     content_type = headers.get(b"content-type", b"").lower()
     allowed = {b"application/json", b"application/json; charset=utf-8"} if route == "/status" else {
         b"text/plain", b"text/plain; version=0.0.4", b"text/plain; version=0.0.4; charset=utf-8",
@@ -355,7 +361,15 @@ def _response(reader: _Reader, route: str, cap: int) -> tuple[bytes, str]:
             size += len(data)
             parts.extend(data)
         body = bytes(parts)
+    for name, value in request_headers:
+        tokens = (value, value[7:]) if name.lower() == "authorization" and value.lower().startswith("bearer ") else (value,)
+        _require(not any(token.encode("ascii") in body for token in tokens if token),
+                 "response_contains_credentials")
     reader.deadline.remaining()
+    # Only a complete, bounded refusal can request another read. Never
+    # interpret its body as a queue observation or retain it as evidence.
+    if unavailable:
+        raise ProbeError("status_state_busy")
     return body, content_type.decode("ascii")
 
 
@@ -387,11 +401,7 @@ def _fetch(endpoint: Endpoint, route: str, deadline: _Deadline,
         request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         stream.settimeout(deadline.remaining())
         stream.sendall(request)
-        raw, content_type = _response(_Reader(stream, deadline), route, cap)
-        for name, value in endpoint.headers:
-            tokens = (value, value[7:]) if name.lower() == "authorization" and value.lower().startswith("bearer ") else (value,)
-            _require(not any(token.encode("ascii") in raw for token in tokens if token),
-                     "response_contains_credentials")
+        raw, content_type = _response(_Reader(stream, deadline), route, cap, endpoint.headers)
         deadline.remaining()
         return raw, HttpProvenance(route, hashlib.sha256(raw).hexdigest(), len(raw), content_type, raw)
     except ProbeError:
@@ -403,6 +413,23 @@ def _fetch(endpoint: Endpoint, route: str, deadline: _Deadline,
     finally:
         if stream is not None:
             stream.close()
+
+
+def _fresh_status(endpoint: Endpoint, deadline: _Deadline,
+                  policy: CapturePolicy) -> tuple[bytes, HttpProvenance]:
+    """Wait out only a typed publication refusal inside the original sample."""
+    delay = .005
+    attempts = 0
+    while True:
+        deadline.remaining()
+        attempts += 1
+        try:
+            return _fetch(endpoint, "/status", deadline, policy)
+        except ProbeError as error:
+            if error.code != "status_state_busy" or attempts >= MAX_STATUS_ATTEMPTS:
+                raise
+        time.sleep(min(delay, deadline.remaining()))
+        delay = min(.1, delay * 2)
 
 
 def _status_queue(raw: bytes) -> int:
@@ -498,7 +525,7 @@ class Probe:
             self._require_scope(scope)
             gathered = []
             for admitted, endpoint in zip(scope, endpoints, strict=True):
-                raw_status, status = _fetch(endpoint, "/status", deadline, policy)
+                raw_status, status = _fresh_status(endpoint, deadline, policy)
                 queue = _status_queue(raw_status)
                 raw_metrics, metrics = _fetch(endpoint, "/metrics", deadline, policy)
                 try:

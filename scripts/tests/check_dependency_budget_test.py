@@ -489,6 +489,19 @@ def test_real_manifest_edit_with_unchanged_counts_requires_review(
     assert path.read_bytes() == before
 
 
+def test_sccp_wallet_uses_sdk_and_journal_without_node_execution() -> None:
+    repository = Path(__file__).resolve().parents[2]
+    graph = MODULE.load_manifest_graph(repository / "Cargo.toml")
+    packages = MODULE.dependency_closure(
+        graph,
+        roots=["iroha_sccp_wallet"],
+        include_optional=False,
+        include_root_dev_dependencies=False,
+    ).package_names
+    assert {"iroha", "iroha_operation_journal"} <= packages
+    assert "iroha_core_privacy" not in packages
+
+
 def test_repository_dependency_baseline_is_reviewed_and_has_no_headroom() -> None:
     repository = Path(__file__).resolve().parents[2]
     config = MODULE.load_budget_config(repository / "ci/dependency_budget.json")

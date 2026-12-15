@@ -442,7 +442,7 @@ enum Request {
         >,
     },
     Reject(u64, u64, Hash32),
-    AttachQueue(Arc<Queue>),
+    AttachQueue(Arc<Queue>, mpsc::SyncSender<Result<(), &'static str>>),
     AttachFinalizedArchives(FinalizedArchives, mpsc::SyncSender<Result<(), String>>),
 }
 
@@ -642,11 +642,14 @@ impl StateExecutor {
 }
 
 impl StateExecutor {
-    /// Attach the transaction queue: the builder reads it and applied blocks clean it.
-    pub fn attach_queue(&self, queue: Arc<Queue>) {
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(Request::AttachQueue(queue));
-        }
+    /// Bind the Queue used for proposal admission, fee release and applied input cleanup.
+    /// Reattaching the same owner invalidates cached proposals.
+    ///
+    /// # Errors
+    /// The worker has stopped or already belongs to a different Queue.
+    pub fn attach_queue(&self, queue: Arc<Queue>) -> Result<(), &'static str> {
+        self.call(|reply| Request::AttachQueue(queue, reply))
+            .ok_or("executor stopped before Queue attachment")?
     }
 
     /// Attach the configured archives once, after replay and before starting the driver.
@@ -1555,10 +1558,22 @@ impl<'s> Worker<'s> {
                 let _ = reply.send(self.attach_beacon(instance, local_bls, signer));
             }
             Request::Reject(height, view, block_hash) => self.reject(height, view, block_hash),
-            Request::AttachQueue(queue) => {
+            Request::AttachQueue(queue, reply) => {
+                // Signing, validation and result encoding may all be suspended before
+                // Live captures the fee journal. Never rebind their source on retry.
+                if self
+                    .queue
+                    .as_ref()
+                    .is_some_and(|original| !Arc::ptr_eq(original, &queue))
+                    && !cfg!(all(test, sumeragi_core_mutation = "HC885"))
+                {
+                    let _ = reply.send(Err("executor already bound to another Queue"));
+                    return;
+                }
                 self.completed_payload = None;
                 self.payload_build = None;
                 self.queue = Some(queue);
+                let _ = reply.send(Ok(()));
             }
             Request::AttachFinalizedArchives(archives, reply) => {
                 let _ = reply.send(self.bind_finalized_archives(archives));

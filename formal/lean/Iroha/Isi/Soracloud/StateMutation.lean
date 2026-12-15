@@ -3,8 +3,8 @@ import Iroha.Isi.Soracloud.ServiceEvents
 /-!
 # `MutateSoracloudState`
 
-An input-admission proof is only accepted for FHE ciphertexts, and FHE ciphertexts are unsupported,
-so every mutation that carries one is refused.
+Only Taira admits an FHE upsert. Without a proof the payload has no trusted bound
+and cannot feed a job. With a proof the fixture openings and statement must verify.
 -/
 
 namespace Iroha.Isi.Soracloud.StateMutation
@@ -18,7 +18,14 @@ structure Args where
   declaredSize : Option Nat
   encryption : Encryption
   governance : Nat
-  hasProof : Bool
+  /-- Metadata claimed by the optional input-admission proof. -/
+  fheBound : Option FheBound
+  /-- Canonical ciphertext, length, digest and decoding checks. -/
+  ciphertextOk : Bool
+  /-- Taira opens every ciphertext slot against the exact signed digest list. -/
+  openingsOk : Bool
+  /-- The proof structure, bound capacity, signed statement and backend all verify. -/
+  backendOk : Bool
   signed : AccountId → Bool
   /-- Nonblank absolute state key, canonical path and digest checks. -/
   fmtOk : Bool
@@ -51,7 +58,7 @@ def projected (s : State) (x : Args) (size : Nat) : Option Nat :=
 def newEntry (x : Args) (d : Deployment) (size commitment n : Nat) : StateEntry :=
   { service := x.service, binding := x.binding, key := x.key, version := d.version
     encryption := x.encryption, bytes := size, commitment := commitment, updated := n
-    linkage := x.governance }
+    linkage := x.governance, fheBound := x.fheBound }
 
 def erase (es : List StateEntry) (k : Nat × Nat × Nat) : List StateEntry :=
   es.filter (entryKey · != k)
@@ -71,18 +78,25 @@ def apply (s : State) (x : Args) (d : Deployment) (b : Binding) (n : Nat) :
 def after (s : State) (es : List StateEntry) (e : ServiceEvent) : State :=
   { s with seq := e.seq, svc := { s.svc with entries := es, events := e :: s.svc.events } }
 
-def shapeOk (x : Args) : Bool :=
+def proofOk (s : ServiceTables) (x : Args) : Bool :=
+  match x.fheBound with
+  | none => true
+  | some b => s.taira && x.payload.isSome && x.encryption == .fhe &&
+      b.publicKey == s.fixtureKey && b.exact && x.openingsOk && x.backendOk
+
+def shapeOk (taira : Bool) (x : Args) : Bool :=
   match x.payload with
-  | some (size, _) => x.encryption.supported &&
+  | some (size, _) => x.encryption.supported taira &&
+      (x.encryption != .fhe || x.ciphertextOk) &&
       (match x.declaredSize with | some m => m == size | none => true)
   | none => x.declaredSize.isNone
 
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
   let w ← view
   require (serviceOp w a x.service .state) .unauthorized
-  require (shapeOk x) .malformed
+  require (shapeOk w.fam.svc.taira x) .malformed
   require (x.signed a) .verification
-  require (!x.hasProof) .malformed
+  require (proofOk w.fam.svc x) .malformed
   let n ← expect w.fam.next .policy
   require x.fmtOk .malformed
   let d ← expect (w.fam.deployment x.service) .notFound
@@ -95,7 +109,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   setFam (after w.fam es (d.event .stateMutation n w.fam.env.height))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  serviceOp w a x.service .state = true ∧ shapeOk x = true ∧ x.signed a = true ∧ x.hasProof = false ∧
+  serviceOp w a x.service .state = true ∧ shapeOk w.fam.svc.taira x = true ∧ x.signed a = true ∧ proofOk w.fam.svc x = true ∧
   ∃ n, w.fam.next = some n ∧ x.fmtOk = true ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ bundle, w.fam.activeBundle d = some bundle ∧
   ∃ b, bundle.bindings.find? (·.name == x.binding) = some b ∧ b.encryption = x.encryption ∧
@@ -207,15 +221,30 @@ theorem bounded {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
       omega
     · cases hap
 
-/-- FHE ciphertexts and input-admission proofs are refused. -/
-theorem no_fhe {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    x.hasProof = false ∧ (x.payload.isSome = true → x.encryption ≠ .fhe) := by
-  obtain ⟨_, hs, _, hp, _⟩ := (ok ..).1 h
-  refine ⟨hp, fun hsome hf => ?_⟩
-  unfold shapeOk at hs
-  split at hs
-  · simp [hf, Encryption.supported] at hs
-  · rename_i e; rw [e] at hsome; cases hsome
+/-- Production refuses FHE upserts and all input proofs, including proofs on deletes. -/
+theorem no_fhe {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
+    (hp : w.fam.svc.taira = false) :
+    x.fheBound = none ∧ (x.payload.isSome = true → x.encryption ≠ .fhe) := by
+  obtain ⟨_, hs, _, hv, _⟩ := (ok ..).1 h
+  constructor
+  · cases hb : x.fheBound with
+    | none => rfl
+    | some _ => simp [proofOk, hb, hp] at hv
+  · intro hsome hf
+    unfold shapeOk at hs
+    split at hs
+    · simp [hf, Encryption.supported, hp] at hs
+    · rename_i e; rw [e] at hsome; cases hsome
+
+/-- A supplied proof requires a ciphertext upsert, the fixture key and exact openings
+as well as independent backend verification of the bound statement. -/
+theorem proof_checked {a x} {w w' : W} {b : FheBound}
+    (h : (exec a x).run w = .ok ((), w')) (hb : x.fheBound = some b) :
+    w.fam.svc.taira = true ∧ x.payload.isSome = true ∧ x.encryption = .fhe ∧
+      b.publicKey = w.fam.svc.fixtureKey ∧ b.exact = true ∧ x.openingsOk = true ∧
+      x.backendOk = true := by
+  have hv := ((ok ..).1 h).2.2.2.1
+  simpa only [proofOk, hb, Bool.and_eq_true, beq_iff_eq, and_assoc] using hv
 
 isi "soracloud::MutateSoracloudState" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::MutateSoracloudState {",
@@ -226,12 +255,15 @@ isi "soracloud::MutateSoracloudState" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn projected_binding_state_total_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn binding_state_totals(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_service_state_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_taira_fhe_input_openings(",
+    "crates/iroha_data_model/src/soracloud.rs::pub fn require_fhe_support(",
+    "crates/iroha_data_model/src/lib.rs::pub fn is_taira_testnet(",
     "crates/iroha_data_model/src/soracloud/schema.rs::impl SoraStateEncryptionV1 {"]
   model := exec
   characterization := [ok]
   effects := [within]
   authority := [authority]
   invariant := [bounded]
-  property := [no_fhe]
+  property := [no_fhe, proof_checked]
 
 end Iroha.Isi.Soracloud.StateMutation

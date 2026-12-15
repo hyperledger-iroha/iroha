@@ -497,15 +497,48 @@ pub enum SccpNormalizedEventV1<Sender = PayloadAccountV1> {
     },
 }
 
+/// Fields shared by a discovered checkpoint/rotation pair and a finalized proof.
+/// A matching observation alone establishes neither source finality nor a clean history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SccpRotationObservationV1 {
+    /// Successor installed by this rotation.
+    pub installed: SccpCommitteePinV1,
+    /// Identifier in the immediately preceding checkpoint from the same emitter.
+    pub checkpoint_id: [u8; 32],
+    /// EVM block or TON transaction time in milliseconds.
+    pub source_time_ms: u64,
+}
+
+impl SccpRotationObservationV1 {
+    /// Compare with an independently authenticated native handoff, including the
+    /// inclusive validity interval at the time of installation (§4.10).
+    #[must_use]
+    pub fn matches_handoff(&self, x: &crate::v1::finality::SccpFinalityHeaderV1) -> bool {
+        let pin = &self.installed;
+        x.is_active()
+            && x.is_rotation()
+            && pin.is_well_formed()
+            && x.height().checked_add(1) == Some(pin.start_height)
+            && x.generation().checked_add(1) == Some(pin.generation)
+            && pin.committee_root == x.next_committee_root()
+            && self.checkpoint_id == crate::v1::finality::checkpoint_id(x.as_bytes())
+            && pin.until_ms == crate::v1::committee::rotation_deadline(x, self.source_time_ms)
+            && pin.until_ms >= self.source_time_ms
+    }
+}
+
 impl<Sender> SccpNormalizedEventV1<Sender> {
     /// Bind a verified rotation to the authenticated Taira handoff and registered deployment.
-    /// The destination starts the inclusive validity interval at the earlier clock. Callers
-    /// must establish event finality and original native history independently.
+    /// The destination starts the inclusive validity interval at the earlier clock. If the
+    /// last authenticated pin is the outgoing committee, its root and inclusive expiry
+    /// must also authorize this handoff. A later generation has its own validity interval.
+    /// Callers must establish event finality, original native history and progress separately.
     #[must_use]
     pub fn rotation_installation(
         &self,
         deployment: &SccpDeploymentV1,
         x: &crate::v1::finality::SccpFinalityHeaderV1,
+        previous: &SccpCommitteePinV1,
     ) -> Option<SccpCommitteePinV1> {
         let Self::Rotation {
             emitter,
@@ -520,26 +553,22 @@ impl<Sender> SccpNormalizedEventV1<Sender> {
         else {
             return None;
         };
-        let deadline = crate::v1::committee::rotation_deadline(x, *source_time_ms);
-        if !x.is_active()
-            || !x.is_rotation()
-            || !emitter.matches(deployment)
-            || x.height().checked_add(1) != Some(*start_height)
-            || x.generation().checked_add(1) != Some(*generation)
-            || *committee_root != x.next_committee_root()
-            || *checkpoint_id != crate::v1::finality::checkpoint_id(x.as_bytes())
-            || *until_ms != deadline
-            || deadline < *source_time_ms
-        {
-            return None;
-        }
-        let pin = SccpCommitteePinV1 {
-            generation: *generation,
-            committee_root: *committee_root,
-            start_height: *start_height,
-            until_ms: *until_ms,
+        let pair = SccpRotationObservationV1 {
+            installed: SccpCommitteePinV1 {
+                generation: *generation,
+                committee_root: *committee_root,
+                start_height: *start_height,
+                until_ms: *until_ms,
+            },
+            checkpoint_id: *checkpoint_id,
+            source_time_ms: *source_time_ms,
         };
-        pin.is_well_formed().then_some(pin)
+        (emitter.matches(deployment)
+            && pair.matches_handoff(x)
+            && (x.generation() != previous.generation
+                || (x.committee_root() == previous.committee_root
+                    && *source_time_ms <= previous.until_ms)))
+            .then_some(pair.installed)
     }
 
     /// Emitting contract.
@@ -689,6 +718,12 @@ mod tests {
         })
         .unwrap();
         let deadline = x.timestamp_ms() + x.validity_ms();
+        let previous = SccpCommitteePinV1 {
+            generation: x.generation(),
+            committee_root: x.committee_root(),
+            start_height: 1,
+            until_ms: deadline,
+        };
         let rotation = |source_time_ms, until_ms| SccpNormalizedEventV1::<()>::Rotation {
             emitter: SccpSourceEmitterV1::Evm([7; 20]),
             generation: 2,
@@ -709,8 +744,45 @@ mod tests {
             (deadline, deadline, true),
             (deadline + 1, deadline, false),
         ] {
-            let pin = rotation(source, until).rotation_installation(&deployment, &x);
+            let pin = rotation(source, until).rotation_installation(&deployment, &x, &previous);
             assert_eq!(pin.map(|p| p.until_ms), valid.then_some(until));
+        }
+        let event = rotation(5_000, deadline);
+        for prior in [
+            SccpCommitteePinV1 {
+                until_ms: 4_999,
+                ..previous
+            },
+            SccpCommitteePinV1 {
+                committee_root: [6; 32],
+                ..previous
+            },
+        ] {
+            assert!(
+                event
+                    .rotation_installation(&deployment, &x, &prior)
+                    .is_none()
+            );
+        }
+        let pair = SccpRotationObservationV1 {
+            installed: event
+                .rotation_installation(&deployment, &x, &previous)
+                .unwrap(),
+            checkpoint_id: checkpoint_id(x.as_bytes()),
+            source_time_ms: 5_000,
+        };
+        assert!(pair.matches_handoff(&x));
+        for field in 0..6 {
+            let mut changed = pair;
+            match field {
+                0 => changed.installed.generation += 1,
+                1 => changed.installed.committee_root[0] ^= 1,
+                2 => changed.installed.start_height += 1,
+                3 => changed.installed.until_ms -= 1,
+                4 => changed.checkpoint_id[0] ^= 1,
+                _ => changed.source_time_ms = deadline + 1,
+            }
+            assert!(!changed.matches_handoff(&x));
         }
     }
 

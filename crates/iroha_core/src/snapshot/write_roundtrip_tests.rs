@@ -1384,6 +1384,7 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
         crate::smartcontracts::isi::sccp::test_support::populate_every_sccp_map(
             &mut block,
             seed,
+            &state.network_id,
             &state.ivm_execution_budget(),
         );
         block.commit();
@@ -1439,6 +1440,21 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
     assert_eq!(*world.sccp_committee_current(), 2);
     assert_eq!(world.sccp_block_commitments().len(), 2);
     assert_eq!(world.sccp_history_leaves().len(), 2);
+    let network = iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet;
+    for nonce in [0, 1] {
+        let id = world
+            .sccp_outbound_by_nonce()
+            .get(&(network, 1, nonce))
+            .unwrap();
+        let record = world.sccp_outbound_messages().get(id).unwrap();
+        let payload =
+            iroha_sccp::v1::payload::SccpTransferPayloadV1::decode(&record.payload).unwrap();
+        assert_eq!(payload.nonce, nonce);
+        assert_eq!(
+            payload.message_id(state.network_id.as_bytes()).unwrap(),
+            *id
+        );
+    }
     assert_eq!(*world.sccp_reset_nonce(), Some([3; 32]));
     assert!(world.sccp_parameters().is_some());
 }

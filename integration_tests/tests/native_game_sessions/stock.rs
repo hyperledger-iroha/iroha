@@ -52,6 +52,18 @@ use iroha_wallet::{
 };
 
 #[test]
+fn stock_gate_future_is_send() -> Result<()> {
+    fn assert_send<T: Send>(_: T) {}
+
+    // Check the entire read and restart path without polling the network future.
+    assert_send(run(
+        RelayWallet::Native(test_key(83)?),
+        stringify!(stock_gate_future_is_send),
+    ));
+    Ok(())
+}
+
+#[test]
 #[ignore = "explicit Stock gate: requires the stock_pq_validator example as TEST_NETWORK_BIN_IROHAD"]
 fn ml_dsa_stock_relayer_settles_after_restart_four_validators() -> Result<()> {
     run_game_gate(|| async {
@@ -126,7 +138,7 @@ fn client(peer: &NetworkPeer, key: &KeyPair) -> Result<Client> {
     let signer = peer.client_for(&account(key), key.private_key().clone());
     let mut builder = signer.client().to_builder();
     builder.transaction_status_timeout = Duration::from_secs(120);
-    Ok(Client::from_client(builder.build()?)?)
+    Client::from_client(builder.build()?)
 }
 
 /// Only this disposable localhost harness uses the authenticated full-World
@@ -252,7 +264,7 @@ struct TestFinality {
     policy: StockFinalityPolicyV1,
     voters: Vec<usize>,
     exchange: PrivateDirectory,
-    next_read: std::cell::Cell<u8>,
+    next_read: u8,
     genesis: Option<SumeragiFinalityProof>,
     successors: Vec<StockSuccessorV1>,
     prefix_bytes: usize,
@@ -343,7 +355,7 @@ impl TestFinality {
             policy,
             voters,
             exchange,
-            next_read: std::cell::Cell::new(0),
+            next_read: 0,
             genesis: None,
             successors: Vec::new(),
             prefix_bytes: 0,
@@ -393,7 +405,7 @@ impl TestFinality {
     /// Reuse the verified prefix and recheck the supplied native tip, including
     /// its PQ digest, in StockTrustV1::prepare. Never cache the World response.
     async fn witnessed_cut<'a>(
-        &self,
+        &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
         session: &'a GameSessionRecordV1,
@@ -402,9 +414,9 @@ impl TestFinality {
         // peer zero so that the restarted validator also supplies a witness.
         let mut selected = None;
         let mut responses = Vec::new();
-        let read = self.next_read.get();
+        let read = self.next_read;
         ensure!(read < 8, "exhausted disposable Stock read budget");
-        self.next_read.set(read + 1);
+        self.next_read = read + 1;
         let height = self
             .verifier
             .authenticated_height()
@@ -477,7 +489,7 @@ impl TestFinality {
     /// Assemble both real wallet frames and independently replay the whole prefix
     /// before and after settlement. The complete hash inventory stays in memory.
     async fn wallet_read<'a>(
-        &self,
+        &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
         session: &'a GameSessionRecordV1,

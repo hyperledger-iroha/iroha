@@ -5536,7 +5536,6 @@ dependencies = [
  "iroha_operation_journal",
  "iroha_sccp",
  "iroha_sccp_rpc",
- "iroha_wallet",
  "norito",
  "rustix 1.1.6",
  "tempfile",

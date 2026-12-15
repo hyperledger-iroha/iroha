@@ -436,12 +436,13 @@ class ReadOnlyRestartValidationTests(unittest.TestCase):
         restarts = evidence["restarts.json"]
         markers = ["APS read_only_restart restart verified: peer_index={peer_index} "
                    "before_pid={before_pid} after_pid={after_pid}\n".format(**row) for row in restarts]
-        output = (f"running 1 test\ntest {self.selector} ... " + "".join(markers)
+        output = (f"running 1 test\ntest {self.selector} ... APS_N3_CADENCE_MS 4000\n" + "".join(markers)
                   + "APS read_only_restart completed: participants=3 processes=16 restarted=16 finalized_height=306\n"
                   + "ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.0s\n")
         M.terminal_success(output, kind=self.kind)
         M._validate_read_only_restart_output(output, restarts, result["finalized_height"])
         for changed in (output.replace(self.selector, M.TEST_NAME),
+                        output.replace("APS_N3_CADENCE_MS 4000", "APS_N3_CADENCE_MS 1000"),
                         output.replace(markers[-1], ""), output.replace(markers[-1], markers[0]),
                         output.replace("after_pid=215", "after_pid=214"),
                         output.replace("after_pid=215", "after_pid=115"),
@@ -615,10 +616,12 @@ class ColdOneCallEvidenceTests(unittest.TestCase):
             self.validate()
 
     def test_cold_outer_terminal_refuses_prepared_substitution(self):
-        log = f"running 1 test\ntest {M.COLD_ONE_CALL_TEST_NAME} ... APS cold_one_call completed: synthetic\nok\n"
+        log = (f"running 1 test\ntest {M.COLD_ONE_CALL_TEST_NAME} ... APS_N3_CADENCE_MS 4000\n"
+               "APS cold_one_call completed: synthetic\nok\n")
         log += "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
         M.terminal_success(log, kind="cold_one_call")
         for changed in (log.replace(M.COLD_ONE_CALL_TEST_NAME, M.TEST_NAME),
+                        log.replace("APS_N3_CADENCE_MS 4000", "APS_N3_CADENCE_MS 1000"),
                         log + "APS smoke completed: substituted\n", log + self.evidence["sdk-child-00-stdout.log"].decode()):
             with self.assertRaises(M.release_runner.RunnerError):
                 M.terminal_success(changed, kind="cold_one_call")
@@ -1339,8 +1342,9 @@ class DriverBoundaryTests(unittest.TestCase):
         self.assertEqual(validator[validator.index("--features") + 1], "test-network-private-settlement-route-control")
 
     def test_exact_terminal_and_discovery_reject_zero_ignored_skipped_or_duplicate(self) -> None:
-        good = f"running 1 test\ntest {M.TEST_NAME} ... APS smoke completed: synthetic fixture only\nok\n" + (
-            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n")
+        good = (f"running 1 test\ntest {M.TEST_NAME} ... APS_N3_CADENCE_MS 4000\n"
+                "APS smoke completed: synthetic fixture only\nok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n")
         M.terminal_success(good)
         for bad in (good.replace("1 passed", "0 passed"), good.replace("0 ignored", "1 ignored"),
                     good + "network skipped\n", good + good, good.replace("running 1", "running 0")):
@@ -1353,16 +1357,35 @@ class DriverBoundaryTests(unittest.TestCase):
 
     def test_terminal_accounting_keeps_exact_owners_with_interleaved_logs(self) -> None:
         for kind, name in (("smoke", M.TEST_NAME), ("happy_day", M.HAPPY_DAY_TEST_NAME)):
-            marker = f"APS {kind} completed: synthetic fixture only"
+            marker = f"APS_N3_CADENCE_MS 4000\nAPS {kind} completed: synthetic fixture only"
             summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             for terminal in (f"test {name} ... ok\n{marker}\n",
                              f"test {name} ... {{\"logger\":\"interleaved\"}}\n{marker}\nok\n"):
                 with self.subTest(kind=kind, terminal=terminal):
                     M.terminal_success("running 1 test\n" + terminal + summary, kind=kind)
 
+    def test_terminal_requires_one_exact_correctness_cadence_for_the_selected_test(self) -> None:
+        marker = "APS_N3_CADENCE_MS 4000\n"
+        header = "running 1 test\n"
+        owner = f"test {M.TEST_NAME} ... "
+        completion = "APS smoke completed: synthetic fixture only\n"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
+        good = header + owner + marker + completion + "ok\n" + summary
+        M.terminal_success(good)
+        for replacement in ("", marker * 2, marker.replace("4000", "1000"),
+                            marker + "APS_N3_CADENCE_MS 1000\n", marker.replace("4000", "04000"),
+                            "log: " + marker, marker.rstrip() + " extra\n", marker.replace(" ", "\t")):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(M.CampaignError, "cadence"):
+                M.terminal_success(good.replace(marker, replacement))
+        for misplaced in (header + marker + owner + completion + "ok\n" + summary,
+                          header + owner + completion + marker + "ok\n" + summary,
+                          header + owner + completion + "ok\n" + summary + marker):
+            with self.subTest(output=misplaced), self.assertRaisesRegex(M.CampaignError, "cadence"):
+                M.terminal_success(misplaced)
+
     def test_terminal_accounting_rejects_missing_foreign_duplicate_and_contradictory_owners(self) -> None:
         for kind, name in (("smoke", M.TEST_NAME), ("happy_day", M.HAPPY_DAY_TEST_NAME)):
-            marker = f"APS {kind} completed: synthetic fixture only\n"
+            marker = f"APS_N3_CADENCE_MS 4000\nAPS {kind} completed: synthetic fixture only\n"
             summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             good = f"running 1 test\ntest {name} ... " + marker + "ok\n" + summary
             attacks = {
@@ -1672,7 +1695,8 @@ class SerialCampaignTests(unittest.TestCase):
                 exit_code = 101
                 output = "running 1 test\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             else:
-                output = f"running 1 test\ntest {arguments[1]} ... APS {req['kind']} completed: synthetic test only\nok\n"
+                output = (f"running 1 test\ntest {arguments[1]} ... APS_N3_CADENCE_MS 4000\n"
+                          f"APS {req['kind']} completed: synthetic test only\nok\n")
                 output += "".join(
                     "TEST_NETWORK peer exited with status ExitStatus(unix_wait_status(" +
                     ("9" if req["run"] == self.bad_exit_run and index == 0 else "0") + "))\n"
@@ -1712,6 +1736,20 @@ class SerialCampaignTests(unittest.TestCase):
         receipt["worker_environment"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
         put(self.output / "build-validator.json", receipt)
         with self.assertRaisesRegex(M.CampaignError, "worker environment"):
+            M.validate_campaign(self.output, expected_commit=COMMIT, kind="registered_release_smoke")
+
+    def test_registered_smoke_rejects_rehashed_exploratory_cadence(self):
+        campaign = M.run_campaign(self.repo, self.output, self.target, COMMIT, kind="registered_release_smoke")
+        directory = self.output / "run-00"
+        output = M.read_bytes(directory / "stdout.log").replace(
+            b"APS_N3_CADENCE_MS 4000", b"APS_N3_CADENCE_MS 1000")
+        record = M.read_json(directory / "stdout.json")
+        record["log_sha256"] = M.sha(output)
+        campaign["runs"][0]["command_sha256"] = M.sha(M.canonical(record))
+        (directory / "stdout.log").write_bytes(output)
+        put(directory / "stdout.json", record)
+        put(self.output / "campaign.json", campaign)
+        with self.assertRaisesRegex(M.CampaignError, "cadence"):
             M.validate_campaign(self.output, expected_commit=COMMIT, kind="registered_release_smoke")
 
     def test_cold_campaign_ten_serial_runs_and_explicit_readonly_selection(self):

@@ -1,6 +1,9 @@
 //! Paid autonomous independent-bank acceptance using the shared real-root harness.
 use eyre::{Result, ensure, eyre};
 use iroha_data_model::sumeragi_amx::AmxOutcomeV1;
+#[cfg(unix)]
+#[path = "native_amx_network/crashes.rs"]
+mod crashes;
 #[path = "support/native_amx_harness.rs"]
 #[expect(
     dead_code,

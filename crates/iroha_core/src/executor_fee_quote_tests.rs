@@ -40,13 +40,19 @@ fn successful_claim_fee_exemption_uses_exact_account_identity() {
     let (_, mut nexus, _, payload) = multi_component_fee_quote_fixture();
     let authority = payload.authority;
     let (other_authority, _) = gen_account_in("fee_quote_other");
-    assert!(!successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(!successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     nexus
         .fees
         .successful_claim_fee_exempt_authorities
         .try_insert(authority.clone())
         .expect("fixture fee exemption");
-    assert!(successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     assert!(!successful_claim_fee_authority_allowed(
         &nexus.fees,
         &other_authority
@@ -119,7 +125,10 @@ fn original_claim_metadata_refusal_defers_fee_quote_and_retries_exact_payload() 
     // Otherwise an earlier root-scope decode refusal could mask an erased claim refusal.
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -205,7 +214,10 @@ fn original_claim_alias_refusal_after_metadata_defers_fee_quote_and_retries() {
     let metadata_prefix = minimum_prefix(false);
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, metadata_prefix, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -514,9 +526,8 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
     assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
 }
 
-/// The fee bound and the fee quote of a proof-bearing transaction follow the verification
-/// gas schedule of the committed ZK validity policy the quoting view holds: not the protocol
-/// default, and not a schedule the node installed.
+/// The proof uses the committed ZK gas schedule. Both quotes also charge the
+/// authority's first controller write independently of the proof schedule.
 #[test]
 fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     use iroha_data_model::{
@@ -534,8 +545,12 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
         .expect("a policy that differs in gas is valid");
     {
         let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
-        crate::state::set_parameter_cell_for_testing(&mut parameters, Parameter::Custom(policy.clone().into_custom_parameter()), world.sccp_committee_generations.allocation_budget())
-            .expect("valid fixture parameters");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Custom(policy.clone().into_custom_parameter()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("valid fixture parameters");
         parameters.commit();
     }
     let fixture = crate::zk::test_utils::native_framing_fixture_envelope(
@@ -589,7 +604,18 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
-    // The quote charges pipeline gas at three units per gas unit (the fixture rate).
+    // The authority has no record yet. Price its first write from the original
+    // key independently of the quote's controller-record simulation (§7.1).
+    assert!(
+        view.world()
+            .account_controller(&payload.authority)
+            .is_none()
+    );
+    let controller = iroha_data_model::account::AccountController::single(
+        iroha_test_samples::sample_account_key(&payload.authority).expect("fixture authority key"),
+    );
+    let record_gas = crate::gas::account_controller_record_gas(&controller);
+    assert!(record_gas > 0);
     let pipeline_gas_bound = |zk_gas: &ConfidentialGas| {
         let draft = quote_nexus_fee_admission_draft(
             view.world(),
@@ -597,7 +623,7 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             &pipeline,
             zk_gas,
             &payload,
-            &iroha_test_samples::sample_account_witness(&payload.authority),
+            &witness,
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture clock"),
@@ -614,17 +640,20 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             .max_bound
             .clone()
     };
+    // The fixture charges three units per gas unit. Only proof gas changes.
+    let policy_bound = pipeline_gas_bound(&committed);
+    let default_bound = pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS);
     assert_eq!(
-        pipeline_gas_bound(&committed),
-        Quantity::from(u128::from(gas_committed) * 3)
+        policy_bound,
+        Quantity::from(u128::from(gas_committed + record_gas) * 3)
     );
     assert_eq!(
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS),
-        Quantity::from(u128::from(gas_default) * 3)
+        default_bound,
+        Quantity::from(u128::from(gas_default + record_gas) * 3)
     );
-    assert_ne!(
-        pipeline_gas_bound(&committed),
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS)
+    assert_eq!(
+        policy_bound.checked_sub(&default_bound).unwrap(),
+        Quantity::from(u128::from(delta) * 3)
     );
 }
 /// A quote and the execution of the transaction it prices bill the same bytes, for a single-key

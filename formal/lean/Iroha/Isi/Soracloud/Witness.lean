@@ -52,7 +52,8 @@ def artifact : Artifact :=
 def state : State :=
   { env := env, seq := 4
     svc :=
-      { revisions := fun s v => if s = 7 ∧ v = 1 then some (bundle 1) else none
+      { taira := false, fixtureKey := 41
+        revisions := fun s v => if s = 7 ∧ v = 1 then some (bundle 1) else none
         deployments := [deployment], events := []
         runtime := fun s => if s = 7 then some runtimeRow else none
         entries := [], decryptions := fun _ _ => none, apps := fun _ => none, appEvents := []

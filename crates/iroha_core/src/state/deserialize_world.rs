@@ -9319,16 +9319,15 @@ fn decode_world_fields_for_chain(
         private_settlement_padding
             .try_committed_view()
             .is_ok_and(|rows| {
-                // The digest alone cannot reveal a class change. Every padding row
-                // present before this block must still be present byte-for-byte.
-                rows.undo()
-                    .iter()
-                    .all(|(key, prior)| prior.as_ref().is_none_or(|old| rows.get(key) == Some(old)))
-                    && super::private_settlement_padding::valid_padding_cut(
-                        runtime_selection.view().get(),
-                        &private_settlement_governance.view(),
-                        &rows,
-                    )
+                private_settlement_governance
+                    .try_committed_view()
+                    .is_ok_and(|governance| {
+                        super::private_settlement_padding::valid_padding_transition(
+                            runtime_selection.view().get(),
+                            &governance,
+                            &rows,
+                        )
+                    })
             }),
         super::private_settlement_padding::valid_padding_cut(
             runtime_selection.block_and_revert().get(),
@@ -13915,6 +13914,39 @@ mod decode_tests {
         }
         world.block().commit();
         restore(&world).expect("identical retained rows across both cuts");
+        // None of these public fields is repeated in a revision row. Repair
+        // only the current value so the substituted predecessor stands alone.
+        let original = world
+            .private_settlement_governance
+            .view()
+            .get(&plan.key)
+            .unwrap()
+            .clone();
+        let mut other_route = original.clone();
+        other_route.route.lane_incarnation = Hash::new(b"other route");
+        let mut other_pool = original.clone();
+        other_pool.pool_id = iroha_data_model::privacy::PrivacyPoolIdV1::new([0xA7; 32]);
+        let mut other_asset = original.clone();
+        other_asset.asset_binding_commitment = Hash::new(b"other asset");
+        for substituted in [other_route, other_pool, other_asset] {
+            assert_ne!(substituted, original);
+            substituted.validate_public_lineage().unwrap();
+            assert_eq!(substituted.current_public_revision(), row.governance);
+            for projection in [substituted, original.clone()] {
+                let mut block = world.block();
+                block
+                    .private_settlement_governance
+                    .insert(plan.key, projection);
+                block.commit();
+            }
+            let error = restore(&world).err().expect("substituted undo binding");
+            assert!(
+                error.to_string().contains("padding revisions differ"),
+                "{error}"
+            );
+            world.block().commit();
+            restore(&world).expect("original binding at both cuts");
+        }
         let mut block = world.block();
         block.private_settlement_padding.remove(key);
         block.commit();

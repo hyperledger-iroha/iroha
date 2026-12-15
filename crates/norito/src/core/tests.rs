@@ -128,15 +128,45 @@ fn encoder_sink_paths_produce_identical_bytes() {
     serialize_to_buffer(&value, &mut buffered).expect("serialize through buffer sink");
     let mut erased = Vec::new();
     serialize_to_writer(&value, &mut erased).expect("serialize through erased writer sink");
-    let mut byte_sink = ByteSink::with_headroom(8, 0);
+    let mut byte_sink = ByteSink::with_headroom(8, Header::SIZE);
     let mut encoder = Encoder::for_byte_sink(&mut byte_sink);
     value
         .serialize(&mut encoder)
-        .expect("serialize through checksum sink");
-    let checksummed = byte_sink.into_inner();
+        .expect("serialize after reserved header");
     assert_eq!(buffered, value.to_le_bytes());
     assert_eq!(erased, buffered);
-    assert_eq!(checksummed, buffered);
+    assert_eq!(byte_sink.payload(), buffered);
+    assert_eq!(byte_sink.checksum(), crc64(&buffered));
+    assert_eq!(&byte_sink.into_inner()[..Header::SIZE], &[0; Header::SIZE]);
+}
+
+#[test]
+fn slices_and_streams_enforce_the_same_varint_boundaries() {
+    for value in [0, 127, 128, (1 << 63) - 1, 1 << 63, u64::MAX] {
+        let mut bytes = Vec::new();
+        write_varint_len_to_vec(&mut bytes, value);
+        let length = bytes.len();
+        assert_eq!(length, varint_encoded_len(value));
+        bytes.push(42);
+        assert_eq!(decode_varint_from_slice(&bytes).unwrap(), (value, length));
+        let mut reader = stream::DigestingReader::new(bytes.as_slice(), bytes.len(), crc64(&bytes));
+        assert_eq!(reader.read_prefix(true).unwrap(), value);
+        assert_eq!(reader.available(), 1);
+    }
+    for last in [0, 2, 0x7f, 0x80, 0xff] {
+        let mut bytes = [0x80; 11];
+        bytes[9] = last;
+        assert!(matches!(
+            decode_varint_from_slice(&bytes),
+            Err(Error::LengthMismatch)
+        ));
+        let mut reader = stream::DigestingReader::new(bytes.as_slice(), bytes.len(), crc64(&bytes));
+        assert!(matches!(
+            reader.read_prefix(true),
+            Err(Error::LengthMismatch)
+        ));
+        assert_eq!(reader.available(), 1);
+    }
 }
 #[test]
 fn encoder_erased_sink_propagates_write_errors() {

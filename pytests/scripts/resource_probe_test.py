@@ -137,6 +137,84 @@ def regular(request):
     return response()
 
 
+BUSY_HEADER = b'X-Iroha-Reject-Code: status_state_busy\r\n'
+BUSY_STATUS = response(b'{}', b'application/json; charset=utf-8', BUSY_HEADER, b'503 Service Unavailable')
+
+
+def test_status_state_busy_reacquires_only_the_refused_peer_inside_the_original_bracket():
+    attempts = 0
+
+    def responder(request):
+        nonlocal attempts
+        if request.startswith(b'GET /peer2/status '):
+            attempts += 1
+            if attempts <= 2:
+                return BUSY_STATUS
+        return regular(request)
+
+    reader = Reader()
+    with server(responder) as (url, requests):
+        result = probe.Probe(targets(url, reader=reader), POLICY).collect(2)
+        assert [r.split()[1].decode() for r in requests] == [
+            f'/peer{i}/{route}' for i in range(4)
+            for route in (['status'] * (3 if i == 2 else 1) + ['metrics'])]
+    assert reader.counts == {pid: 3 for pid in range(100, 104)}
+    assert result.available and result.queue_size_sum == 28
+    successful = requests[:4] + requests[6:]
+    assert result.wire_bytes == 2 * len(BUSY_STATUS) + sum(len(regular(r)) for r in successful)
+    assert all(peer.status.raw_body == b'{"queue_size":7}' for peer in result.peers)
+
+
+@pytest.mark.parametrize('reply', [
+    response(status=b'503 Service Unavailable'),
+    response(status=b'503 Service Unavailable', headers=BUSY_HEADER * 2),
+    response(status=b'503 Service Unavailable', headers=BUSY_HEADER.replace(b'busy', b'busy, status_state_busy')),
+    response(status=b'503 Service Unavailable', headers=BUSY_HEADER.replace(b'state_busy', b'deadline_elapsed')),
+    response(status=b'429 Too Many Requests', headers=BUSY_HEADER),
+    BUSY_STATUS[:-1],
+])
+def test_status_busy_reacquisition_requires_exact_framed_refusal(reply):
+    with server(reply) as (url, requests):
+        with pytest.raises(probe.ProbeError):
+            probe.Probe(targets(url), POLICY).collect(1)
+        assert len(requests) == 1
+
+
+def test_status_busy_never_retries_metrics():
+    with server(lambda r: BUSY_STATUS if b'/metrics ' in r else regular(r)) as (url, requests):
+        with pytest.raises(probe.ProbeError, match='http_status_invalid'):
+            probe.Probe(targets(url), POLICY).collect(1)
+        assert len(requests) == 2
+
+
+def test_status_busy_does_not_retry_a_credential_echo():
+    with server(response(b'echo-fixture', headers=BUSY_HEADER, status=b'503 Busy')) as (url, requests):
+        endpoint = probe.Endpoint.parse(url, (('Authorization', 'Bearer echo-fixture'),))
+        with pytest.raises(probe.ProbeError, match='response_contains_credentials'):
+            probe._fresh_status(endpoint, probe._Deadline(1), POLICY)
+        assert len(requests) == 1
+
+
+def test_status_busy_preserves_original_deadline_and_wire_limit(monkeypatch):
+    with server(BUSY_STATUS) as (url, requests):
+        with pytest.raises(probe.ProbeError, match='deadline_exceeded'):
+            probe.Probe(targets(url), POLICY).collect(.075)
+        assert requests
+    monkeypatch.setattr(probe, 'MAX_PROBE_WIRE_BYTES', len(BUSY_STATUS))
+    with server(BUSY_STATUS) as (url, requests):
+        with pytest.raises(probe.ProbeError, match='probe_size_exceeded'):
+            probe.Probe(targets(url), POLICY).collect(2)
+        assert len(requests) == 2
+
+
+def test_status_busy_exhaustion_never_returns_a_partial_capture(monkeypatch):
+    monkeypatch.setattr(probe, 'MAX_STATUS_ATTEMPTS', 3)
+    with server(BUSY_STATUS) as (url, requests):
+        with pytest.raises(probe.ProbeError, match='status_state_busy'):
+            probe.Probe(targets(url), POLICY).collect(2)
+        assert len(requests) == 3
+
+
 def test_complete_fixed_peer_observation_retains_raw_replay_and_checked_aggregates():
     with server(regular) as (url, requests):
         reader = Reader()

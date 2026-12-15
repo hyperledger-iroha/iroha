@@ -1,4 +1,4 @@
-//! JNI admission of complete canonical account controllers through the Rust model owner.
+//! JNI validation of canonical account IDs and admission of controller keys through the Rust model.
 
 use super::{catch_unwind_to_java, read_java_byte_array_bounded, throw_java_illegal_state};
 use iroha_data_model::account::{
@@ -112,7 +112,7 @@ fn throw_address_error(env: &mut jni::Env<'_>, original: AddressAdmissionError) 
     }
 }
 
-/// Validate every controller key and policy and return the exact admitted canonical bytes.
+/// Validate the fixed-size account ID and return its exact bytes. Key admission is separate.
 ///
 /// # Safety
 /// The JVM must provide the native environment and a valid byte-array handle for this call.
@@ -214,17 +214,17 @@ mod tests {
             iroha_crypto::KeyPair::try_from_seed(vec![0x42; 32], iroha_crypto::Algorithm::Ed25519)
                 .expect("Ed25519 seed");
         let (_, key) = pair.public_key().to_bytes();
-        admit_public_key(1, &key).unwrap();
+        admit_public_key(1, key).unwrap();
         assert_eq!(
-            admit_public_key(256, &key).unwrap_err().code(),
+            admit_public_key(256, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(-1, &key).unwrap_err().code(),
+            admit_public_key(-1, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(255, &key).unwrap_err().code(),
+            admit_public_key(255, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
@@ -235,26 +235,26 @@ mod tests {
     }
 
     #[test]
-    fn address_jni_classifies_original_capability_unknown_curve_and_bad_material_separately() {
-        use iroha_crypto::{Algorithm, CryptoOperation};
-        for &algorithm in Algorithm::ALL {
-            let Err(expected) = algorithm.require_implementation(CryptoOperation::ParsePublicKey)
-            else {
-                continue;
-            };
-            let curve = iroha_data_model::account::curve::CurveId::from_algorithm(algorithm);
-            let mut bytes = vec![2, 0, curve.as_u8(), 48];
-            bytes.extend_from_slice(&[1; 48]);
-            let error = validate_canonical_address(&bytes).unwrap_err();
-            assert_eq!(error.code(), "ERR_UNSUPPORTED_IMPLEMENTATION");
-            assert_eq!(error.capability(), Some(expected));
-        }
-        let unknown = validate_canonical_address(&[2, 0, 255, 1, 1]).unwrap_err();
+    fn address_jni_separates_commitment_parsing_from_key_admission() {
+        // The digest is opaque and an unassigned nonzero curve is valid in an ID.
+        let mut id = [0; iroha_data_model::account::commitment::ACCOUNT_ID_LEN];
+        id[0] = 0x04;
+        assert_eq!(
+            validate_canonical_address(&id).unwrap_err().code(),
+            "ERR_INVALID_CURVE_BYTE"
+        );
+        id[1] = 255;
+        validate_canonical_address(&id).unwrap();
+        assert_eq!(
+            validate_canonical_address(&[2, 0, 255, 1, 1])
+                .unwrap_err()
+                .code(),
+            "ERR_INVALID_NORM_VERSION"
+        );
+        let unknown = admit_public_key(255, &[1]).unwrap_err();
         assert_eq!(unknown.code(), "ERR_UNKNOWN_CURVE");
         assert!(unknown.capability().is_none());
-        let mut bad = vec![2, 0, 1, 32];
-        bad.extend_from_slice(&[0; 32]);
-        let error = validate_canonical_address(&bad).unwrap_err();
+        let error = admit_public_key(1, &[0; 32]).unwrap_err();
         assert_eq!(error.code(), "ERR_INVALID_PUBLIC_KEY");
         assert!(error.capability().is_none());
         assert_eq!(
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn full_controller_fixture_is_accepted_without_byte_normalization() {
+    fn multisig_id_fixture_is_accepted_without_byte_normalization() {
         let fixture: norito::json::Value = norito::json::from_str(include_str!(
             "../../../../fixtures/account/multisig_wire_v1.json"
         ))
@@ -296,7 +296,27 @@ mod tests {
             vectors.push((curve, vec![0xff; if curve < 13 { 64 } else { 128 }]));
         }
         assert_eq!(vectors.len(), 12);
+        vectors.extend([
+            (16, vec![0; iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES]),
+            (17, vec![0; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES]),
+        ]);
+        for &algorithm in iroha_crypto::Algorithm::ALL {
+            let curve = CurveId::from_algorithm(algorithm).as_u8();
+            assert!(vectors.iter().any(|(id, _)| *id == curve), "{algorithm}");
+        }
         for (curve, key) in vectors {
+            let algorithm = CurveId::try_from(curve).unwrap().try_algorithm().unwrap();
+            let error = admit_public_key(i32::from(curve), &key).unwrap_err();
+            if let Err(expected) =
+                algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
+            {
+                assert_eq!(error.code(), "ERR_UNSUPPORTED_IMPLEMENTATION");
+                assert_eq!(error.capability(), Some(expected));
+            } else {
+                assert_eq!(error.code(), "ERR_INVALID_PUBLIC_KEY", "curve {curve}");
+                assert!(error.capability().is_none());
+            }
+            // Retired embedded-key addresses fail at the header even for a known curve.
             let mut encoded = vec![2, if key.len() <= 255 { 0 } else { 2 }, curve];
             if key.len() <= 255 {
                 encoded.push(u8::try_from(key.len()).unwrap());
@@ -304,8 +324,9 @@ mod tests {
                 encoded.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
             }
             encoded.extend_from_slice(&key);
-            assert!(
-                validate_canonical_address(&encoded).is_err(),
+            assert_eq!(
+                validate_canonical_address(&encoded).unwrap_err().code(),
+                "ERR_INVALID_NORM_VERSION",
                 "curve {curve}"
             );
         }

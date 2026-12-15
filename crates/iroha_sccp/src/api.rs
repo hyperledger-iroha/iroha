@@ -591,11 +591,12 @@ pub struct SccpCapabilitiesV1 {
     /// Current committed generation and deadline, absent before initialization.
     #[norito(required)]
     pub current_generation: Option<SccpCurrentGenerationV1>,
-    /// Sum of the `f + 1` smallest actual per-member maximum penalties in the
-    /// current generation. Each penalty rounds toward zero at its exposure's
-    /// canonical scale; an already-recorded generation/member offence contributes
-    /// zero additional seizure. Absent only before SCCP initialization; unavailable or
-    /// inconsistent original member custody makes the whole request unavailable.
+    /// Sum of the `f + 1` smallest maximum penalties in the current generation.
+    /// Apply `max_slash_bps` to each validator's remaining eligible exposure
+    /// and round down to 0.000000001 XOR before ranking and summing. A recorded
+    /// offence for that generation and validator contributes zero, even while
+    /// the penalty is pending. Absent only before SCCP initialization. Missing
+    /// or inconsistent original member custody makes the request unavailable.
     #[norito(required)]
     pub coalition_slashable_floor: Option<iroha_crypto::numeric::Quantity>,
     /// Current committed liability clock.

@@ -265,6 +265,58 @@ fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
 }
 
 #[test]
+fn replacement_read_bound_counts_frames_without_inputs_and_rotates_by_height() {
+    let (_, mut lanes, mut policy) = inputs();
+    policy.max_merge_blocks = 8;
+    let mut sibling = lanes.lanes[0].clone();
+    sibling.lane = LaneId::new(3);
+    sibling.incarnation = [10; 32];
+    lanes.lanes.push(sibling);
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let mut next = state.world.block();
+    *next.sumeragi_lanes.get_mut() = lanes;
+    next.commit();
+    let source = Source {
+        tip: 16,
+        wait_error: false,
+        read_error: false,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::Other,
+    };
+    let view = state.view();
+    for (height, round, expected) in [
+        (3, 0, vec![(2, 8), (3, 8)]),
+        (3, 1, vec![(3, 4)]),
+        (3, 2, vec![(3, 2)]),
+        (3, 3, vec![(3, 1)]),
+        (4, u64::MAX, vec![(2, 1)]),
+    ] {
+        let mut request = ProposalReadScope::for_build(round);
+        let selected = propose(&view, &source, height, &mut request).unwrap();
+        assert_eq!(selected.transactions, 0);
+        assert_eq!(
+            selected
+                .merges
+                .iter()
+                .map(|range| (range.lane.as_u32(), range.to))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn final_representable_lane_height_can_be_merged_only_once() {
     let (mut merge, mut lanes, policy) = inputs();
     merge.from = u64::MAX;

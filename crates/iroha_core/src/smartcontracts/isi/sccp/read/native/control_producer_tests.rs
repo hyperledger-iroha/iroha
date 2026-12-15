@@ -197,6 +197,8 @@ fn paid(
 
 #[test]
 fn native_control_binds_component_cause_paid_rollback_and_current_fields_to_original_x() {
+    // Keep constructor retirements out of both exact proof balance measurements.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let (chain, cause) = control_chain(false);
     let stop = AtomicBool::new(false);
     let view = chain.state().view();
@@ -519,6 +521,8 @@ fn native_control_capacity_preserves_original_wait_retry_and_unwind_custody() {
 
 #[test]
 fn native_control_selects_its_own_genuine_branch_with_same_instance_and_control_root() {
+    // Pin both fixtures before measuring the original branch's proof refunds.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let (chain, _) = control_chain(false);
     let (other, _) = control_chain(true);
     assert_eq!(chain.genesis().hash(), other.genesis().hash());

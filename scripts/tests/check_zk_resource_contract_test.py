@@ -1394,6 +1394,40 @@ def test_a_value_bound_into_state_but_compared_nowhere_is_recorded_unenforced() 
     assert_fails(edited(observation_gone), "private_settlement.rs no longer contains")
 
 
+def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
+    """The checkpoint and worst-case traversal belong to the same game profile."""
+    groups = CONTRACT["completeness"]["excluded"]
+    game, = (
+        group for group in groups
+        if any("RACE_MAX_TICKS_V1" in file["symbols"] for file in group.get("files", []))
+    )
+    limits = {file["path"]: file["exprs"] for file in game["files"]}
+    assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
+        "512 * 1024"
+    )
+    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+    )
+
+
+def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
+    """The archive derives its maximum quorum from the same f as the validator set."""
+    topology = "crates/iroha_model_base/src/topology.rs"
+    archive = "crates/iroha_core/src/sumeragi/finality/pq/archive.rs"
+    entries = {
+        (file["path"], symbol): file
+        for group in CONTRACT["completeness"]["excluded"]
+        for file in group.get("files", [group])
+        for symbol in file["symbols"]
+    }
+    faults = entries[topology, "MAX_FAULTS_PER_HEIGHT"]
+    assert set(faults["term_of"]["MAX_FAULTS_PER_HEIGHT"]) == {
+        f"{topology}: MAX_VALIDATORS_PER_HEIGHT",
+        f"{archive}: MAX_QUORUM",
+    }
+    assert entries[archive, "MAX_QUORUM"]["exprs"]["MAX_QUORUM"] == "2 * MAX_FAULTS_PER_HEIGHT + 1"
+
+
 def test_every_limit_in_an_owner_file_is_listed_or_excluded() -> None:
     """The inventory cannot silently omit a limit an owner file or directory defines."""
     section = CONTRACT["completeness"]
@@ -5029,7 +5063,7 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "crates/iroha_data_model/src/nexus/runtime_catalog.rs: MAX_NEXUS_RUNTIME_CATALOG_BYTES",
     ]
     # This imported term has a dedicated fixed-geometry classification. Pin its
-    # exact owner, expressions, consumer and reason instead of relabelling it.
+    # exact owner, expressions, consumers and reason instead of relabelling it.
     geometry_term = ("crates/iroha_model_base/src/topology.rs", "MAX_FAULTS_PER_HEIGHT")
     geometry_holder, geometry_reason = holders[geometry_term]
     assert geometry_holder["symbols"] == ["MAX_FAULTS_PER_HEIGHT", "MAX_VALIDATORS_PER_HEIGHT"]
@@ -5039,16 +5073,16 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     }
     assert geometry_holder["term_of"] == {
         "MAX_FAULTS_PER_HEIGHT": [
-            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT"
+            "crates/iroha_core/src/sumeragi/finality/pq/archive.rs: MAX_QUORUM",
+            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT",
         ]
     }
     assert excluded_terms[geometry_term] == geometry_holder["term_of"]["MAX_FAULTS_PER_HEIGHT"]
     assert geometry_reason == (
-        "Committee geometry is a fixed protocol admission structure: exactly 3f + 1 "
-        "validators for 1 <= f <= 10. These unchanged constants moved to the "
-        "model-base topology owner. The exact geometry is distinct from the larger "
-        "generic frame-sizing ceiling transport.max_committee_size; neither is a "
-        "local tuning knob."
+        "Committee geometry fixes 3f + 1 validators for 1 <= f <= 10. The PQ archive "
+        "derives a ceiling of 2f + 1 votes at the largest committee size. Verification "
+        "still requires exactly the actual committee's quorum. The separate "
+        "transport.max_committee_size sizes generic frames."
     )
     # The fixed BLS key width in the query committee's allocation geometry is pinned the same way.
     bls_term = ("crates/iroha_crypto/src/signature/bls/consensus.rs", "PUBLIC_KEY_LEN")
@@ -5067,9 +5101,31 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
     assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
     assert holders[swap_depth][1].startswith("Shape and range constants of the private-swap family")
+    # SCCP subtracts the committee pin margin from the maximum outbound lifetime.
+    params = "crates/iroha_data_model/src/sccp/params.rs"
+    pin_margin = (params, "SCCP_PIN_MARGIN_MS_V1")
+    assert excluded_terms[pin_margin] == [f"{params}: SCCP_MAX_OUTBOUND_TTL_MS_V1"]
+    assert holders[pin_margin][0]["exprs"][pin_margin[1]] == "86_400_000"
+    assert holders[pin_margin][1].startswith("SCCP protocol time windows and the fixed exempt-quota value")
+    # The sample count and row size bound the witness bundle, which in turn bounds Torii ingress.
+    witness = "crates/sorafs_node/src/por/witness.rs"
+    bundle = f"{witness}: POR_WITNESSES_MAX_BYTES_V1"
+    por_terms = {
+        ("crates/sorafs_manifest/src/por.rs", "POR_PROOF_MAX_SAMPLES_V1"): ("500", bundle),
+        (witness, "POR_WITNESS_ROW_MAX_BYTES_V1"): ("18 * 1024", bundle),
+        (witness, "POR_WITNESSES_MAX_BYTES_V1"): (
+            "(POR_WITNESS_ROW_MAX_BYTES_V1 + 1) * POR_PROOF_MAX_SAMPLES_V1 - 1",
+            "crates/iroha_torii/src/routing.rs: POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1",
+        ),
+    }
+    for key, (expression, consumer) in por_terms.items():
+        holder, reason = holders[key]
+        assert excluded_terms[key] == [consumer]
+        assert holder["exprs"][key[1]] == expression
+        assert reason.startswith("The SoraFS services of Torii")
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term, swap_depth):
+        if key not in (geometry_term, bls_term, swap_depth, pin_margin) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.

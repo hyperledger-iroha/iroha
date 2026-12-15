@@ -71,7 +71,10 @@ source-bound process observations, not remote Byzantine transport proofs.
 After all peers stop, the existing read-only Kura owner loads both original canonical
 frames. A fresh independent verifier rechecks their certificates, original transaction
 identities, decision contexts and opposite execution outcomes. All four processes then
-restart from the same stores. New SDK/journal/inbox instances recover the original
+restart from the same stores. Each restarted validator must sign a fresh
+challenge over its current tip. The fixture verifies that decision against
+the validator's previously authenticated prefix and checks the exact signed
+payment and fee again. New SDK/journal/inbox instances recover the original
 success and rejected identity, preserve the complete metadata, and refuse a second
 customer credit. The final height stays three, with no successor or unrelated traffic.
 Network awaits, including the intermediate shutdown and process-ID lookup, use one
@@ -105,6 +108,9 @@ gateway's carrier may be unresolved or included at height two or three. If
 included, it must carry the exact second signature and a fee-free replay
 of the original success. The insufficient-funds case verifies absence of
 both a settlement receipt and an allowance after each paid rejection.
+It watches every validator for at least three seconds per idle check.
+The last complete round may cross that minimum, subject to the same
+finite workflow observation budget for the whole check.
 
 The four-validator `native_payment_network::full_return::` cases exercise a
 250,000-unit full return and a 150,000-unit partial return on separate networks.

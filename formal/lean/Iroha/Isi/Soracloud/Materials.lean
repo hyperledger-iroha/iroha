@@ -62,7 +62,7 @@ def config (a : AccountId) (x : Args) : Prog State Unit := do
 def secret (a : AccountId) (x : Args) : Prog State Unit := do
   let w ← view
   require (serviceOp w a x.service .secret) .unauthorized
-  require (x.value.isNone || x.encryption.supported) .policy
+  require (x.value.isNone || x.encryption.supported w.fam.svc.taira) .policy
   require (x.signed a) .verification
   let n ← expect w.fam.next .policy
   let d ← expect (w.fam.deployment x.service) .notFound
@@ -84,7 +84,7 @@ def ConfigStep (a : AccountId) (x : Args) (w w' : W) : Prop :=
 
 def SecretStep (a : AccountId) (x : Args) (w w' : W) : Prop :=
   serviceOp w a x.service .secret = true ∧
-  (x.value.isNone = true ∨ x.encryption.supported = true) ∧ x.signed a = true ∧
+  (x.value.isNone = true ∨ x.encryption.supported w.fam.svc.taira = true) ∧ x.signed a = true ∧
   ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ b, w.fam.activeBundle d = some b ∧ ∃ g, addMax maxU64 d.secretGen 1 = some g ∧
   (x.value.isSome = true ∨ (mapGet d.secrets x.name).isSome = true) ∧
@@ -183,7 +183,7 @@ theorem authority {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
   ⟨((ok ..).1 h).1, ((ok ..).1 h).2.2.1⟩
 /-- Only a supported envelope is stored, and the secret generation advances by one. -/
 theorem advance {a x v} {w w' : W} (h : (exec a x v).run w = .ok ((), w')) :
-    x.encryption.supported = true ∧ ∃ d d', w.fam.deployment x.service = some d ∧
+    x.encryption.supported w.fam.svc.taira = true ∧ ∃ d d', w.fam.deployment x.service = some d ∧
       w'.fam.deployment d.service = some d' ∧ d'.secretGen = d.secretGen + 1 ∧
       w'.fam.seq = w.fam.seq + 1 := by
   have hs := (ok ..).1 h

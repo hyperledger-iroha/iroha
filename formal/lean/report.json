@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3735,
+  "proved": 3751,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -24302,6 +24302,7 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<",
     "crates/iroha_sccp/src/light_client/proof.rs::pub fn rotation_installation(",
+    "crates/iroha_sccp/src/light_client/proof.rs::pub fn matches_handoff(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_rotation_selected(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire("
    ],
@@ -24333,7 +24334,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Rotation.authenticated",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    have s := w.fam;\n    s.selected = true ∧\n      s.globalParent = true ∧\n        s.anchor p.x.height p.witnessPath = some (s.result p.x p.body) ∧\n          s.generation (p.x.generation + 1) = some (Iroha.Isi.Governance.Sccp.Rotation.successor p.x) ∧\n            ∃ d i,\n              s.route p.key = some d ∧\n                Iroha.Isi.Governance.Sccp.Rotation.allowed s p d = true ∧\n                  Iroha.Isi.Governance.Sccp.Rotation.source s p = some i ∧\n                    i.emitter = d.rev.deployment ∧\n                      i.checkpoint = s.checkpoint p.x ∧\n                        i.pin = Iroha.Isi.Governance.Sccp.Rotation.boundPin p.x i.sourceTime ∧\n                          i.sourceTime ≤ i.pin.deadline ∧\n                            w'.fam.proven p.key = some ((s.client p.key.fst).revision, i.pin)",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    have s := w.fam;\n    s.selected = true ∧\n      s.globalParent = true ∧\n        s.anchor p.x.height p.witnessPath = some (s.result p.x p.body) ∧\n          s.generation (p.x.generation + 1) = some (Iroha.Isi.Governance.Sccp.Rotation.successor p.x) ∧\n            ∃ d i,\n              s.route p.key = some d ∧\n                Iroha.Isi.Governance.Sccp.Rotation.allowed s p d = true ∧\n                  Iroha.Isi.Governance.Sccp.Rotation.source s p = some i ∧\n                    i.emitter = d.rev.deployment ∧\n                      i.checkpoint = s.checkpoint p.x ∧\n                        i.pin = Iroha.Isi.Governance.Sccp.Rotation.boundPin p.x i.sourceTime ∧\n                          i.sourceTime ≤ i.pin.deadline ∧\n                            (p.x.generation = (Iroha.Isi.Governance.Sccp.Rotation.previous s p.key d).generation →\n                                p.x.root = (Iroha.Isi.Governance.Sccp.Rotation.previous s p.key d).root ∧\n                                  i.sourceTime ≤ (Iroha.Isi.Governance.Sccp.Rotation.previous s p.key d).deadline) ∧\n                              w'.fam.proven p.key = some ((s.client p.key.fst).revision, i.pin)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24444,7 +24445,7 @@
      "id": "Iroha.Isi.Identity.ActivatePolicy.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivatePolicy.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.policies.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (!p.active, Iroha.Err.policy),\n              (p.phoneOk w.fam, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                  accounts := __src.accounts, programs := __src.programs,\n                  policies :=\n                    w.fam.policies.put id\n                      { id := p.id, phoneKind := p.phoneKind, retailRule := p.retailRule, owner := p.owner,\n                        e164 := p.e164, program := p.program, attestor := p.attestor, active := true, note := p.note },\n                  claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivatePolicy.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.policies.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (!p.active, Iroha.Err.policy),\n              (p.phoneOk w.fam, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n                  phoneProgram := __src.phoneProgram, accounts := __src.accounts, programs := __src.programs,\n                  policies :=\n                    w.fam.policies.put id\n                      { id := p.id, phoneKind := p.phoneKind, retailRule := p.retailRule, owner := p.owner,\n                        e164 := p.e164, program := p.program, attestor := p.attestor, active := true, note := p.note },\n                  claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24510,14 +24511,17 @@
    "kind": "Identity",
    "model": "Iroha.Isi.Identity.ActivateProgram.exec",
    "rust": [
-    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::ActivateRamLfeProgramPolicy"
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::ActivateRamLfeProgramPolicy",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub fn validate_program_policy_for_chain(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn taira_bfv_parameter_digests("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Identity.ActivateProgram.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivateProgram.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (p.active == !true, Iroha.Err.policy),\n              (p.valid, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                  accounts := __src.accounts,\n                  programs :=\n                    w.fam.programs.put id\n                      { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                        commitmentBackend := p.commitmentBackend, commitment := p.commitment, resolver := p.resolver,\n                        opener := p.opener, active := true, note := p.note },\n                  policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.ActivateProgram.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (p.active == !true, Iroha.Err.policy),\n              (p.validForChain w.fam.isTaira, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n                  phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                  programs :=\n                    w.fam.programs.put id\n                      { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                        commitmentBackend := p.commitmentBackend, commitment := p.commitment,\n                        publicParameters := p.publicParameters, resolver := p.resolver, opener := p.opener,\n                        active := true, note := p.note },\n                  policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24542,7 +24546,20 @@
      "id": "Iroha.Isi.Identity.ActivateProgram.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {id : Nat} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.ActivateProgram.exec a id).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        p.owner = a ∧\n          p.active = false ∧\n            w'.fam.programs.get id =\n              some\n                { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                  commitmentBackend := p.commitmentBackend, commitment := p.commitment, resolver := p.resolver,\n                  opener := p.opener, active := true, note := p.note }",
+     "title": "∀ {a : Iroha.AccountId} {id : Nat} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.ActivateProgram.exec a id).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        p.owner = a ∧\n          p.active = false ∧\n            w'.fam.programs.get id =\n              some\n                { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                  commitmentBackend := p.commitmentBackend, commitment := p.commitment,\n                  publicParameters := p.publicParameters, resolver := p.resolver, opener := p.opener, active := true,\n                  note := p.note }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Identity.ActivateProgram.sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {id : Nat} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.ActivateProgram.exec a id).run w = Except.ok ((), w') →\n    ∃ p, w.fam.programs.get id = some p ∧ p.Admitted w.fam.isTaira",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24575,7 +24592,10 @@
     "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn evict_expired_identifier_binding(",
     "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_program_receipt(",
     "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_phone_retail_canonicality(",
-    "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_output_opening("
+    "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_output_opening(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub(crate) fn validate_program_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_production_support("
    ],
    "obligations": [
     {
@@ -24669,6 +24689,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Identity.ClaimId.production",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {C : Iroha.Isi.Identity.Crypto} {a b : Iroha.AccountId} {r : Iroha.Isi.Identity.Receipt}\n  {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.ClaimId.exec C a b r).run w = Except.ok ((), w') →\n    ∃ p g,\n      w.fam.policies.get r.policy = some p ∧\n        w.fam.programs.get p.program = some g ∧ g.backend = Iroha.Isi.Identity.Backend.hkdf ∧ g.valid = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Identity.ClaimId.squatted_counterexample",
      "kind": "property",
      "status": "proved",
@@ -24707,7 +24740,7 @@
      "id": "Iroha.Isi.Identity.DeactivateProgram.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.DeactivateProgram.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (p.active == !false, Iroha.Err.policy), (true, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                  accounts := __src.accounts,\n                  programs :=\n                    w.fam.programs.put id\n                      { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                        commitmentBackend := p.commitmentBackend, commitment := p.commitment, resolver := p.resolver,\n                        opener := p.opener, active := false, note := p.note },\n                  policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (id : Nat) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.DeactivateProgram.exec a id).run w = Except.ok ((), w') ↔\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        Iroha.Isi.Nexus.Guards.hold\n            [(a == p.owner, Iroha.Err.unauthorized), (p.active == !false, Iroha.Err.policy), (true, Iroha.Err.policy)] ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                have __src := w.fam;\n                { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n                  phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                  programs :=\n                    w.fam.programs.put id\n                      { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                        commitmentBackend := p.commitmentBackend, commitment := p.commitment,\n                        publicParameters := p.publicParameters, resolver := p.resolver, opener := p.opener,\n                        active := false, note := p.note },\n                  policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24730,7 +24763,7 @@
      "id": "Iroha.Isi.Identity.DeactivateProgram.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {id : Nat} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.DeactivateProgram.exec a id).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        p.owner = a ∧\n          p.active = true ∧\n            w'.fam.programs.get id =\n              some\n                { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                  commitmentBackend := p.commitmentBackend, commitment := p.commitment, resolver := p.resolver,\n                  opener := p.opener, active := false, note := p.note }",
+     "title": "∀ {a : Iroha.AccountId} {id : Nat} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.DeactivateProgram.exec a id).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.programs.get id = some p ∧\n        p.owner = a ∧\n          p.active = true ∧\n            w'.fam.programs.get id =\n              some\n                { id := p.id, owner := p.owner, backend := p.backend, proofMode := p.proofMode,\n                  commitmentBackend := p.commitmentBackend, commitment := p.commitment,\n                  publicParameters := p.publicParameters, resolver := p.resolver, opener := p.opener, active := false,\n                  note := p.note }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24743,7 +24776,7 @@
      "id": "Iroha.Isi.Witness.IdentityPolicy.deactivateProgram_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Identity.DeactivateProgram.exec Iroha.Isi.Witness.IdentityPolicy.alice 5).succeeds\n    (Iroha.Isi.Witness.IdentityPolicy.mk\n      (have __src := Iroha.Isi.Witness.IdentityPolicy.st;\n      { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n        programs :=\n          [(5,\n              have __src := Iroha.Isi.Witness.IdentityPolicy.prog;\n              { id := __src.id, owner := __src.owner, backend := __src.backend, proofMode := __src.proofMode,\n                commitmentBackend := __src.commitmentBackend, commitment := __src.commitment,\n                resolver := __src.resolver, opener := __src.opener, active := true, note := __src.note })],\n        policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids })) =\n  true",
+     "title": "(Iroha.Isi.Identity.DeactivateProgram.exec Iroha.Isi.Witness.IdentityPolicy.alice 5).succeeds\n    (Iroha.Isi.Witness.IdentityPolicy.mk\n      (have __src := Iroha.Isi.Witness.IdentityPolicy.st;\n      { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira, phoneProgram := __src.phoneProgram,\n        accounts := __src.accounts,\n        programs :=\n          [(5,\n              have __src := Iroha.Isi.Witness.IdentityPolicy.prog;\n              { id := __src.id, owner := __src.owner, backend := __src.backend, proofMode := __src.proofMode,\n                commitmentBackend := __src.commitmentBackend, commitment := __src.commitment,\n                publicParameters := __src.publicParameters, resolver := __src.resolver, opener := __src.opener,\n                active := true, note := __src.note })],\n        policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids })) =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,
@@ -24764,7 +24797,7 @@
      "id": "Iroha.Isi.Identity.RegisterPolicy.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w = Except.ok ((), w') ↔\n    (Iroha.Isi.Identity.RegisterPolicy.guards a p w.fam).hold ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            have __src := w.fam;\n            { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n              accounts := __src.accounts, programs := __src.programs, policies := w.fam.policies.put p.id p,\n              claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w = Except.ok ((), w') ↔\n    (Iroha.Isi.Identity.RegisterPolicy.guards a p w.fam).hold ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            have __src := w.fam;\n            { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n              phoneProgram := __src.phoneProgram, accounts := __src.accounts, programs := __src.programs,\n              policies := w.fam.policies.put p.id p, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24802,7 +24835,7 @@
      "id": "Iroha.Isi.Identity.RegisterPolicy.permissionless",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (g : Iroha.Isi.Identity.Program)\n  (k : Iroha.Isi.Identity.AttestationKey) (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.policies.get p.id = none →\n      p.phoneRetail = true →\n        p.e164 = true →\n          p.program = w.fam.phoneProgram →\n            p.attestor = some k →\n              w.fam.programs.get p.program = some g →\n                g.id = p.program →\n                  g.owner = a →\n                    g.valid = true →\n                      g.backend = Iroha.Isi.Identity.Backend.hkdf →\n                        k ≠ g.resolver →\n                          k ≠ g.opener →\n                            k.mlDsa87 = true →\n                              (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w =\n                                Except.ok\n                                  ((),\n                                    { ledger := w.ledger, authz := w.authz,\n                                      fam :=\n                                        have __src := w.fam;\n                                        { nowMs := __src.nowMs, network := __src.network,\n                                          phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                                          programs := __src.programs, policies := w.fam.policies.put p.id p,\n                                          claims := __src.claims, opaqueUaids := __src.opaqueUaids } })",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Policy) (g : Iroha.Isi.Identity.Program)\n  (k : Iroha.Isi.Identity.AttestationKey) (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.policies.get p.id = none →\n      p.phoneRetail = true →\n        p.e164 = true →\n          p.program = w.fam.phoneProgram →\n            p.attestor = some k →\n              w.fam.programs.get p.program = some g →\n                g.id = p.program →\n                  g.owner = a →\n                    g.valid = true →\n                      g.backend = Iroha.Isi.Identity.Backend.hkdf →\n                        k ≠ g.resolver →\n                          k ≠ g.opener →\n                            k.mlDsa87 = true →\n                              (Iroha.Isi.Identity.RegisterPolicy.exec a p).run w =\n                                Except.ok\n                                  ((),\n                                    { ledger := w.ledger, authz := w.authz,\n                                      fam :=\n                                        have __src := w.fam;\n                                        { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n                                          phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                                          programs := __src.programs, policies := w.fam.policies.put p.id p,\n                                          claims := __src.claims, opaqueUaids := __src.opaqueUaids } })",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -24845,7 +24878,12 @@
    "model": "Iroha.Isi.Identity.RegisterProgram.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::RegisterRamLfeProgramPolicy",
-    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub(crate) fn validate_program_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub fn validate_program_policy_for_chain(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_data_model/src/lib.rs::pub fn is_taira_testnet(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn taira_bfv_parameter_digests(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn require_attestation_keys(",
+    "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_attestation_key(",
     "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_production_support("
    ],
    "obligations": [
@@ -24853,7 +24891,7 @@
      "id": "Iroha.Isi.Identity.RegisterProgram.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Program) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') ↔\n    (Iroha.Isi.Identity.RegisterProgram.guards a p w.fam).hold ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            have __src := w.fam;\n            { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n              accounts := __src.accounts, programs := w.fam.programs.put p.id p, policies := __src.policies,\n              claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Program) (w w' : Iroha.Isi.Identity.W),\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') ↔\n    (Iroha.Isi.Identity.RegisterProgram.guards a p w.fam).hold ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            have __src := w.fam;\n            { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n              phoneProgram := __src.phoneProgram, accounts := __src.accounts, programs := w.fam.programs.put p.id p,\n              policies := __src.policies, claims := __src.claims, opaqueUaids := __src.opaqueUaids } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24891,7 +24929,7 @@
      "id": "Iroha.Isi.Identity.RegisterProgram.permissionless",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Program) (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.programs.get p.id = none →\n      p.valid = true →\n        (Iroha.Isi.Identity.RegisterProgram.exec a p).run w =\n          Except.ok\n            ((),\n              { ledger := w.ledger, authz := w.authz,\n                fam :=\n                  have __src := w.fam;\n                  { nowMs := __src.nowMs, network := __src.network, phoneProgram := __src.phoneProgram,\n                    accounts := __src.accounts, programs := w.fam.programs.put p.id p, policies := __src.policies,\n                    claims := __src.claims, opaqueUaids := __src.opaqueUaids } })",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Identity.Program) (w : Iroha.Isi.Identity.W),\n  p.owner = a →\n    w.fam.programs.get p.id = none →\n      p.validForChain w.fam.isTaira = true →\n        (Iroha.Isi.Identity.RegisterProgram.exec a p).run w =\n          Except.ok\n            ((),\n              { ledger := w.ledger, authz := w.authz,\n                fam :=\n                  have __src := w.fam;\n                  { nowMs := __src.nowMs, network := __src.network, isTaira := __src.isTaira,\n                    phoneProgram := __src.phoneProgram, accounts := __src.accounts,\n                    programs := w.fam.programs.put p.id p, policies := __src.policies, claims := __src.claims,\n                    opaqueUaids := __src.opaqueUaids } })",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24904,7 +24942,20 @@
      "id": "Iroha.Isi.Identity.RegisterProgram.sound",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Identity.Program} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') →\n    w.fam.programs.get p.id = none ∧\n      w'.fam.programs.get p.id = some p ∧\n        p.proofMode = false ∧\n          p.backend = Iroha.Isi.Identity.Backend.hkdf ∧ p.resolver.mlDsa87 = true ∧ p.opener.mlDsa87 = true",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Identity.Program} {w w' : Iroha.Isi.Identity.W},\n  (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') →\n    w.fam.programs.get p.id = none ∧ w'.fam.programs.get p.id = some p ∧ p.Admitted w.fam.isTaira",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Identity.RegisterProgram.production",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Identity.Program} {w w' : Iroha.Isi.Identity.W},\n  w.fam.isTaira = false →\n    (Iroha.Isi.Identity.RegisterProgram.exec a p).run w = Except.ok ((), w') →\n      p.proofMode = false ∧\n        p.backend = Iroha.Isi.Identity.Backend.hkdf ∧ p.resolver.mlDsa87 = true ∧ p.opener.mlDsa87 = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24917,7 +24968,7 @@
      "id": "Iroha.Isi.Witness.IdentityPolicy.registerProgram_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Identity.RegisterProgram.exec Iroha.Isi.Witness.IdentityPolicy.alice\n        (have __src := Iroha.Isi.Witness.IdentityPolicy.prog;\n        { id := 6, owner := __src.owner, backend := __src.backend, proofMode := __src.proofMode,\n          commitmentBackend := __src.commitmentBackend, commitment := __src.commitment, resolver := __src.resolver,\n          opener := __src.opener, active := __src.active, note := __src.note })).succeeds\n    (Iroha.Isi.Witness.IdentityPolicy.mk Iroha.Isi.Witness.IdentityPolicy.st) =\n  true",
+     "title": "(Iroha.Isi.Identity.RegisterProgram.exec Iroha.Isi.Witness.IdentityPolicy.alice\n        (have __src := Iroha.Isi.Witness.IdentityPolicy.prog;\n        { id := 6, owner := __src.owner, backend := __src.backend, proofMode := __src.proofMode,\n          commitmentBackend := __src.commitmentBackend, commitment := __src.commitment,\n          publicParameters := __src.publicParameters, resolver := __src.resolver, opener := __src.opener,\n          active := __src.active, note := __src.note })).succeeds\n    (Iroha.Isi.Witness.IdentityPolicy.mk Iroha.Isi.Witness.IdentityPolicy.st) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -46151,7 +46202,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.SetSecret.advance",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetSecret.exec a x v).run w = Except.ok ((), w') →\n    x.encryption.supported = true ∧\n      ∃ d d',\n        w.fam.deployment x.service = some d ∧\n          w'.fam.deployment d.service = some d' ∧ d'.secretGen = d.secretGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetSecret.exec a x v).run w = Except.ok ((), w') →\n    x.encryption.supported w.fam.svc.taira = true ∧\n      ∃ d d',\n        w.fam.deployment x.service = some d ∧\n          w'.fam.deployment d.service = some d' ∧ d'.secretGen = d.secretGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47489,6 +47540,9 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn projected_binding_state_total_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn binding_state_totals(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_service_state_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_taira_fhe_input_openings(",
+    "crates/iroha_data_model/src/soracloud.rs::pub fn require_fhe_support(",
+    "crates/iroha_data_model/src/lib.rs::pub fn is_taira_testnet(",
     "crates/iroha_data_model/src/soracloud/schema.rs::impl SoraStateEncryptionV1 {"
    ],
    "obligations": [
@@ -47548,7 +47602,20 @@
      "id": "Iroha.Isi.Soracloud.StateMutation.no_fhe",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.StateMutation.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.StateMutation.exec a x).run w = Except.ok ((), w') →\n    x.hasProof = false ∧ (x.payload.isSome = true → x.encryption ≠ Iroha.Isi.Soracloud.Encryption.fhe)",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.StateMutation.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.StateMutation.exec a x).run w = Except.ok ((), w') →\n    w.fam.svc.taira = false →\n      x.fheBound = none ∧ (x.payload.isSome = true → x.encryption ≠ Iroha.Isi.Soracloud.Encryption.fhe)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.StateMutation.proof_checked",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.StateMutation.Args} {w w' : Iroha.Isi.Soracloud.W}\n  {b : Iroha.Isi.Soracloud.FheBound},\n  (Iroha.Isi.Soracloud.StateMutation.exec a x).run w = Except.ok ((), w') →\n    x.fheBound = some b →\n      w.fam.svc.taira = true ∧\n        x.payload.isSome = true ∧\n          x.encryption = Iroha.Isi.Soracloud.Encryption.fhe ∧\n            b.publicKey = w.fam.svc.fixtureKey ∧ b.exact = true ∧ x.openingsOk = true ∧ x.backendOk = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47561,7 +47628,7 @@
      "id": "Iroha.Isi.Witness.Soracloud.mutate_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.StateMutation.exec Iroha.Isi.Soracloud.Witness.alice\n        { service := 7, binding := 2, key := 9, payload := some (10, 77), declaredSize := some 10,\n          encryption := Iroha.Isi.Soracloud.Encryption.plaintext, governance := 0, hasProof := false,\n          signed := fun x ↦ true, fmtOk := true, prefixOk := fun x ↦ true }).succeeds\n    Iroha.Isi.Witness.Soracloud.richWorld =\n  true",
+     "title": "(Iroha.Isi.Soracloud.StateMutation.exec Iroha.Isi.Soracloud.Witness.alice\n        { service := 7, binding := 2, key := 9, payload := some (10, 77), declaredSize := some 10,\n          encryption := Iroha.Isi.Soracloud.Encryption.plaintext, governance := 0, fheBound := none,\n          ciphertextOk := false, openingsOk := false, backendOk := false, signed := fun x ↦ true, fmtOk := true,\n          prefixOk := fun x ↦ true }).succeeds\n    Iroha.Isi.Witness.Soracloud.richWorld =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -48067,16 +48134,19 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RegisterSoracloudFhePolicy {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_fhe_governance_permission(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_fhe_policy_register_provenance(",
+    "crates/iroha_data_model/src/soracloud.rs::pub fn require_fhe_material_support(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn registered_soracloud_bfv_parameters(",
     "crates/iroha_data_model/src/soracloud/fhe.rs::impl FheExecutionPolicyV1 {"
    ],
    "obligations": [
     {
-     "id": "Iroha.Isi.Soracloud.Fhe.Register.refused",
-     "kind": "refusal",
+     "id": "Iroha.Isi.Soracloud.Fhe.Register.ok",
+     "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args) (w : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Register.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Register.reason a x w)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Register.exec a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Soracloud.Fhe.Change.Step false a x w w'",
      "location": null,
      "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -48086,9 +48156,62 @@
      "id": "Iroha.Isi.Soracloud.Fhe.Register.within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args),\n  Iroha.Prog.Within Iroha.Effects.none (Iroha.Isi.Soracloud.Fhe.Register.exec a x)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Fhe.Register.exec a x)",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Register.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Change.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Register.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a (Iroha.Isi.Soracloud.governFhe x.ref.service x.ref.policy) = true ∧ x.ref.signed a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Register.first",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Change.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Register.exec a x).run w = Except.ok ((), w') →\n    x.version = 1 ∧\n      ∃ d, w.fam.deployment x.ref.service = some d ∧ (d.fhe.any fun x_1 ↦ x_1.name == x.ref.policy) = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Register.refused",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args) (w : Iroha.Isi.Soracloud.W),\n  w.fam.svc.taira = false →\n    (Iroha.Isi.Soracloud.Fhe.Register.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Change.reason false a x w)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Soracloud.register_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Soracloud.Fhe.Register.exec Iroha.Isi.Soracloud.Witness.alice Iroha.Isi.Witness.Soracloud.register).succeeds\n    (Iroha.Isi.Witness.Soracloud.chainWorld true) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     }
@@ -49413,16 +49536,19 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RotateSoracloudFhePolicy {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_fhe_governance_permission(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_fhe_policy_rotate_provenance(",
+    "crates/iroha_data_model/src/soracloud.rs::pub fn require_fhe_material_support(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn registered_soracloud_bfv_parameters(",
     "crates/iroha_data_model/src/soracloud/fhe.rs::impl FheExecutionPolicyV1 {"
    ],
    "obligations": [
     {
-     "id": "Iroha.Isi.Soracloud.Fhe.Rotate.refused",
-     "kind": "refusal",
+     "id": "Iroha.Isi.Soracloud.Fhe.Rotate.ok",
+     "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args) (w : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Rotate.reason a x w)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Soracloud.Fhe.Change.Step true a x w w'",
      "location": null,
      "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -49432,9 +49558,62 @@
      "id": "Iroha.Isi.Soracloud.Fhe.Rotate.within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args),\n  Iroha.Prog.Within Iroha.Effects.none (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x)",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Rotate.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Change.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a (Iroha.Isi.Soracloud.governFhe x.ref.service x.ref.policy) = true ∧ x.ref.signed a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Rotate.successor",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Change.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x).run w = Except.ok ((), w') →\n    x.ref.version + 1 ≤ Iroha.Isi.Soracloud.maxU32 ∧\n      x.version = x.ref.version + 1 ∧\n        ∃ d p, w.fam.deployment x.ref.service = some d ∧ Iroha.Isi.Soracloud.Fhe.Revoke.resolve d x.ref = some p",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Rotate.refused",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Change.Args) (w : Iroha.Isi.Soracloud.W),\n  w.fam.svc.taira = false →\n    (Iroha.Isi.Soracloud.Fhe.Rotate.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Change.reason true a x w)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Soracloud.rotate_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Soracloud.Fhe.Rotate.exec Iroha.Isi.Soracloud.Witness.alice Iroha.Isi.Witness.Soracloud.rotate).succeeds\n    Iroha.Isi.Witness.Soracloud.forRotation =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     }
@@ -49520,16 +49699,21 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RunSoracloudFheJob {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_fhe_job_run_provenance(",
+    "crates/iroha_data_model/src/soracloud.rs::pub fn require_fhe_material_support(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn registered_soracloud_bfv_parameters(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn load_soracloud_fhe_inputs(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn soracloud_fhe_full_bootstrap_release_audit_runtime_context<",
     "crates/iroha_data_model/src/soracloud/schema.rs::impl SoraStateEncryptionV1 {"
    ],
    "obligations": [
     {
-     "id": "Iroha.Isi.Soracloud.Fhe.Run.refused",
-     "kind": "refusal",
+     "id": "Iroha.Isi.Soracloud.Fhe.Run.ok",
+     "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args) (w : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Run.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Run.reason a x w)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Run.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Fhe.Run.exec a x).run w = Except.ok ((), w') ↔ Iroha.Isi.Soracloud.Fhe.Run.Step a x w w'",
      "location": null,
      "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -49539,7 +49723,57 @@
      "id": "Iroha.Isi.Soracloud.Fhe.Run.within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Args),\n  Iroha.Prog.Within Iroha.Effects.none (Iroha.Isi.Soracloud.Fhe.Run.exec a x)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Run.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Fhe.Run.exec a x)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Run.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Run.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Run.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.ref.signed a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Run.bound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Fhe.Run.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Fhe.Run.exec a x).run w = Except.ok ((), w') →\n    w.fam.svc.taira = true ∧\n      w'.fam.svc.deployments = w.fam.svc.deployments ∧\n        w'.fam.seq = w.fam.seq + 1 ∧\n          ∃ v,\n            v.version = x.ref.version ∧\n              v.digest = x.ref.digest ∧\n                v.lifecycle = 0 ∧\n                  ∃ e,\n                    e ∈ w'.fam.svc.entries ∧\n                      e.linkage = v.admittedBy ∧\n                        e.bytes ≤ v.material.maxCiphertextBytes ∧\n                          e.key = x.key ∧ e.encryption = Iroha.Isi.Soracloud.Encryption.fhe",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Fhe.Run.refused",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Fhe.Run.Args) (w : Iroha.Isi.Soracloud.W),\n  w.fam.svc.taira = false →\n    (Iroha.Isi.Soracloud.Fhe.Run.exec a x).run w = Except.error (Iroha.Isi.Soracloud.Fhe.Run.reason a x w)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Soracloud.run_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Soracloud.Fhe.Run.exec Iroha.Isi.Soracloud.Witness.alice Iroha.Isi.Witness.Soracloud.runArgs).succeeds\n    Iroha.Isi.Witness.Soracloud.admitted =\n  true",
      "location": null,
      "axioms": [
       "propext"

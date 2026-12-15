@@ -103,10 +103,11 @@ fn check_result(
 fn bind_installation<T>(
     deployment: &SccpDeploymentV1,
     x: &SccpFinalityHeaderV1,
+    previous: &SccpCommitteePinV1,
     event: &SccpNormalizedEventV1<T>,
 ) -> Result<SccpCommitteePinV1, Error> {
     event
-        .rotation_installation(deployment, x)
+        .rotation_installation(deployment, x, previous)
         .ok_or_else(|| refuse("SCCP rotation does not match the installing handoff"))
 }
 
@@ -139,7 +140,7 @@ pub(super) fn execute(
         return Err(refuse("SCCP deployment progress cannot repeat or regress"));
     }
     let verified = light_clients::verify_source_proof(stx, proof.network, &proof.proof)?;
-    let pin = bind_installation(&deployment, &x, &verified.event)?;
+    let pin = bind_installation(&deployment, &x, &previous, &verified.event)?;
     row.rotation_client_revision = client_revision;
     row.proven_rotation = Some(pin);
     risk::put(stx, key, row)
@@ -201,8 +202,12 @@ mod tests {
                 index_in_block: 1,
             },
         };
+        let mut previous = route.revisions[&1].initial_committee;
+        previous.until_ms = 3_999;
+        assert!(bind_installation(emitter, &x, &previous, &rotation).is_err());
+        previous.until_ms = 4_000;
         assert_eq!(
-            bind_installation(emitter, &x, &rotation)
+            bind_installation(emitter, &x, &previous, &rotation)
                 .unwrap()
                 .generation,
             2
@@ -234,7 +239,9 @@ mod tests {
                     *until_ms = 5_000 + x.validity_ms();
                 }
             }
-            assert!(bind_installation(&route.revisions[&1].deployment, &x, &event).is_err());
+            assert!(
+                bind_installation(&route.revisions[&1].deployment, &x, &previous, &event).is_err()
+            );
         }
     }
 

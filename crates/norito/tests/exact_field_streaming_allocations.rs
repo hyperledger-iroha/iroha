@@ -96,8 +96,19 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
+// The raw NCB body reserves one extra byte for the optional adaptive tag.
+fn single_allocation_block(encode: impl Fn() -> Vec<u8>, spare: usize) -> Vec<u8> {
+    let mut actual = encode();
+    REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
+    let calls = allocations_during(|| actual = encode());
+    let requested = REQUESTED_ALLOCATION_BYTES.with(Cell::get);
+    assert_eq!(calls, 1);
+    assert_eq!(requested, actual.len() + spare);
+    actual
+}
+
 #[test]
-fn three_column_ncb_byte_rows_only_allocate_the_body_and_flag_mask() {
+fn three_column_ncb_byte_rows_pack_flags_in_the_output_allocation() {
     use norito::columnar;
 
     const N: usize = 1023;
@@ -141,18 +152,43 @@ fn three_column_ncb_byte_rows_only_allocate_the_body_and_flag_mask() {
             }
             expected.push(flags);
         }
-        let tagged = columnar::encode_rows_u64_bytes_bool_adaptive(&rows);
+        let actual = single_allocation_block(|| columnar::encode_ncb_u64_bytes_bool(&rows), 1);
+        assert_eq!(actual, expected);
+        let tagged =
+            single_allocation_block(|| columnar::encode_rows_u64_bytes_bool_adaptive(&rows), 0);
         assert_eq!(
             tagged.split_first(),
             Some((&columnar::ADAPTIVE_TAG_NCB, expected.as_slice()))
         );
-        let mut actual = Vec::new();
-        REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
-        let calls = allocations_during(|| actual = columnar::encode_ncb_u64_bytes_bool(&rows));
-        let requested = REQUESTED_ALLOCATION_BYTES.with(Cell::get);
-        assert_eq!(actual, expected);
-        assert_eq!(calls, 2);
-        assert_eq!(requested, expected.len() + N.div_ceil(8));
+    }
+}
+
+#[test]
+fn optional_columns_pack_presence_values_and_flags_in_the_output_allocation() {
+    use norito::columnar;
+
+    let strings: Vec<_> = (0..1023_u64)
+        .map(|i| (i, [None, Some(""), Some("雪")][i as usize % 3], i % 2 == 0))
+        .collect();
+    let numbers: Vec<_> = strings
+        .iter()
+        .map(|&(id, name, flag)| (id, name.map(|_| id as u32), flag))
+        .collect();
+    let raw = single_allocation_block(|| columnar::encode_ncb_u64_optstr_bool(&strings), 1);
+    let tagged = single_allocation_block(
+        || columnar::encode_rows_u64_optstr_bool_adaptive(&strings),
+        0,
+    );
+    let raw_numbers = single_allocation_block(|| columnar::encode_ncb_u64_optu32_bool(&numbers), 1);
+    let tagged_numbers = single_allocation_block(
+        || columnar::encode_rows_u64_optu32_bool_adaptive(&numbers),
+        0,
+    );
+    for (body, adaptive) in [(raw, tagged), (raw_numbers, tagged_numbers)] {
+        assert_eq!(
+            adaptive.split_first(),
+            Some((&columnar::ADAPTIVE_TAG_NCB, body.as_slice()))
+        );
     }
 }
 

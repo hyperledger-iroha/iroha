@@ -2214,15 +2214,26 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
                 }
                 let projection = &context.pool.governance;
                 let governance = projection.current_public_revision();
-                let mut capsule_padding = class;
-                if index == 1 && matches!(case, ColdPolicyCase::SubstitutedClass) {
-                    capsule_padding = match class {
-                        PrivateSettlementCapsulePaddingV1::KiB4 => {
-                            PrivateSettlementCapsulePaddingV1::KiB16
-                        }
-                        _ => PrivateSettlementCapsulePaddingV1::KiB4,
-                    };
-                }
+                let capsule_padding = match (case, index) {
+                    (ColdPolicyCase::SubstitutedClass, 1) => {
+                        let substitute = match class {
+                            PrivateSettlementCapsulePaddingV1::KiB4 => {
+                                PrivateSettlementCapsulePaddingV1::KiB16
+                            }
+                            _ => PrivateSettlementCapsulePaddingV1::KiB4,
+                        };
+                        // Isolate the opening mismatch from the mask rejection case.
+                        let policy =
+                            iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
+                                &context.parameters,
+                            )
+                            .unwrap();
+                        assert_ne!(substitute, class);
+                        assert!(policy.current_limits.permits_padding(substitute));
+                        substitute
+                    }
+                    _ => class,
+                };
                 entries.push(row(
                     "world.private_settlement_padding",
                     &PrivateSettlementPaddingKeyV1 {
