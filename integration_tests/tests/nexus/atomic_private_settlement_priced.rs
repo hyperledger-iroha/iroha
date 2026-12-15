@@ -49,6 +49,11 @@ use iroha_data_model::{
     },
 };
 
+#[path = "atomic_private_settlement_priced_batch.rs"]
+mod batch;
+#[path = "atomic_private_settlement_priced_fixtures.rs"]
+mod fixtures;
+
 struct Market {
     registration: RegisterPrivateSwapPoolV1,
     book: PrivateSwapBookV1,
@@ -523,9 +528,9 @@ fn priced_parallel_phase_joins_both_legs_and_preserves_order() -> Result<()> {
 fn check_note_transition(
     before: &FaultStateObservationV1,
     after: &FaultStateObservationV1,
-    completed: bool,
+    completed: u64,
 ) -> Result<()> {
-    if !completed {
+    if completed == 0 {
         ensure!(
             fault_ledger_identity(before)? == fault_ledger_identity(after)?,
             "priced settlement changed payment state before both Commits"
@@ -548,7 +553,11 @@ fn check_note_transition(
         ("abort_markers", 0),
     ] {
         let expected = fault_count(&before.counts, field)?
-            .checked_add(delta)
+            .checked_add(
+                completed
+                    .checked_mul(delta)
+                    .ok_or_else(|| eyre!("delta overflow for {field}"))?,
+            )
             .ok_or_else(|| eyre!("count overflow for {field}"))?;
         ensure!(
             fault_count(&after.counts, field)? == expected,
@@ -562,12 +571,12 @@ fn check_note_transition(
 fn priced_payment_maps_reject_early_partial_or_duplicate_application() -> Result<()> {
     let before = fault_observation_fixture(0, 'a', 0);
     let mut after = fault_observation_fixture(0, 'b', 2);
-    check_note_transition(&before, &before, false)?;
-    ensure!(check_note_transition(&before, &after, true).is_err());
+    check_note_transition(&before, &before, 0)?;
+    ensure!(check_note_transition(&before, &after, 1).is_err());
     set_smoke_registration_count(&mut after, "replay_markers", 0);
     set_smoke_registration_count(&mut after, "receipts", 0);
-    check_note_transition(&before, &after, true)?;
-    ensure!(check_note_transition(&before, &after, false).is_err());
+    check_note_transition(&before, &after, 1)?;
+    ensure!(check_note_transition(&before, &after, 0).is_err());
     for (field, count) in [
         ("commitments", 3),
         ("nullifiers", 8),
@@ -576,7 +585,7 @@ fn priced_payment_maps_reject_early_partial_or_duplicate_application() -> Result
     ] {
         let mut wrong = after.clone();
         set_smoke_registration_count(&mut wrong, field, count);
-        ensure!(check_note_transition(&before, &wrong, true).is_err());
+        ensure!(check_note_transition(&before, &wrong, 1).is_err());
     }
     Ok(())
 }
@@ -703,12 +712,35 @@ fn agree(
     expected_head: SwapPoolHeadV1,
     barrier: Option<(&PricedPrepareBarrierV1, usize)>,
 ) -> Result<(FaultStateObservationV1, Option<PricedBundleStateV1>)> {
-    let height = sponsor
-        .client()
-        .get_privacy_capabilities()?
-        .committed_height;
+    let pending = usize::from(barrier.is_some_and(|(_, count)| count < 2));
+    let ledger = converged_ledger(network, sponsor, pending)?;
+    let common = observe_book(
+        network,
+        sponsor,
+        registration,
+        expected_head,
+        barrier,
+        ledger.height,
+        true,
+    )?;
+    Ok((ledger, common))
+}
+
+/// Require one replicated payment ledger and exactly the locks of all pending swaps.
+fn converged_ledger(
+    network: &Network,
+    sponsor: &Client,
+    pending: usize,
+) -> Result<FaultStateObservationV1> {
+    let locks = u64::try_from(PRICED_SETTLEMENT_RESOURCE_LOCKS_V1)?
+        .checked_mul(u64::try_from(pending)?)
+        .ok_or_else(|| eyre!("lock count overflow"))?;
     let start = Instant::now();
     let ledger = loop {
+        let height = sponsor
+            .client()
+            .get_privacy_capabilities()?
+            .committed_height;
         let snapshot = capture_fault_state_snapshot(network, "priced-commit")?;
         ensure!(snapshot.validators.len() == network.all_peers().count());
         if snapshot.validators.iter().all(|row| row.height == height) {
@@ -719,11 +751,6 @@ fn agree(
                 .first()
                 .ok_or_else(|| eyre!("empty validator set"))?;
             let identity = fault_ledger_identity(first)?;
-            let locks = if barrier.is_some_and(|(_, recorded)| recorded < 2) {
-                u64::try_from(PRICED_SETTLEMENT_RESOURCE_LOCKS_V1)?
-            } else {
-                0
-            };
             for row in &snapshot.validators {
                 ensure!(
                     fault_ledger_identity(row)? == identity
@@ -742,6 +769,20 @@ fn agree(
         );
         std::thread::sleep(POLL_INTERVAL);
     };
+    Ok(ledger)
+}
+
+/// A batch may span blocks. Each receipt must be anchored at its own certified
+/// carrier height even when a later book finished in the current block.
+fn observe_book(
+    network: &Network,
+    sponsor: &Client,
+    registration: &RegisterPrivateSwapPoolV1,
+    expected_head: SwapPoolHeadV1,
+    barrier: Option<(&PricedPrepareBarrierV1, usize)>,
+    height: u64,
+    at_tip: bool,
+) -> Result<Option<PricedBundleStateV1>> {
     let peers = network.all_peers().cloned().enumerate().collect();
     let network_id = network.network_id();
     let observations = collect_bounded_observations(
@@ -791,7 +832,8 @@ fn agree(
                         ensure!(
                             recorded == 2
                                 && receipt.successor == expected_head
-                                && receipt.finalized_at.height == height
+                                && receipt.finalized_at.height <= height
+                                && (!at_tip || receipt.finalized_at.height == height)
                         );
                         for (i, commit) in receipt.commits.iter().enumerate() {
                             ensure!(
@@ -820,7 +862,25 @@ fn agree(
             index + 1
         );
     }
-    Ok((ledger, common))
+    Ok(common)
+}
+
+fn commit_votes(
+    sponsor: &Client,
+    committees: &[CommitteeEndpoints],
+    barrier: &PricedPrepareBarrierV1,
+) -> Result<[PricedPhaseCertificateV1; 2]> {
+    let commit = |i: usize| -> Result<_> {
+        let committee = &committees[i];
+        let request = PricedCommitV1 {
+            bundle_id: barrier.manifest.intent.bundle_id,
+            leg_ordinal: u8::try_from(i)?,
+        };
+        let certificate = phase(committee, &members(sponsor, committee, &request)?)?;
+        ensure!(usize::from(verify_priced_commit_certificate_v1(barrier, &certificate)?) == i);
+        Ok(certificate)
+    };
+    both_legs(commit)
 }
 
 fn run_priced(
@@ -880,7 +940,7 @@ fn run_priced(
     .wrap_err("register both priced prepares")?;
     let check_registered = || -> Result<_> {
         let (ledger, row) = agree(network, &sponsor, &registration, old, Some((&barrier, 0)))?;
-        check_note_transition(&before, &ledger, false)?;
+        check_note_transition(&before, &ledger, 0)?;
         Ok(row)
     };
     let prepared_row = check_registered()?;
@@ -895,17 +955,7 @@ fn run_priced(
             "registration changed across restart"
         );
     }
-    let commit = |i: usize| -> Result<_> {
-        let committee = &committees[i];
-        let request = PricedCommitV1 {
-            bundle_id: intent.bundle_id,
-            leg_ordinal: u8::try_from(i)?,
-        };
-        let certificate = phase(committee, &members(&sponsor, committee, &request)?)?;
-        ensure!(usize::from(verify_priced_commit_certificate_v1(&barrier, &certificate)?) == i);
-        Ok(certificate)
-    };
-    let commits = both_legs(commit)?;
+    let commits = commit_votes(&sponsor, &committees, &barrier)?;
     let voted = start.elapsed();
     let mut final_row = None;
     let mut carriers = vec![pool_tx, prepare_tx];
@@ -924,7 +974,7 @@ fn run_priced(
             if i == 0 { old } else { evidence.successor },
             Some((&barrier, i + 1)),
         )?;
-        check_note_transition(&before, &ledger, i == 1)?;
+        check_note_transition(&before, &ledger, u64::from(i == 1))?;
         final_row = Some((ledger, row));
     }
     let Some((terminal, Some(PricedBundleStateV1::Completed(receipt)))) = final_row else {
@@ -1022,15 +1072,32 @@ fn priced_localnet(direction: SwapDirectionV1, restart: bool) -> Result<()> {
 }
 
 fn priced_processes(direction: SwapDirectionV1, restart: bool) -> Result<()> {
+    priced_network(
+        format!("bck26-priced-{direction:?}-{restart}"),
+        REAL_PROCESS_VALIDATOR_WORKER_THREADS,
+        |network, runtime, shape| run_priced(network, runtime, shape, direction, restart),
+    )
+}
+
+fn priced_network(
+    seed: String,
+    validator_rayon_threads: u64,
+    run: impl FnOnce(&Network, &tokio::runtime::Runtime, TopologyShape) -> Result<()>,
+) -> Result<()> {
     let shape = TopologyShape::new(2);
     shape.validate()?;
+    let workers = i64::try_from(validator_rayon_threads)?;
+    ensure!(workers > 0);
     let recipe = SetParameter::new(Parameter::Custom(private_swap_genesis_parameter_v1()?));
     let builder = localnet_builder_with_genesis(
         shape,
         REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
         vec![vec![recipe.into()]],
     )
-    .with_base_seed(format!("bck26-priced-{direction:?}-{restart}"))
+    .with_base_seed(seed)
+    .with_config_layer(move |layer| {
+        layer.write(["concurrency", "rayon_global_threads"], workers);
+    })
     .with_private_settlement_route_control();
     let context = "priced_private_swap";
     let startup = Instant::now();
@@ -1042,7 +1109,7 @@ fn priced_processes(direction: SwapDirectionV1, restart: bool) -> Result<()> {
         &runtime,
         startup.checked_add(network.peer_startup_timeout()),
     )
-    .and_then(|()| run_priced(&network, &runtime, shape, direction, restart));
+    .and_then(|()| run(&network, &runtime, shape));
     runtime.block_on(network.shutdown());
     for peer in network.all_peers() {
         ensure!(

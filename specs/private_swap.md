@@ -351,7 +351,7 @@ a missing stage. No operator action creates a vote or reconstructs lost inventor
 The `priced_three_starks` test checks the three proofs separately and rejects
 two cross-leg proof substitutions, a changed payment slot, a changed successor
 root and a corrupt APX1 proof. Only a verifier rejection counts for each control.
-The two network tests use a fresh signed global genesis, four global validators
+The network tests use a fresh signed global genesis, four global validators
 and two disjoint four-member participant committees. Both committees verify
 their own payment and the same price statement. A phase waits for every member
 and retains exactly three signatures per certificate.
@@ -376,6 +376,25 @@ transactions (including pool creation) and the three in-scope carrier fees.
 `priced_dlmm_quote_in_restart` includes a participant restart before Commit.
 It also restarts a global validator after the clock and checks the restored ledger,
 receipt and signed finality anchor before reporting a result.
+
+For the concurrent test alone, replace the filter and `--include-ignored` above
+with `atomic_private_settlement_localnet::priced::batch::priced_dlmm_concurrent_eight --ignored`.
+This test uses one global Rayon worker per validator. Eight traders share a sponsor
+and both committees. Four orders pay base and four pay quote. Each visits four
+bins on a different book with two independent note pools. The test requires
+overlapping proving intervals and 24 distinct proof wires. Each APX1 statement
+binds the two APZ1 payment outputs. It does not recursively verify APZ1 proofs.
+
+`BCK26_DLMM_BATCH_V1` measures the entire batch from before the first seal
+until all 12 signed histories and the final receipts have been checked. The SDK
+submits eight independently signed transactions together per phase. Every
+transaction must be acknowledged and applied at its certified height. The first
+Commit leaves all 144 locks in place. The second advances all eight books,
+releases all locks and adds 16 roots, 32 nullifiers and 48 encrypted outputs.
+The checks cover 24 timed fees and 32 signed transactions including the eight
+book registrations from setup. Each `BCK26_DLMM_MEMBER_V1` time uses the same
+start. Orders finalized at one height share the check of that height. No
+shared-book contention or atomicity across orders is implied.
 
 TODO: qualify retention, recovery and pressure on a multi-host deployment before
 claiming operational readiness.
