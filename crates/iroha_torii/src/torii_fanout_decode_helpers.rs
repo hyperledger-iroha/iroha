@@ -1353,6 +1353,62 @@ fn try_acquire_new_query_fanout_memory(
         QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes)?;
     try_acquire_query_memory_envelope(app, envelope)
 }
+fn query_fanout_memory_exhausted() -> Response {
+    torii_proxy_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "query_capacity_exceeded",
+        "cross-dataspace query fanout memory capacity is exhausted",
+    )
+}
+/// Only an original, bodyless single or interval GET can take a new native
+/// reservation. An inherited producer keeps its validated envelope unchanged.
+async fn acquire_finite_finality_memory(
+    app: &SharedAppState,
+    mut admission: QueryAdmissionPermit,
+    deadline: tokio::time::Instant,
+) -> Result<QueryAdmissionPermit, Response> {
+    if admission.fanout_memory.is_some() {
+        return Ok(admission);
+    }
+    let envelope = QueryFanoutMemoryEnvelope::for_native_finality(
+        app.finality_working_set_bytes,
+        app.torii_proxy_max_response_bytes,
+    )?;
+    let pool = &app.query_fanout_inflight;
+    let bytes =
+        u64::try_from(envelope.working_set_bytes).map_err(|_| query_fanout_memory_exhausted())?;
+    let permit = if let Some(permit) = pool.try_acquire_parts([bytes]) {
+        permit
+    } else {
+        // The default native reservation fills the entire fanout pool. A
+        // routed read may already own bytes and need a worker to finish. Give
+        // back both workers before joining the bounded FIFO and never wait
+        // for a worker while holding the newly granted bytes.
+        drop(admission);
+        if app.query_queue_timeout.is_zero() || tokio::time::Instant::now() >= deadline {
+            return Err(query_fanout_memory_exhausted());
+        }
+        let permit = tokio::time::timeout_at(
+            deadline,
+            acquire_query_pool_credit(app, envelope.working_set_bytes),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|_| tokio::time::Instant::now() < deadline)
+        .ok_or_else(query_fanout_memory_exhausted)?;
+        admission = try_acquire_query_admission(app, true)
+            .filter(|renewed| renewed.fanout_memory.is_none())
+            .ok_or_else(query_fanout_memory_exhausted)?;
+        permit
+    };
+    admission.fanout_memory = Some(QueryFanoutMemoryReservation::from_admitted_fanout(
+        permit,
+        envelope,
+        pool.generation(),
+    )?);
+    Ok(admission)
+}
 #[expect(
     clippy::result_large_err,
     reason = "Capacity rejections retain the complete Axum response inline without adding a box allocation."
@@ -1414,13 +1470,7 @@ fn try_acquire_query_memory_weight(
                 app.query_fanout_inflight.generation(),
             )
         })
-        .ok_or_else(|| {
-            torii_proxy_error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "query_capacity_exceeded",
-                "cross-dataspace query fanout memory capacity is exhausted",
-            )
-        })?
+        .ok_or_else(query_fanout_memory_exhausted)?
 }
 /// Phase units of the smaller routed-read owners, smallest first. The configured
 /// complete working set (`torii.query_fanout_max_working_set_bytes`) follows them.

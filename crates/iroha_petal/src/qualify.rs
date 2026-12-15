@@ -86,6 +86,10 @@ pub struct StreamTrial {
     /// what the square alone carries; the same seed then gives the same poses, phases and noise
     /// as with the bands shown.
     pub hide_bands: bool,
+    /// Suppress all ring dots, including gates, to exercise field-only synchronization.
+    pub hide_rings: bool,
+    /// First displayed counter. Nonzero values exercise joining an ongoing transfer.
+    pub first_frame: u16,
     /// A slow phone's decoder: when set, every push costs what it would cost there, and the
     /// session takes only the newest camera frame whenever it is free (dropping the frames that
     /// arrived while it worked), as `CameraX`'s keep-only-latest analyser does. When unset, every
@@ -160,6 +164,8 @@ impl StreamTrial {
             render_size: 768,
             upright: true,
             hide_bands: false,
+            hide_rings: false,
+            first_frame: 0,
             decoder: None,
         }
     }
@@ -240,9 +246,15 @@ pub fn run_stream_trial(payload: &[u8], kind: u8, trial: &StreamTrial) -> TrialO
     let phase = rng.range(0.0, 1.0 / trial.display_fps);
     let mut sources: HashMap<u16, Rgb> = HashMap::new();
     let mut grab = |frame: u16, cfg: &CaptureConfig| -> Luma {
+        // A long or failed trial must not retain every rendered card.
+        sources.retain(|&id, _| id >= frame.saturating_sub(1));
         let source = sources.entry(frame).or_insert_with(|| {
+            let mut cells = encoder.cells(trial.first_frame.wrapping_add(frame));
+            if trial.hide_rings {
+                cells.dots.fill(false);
+            }
             let mut card = render(
-                &encoder.cells(frame),
+                &cells,
                 &RenderOptions {
                     size: trial.render_size,
                     supersample: 2,
@@ -403,6 +415,23 @@ mod tests {
         assert!(finished < 5.0, "took {finished} s");
         assert!(outcome.payload_matches);
         assert!(outcome.lane_d > 0 && outcome.field_lanes > 0);
+    }
+
+    #[test]
+    fn late_join_at_half_rate_without_rings_or_bands() {
+        let trial = StreamTrial {
+            first_frame: 17,
+            camera_fps: 6.0,
+            hide_rings: true,
+            hide_bands: true,
+            exposure_s: 0.004,
+            horizon_s: 3.0,
+            ..StreamTrial::typical(CameraModel::named("modern").unwrap(), 5)
+        };
+        let outcome = run_stream_trial(&[7; 1200], 2, &trial);
+        assert_eq!(outcome.lane_d, 0);
+        assert_eq!(outcome.kana_lanes, 0);
+        assert!(outcome.payload_matches, "{outcome:?}");
     }
 
     #[test]

@@ -55,14 +55,14 @@ public static class PetalLanes
     /// <summary>Bytes of the per-lane header (<c>tag</c>, <c>frame</c> high, <c>frame</c> low).</summary>
     public const int LaneHeaderLength = 3;
 
-    /// <summary>Atoms carried by lane <c>D</c> on frames that do not carry a beacon.</summary>
+    /// <summary>Atoms carried by lane <c>D</c> on frames without a ring beacon.</summary>
     public const int DAtoms = 1;
 
-    /// <summary>Atoms carried by each field lane.</summary>
+    /// <summary>Maximum atoms per field lane. One sector uses its last slot for a beacon.</summary>
     public const int FieldAtoms = 5;
 
     /// <summary>Most atoms one frame can carry (the four field lanes and lane <c>D</c>).</summary>
-    public const int AtomsPerFrame = PetalLayout.Sectors * FieldAtoms + DAtoms;
+    public const int AtomsPerFrame = PetalLayout.Sectors * FieldAtoms - 1 + DAtoms;
 
     /// <summary>Codeword length of lane <c>D</c> in bytes.</summary>
     public const int DWordLength = PetalLayout.DBits / 8;

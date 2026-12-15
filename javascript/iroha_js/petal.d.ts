@@ -1,5 +1,5 @@
 /**
- * Petal Stream: the Sakura-storm optical transport (a streaming visual code), format 5.
+ * Petal Stream: the Sakura-storm optical transport (a streaming visual code), format 6.
  *
  * A sender shows a sequence of frames; a camera reads them and a payload is
  * reassembled. Every frame is a portrait card of 1024 x 1668 design units: a
@@ -11,8 +11,8 @@
  * centres (turn lanes `T0`-`T3`, named by the digit of their field lane), and
  * in each band the polarity (light or dark, lanes `P0`, `P1`) and the
  * katakana (one of sixteen, lanes `K0`, `K1`) of its 298 data tiles. Lanes
- * carry fountain-coded 16-byte atoms; lane `D` carries the stream beacon on
- * every fourth frame.
+ * carry fountain-coded 16-byte atoms. Every frame has a checked beacon in
+ * one field sector. Lane `D` repeats the beacon every fourth frame.
  *
  * This subpath is a port of the `iroha_petal` Rust reference: the encoder is
  * bit-exact (shared fixtures) and the decoder follows the reference step by
@@ -166,7 +166,7 @@ export interface PetalLaneSize {
   readonly wordLen: number;
   readonly parityLen: number;
   readonly dataLen: number;
-  /** Atoms carried (lane `D` carries the beacon instead on beacon frames). */
+  /** Atom slots, including the slot occupied by a beacon when present. */
   readonly atoms: number;
 }
 
@@ -177,11 +177,11 @@ export const PETAL_LANES: { readonly [lane in PetalLane]: PetalLaneSize };
 export const PETAL_STREAM: {
   readonly atomLen: 16;
   readonly laneHeaderLen: 3;
-  readonly atomsPerFrame: 21;
+  readonly atomsPerFrame: 20;
   /** Cells at the end of every sector that carry no bit (they stay dark). */
   readonly spareSectorCells: 4;
-  /** Beacon version byte: format version 5, layout profile 0 (`0x50`; `0x30`, `0x20` and `0x10` are refused). */
-  readonly formatVersion: 80;
+  /** Format 6, layout profile 0. */
+  readonly formatVersion: 96;
   readonly beaconInterval: 4;
   readonly maxPayloadLen: 16777215;
   readonly defaultMaxPayloadLen: 65536;
@@ -268,15 +268,17 @@ export interface PetalPalette {
   readonly background: PetalRgb;
   /** Finders, the petals inside the `天` and the light katakana tiles. */
   readonly light: PetalRgb;
-  /** Sakura pink of the ring dots, of the petals outside the `天` and of the glyphs on dark tiles. */
+  /** Finder accents, petals outside the `天`, innermost dots and dark-tile glyphs. */
   readonly pink: PetalRgb;
+  /** Outermost ring dots and dark-tile glyphs. */
+  readonly ice: PetalRgb;
   /** The faint `天` drawn under the petals. */
   readonly backdrop: PetalRgb;
   /** Glyphs on light katakana tiles. */
   readonly ink: PetalRgb;
 }
 
-/** Default palette: background (0,0,0), light (250,235,244), pink (245,175,208), backdrop (25,24,24), ink (20,4,14). */
+/** Default palette for the Sakura finders, field, rings and katakana bands. */
 export const PETAL_PALETTE: PetalPalette;
 
 /** Decoder tuning. */
@@ -294,7 +296,7 @@ export const PETAL_DEFAULT_DECODE_OPTIONS: Required<PetalDecodeOptions>;
 export interface PetalAssemblerLimits {
   /** Largest payload accepted (default 65536). */
   readonly maxPayloadLen?: number;
-  /** Atoms buffered while waiting for the first beacon (default 512; zero buffers nothing). */
+  /** Distinct atoms buffered while waiting for the first beacon (default 512, zero buffers nothing). */
   readonly maxPendingAtoms?: number;
 }
 
@@ -320,6 +322,8 @@ export interface PetalResolvedScanLimits {
 export const PETAL_DEFAULT_SCAN_LIMITS: PetalResolvedScanLimits;
 /** How long (in milliseconds) a scan session tracks a code from its last decoded pose (500). */
 export const PETAL_TRACK_WINDOW_MS: number;
+/** Milliseconds without rank growth after locking before the scan reports a stall. */
+export const PETAL_STALL_MS: 1500;
 /**
  * The time a scan session's capture may take in milliseconds, turn lanes included, for a capture
  * whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time (1000 / 30).
@@ -506,7 +510,7 @@ export class PetalFrameCells {
   readonly turns: Uint8Array;
   /** The glyph (0-15) each of the 612 katakana tiles shows, in {@link kanaTiles} order. */
   readonly kanaGlyphs: Uint8Array;
-  /** Whether each of the 612 katakana tiles is light (`1`: filled, glyph in ink) or dark (`0`: glyph in pink). */
+  /** Whether each of the 612 katakana tiles is light (`1`, glyph in ink) or dark (`0`, glyph in the row colour). */
   readonly kanaLight: Uint8Array;
   /**
    * Builds the cells from the transmitted codewords of lane `D` and the four field lanes, with
@@ -602,6 +606,8 @@ export interface PetalAtomPacket {
   readonly header: PetalLaneHeader;
   readonly firstId: number;
   readonly atoms: readonly Uint8Array[];
+  /** Checked beacon when this packet came from the rotating field sector. */
+  readonly beacon?: PetalBeacon | null;
 }
 
 /** What lane `D` carried. */
@@ -643,13 +649,15 @@ export interface PetalCompleted {
 
 /** Whether `frame` carries the beacon in lane `D` (every fourth frame). */
 export function isBeaconFrame(frame: number): boolean;
-/** Fountain atoms carried by `frame` (20 on beacon frames, otherwise 21). */
+/** Sector carrying the checked field beacon, from 0 through 3. */
+export function fieldBeaconSector(frame: number): number;
+/** Field and ring atoms carried by `frame` (19 with a ring beacon, otherwise 20). */
 export function atomsInFrame(frame: number): number;
 /** Fountain id of the first atom of `frame`. */
 export function firstAtomId(frame: number): number;
 /** Fountain id of the first atom `lane` carries in `frame`: field lanes in sector order, then `D`. */
 export function laneFirstId(lane: PetalLane, frame: number): number;
-/** Parses the data bytes of a field lane; `null` for lane `D` or a wrong length. */
+/** Parse a field packet. Reject lane `D`, a wrong length or a malformed field beacon with `null`. */
 export function parseAtomLane(lane: PetalLane, data: PetalBytes): PetalAtomPacket | null;
 /** Parses the data bytes of lane `D`; `null` for malformed data. */
 export function parseDLane(data: PetalBytes): PetalDLane | null;
@@ -664,6 +672,8 @@ export class PetalStreamEncoder {
   readonly meta: PetalStreamMeta;
   /** Frames needed to send every source atom once in the field lanes and lane `D`. */
   systematicFrames(): number;
+  /** Recommended count for finite exports. Live players keep advancing the counter. */
+  recommendedLoopFrames(): number;
   /** Data bytes of every lane of `frame` (reduced modulo 65536), turn and kana lanes included. */
   laneData(frame: number): PetalLaneWords;
   /** Transmitted codewords of `frame`. */
@@ -681,8 +691,9 @@ export class PetalStreamAssembler {
   progress(): PetalProgress;
   /** Takes the completed payload, if any. */
   takeCompleted(): PetalCompleted | null;
-  /** Offers a beacon; a different stream replaces the active one after two consecutive sightings. */
+  /** A new stream takes over after consecutive matching beacons with different frame counters. */
   pushBeacon(beacon: PetalBeacon): void;
+  /** Consumes the packet’s checked field beacon before its atoms when present. */
   pushAtoms(packet: PetalAtomPacket): void;
   pushDLane(lane: PetalDLane): void;
 }
@@ -1050,7 +1061,7 @@ export function locate(image: PetalLumaLike): PetalFinderQuad | null;
 
 /** A lane that passed its Reed-Solomon check. */
 export interface PetalLaneResult {
-  /** Lane data bytes (header and atoms, or the beacon). */
+  /** Decoded lane bytes, including any header, atoms and beacon. */
   readonly data: Uint8Array;
   /**
    * Byte positions the Reed-Solomon decoder rewrote: the erased bytes plus any
@@ -1088,12 +1099,12 @@ export class PetalDecodedFrame {
   letters(): string;
   /** What lane `D` carried, when it decoded. */
   dLane(): PetalDLane | null;
-  /** The beacon, when lane `D` decoded on a beacon frame. */
+  /** A checked beacon from the rings or the rotating field sector. */
   beacon(): PetalBeacon | null;
   /** Atom packets from every lane that decoded (the field lanes, then `D`). */
   atomPackets(): PetalAtomPacket[];
-  /** Offers everything this frame carries to `assembler`. */
-  feed(assembler: PetalStreamAssembler): void;
+  /** Offers this frame's packets. Skip supplemental lanes on false, which signals a declined beacon. */
+  feed(assembler: PetalStreamAssembler): boolean;
 }
 
 /** What one capture shows of a frame's petal field: the normalised level of every field cell. */
@@ -1203,13 +1214,20 @@ export interface PetalDrawCircle {
   readonly r: number;
 }
 
-/** A corner finder: fill `core` and `petals` with the light colour, then `notches` with the background. */
+/** A lit ring dot, with its ring's colour. */
+export interface PetalDrawDot extends PetalDrawCircle {
+  readonly fill: PetalRgb;
+}
+
+/** Fill the core and petals with light, the notches with background, then the accents with pink. */
 export interface PetalDrawFinder {
   readonly x: number;
   readonly y: number;
   readonly core: PetalDrawCircle;
   readonly petals: readonly PetalDrawCircle[];
   readonly notches: readonly PetalDrawCircle[];
+  /** Centre and five smaller discs along the petal axes. */
+  readonly accents: readonly PetalDrawCircle[];
 }
 
 /** The faint `天`: its lattice squares, filled with the backdrop colour and clipped to the disc. */
@@ -1273,7 +1291,7 @@ export interface PetalDrawTile {
   readonly light: boolean;
   /** The tile's fill: the light colour, or `null` for a dark tile (not filled). */
   readonly fill: PetalRgb | null;
-  /** The colour of its glyph's strokes: ink on a light tile, pink on a dark one. */
+  /** Glyph strokes use ink on a light tile and the row's pink-to-ice colour on a dark one. */
   readonly ink: PetalRgb;
 }
 
@@ -1295,7 +1313,7 @@ export interface PetalDrawList {
   readonly petal: PetalDrawPetalShape;
   readonly petals: readonly PetalDrawPetal[];
   /** Lit ring dots (radius 9), gate dots included. */
-  readonly dots: readonly PetalDrawCircle[];
+  readonly dots: readonly PetalDrawDot[];
   readonly tile: PetalDrawTileShape;
   /** Every katakana tile of both bands in tile order: fill the light ones, then stroke every glyph. */
   readonly kanaTiles: readonly PetalDrawTile[];
@@ -1355,8 +1373,15 @@ export type PetalWork =
   | { readonly kind: "bands"; readonly count: number }
   | { readonly kind: "turns" };
 
+/** Current state of an optical transfer. */
+export type PetalScanPhase = "searching" | "synchronizing" | "receiving" | "stalled" | "complete";
+
 /** The result of offering one camera frame. */
 export interface PetalScanOutcome {
+  /** A verified transfer is complete. A locked scan without rank growth for 1500 ms is stalled. */
+  readonly phase: PetalScanPhase;
+  /** Suggested English framing guidance. Use `phase` for localized text. */
+  readonly guidance: string;
   /**
    * Why the frame produced nothing, when it did not. `no_orientation` means a
    * code was located but no lane could be read (too far, too blurry).
@@ -1486,6 +1511,8 @@ export interface PetalCameraScannerOptions {
   readonly maxSide?: number;
   /** Stop once a payload completed (default `true`). */
   readonly stopOnComplete?: boolean;
+  /** Optional framing status and progress meter. The meter is indeterminate until a beacon is read. */
+  readonly feedback?: { readonly status: HTMLElement; readonly progress: HTMLProgressElement };
   /**
    * Called after every analysed frame with its outcome and the session's counters
    * (`stats.inferred` grows while a corner blossom is hidden).

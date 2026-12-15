@@ -16,7 +16,7 @@ enum class PetalSlotRole {
 }
 
 /**
- * Normative Petal frame geometry (format 5).
+ * Normative Petal frame geometry (format 6).
  *
  * All coordinates are *design units* on a square canvas of [CANVAS] units with
  * the origin at the top-left and `y` growing downward. A renderer scales the

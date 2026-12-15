@@ -11,6 +11,8 @@
 #[path = "private_settlement_context.rs"]
 mod context;
 pub use context::handler as handler_context;
+#[path = "private_settlement_priced.rs"]
+pub(crate) mod priced;
 
 use crate::{JsonBody, NoritoJson, SharedAppState, app_auth::VerifiedCanonicalRequest};
 use axum::{
@@ -346,19 +348,19 @@ impl PrivateSettlementToriiRuntimeV1 {
     /// This retains the supplied node signers and validates local store custody;
     /// it does not authorize a settlement request. Request admission separately
     /// checks the selected native profile and the exact committed resource policy.
-    /// Emergency Fast startup withholds both store and signer capabilities until
-    /// a Strict restart, even when callers supply signers.
+    /// Emergency Fast startup and native ML-DSA consensus both withhold
+    /// this BLS-only protocol's store and signers, even if supplied.
     pub(crate) fn open(
         state: &iroha_core::state::State,
         kura_root: &std::path::Path,
-        emergency_fast: bool,
+        withhold_capabilities: bool,
         availability_signer: Option<Arc<PrivateSettlementAvailabilitySignerV1>>,
         phase_signer: Option<Arc<PrivateSettlementPhaseSignerV1>>,
     ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
         let nexus = state.nexus_snapshot();
         let config = nexus.atomic_private_settlement;
         let admission = PrivateSettlementRequestAdmissionV1::new(&config);
-        if emergency_fast {
+        if withhold_capabilities {
             return Ok(Self {
                 store: None,
                 availability_signer: None,
@@ -1273,6 +1275,10 @@ fn reconcile_private_settlement_page_v1(
     if page.next_cursor.is_some() && page.next_cursor == cursor {
         return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
     }
+    // Independent cursor, including when this node holds no ordinary legs.
+    store
+        .reconcile_priced_registrations_v1(state, PRIVATE_SETTLEMENT_RECONCILIATION_PAGE_RECORDS_V1)
+        .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
     let (authoritative_height, work) =
         snapshot_private_settlement_reconciliation_work_v1(state, page.candidates)?;
     reconcile_and_prune_private_settlement_page_v1(
@@ -1440,12 +1446,7 @@ fn private_settlement_test_network_ledger_evidence_at_view(
     ),
     Response,
 > {
-    let height = u64::try_from(view.height()).map_err(|_| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "private_settlement_height_unavailable",
-        )
-    })?;
+    let height = view_height_v1(view)?;
     private_settlement_admission_open_at_view_v1(height, view)?;
     let unavailable = |_| {
         error_response(
@@ -1672,31 +1673,6 @@ fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response 
             "private_settlement_service_unavailable",
         ),
     }
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn authoritative_height(app: &SharedAppState) -> Result<u64, Response> {
-    u64::try_from(app.state.view().height()).map_err(|_| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "private_settlement_height_unavailable",
-        )
-    })
-}
-
-/// [`private_settlement_admission_open_at_view_v1`] on a fresh committed view.
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn private_settlement_admission_open_v1(
-    app: &SharedAppState,
-    height: u64,
-) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
-    private_settlement_admission_open_at_view_v1(height, &app.state.view())
 }
 
 /// Whether committed state admits new private-settlement work at `height`,
@@ -1926,14 +1902,13 @@ fn validate_upload_policy(
     request: &PrivateSettlementLegUploadRequestV1,
     stored_at_height: u64,
 ) -> Result<(), Response> {
-    validate_phase_manifest_policy_at_view(
+    let config = validate_phase_manifest_policy_at_view(
         app,
         view,
         &request.manifest,
         stored_at_height,
         PrivateSettlementManifestStageV1::Certified,
     )?;
-    let config = private_settlement_admission_open_at_view_v1(stored_at_height, view)?;
     if request.manifest.network_id != app.state.network_id
         || request.manifest.legs.len() > usize::from(config.max_participants)
         || request
@@ -1992,14 +1967,13 @@ fn validate_availability_share_policy(
             "private_settlement_invalid_request",
         ));
     }
-    validate_phase_manifest_policy_at_view(
+    let config = validate_phase_manifest_policy_at_view(
         app,
         view,
         &material.manifest,
         stored_at_height,
         PrivateSettlementManifestStageV1::Provisional,
     )?;
-    let config = private_settlement_admission_open_at_view_v1(stored_at_height, view)?;
     if material.manifest.network_id != app.state.network_id
         || material.manifest.legs.len() > usize::from(config.max_participants)
         || material
@@ -2036,26 +2010,6 @@ fn validate_availability_share_policy(
     Ok(())
 }
 
-/// Common manifest policy of the phase routes, at a fresh committed view.
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn validate_phase_manifest_policy(
-    app: &SharedAppState,
-    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
-    authoritative_height: u64,
-    stage: PrivateSettlementManifestStageV1,
-) -> Result<(), Response> {
-    validate_phase_manifest_policy_at_view(
-        app,
-        &app.state.view(),
-        manifest,
-        authoritative_height,
-        stage,
-    )
-}
-
 /// Common manifest policy: the structural form `stage` requires, the
 /// network, the governed admission window and the sponsor account.
 #[expect(
@@ -2068,7 +2022,7 @@ fn validate_phase_manifest_policy_at_view(
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
     authoritative_height: u64,
     stage: PrivateSettlementManifestStageV1,
-) -> Result<(), Response> {
+) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
     let config = private_settlement_admission_open_at_view_v1(authoritative_height, view)?;
     let protocol = view.world().privacy_protocol_policies().get(
         &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
@@ -2099,31 +2053,86 @@ fn validate_phase_manifest_policy_at_view(
             "private_settlement_phase_rejected",
         ));
     }
-    Ok(())
+    Ok(config)
 }
 
-// The Prepare and Commit deadlines of one locally stored leg.
+/// Deadlines for one retained leg, evaluated at one committed height.
+#[derive(Clone, Copy, Debug)]
+struct PhaseWindowV1 {
+    height: u64,
+    prepare_deadline: u64,
+    commit_deadline: u64,
+}
+
+impl PhaseWindowV1 {
+    #[expect(
+        clippy::result_large_err,
+        reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+    )]
+    fn vote_height(self, phase: PrivateSettlementPhaseV1) -> Result<u64, Response> {
+        phase_request_within_deadline_v1(
+            phase,
+            self.height,
+            self.prepare_deadline,
+            self.commit_deadline,
+        )
+        .then_some(self.height)
+        .ok_or_else(|| map_phase_error(PrivateSettlementPhaseErrorV1))
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+    )]
+    fn handoff(
+        self,
+        phase: PrivateSettlementPhaseV1,
+    ) -> Result<PhaseCertificateHandoffV1, Response> {
+        phase_certificate_handoff_v1(
+            phase,
+            self.height,
+            self.prepare_deadline,
+            self.commit_deadline,
+        )
+        .ok_or_else(|| map_phase_error(PrivateSettlementPhaseErrorV1))
+    }
+}
+
+/// Bind policy, retention and the phase deadlines to the view the worker will
+/// actually use. A block can land while either admitted job is queued, or
+/// during route control. Only an unchanged tip can reuse the preflight.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
-fn phase_deadlines(
-    app: &SharedAppState,
-    store: &PrivateSettlementFileSidecarStoreV1,
-    payload_digest: Hash,
-    authoritative_height: u64,
-) -> Result<(u64, u64), Response> {
-    let config = private_settlement_admission_open_v1(app, authoritative_height)?;
-    let status = store
-        .public_status(payload_digest, authoritative_height)
-        .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))?;
-    let prepare_deadline = status
-        .stored_at_height
+fn phase_view_v1<'a>(
+    app: &'a SharedAppState,
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
+    previous: Option<PhaseWindowV1>,
+    stored_at: impl FnOnce(u64) -> Result<u64, Response>,
+) -> Result<(iroha_core::state::StateView<'a>, PhaseWindowV1), Response> {
+    let view = app.state.view();
+    let height = view_height_v1(&view)?;
+    if let Some(window) = previous.filter(|window| window.height == height) {
+        return Ok((view, window));
+    }
+    let config = validate_phase_manifest_policy_at_view(
+        app,
+        &view,
+        manifest,
+        height,
+        PrivateSettlementManifestStageV1::Certified,
+    )?;
+    let prepare_deadline = stored_at(height)?
         .saturating_add(config.audit_timeout_blocks)
         .saturating_add(config.prepare_timeout_blocks);
     Ok((
-        prepare_deadline,
-        prepare_deadline.saturating_add(config.commit_timeout_blocks),
+        view,
+        PhaseWindowV1 {
+            height,
+            prepare_deadline,
+            commit_deadline: prepare_deadline.saturating_add(config.commit_timeout_blocks),
+        },
     ))
 }
 
@@ -2131,24 +2140,19 @@ fn phase_deadlines(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
-fn validate_phase_deadline(
-    app: &SharedAppState,
+fn stored_phase_view_v1<'a>(
+    app: &'a SharedAppState,
     store: &PrivateSettlementFileSidecarStoreV1,
+    manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
     payload_digest: Hash,
-    phase: PrivateSettlementPhaseV1,
-    authoritative_height: u64,
-) -> Result<(), Response> {
-    let (prepare_deadline, commit_deadline) =
-        phase_deadlines(app, store, payload_digest, authoritative_height)?;
-    if !phase_request_within_deadline_v1(
-        phase,
-        authoritative_height,
-        prepare_deadline,
-        commit_deadline,
-    ) {
-        return Err(map_phase_error(PrivateSettlementPhaseErrorV1));
-    }
-    Ok(())
+    previous: Option<PhaseWindowV1>,
+) -> Result<(iroha_core::state::StateView<'a>, PhaseWindowV1), Response> {
+    phase_view_v1(app, manifest, previous, |height| {
+        store
+            .public_status(payload_digest, height)
+            .map(|status| status.stored_at_height)
+            .map_err(|_| map_phase_error(PrivateSettlementPhaseErrorV1))
+    })
 }
 
 /// Whether a vote of `phase` at `height` is inside that phase's own deadline.
@@ -2168,17 +2172,13 @@ const fn phase_request_within_deadline_v1(
     }
 }
 
-/// Run the phase request policy and [`validate_phase_deadline`] as one
-/// admitted job of the sponsor's account pool.
-///
-/// The manifest policy reads committed state and the deadline reads the
-/// durable record, so neither runs on the executor before a permit. The job
-/// keeps its place before test-network route control and holds no permit
-/// while a controlled request is held; the signing job admits separately.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Each argument is one independent input of the admitted phase check."
-)]
+enum PhaseRequestV1 {
+    Vote(PrivateSettlementPhaseV1),
+    Certificate(PrivateSettlementPhaseV1),
+}
+
+/// Run policy and the applicable deadline check before route control.
+/// Neither the permit nor the committed view crosses a controlled hold.
 async fn validate_phase_request_blocking_v1(
     app: &SharedAppState,
     runtime: &PrivateSettlementToriiRuntimeV1,
@@ -2186,20 +2186,22 @@ async fn validate_phase_request_blocking_v1(
     sponsor: &AccountId,
     manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
     payload_digest: Hash,
-    phase: PrivateSettlementPhaseV1,
-    authoritative_height: u64,
-) -> Result<(), Response> {
+    request: PhaseRequestV1,
+) -> Result<PhaseWindowV1, Response> {
     let app = Arc::clone(app);
     let store = Arc::clone(store);
     runtime
         .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
-            validate_phase_manifest_policy(
-                &app,
-                &manifest,
-                authoritative_height,
-                PrivateSettlementManifestStageV1::Certified,
-            )?;
-            validate_phase_deadline(&app, &store, payload_digest, phase, authoritative_height)
+            let (_, window) = stored_phase_view_v1(&app, &store, &manifest, payload_digest, None)?;
+            match request {
+                PhaseRequestV1::Vote(phase) => {
+                    window.vote_height(phase)?;
+                }
+                PhaseRequestV1::Certificate(phase) => {
+                    window.handoff(phase)?;
+                }
+            }
+            Ok(window)
         })
         .await
 }
@@ -2237,52 +2239,6 @@ const fn phase_certificate_handoff_v1(
         }
         PrivateSettlementPhaseV1::Prepare | PrivateSettlementPhaseV1::Commit => None,
     }
-}
-
-/// Run the certificate handoff's manifest policy and classify it against the
-/// leg's deadlines as one admitted job of the sponsor's account pool.
-///
-/// This is [`validate_phase_request_blocking_v1`] for the certificate route:
-/// the same Certified manifest policy runs first, then the deadlines
-/// [`validate_phase_deadline`] uses are read once and classified by
-/// [`phase_certificate_handoff_v1`]; a handoff past its window is the same
-/// phase refusal. Committed state and the durable record are read only inside
-/// the admitted job.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Each argument is one independent input of the admitted phase check."
-)]
-async fn classify_phase_certificate_request_blocking_v1(
-    app: &SharedAppState,
-    runtime: &PrivateSettlementToriiRuntimeV1,
-    store: &Arc<PrivateSettlementFileSidecarStoreV1>,
-    sponsor: &AccountId,
-    manifest: iroha_data_model::nexus::AtomicPrivateSettlementV1,
-    payload_digest: Hash,
-    phase: PrivateSettlementPhaseV1,
-    authoritative_height: u64,
-) -> Result<PhaseCertificateHandoffV1, Response> {
-    let app = Arc::clone(app);
-    let store = Arc::clone(store);
-    runtime
-        .run_blocking(PrivateSettlementPrincipalV1::Account(sponsor), move || {
-            validate_phase_manifest_policy(
-                &app,
-                &manifest,
-                authoritative_height,
-                PrivateSettlementManifestStageV1::Certified,
-            )?;
-            let (prepare_deadline, commit_deadline) =
-                phase_deadlines(&app, &store, payload_digest, authoritative_height)?;
-            phase_certificate_handoff_v1(
-                phase,
-                authoritative_height,
-                prepare_deadline,
-                commit_deadline,
-            )
-            .ok_or_else(|| map_phase_error(PrivateSettlementPhaseErrorV1))
-        })
-        .await
 }
 
 /// Persist sponsor-authenticated provisional bytes and issue this node's share.
@@ -2426,27 +2382,23 @@ pub async fn handler_prepare_vote(
     let Ok(signer) = runtime.phase_signer() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
-    };
     if &authenticated.account != request.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
-    if let Err(response) = validate_phase_request_blocking_v1(
+    let checked = match validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
         request.manifest.clone(),
         request.payload_digest,
-        PrivateSettlementPhaseV1::Prepare,
-        height,
+        PhaseRequestV1::Vote(PrivateSettlementPhaseV1::Prepare),
     )
     .await
     {
-        return response;
-    }
+        Ok(window) => window,
+        Err(response) => return response,
+    };
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
         crate::private_settlement_route_control::Phase::Prepare,
@@ -2466,14 +2418,16 @@ pub async fn handler_prepare_vote(
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
+                let (view, window) = stored_phase_view_v1(
+                    &worker_app,
+                    &store,
+                    &manifest,
+                    payload_digest,
+                    Some(checked),
+                )?;
+                let height = window.vote_height(PrivateSettlementPhaseV1::Prepare)?;
                 signer
-                    .prepare_vote(
-                        &worker_app.state.view(),
-                        &store,
-                        &manifest,
-                        payload_digest,
-                        height,
-                    )
+                    .prepare_vote(&view, &store, &manifest, payload_digest, height)
                     .map_err(map_prepare_vote_error)
             },
         )
@@ -2504,30 +2458,26 @@ pub async fn handler_commit_vote(
     let Ok(signer) = runtime.phase_signer() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
-    };
     if &authenticated.account != request.barrier.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     if request.barrier.validate_shape().is_err() {
         return map_phase_error(PrivateSettlementPhaseErrorV1);
     }
-    if let Err(response) = validate_phase_request_blocking_v1(
+    let checked = match validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
         request.barrier.manifest.clone(),
         request.payload_digest,
-        PrivateSettlementPhaseV1::Commit,
-        height,
+        PhaseRequestV1::Vote(PrivateSettlementPhaseV1::Commit),
     )
     .await
     {
-        return response;
-    }
+        Ok(window) => window,
+        Err(response) => return response,
+    };
     #[cfg(feature = "test-network-private-settlement-route-control")]
     if let Err(response) = apply_private_settlement_route_control_v1(
         crate::private_settlement_route_control::Phase::Commit,
@@ -2547,14 +2497,16 @@ pub async fn handler_commit_vote(
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
+                let (view, window) = stored_phase_view_v1(
+                    &worker_app,
+                    &store,
+                    &barrier.manifest,
+                    payload_digest,
+                    Some(checked),
+                )?;
+                let height = window.vote_height(PrivateSettlementPhaseV1::Commit)?;
                 signer
-                    .commit_vote(
-                        &worker_app.state.view(),
-                        &store,
-                        payload_digest,
-                        &barrier,
-                        height,
-                    )
+                    .commit_vote(&view, &store, payload_digest, &barrier, height)
                     .map_err(map_phase_error)
             },
         )
@@ -2585,27 +2537,22 @@ pub async fn handler_phase_certificate(
     let Ok(signer) = runtime.phase_signer() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
-        Ok(height) => height,
-        Err(response) => return response,
-    };
     if &authenticated.account != request.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     let phase = request.certificate.body.phase;
-    let handoff = match classify_phase_certificate_request_blocking_v1(
+    let checked = match validate_phase_request_blocking_v1(
         &app,
         &runtime,
         &store,
         &authenticated.account,
         request.manifest.clone(),
         request.payload_digest,
-        phase,
-        height,
+        PhaseRequestV1::Certificate(phase),
     )
     .await
     {
-        Ok(handoff) => handoff,
+        Ok(window) => window,
         Err(response) => return response,
     };
     #[cfg(feature = "test-network-private-settlement-route-control")]
@@ -2632,14 +2579,21 @@ pub async fn handler_phase_certificate(
     let certificate = request.certificate;
     let worker_app = Arc::clone(&app);
     // Certificate verification, the fsynced write and the record read run here.
-    // A registered repair reads committed state through a fresh view taken
-    // inside the admitted job; the signer refuses it unless that view is still
-    // at the authenticated height.
+    // A Prepare QC that crossed the deadline while queued must now pass
+    // the registered-repair checks against this job's committed view.
     let acknowledged = runtime
         .run_blocking(
             PrivateSettlementPrincipalV1::Account(&authenticated.account),
             move || {
-                match handoff {
+                let (view, window) = stored_phase_view_v1(
+                    &worker_app,
+                    &store,
+                    &manifest,
+                    payload_digest,
+                    Some(checked),
+                )?;
+                let height = window.height;
+                match window.handoff(phase)? {
                     PhaseCertificateHandoffV1::Ordinary => signer.persist_certificate(
                         &store,
                         &manifest,
@@ -2649,7 +2603,7 @@ pub async fn handler_phase_certificate(
                     ),
                     PhaseCertificateHandoffV1::RegisteredPrepareRepair => signer
                         .persist_registered_prepare_certificate(
-                            &worker_app.state.view(),
+                            &view,
                             &store,
                             &manifest,
                             payload_digest,
@@ -2685,8 +2639,8 @@ pub async fn handler_phase_certificate(
 /// Recover exact durable Prepare and Commit QCs as the immutable bundle sponsor.
 ///
 /// Recovery serves existing custody, so it does not consult
-/// [`private_settlement_admission_open_v1`]: the record's signed retention
-/// and the sponsor binding decide.
+/// [`private_settlement_admission_open_at_view_v1`]. The record's signed
+/// retention and the sponsor binding decide.
 pub async fn handler_phase_certificates_get(
     State(app): State<SharedAppState>,
     Extension(runtime): Extension<PrivateSettlementToriiRuntimeV1>,
@@ -2697,7 +2651,7 @@ pub async fn handler_phase_certificates_get(
         Ok(digest) => digest,
         Err(response) => return response,
     };
-    let height = match authoritative_height(&app) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -2847,7 +2801,7 @@ pub async fn handler_leg_status(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -2891,7 +2845,7 @@ pub async fn handler_committee_proof(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
+    let height = match view_height_v1(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
@@ -3040,8 +2994,8 @@ pub async fn handler_retained_capsule(
 /// Authorize one governed auditor against one committed view.
 ///
 /// Reading retained capsule material serves existing custody, so this does
-/// not consult [`private_settlement_admission_open_v1`]; the auditor
-/// approval route, which records new evidence, checks admission itself.
+/// not consult [`private_settlement_admission_open_at_view_v1`]. The auditor
+/// approval route checks admission before recording new evidence.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -3062,12 +3016,7 @@ fn governed_auditor_view(
 > {
     let store = runtime.store()?;
     let state = app.state.view();
-    let height = u64::try_from(state.height()).map_err(|_| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "private_settlement_height_unavailable",
-        )
-    })?;
+    let height = view_height_v1(&state)?;
     let digest = parse_digest(payload_digest)?;
     let authenticated = fetch_private_settlement_auditor_view_v1(
         &state,
@@ -3221,6 +3170,35 @@ pub async fn handler_auditor_approval(
     }
 }
 
+// The sidecar reads may span publication of an unrelated bundle. Only an
+// advancing committed height permits another read. Re-run authorization
+// from scratch at most twice and discard the stale material before each pass.
+// A failed authorization, changed policy or rollback cannot grant access.
+// There is no write, signature or network retry inside this loop.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn current_audit_material<T, C>(
+    mut read: impl FnMut() -> Result<(u64, T), Response>,
+    mut current: impl FnMut() -> Result<(u64, C), Response>,
+) -> Result<(u64, T, C), Response> {
+    let mut minimum = 0;
+    for _ in 0..3 {
+        let (height, material) = read()?;
+        if height < minimum {
+            return Err(private_settlement_unavailable());
+        }
+        let (tip, config) = current()?;
+        match tip.cmp(&height) {
+            std::cmp::Ordering::Equal => return Ok((height, material, config)),
+            std::cmp::Ordering::Less => return Err(private_settlement_unavailable()),
+            std::cmp::Ordering::Greater => minimum = tip,
+        }
+    }
+    Err(private_settlement_unavailable())
+}
+
 /// Blocking body of [`handler_auditor_approval`].
 fn auditor_approval_v1(
     app: &SharedAppState,
@@ -3232,53 +3210,54 @@ fn auditor_approval_v1(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    let (digest, height, authenticated_view) = match governed_auditor_view(
-        app,
-        runtime,
-        payload_digest,
-        &request.audit_policy,
-        signing_key,
-    ) {
-        Ok(value) => value,
+    let approval: PrivateSettlementAuditApprovalV1 = request.approval;
+    let checked = current_audit_material(
+        || {
+            let (digest, height, authenticated) = governed_auditor_view(
+                app,
+                runtime,
+                payload_digest,
+                &request.audit_policy,
+                signing_key,
+            )?;
+            if authenticated.access_policy != authenticated.view.policy
+                || approval.body.auditor_id != authenticated.auditor_id
+                || !authenticated
+                    .view
+                    .authority
+                    .validators
+                    .contains(signer.peer_id())
+            {
+                return Err(private_settlement_unavailable());
+            }
+            let status = runtime
+                .store()?
+                .public_status(digest, height)
+                .map_err(map_store_error)?;
+            Ok((height, (digest, authenticated, status.stored_at_height)))
+        },
+        || {
+            let state = app.state.view();
+            let tip = view_height_v1(&state)?;
+            Ok((
+                tip,
+                private_settlement_admission_open_at_view_v1(tip, &state)?,
+            ))
+        },
+    );
+    let (height, (digest, authenticated_view, stored_at), config) = match checked {
+        Ok(material) => material,
         Err(response) => return response,
     };
-    let approval: PrivateSettlementAuditApprovalV1 = request.approval;
-    if authenticated_view.access_policy != authenticated_view.view.policy
-        || approval.body.auditor_id != authenticated_view.auditor_id
-    {
-        return private_settlement_unavailable();
+    if height > stored_at.saturating_add(config.audit_timeout_blocks) {
+        return error_response(StatusCode::CONFLICT, "private_settlement_audit_timeout");
     }
     let authority = authenticated_view.view.authority.clone();
-    if !authority
-        .validators
-        .iter()
-        .any(|validator| validator == signer.peer_id())
-    {
-        return private_settlement_unavailable();
-    }
     let network_id = approval.body.network_id;
     let approval_digest = match approval.digest() {
         Ok(digest) => digest,
         Err(_) => return private_settlement_unavailable(),
     };
-    let config = match private_settlement_admission_open_v1(app, height) {
-        Ok(config) => config,
-        Err(response) => return response,
-    };
-    let status = match runtime
-        .store()
-        .and_then(|store| store.public_status(digest, height).map_err(map_store_error))
-    {
-        Ok(status) => status,
-        Err(response) => return response,
-    };
-    if height
-        > status
-            .stored_at_height
-            .saturating_add(config.audit_timeout_blocks)
-    {
-        return error_response(StatusCode::CONFLICT, "private_settlement_audit_timeout");
-    }
     let outcome = match runtime.store().and_then(|store| {
         store
             .record_audit_approval(digest, approval, height)
@@ -3451,10 +3430,6 @@ pub async fn handler_bundle_submit(
     // authority, the fee intent, the signature count and an encoded length, never a carried
     // key, algorithm or member. Step S runs at submission.
     crate::routing::submission_pre_signature_checks(&app.state, &transaction)?;
-    let height = authoritative_height(&app).map_err(|_| crate::Error::AppServiceUnavailable {
-        code: "private_settlement_height_unavailable",
-        message: "private-settlement height is unavailable".to_owned(),
-    })?;
     let carrier = exact_private_settlement_carrier(&transaction).map_err(|_| {
         crate::Error::AppQueryValidation {
             code: "private_settlement_invalid_carrier",
@@ -3466,34 +3441,43 @@ pub async fn handler_bundle_submit(
         code: "private_settlement_invalid_carrier",
         message: "private-settlement carrier is invalid".to_owned(),
     };
-    let (max_carrier_bytes, max_participants) = match &carrier {
-        ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
-            validate_phase_manifest_policy(
-                &app,
-                manifest,
-                height,
-                PrivateSettlementManifestStageV1::Certified,
-            )
-            .map_err(|_| invalid())?;
-            let config =
-                private_settlement_admission_open_v1(&app, height).map_err(|_| invalid())?;
-            let reserved =
-                iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
-                    &transaction,
-                    register,
+    // Use the same committed cut for the carrier bounds, sponsor and
+    // admission window. Release the view before asynchronous submission.
+    let (height, max_carrier_bytes, max_participants) = {
+        let view = app.state.view();
+        let height = view_height_v1(&view).map_err(|_| crate::Error::AppServiceUnavailable {
+            code: "private_settlement_height_unavailable",
+            message: "private-settlement height is unavailable".to_owned(),
+        })?;
+        let (max_carrier_bytes, max_participants) = match &carrier {
+            ExactPrivateSettlementCarrierV1::RegisterPrepare(register) => {
+                let config = validate_phase_manifest_policy_at_view(
+                    &app,
+                    &view,
+                    manifest,
+                    height,
+                    PrivateSettlementManifestStageV1::Certified,
                 )
                 .map_err(|_| invalid())?;
-            if reserved > config.max_carrier_bytes {
-                return Err(invalid());
+                let reserved =
+                    iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                        &transaction,
+                        register,
+                    )
+                    .map_err(|_| invalid())?;
+                if reserved > config.max_carrier_bytes {
+                    return Err(invalid());
+                }
+                (config.max_carrier_bytes, config.max_participants)
             }
-            (config.max_carrier_bytes, config.max_participants)
-        }
-        ExactPrivateSettlementCarrierV1::Finalize(_)
-        | ExactPrivateSettlementCarrierV1::Abort(_) => (
-            iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1,
-            u16::try_from(iroha_data_model::nexus::ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1)
-                .map_err(|_| invalid())?,
-        ),
+            ExactPrivateSettlementCarrierV1::Finalize(_)
+            | ExactPrivateSettlementCarrierV1::Abort(_) => (
+                iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1,
+                u16::try_from(iroha_data_model::nexus::ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1)
+                    .map_err(|_| invalid())?,
+            ),
+        };
+        (height, max_carrier_bytes, max_participants)
     };
     let carrier_within_bound =
         private_settlement_carrier_within_frame_bound_v1(&transaction, max_carrier_bytes)
@@ -3695,6 +3679,63 @@ mod tests {
         transaction::FeePaymentIntent,
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[test]
+    fn approval_refresh_discards_stale_material_and_checks_the_new_authority() {
+        let mut reads = [(10, "old"), (11, "next"), (14, "current")].into_iter();
+        let mut tips = [(11, 1), (13, 2), (14, 3)].into_iter();
+        let selected =
+            current_audit_material(|| Ok(reads.next().unwrap()), || Ok(tips.next().unwrap()))
+                .unwrap();
+        assert_eq!(selected, (14, "current", 3));
+        let mut calls = 0;
+        let denied = current_audit_material(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Ok((10, ())),
+                    2 => Err(error_response(StatusCode::FORBIDDEN, "revoked")),
+                    _ => panic!("denial must be terminal"),
+                }
+            },
+            || Ok((11, ())),
+        )
+        .unwrap_err();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn approval_refresh_refuses_rollback_policy_failure_and_unstable_tip() {
+        assert!(current_audit_material(|| Ok((3, ())), || Ok((2, ()))).is_err());
+        let mut tips = [5, 4].into_iter();
+        assert!(current_audit_material(|| Ok((4, ())), || Ok((tips.next().unwrap(), ()))).is_err());
+        let mut reads = 0;
+        let denied = current_audit_material::<_, ()>(
+            || {
+                reads += 1;
+                Ok((3, ()))
+            },
+            || Err(error_response(StatusCode::FORBIDDEN, "disabled")),
+        )
+        .unwrap_err();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(reads, 1);
+        let mut height = 0;
+        let mut tip = 1;
+        let stale = current_audit_material(
+            || {
+                height += 1;
+                Ok((height, ()))
+            },
+            || {
+                tip += 1;
+                Ok((tip, ()))
+            },
+        );
+        assert!(stale.is_err());
+        assert_eq!(height, 3);
+    }
 
     #[tokio::test]
     async fn availability_refusals_retain_public_codes_across_typed_error_negotiation() {
@@ -4049,6 +4090,7 @@ mod tests {
             .genesis_parameters
             .push(Parameter::Custom(policy.to_custom_parameter().unwrap()));
         let mut chain = CertifiedTestChain::start(config).expect("signed private policy schedule");
+        assert_eq!(view_height_v1(&chain.state().view()).unwrap(), 1);
         assert_eq!(
             private_settlement_admission_open_at_view_v1(1, &chain.state().view()).unwrap(),
             policy.current_limits,
@@ -4058,6 +4100,7 @@ mod tests {
             private_settlement_admission_open_at_view_v1(2, &chain.state().view()).unwrap(),
             successor
         );
+        assert_eq!(view_height_v1(&chain.state().view()).unwrap(), 2);
     }
 
     #[cfg(feature = "app_api")]
@@ -4212,9 +4255,9 @@ mod tests {
         let inner = Arc::get_mut(&mut app).expect("unique fixture app");
         inner.state = chain.state().clone();
         inner.kura = chain.kura().clone();
-        assert_eq!(authoritative_height(&app).ok(), Some(height));
+        assert_eq!(view_height_v1(&app.state.view()).ok(), Some(height));
         assert!(
-            private_settlement_admission_open_v1(&app, height).is_err(),
+            private_settlement_admission_open_at_view_v1(height, &app.state.view()).is_err(),
             "committed IPS1 limits close new admissions"
         );
         (chain, app)
@@ -5296,7 +5339,7 @@ mod tests {
         ));
         Arc::get_mut(&mut app).expect("unique receipt app").state = Arc::clone(chain.state());
         assert!(
-            private_settlement_admission_open_v1(&app, 2).is_err(),
+            private_settlement_admission_open_at_view_v1(2, &app.state.view()).is_err(),
             "new settlement admission is closed"
         );
         let pending = handler_bundle_receipt(
@@ -5382,15 +5425,17 @@ mod tests {
     #[tokio::test]
     async fn phase_manifest_policy_checks_the_stage_each_request_carries() {
         let (_chain, app, material, certified, height) = phase_manifest_stage_fixture();
-        validate_phase_manifest_policy(
+        validate_phase_manifest_policy_at_view(
             &app,
+            &app.state.view(),
             &material.manifest,
             height,
             PrivateSettlementManifestStageV1::Provisional,
         )
         .expect("availability shares admit the reserved-zero manifest");
-        validate_phase_manifest_policy(
+        validate_phase_manifest_policy_at_view(
             &app,
+            &app.state.view(),
             &certified,
             height,
             PrivateSettlementManifestStageV1::Certified,
@@ -5403,8 +5448,14 @@ mod tests {
                 PrivateSettlementManifestStageV1::Certified,
             ),
         ] {
-            let refusal = validate_phase_manifest_policy(&app, manifest, height, stage)
-                .expect_err("a manifest of the other stage is refused");
+            let refusal = validate_phase_manifest_policy_at_view(
+                &app,
+                &app.state.view(),
+                manifest,
+                height,
+                stage,
+            )
+            .expect_err("a manifest of the other stage is refused");
             assert_eq!(
                 phase_refusal_code(refusal).await,
                 "private_settlement_phase_rejected",
@@ -5480,6 +5531,106 @@ mod tests {
             phase_refusal_code(refusal).await,
             "private_settlement_invalid_request",
             "a certified manifest passes the phase gate"
+        );
+    }
+
+    /// Commit between the two admitted jobs, without a timing race. The
+    /// retained leg has one fixed storage height. Its read must use the
+    /// worker's new tip, as must the height handed to either signer.
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_queued_jobs_use_their_own_tip_for_votes_and_handoff() {
+        use PhaseCertificateHandoffV1::{Ordinary, RegisteredPrepareRepair};
+        use PrivateSettlementPhaseV1::{Commit, Prepare};
+        let (mut chain, app, _, manifest, stored) = phase_manifest_stage_fixture();
+        let sponsor = manifest.sponsor().clone();
+        let runtime = storeless_runtime_v1();
+        let worker = |previous, expected| {
+            let app = Arc::clone(&app);
+            let manifest = manifest.clone();
+            move || {
+                let mut read = false;
+                let (view, window) = phase_view_v1(&app, &manifest, previous, |height| {
+                    assert_eq!(height, expected, "retention checked at worker height");
+                    read = true;
+                    Ok(stored)
+                })?;
+                assert!(read, "the changed tip requires a fresh record read");
+                assert_eq!(view_height_v1(&view)?, expected);
+                assert_eq!(window.height, expected, "height passed to the signer");
+                Ok(window)
+            }
+        };
+        let principal = || PrivateSettlementPrincipalV1::Account(&sponsor);
+        let checked = runtime
+            .run_blocking(principal(), worker(None, stored))
+            .await
+            .unwrap();
+        assert_eq!(checked.vote_height(Prepare).unwrap(), stored);
+        assert_eq!(checked.vote_height(Commit).unwrap(), stored);
+        assert_eq!(checked.handoff(Prepare).unwrap(), Ordinary);
+
+        // The request is already prepared for the queue before the commit.
+        let height = stored + 1;
+        let queued = worker(Some(checked), height);
+        chain.commit_at(height, Vec::new());
+        let current = runtime.run_blocking(principal(), queued).await.unwrap();
+        assert_eq!(current.vote_height(Prepare).unwrap(), height);
+        assert_eq!(current.vote_height(Commit).unwrap(), height);
+        assert_eq!(current.handoff(Prepare).unwrap(), Ordinary);
+        assert_eq!(current.prepare_deadline, checked.prepare_deadline);
+        assert_eq!(current.commit_deadline, checked.commit_deadline);
+
+        // Exercise both inclusive cutoffs separately using the actual policy
+        // deadlines, without changing the signed genesis or advancing 3,600 blocks.
+        let at = |height| PhaseWindowV1 { height, ..current };
+        let last_prepare = at(current.prepare_deadline);
+        assert_eq!(
+            last_prepare.vote_height(Prepare).unwrap(),
+            current.prepare_deadline
+        );
+        assert_eq!(last_prepare.handoff(Prepare).unwrap(), Ordinary);
+        let repair = at(current.prepare_deadline + 1);
+        assert_eq!(
+            repair.vote_height(Prepare).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(repair.handoff(Prepare).unwrap(), RegisteredPrepareRepair);
+        let last_commit = at(current.commit_deadline);
+        assert_eq!(
+            last_commit.vote_height(Commit).unwrap(),
+            current.commit_deadline
+        );
+        assert_eq!(last_commit.handoff(Commit).unwrap(), Ordinary);
+        let expired = at(current.commit_deadline + 1);
+        for phase in [Prepare, Commit] {
+            assert_eq!(
+                expired.vote_height(phase).unwrap_err().status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(expired.handoff(phase).is_err());
+        }
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn phase_queued_jobs_recheck_expiry_before_retention() {
+        let (mut chain, app, _, mut manifest, height) = phase_manifest_stage_fixture();
+        manifest.expiry_height = height + 1;
+        manifest.fee_intent_digest = manifest.computed_fee_intent_digest().unwrap();
+        manifest.bundle_id = manifest.computed_bundle_id().unwrap();
+        let (_, checked) = phase_view_v1(&app, &manifest, None, |_| Ok(height)).unwrap();
+        chain.commit_at(height + 1, Vec::new());
+        chain.commit_at(height + 2, Vec::new());
+        let response = phase_view_v1(&app, &manifest, Some(checked), |_| {
+            panic!("an expired manifest must fail before reading the record")
+        })
+        .err()
+        .expect("the preflight cannot extend the manifest's validity");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            phase_refusal_code(response).await,
+            "private_settlement_phase_rejected"
         );
     }
 

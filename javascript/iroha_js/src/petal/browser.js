@@ -92,10 +92,19 @@ function addRoundedSquare(context, x, y, side, corner) {
   context.closePath();
 }
 
-/**
- * Draws the katakana tiles of a draw list: the light tiles filled, then the glyph strokes, ink on
- * light tiles and pink on dark ones (round caps and joins; every stroke lies inside its tile).
- */
+/** Draw-list marks share their colour objects across a ring or a mirrored pair of rows. */
+function colorGroups(marks, key) {
+  const groups = new Map();
+  for (const mark of marks) {
+    const color = mark[key];
+    const group = groups.get(color);
+    if (group) group.push(mark);
+    else groups.set(color, [mark]);
+  }
+  return groups;
+}
+
+/** Fill light tiles, then stroke the glyphs with round caps and joins in their row colours or ink. */
 function drawTiles(context, drawList) {
   const { palette, tile: shape } = drawList;
   context.fillStyle = css(palette.light);
@@ -107,11 +116,10 @@ function drawTiles(context, drawList) {
   context.lineWidth = shape.strokeWidth;
   context.lineCap = "round";
   context.lineJoin = "round";
-  for (const light of [true, false]) {
-    context.strokeStyle = css(light ? palette.ink : palette.pink);
+  for (const [ink, tiles] of colorGroups(drawList.kanaTiles, "ink")) {
+    context.strokeStyle = css(ink);
     context.beginPath();
-    for (const tile of drawList.kanaTiles) {
-      if (tile.light !== light) continue;
+    for (const tile of tiles) {
       for (const stroke of shape.glyphs[tile.glyph]) {
         context.moveTo(tile.x + stroke[0][0], tile.y + stroke[0][1]);
         for (let point = 1; point < stroke.length; point += 1) {
@@ -133,7 +141,7 @@ function drawTiles(context, drawList) {
  * petal from one turned by half a turn; the katakana tiles above and below the
  * square are rounded squares of side 25 (corner radius 3), light tiles filled,
  * with their glyphs stroked (width 6.5 * 23 / 32, round caps and joins) in ink
- * on light tiles and pink on dark ones. Everything is antialiased (Canvas 2D
+ * on light tiles and pink through ice on dark ones. Everything is antialiased (Canvas 2D
  * fills and strokes paths antialiased; keep the card at 768 pixels wide or
  * more so the turns and glyphs show).
  *
@@ -180,12 +188,14 @@ export function drawPetalFrame(context, drawList, options = {}) {
     }
     context.fill();
   }
-  // lit ring dots
-  context.fillStyle = css(palette.pink);
-  context.beginPath();
-  for (const dot of drawList.dots) addCircle(context, dot);
-  context.fill();
-  // finders: core and petals in the light colour, then the petal notches
+  // lit ring dots, one path per ring
+  for (const [fill, dots] of colorGroups(drawList.dots, "fill")) {
+    context.fillStyle = css(fill);
+    context.beginPath();
+    for (const dot of dots) addCircle(context, dot);
+    context.fill();
+  }
+  // finders: core and petals in the light colour, then the petal notches and accents
   context.fillStyle = css(palette.light);
   context.beginPath();
   for (const finder of drawList.finders) {
@@ -197,6 +207,12 @@ export function drawPetalFrame(context, drawList, options = {}) {
   context.beginPath();
   for (const finder of drawList.finders) {
     for (const notch of finder.notches) addCircle(context, notch);
+  }
+  context.fill();
+  context.fillStyle = css(palette.pink);
+  context.beginPath();
+  for (const finder of drawList.finders) {
+    for (const accent of finder.accents) addCircle(context, accent);
   }
   context.fill();
   // the katakana bands above and below the square
@@ -402,7 +418,8 @@ function defaultCanvas(width, height) {
  * downsizes each to at most `maxSide` pixels on the long side on an offscreen
  * canvas, converts it to Rec. 601 luma and feeds a {@link PetalScanSession},
  * which follows the code from frame to frame once it decoded and reads it
- * with one corner blossom hidden. `onProgress` receives each frame's outcome
+ * with one corner blossom hidden. Optional `feedback` elements show framing
+ * guidance and independent atoms received. `onProgress` receives each frame's outcome
  * and the session's counters: `stats.tracked` counts frames read by tracking,
  * and `stats.inferred` grows while a corner blossom is hidden (a hint such as
  * "one corner blossom is hidden" helps the user uncover it). A phone held
@@ -428,6 +445,7 @@ export class PetalCameraScanner {
   /**
    * @param {{video?: HTMLVideoElement, stream?: MediaStream, session?: PetalScanSession,
    *   limits?: object, maxSide?: number, stopOnComplete?: boolean,
+   *   feedback?: {status: HTMLElement, progress: HTMLProgressElement},
    *   onProgress?: (outcome: object, stats: object) => void, onComplete?: (completed: object) => void,
    *   onError?: (error: unknown) => void,
    *   createCanvas?: (width: number, height: number) => {width: number, height: number, getContext: Function},
@@ -451,6 +469,7 @@ export class PetalCameraScanner {
     this._maxSide = options.maxSide ?? 1280;
     petalScanSize(1, 1, this._maxSide);
     this._stopOnComplete = options.stopOnComplete ?? true;
+    this._feedback = options.feedback;
     this._onProgress = options.onProgress;
     this._onComplete = options.onComplete;
     this._onError = options.onError;
@@ -606,6 +625,17 @@ export class PetalCameraScanner {
     }
     rgbaToLumaInto(pixels.data, width, height, width * 4, this._luma.data);
     const outcome = this._session.push(this._luma, this._now());
+    if (this._feedback) {
+      const { status, progress } = this._feedback;
+      // Avoid repeating unchanged announcements in a live status region.
+      if (status.textContent !== outcome.guidance) status.textContent = outcome.guidance;
+      if (outcome.progress.sourceAtoms === 0) {
+        progress.removeAttribute("value");
+      } else {
+        progress.max = outcome.progress.sourceAtoms;
+        progress.value = outcome.progress.rank;
+      }
+    }
     if (typeof this._onProgress === "function") {
       this._onProgress(outcome, this._session.stats());
     }

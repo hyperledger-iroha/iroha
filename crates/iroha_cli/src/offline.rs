@@ -13,7 +13,7 @@ use iroha_petal::{
     lanes::Lane,
     qualify::{CameraModel, StreamTrial, TrialOutcome, run_stream_trial},
     render::{RenderOptions, render},
-    session::{ScanLimits, ScanSession},
+    session::{ScanLimits, ScanPhase, ScanSession},
     stream::{AssemblerLimits, DEFAULT_MAX_PAYLOAD_LEN, DLane, MAX_PAYLOAD_LEN, StreamEncoder},
     turns::{observed_turns, read_turns},
 };
@@ -24,10 +24,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const ENCODE_SCHEMA: &str = "iroha.offline.petal.encode.v5";
-const DECODE_SCHEMA: &str = "iroha.offline.petal.decode.v5";
-const INSPECT_SCHEMA: &str = "iroha.offline.petal.inspect.v5";
-const SIMULATE_SCHEMA: &str = "iroha.offline.petal.simulate.v5";
+const ENCODE_SCHEMA: &str = "iroha.offline.petal.encode.v6";
+const DECODE_SCHEMA: &str = "iroha.offline.petal.decode.v6";
+const INSPECT_SCHEMA: &str = "iroha.offline.petal.inspect.v6";
+const SIMULATE_SCHEMA: &str = "iroha.offline.petal.simulate.v6";
 const DEFAULT_SIZE: u32 = 1_024;
 const MIN_SIZE: u32 = 256;
 const MAX_SIZE: u32 = 4_096;
@@ -124,7 +124,7 @@ pub struct EncodeArgs {
     /// 2 Request, 3 Payment, 4 Credited, 5 `SessionControl`, 6 `PolicyData`, 7 Lineage).
     #[arg(long, default_value_t = 0)]
     kind: u8,
-    /// Frames to render. Zero renders one systematic pass plus 25 % repair (at least four extra frames).
+    /// Frames to render. Zero budgets a full transfer from one visible petal sector, with repair.
     #[arg(long, default_value_t = 0)]
     frames: u16,
     /// Frame counter of the first rendered frame; later frames use consecutive counters.
@@ -240,6 +240,8 @@ struct DecodeReport {
     payload_bytes: Option<u64>,
     kind: Option<u8>,
     payload_crc32c: Option<String>,
+    phase: String,
+    guidance: String,
     rank: u64,
     source_atoms: u64,
 }
@@ -348,7 +350,7 @@ impl EncodeArgs {
         let meta = encoder.meta();
         let systematic = encoder.systematic_frames();
         let requested = if self.frames == 0 {
-            systematic + (systematic / 4).max(4)
+            encoder.recommended_loop_frames()
         } else {
             usize::from(self.frames)
         };
@@ -371,28 +373,30 @@ impl EncodeArgs {
         };
         let height = iroha_petal::render::card_height_px(self.size as usize) as u32;
         let mut files = Vec::new();
-        let mut gif_frames = Vec::new();
-        for index in 0..frames {
+        // A robust export can run for hundreds of frames. Render lazily so a GIF
+        // only holds one card in memory at a time.
+        let images = (0..frames).map(|index| {
             let frame = self.first_frame.wrapping_add(index);
-            let image = render(&encoder.cells(frame), &options);
-            match self.format {
-                EncodeFormat::Png => {
+            render(&encoder.cells(frame), &options).data
+        });
+        match self.format {
+            EncodeFormat::Png => {
+                for (index, rgb) in images.enumerate() {
                     let name = format!("frame_{index:04}.png");
-                    write_png_rgb(&self.output.join(&name), &image.data, self.size, height)?;
+                    write_png_rgb(&self.output.join(&name), &rgb, self.size, height)?;
                     files.push(name);
                 }
-                EncodeFormat::Gif => gif_frames.push(image.data),
             }
-        }
-        if self.format == EncodeFormat::Gif {
-            write_gif(
-                &self.output.join("stream.gif"),
-                &gif_frames,
-                self.size,
-                height,
-                self.fps,
-            )?;
-            files.push("stream.gif".to_owned());
+            EncodeFormat::Gif => {
+                write_gif(
+                    &self.output.join("stream.gif"),
+                    images,
+                    self.size,
+                    height,
+                    self.fps,
+                )?;
+                files.push("stream.gif".to_owned());
+            }
         }
         let seconds_per_pass = systematic as f64 / f64::from(self.fps);
         let report = EncodeReport {
@@ -435,18 +439,19 @@ impl Run for DecodeArgs {
                 report.turn_lanes,
                 report.kana_lanes
             ),
+            _ if report.source_atoms == 0 => format!("{} — {}", report.phase, report.guidance),
             _ => format!(
-                "incomplete: collected {}/{} independent atoms",
-                report.rank, report.source_atoms
+                "{} — collected {}/{} independent atoms. {}",
+                report.phase, report.rank, report.source_atoms, report.guidance
             ),
         };
         print_with_optional_text(context, Some(text), &report)?;
         if report.completed_at_frame.is_none() {
             return Err(eyre!(
-                "the frames in {} did not carry a complete payload ({}/{} atoms)",
+                "incomplete Petal transfer in {} ({}). {}",
                 report.input_dir,
-                report.rank,
-                report.source_atoms
+                report.phase,
+                report.guidance
             ));
         }
         Ok(())
@@ -497,6 +502,8 @@ impl DecodeArgs {
             payload_bytes: None,
             kind: None,
             payload_crc32c: None,
+            phase: ScanPhase::Searching.name().to_owned(),
+            guidance: ScanPhase::Searching.guidance().to_owned(),
             rank: 0,
             source_atoms: 0,
         };
@@ -505,6 +512,8 @@ impl DecodeArgs {
             let now_ms = index as u64 * 1_000 / u64::from(self.fps);
             let outcome = session.push(&luma, now_ms);
             report.frames_read += 1;
+            outcome.phase.name().clone_into(&mut report.phase);
+            outcome.phase.guidance().clone_into(&mut report.guidance);
             report.rank = outcome.progress.rank as u64;
             report.source_atoms = outcome.progress.source_atoms as u64;
             if let Some(done) = outcome.completed {
@@ -647,20 +656,12 @@ impl InspectArgs {
                         })
                         .collect();
                 }
-                match frame.d_lane() {
-                    Some(DLane::Beacon(beacon)) => {
-                        report.frame_counter = Some(beacon.header.frame);
-                        report.beacon_kind = Some(beacon.meta.kind);
-                        report.beacon_payload_bytes = Some(u64::from(beacon.meta.len));
-                        report.beacon_payload_crc32c = Some(format!("{:08x}", beacon.meta.crc));
-                    }
-                    Some(DLane::Atoms(packet)) => report.frame_counter = Some(packet.header.frame),
-                    None => {
-                        report.frame_counter = frame
-                            .atom_packets()
-                            .first()
-                            .map(|packet| packet.header.frame);
-                    }
+                report.frame_counter = header.map(|header| header.frame);
+                if let Some(beacon) = frame.beacon() {
+                    report.frame_counter = Some(beacon.header.frame);
+                    report.beacon_kind = Some(beacon.meta.kind);
+                    report.beacon_payload_bytes = Some(u64::from(beacon.meta.len));
+                    report.beacon_payload_crc32c = Some(format!("{:08x}", beacon.meta.crc));
                 }
                 if frame.lanes_ok() == 0 {
                     report.error = Some(
@@ -869,19 +870,29 @@ fn validate_gif_available() -> Result<()> {
 }
 
 #[cfg(feature = "offline-visual-codecs")]
-fn write_gif(path: &Path, frames: &[Vec<u8>], width: u32, height: u32, fps: u16) -> Result<()> {
+fn write_gif(
+    path: &Path,
+    frames: impl Iterator<Item = Vec<u8>>,
+    width: u32,
+    height: u32,
+    fps: u16,
+) -> Result<()> {
     use image::{
         Delay, Frame, RgbaImage,
         codecs::gif::{GifEncoder, Repeat},
     };
-    let delay_ms = (1_000u32 / u32::from(fps)).max(1);
+    // GIF only stores centiseconds. Round boundaries, so 12 fps alternates
+    // 8 and 9 ticks instead of drifting to 12.5 fps.
+    let fps = u32::from(fps);
+    let boundary = |frame: u32| (100 * frame + fps / 2) / fps;
     let file = fs::File::create(path)
         .wrap_err_with(|| format!("failed to create GIF {}", path.display()))?;
     let mut encoder = GifEncoder::new(BufWriter::new(file));
     encoder
         .set_repeat(Repeat::Infinite)
         .wrap_err_with(|| format!("failed to set GIF repeat {}", path.display()))?;
-    for rgb in frames {
+    for (index, rgb) in (0u32..).zip(frames) {
+        let delay_ms = 10 * (boundary(index + 1) - boundary(index));
         let rgba: Vec<u8> = rgb
             .as_chunks::<3>()
             .0
@@ -905,7 +916,7 @@ fn write_gif(path: &Path, frames: &[Vec<u8>], width: u32, height: u32, fps: u16)
 #[cfg(not(feature = "offline-visual-codecs"))]
 fn write_gif(
     _path: &Path,
-    _frames: &[Vec<u8>],
+    _frames: impl Iterator<Item = Vec<u8>>,
     _width: u32,
     _height: u32,
     _fps: u16,
@@ -948,6 +959,7 @@ mod tests {
         let report = encode_args(&input, &frames).encode().expect("encode");
         assert_eq!(report.schema, ENCODE_SCHEMA);
         assert_eq!(report.payload_bytes, 300);
+        assert_eq!(report.rendered_frames, 16);
         assert_eq!(report.kind, 2);
         assert!(u64::from(report.rendered_frames) >= report.systematic_frames);
         assert_eq!(report.files.len(), usize::from(report.rendered_frames));
@@ -963,6 +975,8 @@ mod tests {
         .expect("decode");
         assert!(decoded.completed_at_frame.is_some());
         assert_eq!(decoded.payload_bytes, Some(300));
+        assert_eq!(decoded.phase, "complete");
+        assert_eq!(decoded.rank, decoded.source_atoms);
         assert_eq!(decoded.kind, Some(2));
         assert_eq!(fs::read(output).expect("payload out"), payload);
         assert_eq!(
@@ -990,6 +1004,7 @@ mod tests {
         .expect("decode runs");
         assert!(report.completed_at_frame.is_none());
         assert!(report.rank > 0 && report.rank < report.source_atoms);
+        assert_eq!(report.phase, "receiving");
     }
 
     #[test]
@@ -1026,6 +1041,14 @@ mod tests {
         assert_eq!(report.beacon_payload_bytes, Some(100));
         assert_eq!(report.mirrored, Some(false));
         assert_eq!(report.inferred_corner, None);
+        let odd = InspectArgs {
+            input: frames.join("frame_0001.png"),
+        }
+        .inspect()
+        .expect("inspect field beacon");
+        assert_eq!(odd.frame_counter, Some(1));
+        assert_eq!(odd.beacon_kind, Some(2));
+        assert_eq!(odd.beacon_payload_bytes, Some(100));
     }
 
     #[test]
@@ -1134,5 +1157,12 @@ mod tests {
         assert_eq!(report.files, vec!["stream.gif".to_owned()]);
         let bytes = fs::read(dir.path().join("out/stream.gif")).expect("gif");
         assert_eq!(&bytes[..6], b"GIF89a");
+        use image::{AnimationDecoder, codecs::gif::GifDecoder};
+        let gif = GifDecoder::new(std::io::Cursor::new(bytes)).expect("read GIF");
+        let frames = gif.into_frames().collect_frames().expect("read frames");
+        assert_eq!(frames.len(), 16);
+        let delays: Vec<_> = frames.iter().map(|f| f.delay().numer_denom_ms()).collect();
+        assert_eq!(&delays[..3], &[(80, 1), (90, 1), (80, 1)]);
+        assert_eq!(delays.iter().take(12).map(|d| d.0).sum::<u32>(), 1000);
     }
 }

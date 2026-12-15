@@ -370,12 +370,12 @@ native dispatch. Fixture-bundle and Governance DAG block entries use `bytes`.
 
 ## Petal Stream optical transport
 
-`@iroha/iroha-js/petal` is Petal Stream (format 5), the animated optical
+`@iroha/iroha-js/petal` is Petal Stream (format 6), the animated optical
 transport used to hand over a payload (for example a KAGEMUSHA `IPM1` peer
 message) from one screen to a camera. Each frame is a portrait card of
 1024 × 1668 design units: a square code with a band of katakana tiles above and
-below it. The square shows four sakura-blossom finders, three dotted rings and
-inside them a storm of 3,376 petals on 34 concentric bands, white inside the
+below it. Four sakura blossoms with pink centres mark the corners. Three dotted
+rings surround 3,376 petals on 34 concentric bands, white inside the violet
 SORA `天` and pink outside it. The ring dots (lane `D`) and the lit petals of the
 field's four sectors (lanes `F0`-`F3`) are five independent Reed-Solomon
 codewords carrying fountain-coded 16-byte atoms. On top of each field lane, the
@@ -384,16 +384,30 @@ their centres: a turn lane (`T0`-`T3`) of four more atoms, which a camera that
 resolves the petals' shapes reads once the field lane has said which petals are
 lit. Each band holds 306 rounded tiles, eight of them pilots with fixed symbols;
 each of the other 298 shows one of sixteen katakana (イロハニヘトワカレムノケアヒスン),
-light (filled, the glyph in ink) or dark (the glyph in pink). The polarity of a
+light (filled, the glyph in ink) or dark. The dark tiles' glyphs and the rings
+grade from sakura pink to ice blue as they extend outwards. The polarity of a
 band's tiles is a lane `P0`/`P1` of one atom and their katakana a lane `K0`/`K1`
 of seven, each closed by a CRC-32C that binds the atoms to the stream tag, the
-frame and the lane: a card carries up to 53 atoms (848 bytes). A phone held
-upright sees both bands; a camera that frames only the square reads the square
-as before. Any readable lane of any frame helps and lost frames only cost time.
-Beacons carry version `0x50`; those of the retired formats 3, 2 and 1 (`0x30`,
-`0x20`, `0x10`) are refused. The player shows 12 frames per second by default
-and draws the whole card, every petal turned, notched and antialiased and every
-glyph stroked.
+frame and the lane. A card carries up to 52 atoms (832 bytes). A phone held
+upright sees both bands. A camera that frames only the square can still read
+the payload.
+
+Every frame carries 19 atoms and a beacon across the four field sectors.
+`fieldBeaconSector(frame)` selects the sector whose fifth slot carries the
+beacon. Even a camera that captures every fourth frame sees the beacon in all
+four sectors over 16 frames. Lane `D` repeats the beacon every fourth frame and
+carries one more atom otherwise. Each beacon uses version `0x60`, a payload
+kind, a nonzero 24-bit byte count and the payload CRC-32C. Its low byte must
+match the stream tag. A second CRC-32C covers the header, lane index and those
+nine bytes. Three zero bytes complete the slot. A failed check discards the
+whole lane. If the rings are unreadable, the decoder tries the field in every
+allowed orientation, including reflections by default.
+
+The live player advances the frame counter at 12 frames per second by default.
+For a finite animation, export `encoder.recommendedLoopFrames()` consecutive
+frames. For payloads within the default 65,536-byte receiver limit, this
+budgets at least 16 spare atoms even if only one sector is readable in each
+frame and rounds up to a full 16-frame beacon cycle.
 
 The module is a port of the `iroha_petal` Rust reference: the encoder is
 bit-exact and the decoder follows the reference step by step. It is pure
@@ -421,12 +435,23 @@ const stream = await navigator.mediaDevices.getUserMedia({
 });
 const scanner = new PetalCameraScanner({
   stream,
+  // Optional elements are a live status region and a labelled <progress> bar.
+  feedback: { status: scanStatus, progress: scanProgress },
   // `stats.inferred` grows while a corner blossom is hidden (a thumb, a glare)
   onProgress: ({ progress }, stats) => render(progress.rank, progress.sourceAtoms, stats),
   onComplete: ({ meta, payload }) => accept(meta.kind, payload),
 });
 await scanner.start();
 ```
+
+The scanner shows `outcome.guidance` in the status region. To localize it, use
+`outcome.phase` in `onProgress`. The scanner starts in `searching`, reports
+`synchronizing` when it finds a card without a readable beacon, and switches to
+`receiving` on lock. The progress bar then shows the number of independent
+atoms (`progress.rank`) out of `progress.sourceAtoms`. After 1,500 ms
+(`PETAL_STALL_MS`) without a rank increase, `stalled` prompts the user to
+adjust the angle and focus. New independent atoms resume progress. The
+scanner reports `complete` after verifying the payload.
 
 `PetalCameraScanner` grabs frames with `requestVideoFrameCallback` (falling back
 to `requestAnimationFrame`), downsizes them to at most 1280 pixels on the long
@@ -476,9 +501,9 @@ the turn lanes and bands tried. Lower-level pieces are exported as well:
 `observeBand`, `kanaTemplateProbe` and `kanaCoarseTemplateProbe`), the finder
 search (`locate`, `locateCandidates`, `selectTriple`, `followFinder`), the
 software `renderPetalFrame` (the whole card, `petalCardHeight(size)` pixels
-tall; RGBA output, ready for `ImageData`), the vector `petalDrawList` (each lit
-petal with its axis: the outward direction plus its turn; each tile with its
-glyph, polarity and colours, over the glyphs' stroke polylines in tile units)
+tall, RGBA output ready for `ImageData`), the vector `petalDrawList` (turned
+petals, pink finder `accents`, each dot's `fill` and each tile's `ink`,
+polarity and glyph strokes in tile units)
 and `drawPetalFrame`, `PetalStreamAssembler`, the lane codecs (`encodeLane`,
 `decodeLane`, `PetalFrameCells` with its `turns`, `kanaGlyphs` and
 `kanaLight`), the turn lane codecs (`PETAL_TURNS`, `carrierOrder`, `carriers`,
@@ -488,8 +513,17 @@ lane codecs (`PETAL_KANA`, `kanaFirstId`, `kanaData`, `kanaPacket`,
 (`PETAL_LAYOUT`, `kanaTiles`, `kanaTileAt`, `kanaInked`) and glyphs
 (`PETAL_GLYPHS`, `isGlyphInked`), `PetalReedSolomon`, the fountain code
 (`maskWords`, `encodeAtom`, `PetalFountainDecoder`) and `crc32c`.
-A reassembled payload is only delivered after its CRC-32C matches the beacon;
-it carries no authentication of its own.
+Before the first beacon the assembler buffers up to 512 atoms by default.
+Repeated captures of the same tag, atom ID and bytes share a single slot.
+Calling `pushAtoms(packet)` processes a field's `packet.beacon` before its
+atoms, including for a lane recovered by merging captures. Switching streams
+requires two consecutive matching beacons with distinct frame counters.
+The session then clears the previous stream's evidence and restarts its timers.
+If the receiver declines a beacon, it skips that capture's turn and kana lanes
+even when the stream tags match. A caller using `frame.feed(assembler)`
+directly should also skip these lanes when the method returns `false`.
+The assembler delivers the payload once its CRC-32C matches the beacon.
+The transport carries no authentication of its own.
 
 Every petal is one bit, thresholded per sector and colour against the light and
 dark levels measured at the finders. While field lanes stay unread the decoder
@@ -533,9 +567,9 @@ if (track.getCapabilities?.().exposureCompensation) {
 ```
 
 `test/petal.test.js` checks the shared fixtures in `fixtures/petal/`
-(`petal_stream_v5.json`, turn and kana lanes, the tiles and glyphs and the turn
+(`petal_stream_v6.json`, turn and kana lanes, the tiles and glyphs and the turn
 and kana readers' template probes included, and the sixteen golden camera
-captures and two tracking pairs in `petal_captures_v5.json`, whose turn and kana
+captures and two tracking pairs in `petal_captures_v6.json`, whose turn and kana
 lanes it reads exactly as the reference) and ports the reference unit tests;
 `test/petalKana.test.js` ports the reference's glyph, card layout, kana lane and
 band reader tests and pins the reader's intermediates on the golden captures, and
@@ -5883,8 +5917,10 @@ from the canonical finalized record with
 `deriveStockSettlementV1(sessionRecordBytes, networkPrefix)` from
 `@iroha/iroha-js/stock-settlement`. Wrap the value with
 `buildGameInstructionV1("SettleGameSessionV1", value)`. The Stock profile
-supports zero-stake play and equal winner payouts or refunds. It excludes
-item stakes and equipment.
+supports free play or equal stakes in the globally scoped network fee
+asset. Paid sessions split the pool among winners or refund the entrants.
+It excludes item stakes and equipment. A relayer may submit without a seat.
+Check the verified remaining balance before requesting a separate claim.
 
 The requesting app supplies **only** the unsigned transaction bytes to this
 wallet path. The wallet owns all pins and callbacks, including the exact
@@ -5956,6 +5992,25 @@ on the bounded, strictly decoded response. That check establishes the
 quote's structure, payment terms and debit source. Authenticate the
 endpoint separately. Rebuild the transaction with the returned intent
 and compare the bytes with the reviewed payload before signing.
+
+#### Paid Stock entry and checkpoint publication
+
+Use `inspectStockEntryPayloadV1` on a validated signable with the locally
+selected operation, XOR definition and quoted cap. Confirm all fields of
+the returned body in the wallet. Before Join, Start or cooperative checkpoint
+publication, authenticate the source with `verifyNativeStockFinalityV1` and
+inspect its rules, participants and phase with `inspectNativeStockLobbyV1`.
+The latter performs local validation only. The checkpoint additionally
+requires `verifyNativeStockCheckpointV1` on the initial playing record
+and the entire signed checkpoint. Refresh the source before signing and
+before releasing a signature.
+
+Open creates a new lobby without moving stake. Its execution is bound by
+`verifyNativeStockOpenReceiptV1`. For all subsequent actions retain the
+approval frame, position and locally computed transaction hash for
+`verifyNativeStockReceiptV1`. Keep the trust policy under wallet control.
+Stock requires native ML-DSA-65 consensus from genesis and independent
+ML-DSA-65 execution and State witness keys.
 
 #### Collecting a finalized Stock award
 

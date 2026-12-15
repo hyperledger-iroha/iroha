@@ -51,7 +51,7 @@ use eyre::{Result, WrapErr, eyre};
 use iroha_config::parameters::defaults::confidential::RULES_VERSION;
 #[cfg(test)]
 use iroha_crypto::Algorithm;
-use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, bls_normal_pop_verify};
+use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, consensus_pop_verify};
 use iroha_data_model::prelude::*;
 use iroha_data_model::proof::VerifyingKeyId;
 use iroha_data_model::proof::VerifyingKeyRecord;
@@ -352,7 +352,7 @@ pub fn signed_genesis_validator_pops(block: &SignedBlock) -> Result<BTreeMap<Pub
                     "signed genesis validator roster exceeds the supported maximum {MAX_VALIDATORS_PER_HEIGHT}"
                 ));
             }
-            bls_normal_pop_verify(&validator_key, &register.pop).map_err(|error| {
+            consensus_pop_verify(&validator_key, &register.pop).map_err(|error| {
                 eyre!("signed genesis validator {validator_key} has an invalid PoP: {error}")
             })?;
             validator_pops.insert(validator_key, register.pop.clone());
@@ -1733,7 +1733,7 @@ impl RawGenesisTransaction {
             let pop = entry.pop_bytes()?.ok_or_else(|| {
                 eyre!("missing `pop_hex` entry for topology peer {validator_key}")
             })?;
-            bls_normal_pop_verify(validator_key, &pop).map_err(|error| {
+            consensus_pop_verify(validator_key, &pop).map_err(|error| {
                 eyre!("genesis topology validator {validator_key} has an invalid PoP: {error}")
             })?;
         }

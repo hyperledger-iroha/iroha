@@ -72,12 +72,12 @@ __all__ = [
 ATOM_LEN = 16
 #: Bytes of the per-lane header (``tag``, ``frame`` high, ``frame`` low).
 LANE_HEADER_LEN = 3
-#: Atoms carried by lane ``D`` on frames that do not carry a beacon.
+#: Atoms carried by lane ``D`` on frames without a ring beacon.
 D_ATOMS = 1
-#: Atoms carried by each field lane.
+#: Maximum atoms per field lane. One sector uses its last slot for a beacon.
 FIELD_ATOMS = 5
 #: Most atoms one frame can carry (the four field lanes and lane ``D``).
-ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS + D_ATOMS
+ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS - 1 + D_ATOMS
 
 #: Codeword length of lane ``D`` in bytes.
 D_WORD = D_BITS // 8
@@ -150,7 +150,7 @@ class Lane(enum.Enum):
 
     @property
     def atoms(self) -> int:
-        """Atoms carried (lane ``D``: on frames without a beacon)."""
+        """Maximum atom slots, including any slot used for a beacon."""
         return D_ATOMS if self is Lane.D else FIELD_ATOMS
 
     def whitening(self) -> bytes:

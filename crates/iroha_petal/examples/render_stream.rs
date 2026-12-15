@@ -9,7 +9,9 @@ use iroha_petal::stream::StreamEncoder;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let len: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(2048);
-    let frames: u16 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(48);
+    let requested = args
+        .get(1)
+        .map(|arg| arg.parse::<u16>().expect("frame count"));
     let size: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(1024);
     let out = args.get(3).cloned().unwrap_or_else(|| ".".into());
     let first: u16 = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(0);
@@ -23,6 +25,9 @@ fn main() {
     std::fs::create_dir_all(&out).expect("output dir");
     std::fs::write(format!("{out}/payload.bin"), &payload).expect("payload");
     let encoder = StreamEncoder::new(&payload, 2).expect("stream");
+    let frames = requested.filter(|&n| n != 0).unwrap_or_else(|| {
+        u16::try_from(encoder.recommended_loop_frames()).expect("loop exceeds one counter cycle")
+    });
     println!(
         "payload {} B, {} source atoms, {} systematic frames",
         payload.len(),

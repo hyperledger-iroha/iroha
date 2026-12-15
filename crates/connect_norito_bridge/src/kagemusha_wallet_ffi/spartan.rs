@@ -25,6 +25,14 @@ pub(crate) struct SelectedEnrollment<'a> {
     pub(super) issuer: &'a iroha_data_model::kagemusha::KagemushaWalletSignerCertificateV1,
 }
 
+pub(crate) enum PqTransfer<'a> {
+    Send,
+    Receive {
+        id: [u8; 32],
+        payment: (&'a [u8], &'a [u8]),
+    },
+}
+
 pub(crate) enum Action<'a> {
     Install {
         bundle: &'a [u8],
@@ -111,7 +119,25 @@ pub(crate) enum Action<'a> {
         operation: [u8; 32],
         part: u32,
     },
+    /// Additional signatures are a precondition for this explicit entry, never
+    /// an interpretation of an existing wallet command.
+    PreparePq {
+        slot: [u8; 32],
+        policy: [u8; 32],
+        issuer: &'a [u8],
+        receiver: (&'a [u8], &'a [u8], &'a [u8]),
+        payer: (&'a [u8], &'a [u8], &'a [u8]),
+        request: (&'a [u8], &'a [u8]),
+        transfer: PqTransfer<'a>,
+    },
     VerifyPayment(&'a [u8]),
+    VerifyPqPayment {
+        slot: [u8; 32],
+        origin: iroha_core_zk::kagemusha_spartan_native::pq::PaymentOrigin,
+        request: &'a [u8],
+        payment: &'a [u8],
+        payer: &'a [u8],
+    },
     CreditStatus {
         slot: [u8; 32],
         selector: u32,
@@ -152,6 +178,40 @@ pub(super) struct Session<P, S> {
     apple_prompt: Option<apple_confirmation::Prompt>,
 }
 impl<P: advance::KagemushaWalletPlatformV1 + 'static, S> Session<P, S> {
+    // The two entry points share one review cache, confirmation gate and
+    // execution path. A PQ retry cannot create another monetary operation.
+    fn hold_review(
+        &mut self,
+        slot: advance::KagemushaWalletSlotIdV1,
+        prepared: &native::PreparedOperation,
+    ) -> Result<Response> {
+        if let Some((token, old)) = self
+            .reviews
+            .find(|r| r.slot == slot && &r.digest == prepared.capsule_digest())
+        {
+            return Ok(Response {
+                kind: 82,
+                sequence: u128::from(token),
+                bytes: old.bytes.clone(),
+                ..Response::default()
+            });
+        }
+        let bytes = prepared.review_bytes()?;
+        let token = self.reviews.insert(Review {
+            slot,
+            capsule: prepared.capsule().clone(),
+            digest: *prepared.capsule_digest(),
+            bytes: bytes.clone(),
+            last_confirmation: None,
+        })?;
+        Ok(Response {
+            kind: 82,
+            sequence: u128::from(token),
+            bytes,
+            ..Response::default()
+        })
+    }
+
     pub(super) fn new(
         runtime: FutureRuntime<advance::KagemushaWalletStdFsV1, P, S>,
         bundle: &[u8],
@@ -196,31 +256,32 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
             } => {
                 let slot = advance::KagemushaWalletSlotIdV1(slot);
                 let prepared = self.runtime.prepare(&slot, witness, head)?;
-                if let Some((token, old)) = self
-                    .reviews
-                    .find(|r| r.slot == slot && &r.digest == prepared.capsule_digest())
-                {
-                    return Ok(Response {
-                        kind: 82,
-                        sequence: u128::from(token),
-                        bytes: old.bytes.clone(),
-                        ..Response::default()
-                    });
-                }
-                let bytes = prepared.review_bytes()?;
-                let token = self.reviews.insert(Review {
-                    slot,
-                    capsule: prepared.capsule().clone(),
-                    digest: *prepared.capsule_digest(),
-                    bytes: bytes.clone(),
-                    last_confirmation: None,
-                })?;
-                Ok(Response {
-                    kind: 82,
-                    sequence: u128::from(token),
-                    bytes,
-                    ..Response::default()
-                })
+                self.hold_review(slot, &prepared)
+            }
+            Action::PreparePq {
+                slot,
+                policy,
+                issuer,
+                receiver,
+                payer,
+                request,
+                transfer,
+            } => {
+                let slot = advance::KagemushaWalletSlotIdV1(slot);
+                let id = *self.runtime.parameter_id();
+                let pins = iroha_core_zk::kagemusha_spartan_native::pq::Pins::new(
+                    &id, &policy, issuer, receiver.0, receiver.1, receiver.2, payer.0, payer.1,
+                    payer.2,
+                )?;
+                let prepared = match transfer {
+                    PqTransfer::Send => self
+                        .runtime
+                        .prepare_pq_send(&slot, &pins, request.0, request.1)?,
+                    PqTransfer::Receive { id, payment } => self
+                        .runtime
+                        .prepare_pq_receive(&slot, &pins, &id, request, payment)?,
+                };
+                self.hold_review(slot, &prepared)
             }
             Action::CreditStatus {
                 slot,
@@ -546,12 +607,21 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                 )
             }
             Action::VerifyPayment(bytes) => {
-                let payment = self.runtime.verify_payment(bytes)?;
-                let mut projection = Vec::with_capacity(514);
-                projection.extend_from_slice(&payment.digest_bytes());
-                projection.extend_from_slice(&payment.request().body);
-                projection.extend_from_slice(&payment.request().signature);
-                Ok(response(83, projection))
+                Ok(verified_payment_reply(&self.runtime.verify_payment(bytes)?))
+            }
+            Action::VerifyPqPayment {
+                slot,
+                origin,
+                request,
+                payment,
+                payer,
+            } => {
+                let slot = advance::KagemushaWalletSlotIdV1(slot);
+                let verified = self
+                    .runtime
+                    .verify_pq_payment_origin(&slot, origin, request, payment)?;
+                require_pq_payer(payer, verified.payer())?;
+                Ok(verified_payment_reply(&verified))
             }
             Action::Discard(token) => {
                 #[cfg(target_os = "ios")]
@@ -578,6 +648,41 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
         }
     }
 }
+fn verified_payment_reply(payment: &native::VerifiedIncomingPayment) -> Response {
+    let mut projection = Vec::with_capacity(514);
+    projection.extend_from_slice(&payment.digest_bytes());
+    projection.extend_from_slice(&payment.request().body);
+    projection.extend_from_slice(&payment.request().signature);
+    response(83, projection)
+}
+
+// Check the exact credential, including the enrollment signature. A renewal
+// with the same wallet/account identifiers must not re-endorse an old Send.
+fn require_pq_payer(original: &[u8], payer: &native::Credential) -> Result<()> {
+    if original.strip_prefix(payer.body.as_slice()) != Some(payer.signature.as_slice()) {
+        return Err(Failure::code(INVALID));
+    }
+    Ok(())
+}
+
+#[test]
+fn pq_transfer_endorsement_requires_the_unmodified_payer_credential() {
+    let payer = native::Credential {
+        body: [1; 532],
+        signature: [2; 64],
+    };
+    let mut bytes = [&payer.body[..], &payer.signature[..]].concat();
+    assert!(require_pq_payer(&bytes, &payer).is_ok());
+    for i in [0, 130, 531, 532, 595] {
+        bytes[i] ^= 1;
+        assert!(require_pq_payer(&bytes, &payer).is_err());
+        bytes[i] ^= 1;
+    }
+    assert!(require_pq_payer(&bytes[..595], &payer).is_err());
+    bytes.push(0);
+    assert!(require_pq_payer(&bytes, &payer).is_err());
+}
+
 pub(crate) fn call(handle: u64, action: Action<'_>) -> Result<Response> {
     let owner = open::runtime(handle)?;
     let mut guard = owner

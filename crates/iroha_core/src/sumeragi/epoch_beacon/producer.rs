@@ -109,8 +109,7 @@ pub enum IngressOutcome {
 
 struct ActiveRound {
     aggregator: GlobalThresholdBeaconPulseAggregatorV1,
-    roster: [[u8; 48]; 31],
-    seats: usize,
+    roster: Vec<PublicKey>,
     local: Option<u16>,
     own: Option<ControlWitness>,
     finalized: Option<Pulse>,
@@ -120,7 +119,7 @@ struct ActiveRound {
 /// custody, never exported into World, configuration, canonical control bytes or diagnostics.
 pub struct NativeBeaconProducer {
     instance: Hash32,
-    local_bls: Option<[u8; 48]>,
+    local_validator: Option<PublicKey>,
     signer: Option<Arc<dyn GlobalThresholdBeaconPartialSignerV1>>,
     prepared: Option<ApplicationControlContext>,
     active: Option<ActiveRound>,
@@ -130,12 +129,12 @@ impl NativeBeaconProducer {
     /// Attach the actual native instance and optional runtime share custodian exactly once.
     pub(crate) fn new(
         instance: Hash32,
-        local_bls: Option<[u8; 48]>,
+        local_validator: Option<PublicKey>,
         signer: Option<Arc<dyn GlobalThresholdBeaconPartialSignerV1>>,
     ) -> Self {
         Self {
             instance,
-            local_bls,
+            local_validator,
             signer,
             prepared: None,
             active: None,
@@ -195,9 +194,9 @@ impl NativeBeaconProducer {
         let partial = control::decode_partial(&message.bytes)?;
         let index = usize::from(partial.signer_index)
             .checked_sub(1)
-            .filter(|index| *index < active.seats)
+            .filter(|index| *index < active.roster.len())
             .ok_or(NativeBeaconError::Sender)?;
-        if sender.as_bytes() != active.roster[index].as_slice() {
+        if sender != &active.roster[index] {
             return Err(NativeBeaconError::Sender);
         }
         let inserted = active.aggregator.accept_partial(partial)?;
@@ -317,7 +316,7 @@ impl NativeBeaconProducer {
                     height: applied.0,
                     block_hash: parent.iroha_hash(),
                 },
-                self.local_bls,
+                self.local_validator.as_ref(),
                 pulse_context(context),
             )?)
         } else {
@@ -346,7 +345,7 @@ impl ActiveRound {
         current: &ValidatorEpochContextV1,
         height: u64,
         anchor: GlobalThresholdBeaconChainAnchorV1,
-        local_bls: Option<[u8; 48]>,
+        local_validator: Option<&PublicKey>,
         context: GlobalThresholdBeaconPulseContextV1,
     ) -> Result<Self, NativeBeaconError> {
         current.validate().map_err(NativeBeaconError::Source)?;
@@ -389,21 +388,17 @@ impl ActiveRound {
                 transcript_hash: record.session.transcript_hash,
             })
             .map_err(|error| NativeBeaconError::Source(error.to_string()))?;
-        let mut roster = [[0; 48]; 31];
+        // The authenticated roster includes every key byte. The transport
+        // sender and local share owner must each match the exact native slot.
+        let mut roster = Vec::with_capacity(current.committee.len());
         let mut local = None;
         for (index, seat) in current.committee.iter().enumerate() {
-            let (algorithm, bytes) = seat
-                .validator
-                .public_key()
-                .try_to_bytes()
-                .map_err(|_| NativeBeaconError::Context)?;
-            if algorithm != iroha_crypto::Algorithm::BlsNormal || bytes.len() != 48 {
-                return Err(NativeBeaconError::Context);
-            }
-            roster[index].copy_from_slice(bytes);
-            if Some(roster[index]) == local_bls {
+            let key =
+                schedule::consensus_key(&seat.validator).map_err(|_| NativeBeaconError::Context)?;
+            if Some(&key) == local_validator {
                 local = Some(u16::try_from(index + 1).map_err(|_| NativeBeaconError::Context)?);
             }
+            roster.push(key);
         }
         Ok(Self {
             aggregator: GlobalThresholdBeaconPulseAggregatorV1::new(
@@ -411,7 +406,6 @@ impl ActiveRound {
             )
             .map_err(|error| NativeBeaconError::Source(error.to_string()))?,
             roster,
-            seats: current.committee.len(),
             local,
             own: None,
             finalized: None,

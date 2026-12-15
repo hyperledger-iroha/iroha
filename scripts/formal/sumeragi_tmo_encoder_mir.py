@@ -445,8 +445,8 @@ def link_verify_groups(mir):
     name, params, ret, blocks, row = _caller_blocks(mir, CALLERS[0])
     require(re.fullmatch(r"crypto::<impl at " + re.escape(SRC) + r"crypto\.rs:\d+:\d+: \d+:\d+>::verify_tc_inner::"
                          r"\{closure#2\}", name), f"{what} owner {name}")
-    require(params.endswith(", _2: (std::option::Option<u64>, std::vec::Vec<&PublicKey>)")
-            and ret == "(std::vec::Vec<&PublicKey>, std::vec::Vec<u8>)", f"{what} signature")
+    require(params.endswith(", _2: (std::option::Option<u64>, std::vec::Vec<&types::PublicKey>)")
+            and ret == "(std::vec::Vec<&types::PublicKey>, std::vec::Vec<u8>)", f"{what} signature")
     out, args, nxt = _args(what, row)
     tc = r"_\d+"
     fields = []

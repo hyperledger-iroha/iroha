@@ -341,18 +341,16 @@ impl PreparationDriver {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or(OneCallPrivateSettlementError::Binding)?;
-            self.reads
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .map_err(|_| OneCallPrivateSettlementError::Capacity)?;
             let target = next.min(height);
             let response = self
                 .account
-                .read_sumeragi_finality_proof_response_async(
+                .read_private_settlement_finality_proof_response_async(
                     NonZeroU64::new(target).ok_or(OneCallPrivateSettlementError::Binding)?,
-                    SumeragiRootScope::Global,
+                    &self.reads,
                 )
                 .await
-                .map_err(OneCallPrivateSettlementError::Provider)?;
+                .map_err(OneCallPrivateSettlementError::Provider)?
+                .ok_or(OneCallPrivateSettlementError::Capacity)?;
             // Keep the committed in-memory owner unchanged until the new local
             // checkpoint has a durable acknowledgement. On cancellation after publication,
             // the next caller imports that original file under the same round lease.

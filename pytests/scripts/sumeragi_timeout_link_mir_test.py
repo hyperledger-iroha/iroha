@@ -87,7 +87,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, monkeypatch):
     (BUILD, "view: copy _3, high_pqc: move _25", "view: copy _3, high_pqc: const std::option::Option::<Qc>::None"),
     (BUILD, "_24 = copy ((*_1).20: u64);", "_24 = copy ((*_1).21: u64);"),
     # The restored insertion bypasses the `same_height(h0)` filter, or rebuilds without the QC.
-    (RESTORE, "timeout_insert(copy _1, copy _123)", "timeout_insert(copy _1, copy _40)"),
+    (RESTORE, "timeout_insert(copy _1, copy _125)", "timeout_insert(copy _1, copy _40)"),
     (RESTORE_BUILD, "_5 = move (_2.1: std::option::Option<message::Qc>);", "_5 = const std::option::Option::<Qc>::None;"),
     (RESTORE_SAME, "_0 = Core::same_height(copy _4, move _3)", "_0 = Core::same_height(copy _4, const 0_u64)"),
     # The record parameter is written outside the pinned blocks.
@@ -120,9 +120,9 @@ def test_record_write_is_caught_by_the_own_check(gate, reducer_mir):
     (BUILD, "_24 = copy ((*_1).20: u64);", "_24 = copy ((*_1).21: u64);", "build_timeout: _24"),
     (BUILD, "_25 = move _4;", "_25 = const std::option::Option::<Qc>::None;", "build_timeout: _25"),
     (RESERVED, "_3 = copy ((*_5).0: u64);", "_3 = copy ((*_5).1: u64);", "unreviewed sign_timeout::{closure#1}"),
-    (RESTORE, "_118 = move _65;", "_118 = move _66;", "restore_round: _118 = move _66"),
-    (RESTORE, "_123 = move ((_117 as Some).0: message::TimeoutVote);",
-     "_123 = move ((_117 as None).0: message::TimeoutVote);", "restore_round: _123"),
+    (RESTORE, "_120 = move _65;", "_120 = move _66;", "restore_round: _120 = move _66"),
+    (RESTORE, "_125 = move ((_119 as Some).0: message::TimeoutVote);",
+     "_125 = move ((_119 as None).0: message::TimeoutVote);", "restore_round: _125"),
     (RESTORE_BUILD, "_4 = copy (_2.0: u64);", "_4 = const 0_u64;", "unreviewed restore_round::{closure#2}"),
 ])
 def test_own_checks_fail_closed(gate, reducer_mir, monkeypatch, header, old, new, message):

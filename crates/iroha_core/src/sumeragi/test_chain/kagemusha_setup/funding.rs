@@ -290,7 +290,7 @@ fn block_capture(block: &VerifiedSumeragiBlock) -> norito::json::Value {
         "result_hash_hex": (hex::encode(block.result().0)),
         "commit_vote_preimage_hex": (hex::encode(qc.preimage())),
         "qc_bitmap_hex": (hex::encode(qc.signers.as_bytes())),
-        "qc_aggregate_signature_hex": (hex::encode(qc.agg_sig.0)),
+        "qc_aggregate_signature_hex": (hex::encode(qc.agg_sig.as_bytes())),
         "committee_public_keys_hex": public_keys,
         "committee_proofs_of_possession_hex": pops,
         "authenticated_schedule": {

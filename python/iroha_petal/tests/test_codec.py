@@ -365,7 +365,7 @@ class LaneTest(unittest.TestCase):
         self.assertEqual(D_WORD, 30)
         self.assertEqual((D_DATA, FIELD_DATA), (19, 83))
         self.assertEqual(SPARE_SECTOR_CELLS, 4)
-        self.assertEqual(ATOMS_PER_FRAME, 21)
+        self.assertEqual(ATOMS_PER_FRAME, 20)
         self.assertEqual(DECODE_ORDER, (Lane.D, Lane.F0, Lane.F1, Lane.F2, Lane.F3))
         self.assertEqual(tuple(Lane), DECODE_ORDER)
         for lane in Lane:

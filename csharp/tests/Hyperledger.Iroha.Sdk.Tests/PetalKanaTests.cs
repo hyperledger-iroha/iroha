@@ -373,6 +373,9 @@ public sealed class PetalKanaTests
         {
             var tile = PetalLayout.KanaTiles[index];
             var symbol = frame.Kana[index];
+            var step = tile.Band == 0 ? 9 - tile.Row : tile.Row;
+            var darkGlyph = new PetalColor(
+                (byte)Math.Round(255 - step * 119.0 / 9), (byte)(168 + step * 6), (byte)Math.Round(216 + step * 39.0 / 9));
             // the pixel centres of the tile's square, against the definition
             var (x0, y0) = ((int)Math.Ceiling(tile.X), (int)Math.Ceiling(tile.Y + PetalLayout.SquareTop));
             foreach (var (dx, dy) in new[] { (3, 3), (12, 12), (8, 17), (20, 6) })
@@ -383,7 +386,7 @@ public sealed class PetalKanaTests
                 {
                     (true, true) => palette.Ink,
                     (false, true) => palette.Light,
-                    (true, false) => palette.Pink,
+                    (true, false) => darkGlyph,
                     _ => palette.Background,
                 };
                 var at = (py * 1024 + px) * 3;
@@ -410,9 +413,9 @@ public sealed class PetalKanaTests
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(700, 2), 2);
         foreach (var (frame, size, supersample, crc) in new[]
         {
-            ((ushort)0, 512, 2, 0xFBDF_7940u),
-            ((ushort)1, 300, 3, 0xB52F_B2C1u),
-            ((ushort)6, 777, 4, 0xCA8B_70B1u),
+            ((ushort)0, 512, 2, 0xCE04_6763u),
+            ((ushort)1, 300, 3, 0x45EE_D0F5u),
+            ((ushort)6, 777, 4, 0xE0E9_E9D9u),
         })
         {
             var rgb = PetalRenderer.Render(encoder.Cells(frame), new PetalRenderOptions { Size = size, Supersample = supersample });
@@ -426,7 +429,7 @@ public sealed class PetalKanaTests
         var plain = new PetalFrameCells();
         turns.Cells(3).Dots.CopyTo(plain.Dots, 0);
         turns.Cells(3).Petals.CopyTo(plain.Petals, 0);
-        foreach (var (cells, crc) in new[] { (turns.Cells(6), 0x913B_4A27u), (turns.Cells(9), 0x4AE3_1996u), (plain, 0xB234_98B5u) })
+        foreach (var (cells, crc) in new[] { (turns.Cells(6), 0x1294_BBACu), (turns.Cells(9), 0x2141_7A77u), (plain, 0x86A1_5DF2u) })
         {
             var rgb = PetalRenderer.Render(cells, new PetalRenderOptions { Size = 768, Supersample = 2 });
             Assert.True(crc == PetalCrc32C.Compute(rgb.Data), $"turn test frame: {PetalCrc32C.Compute(rgb.Data):X8}, expected {crc:X8}");
@@ -556,8 +559,9 @@ public sealed class PetalKanaTests
         var stats = session.Stats;
         Assert.Equal((2u, 4u, 4u, 4u), (stats.KanaTries, stats.KanaLanes, stats.TurnTries, stats.TurnLanes));
         Assert.Equal(0u, stats.SpareTurns);
-        // the kana and turn atoms reached the assembler alongside the field lanes' (frame 6 has no beacon, so they wait)
-        Assert.Equal(0u, session.Progress.AtomsReceived);
+        // Both 20-atom base reads plus 16 kana and 16 turn atoms follow the field beacon.
+        Assert.Equal(72u, session.Progress.AtomsReceived);
+        Assert.Equal(SessionStream.Meta, session.Progress.Meta);
     }
 
     [Fact]

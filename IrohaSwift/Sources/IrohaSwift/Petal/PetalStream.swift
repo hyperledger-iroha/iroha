@@ -2,34 +2,18 @@ import Foundation
 
 /// Petal payload streams (port of `crates/iroha_petal/src/stream.rs`).
 ///
-/// Every frame carries a handful of fountain atoms, one lane at a time: each
-/// of the four field lanes five atoms, and lane `D` one atom — except on every
-/// fourth frame (`frame % 4 == 0`), when lane `D` carries the stream *beacon*
-/// instead, so a receiver can join at any frame within a fraction of a
-/// second. Atom ids run contiguously over the atoms actually sent (see
-/// ``firstAtomID(frame:)``). Any single readable lane is useful on its own. On
-/// top of every field lane, the turns of its lit petals carry four more atoms
-/// from the repair range (see ``PetalTurns``), so a sharp camera reads up to
-/// 37 atoms (592 bytes) from the square. The katakana bands above and below
-/// the square add eight atoms each (see ``PetalKana``): up to 53 atoms (848
-/// bytes) a frame.
+/// The four field lanes carry 19 fountain atoms. One rotating sector uses
+/// its final 16-byte slot for a beacon. Lane `D` adds another atom or repeats
+/// the beacon every fourth frame. Petal turns add 16 repair atoms and the
+/// katakana bands add 16 more, for up to 52 atoms (832 bytes) per frame.
 ///
-/// Lane data layouts (all big-endian):
-///
-/// * every lane but the turn and kana lanes starts with `tag:u8, frame:u16`;
-///   `tag` is the low byte of the payload CRC-32C.
-/// * field lanes and non-beacon `D`: atoms (16 bytes each).
-/// * beacon `D`: `version:u8, kind:u8, len:u24, crc:u32`, zero padded.
-/// * turn lanes: `atoms… check:u32`, where the check binds the atoms to the
-///   header of the field lane they ride on.
-/// * kana lanes: `atoms… check:u32`, where the check binds the atoms to the
-///   stream tag, the frame and the lane.
+/// Field and `D` lanes begin with `tag:u8, frame:u16`. The tag is the low
+/// byte of the payload CRC-32C. A beacon contains `version:u8, kind:u8,
+/// len:u24, crc:u32, check:u32` and three zero bytes. All integers are
+/// big-endian. The check covers the header, lane number and beacon metadata.
 public enum PetalStream {
-    /// Version/profile byte of the beacon: format version 5, layout profile 0.
-    /// Beacons of the retired formats 3 (`0x30`, no katakana bands), 2
-    /// (`0x20`, unturned petals) and 1 (`0x10`, katakana tiles only) are
-    /// refused.
-    public static let formatVersion: UInt8 = 0x50
+    /// Beacon format version 6, layout profile 0.
+    public static let formatVersion: UInt8 = 0x60
     /// Largest payload a beacon can describe (`u24`).
     public static let maximumPayloadLength = (1 << 24) - 1
     /// Default receiver payload limit; override with ``PetalAssemblerLimits``.
@@ -40,6 +24,11 @@ public enum PetalStream {
     /// Whether `frame` carries the beacon in lane `D`.
     public static func isBeaconFrame(_ frame: UInt16) -> Bool {
         frame % beaconInterval == 0
+    }
+
+    /// Sector whose last slot carries the field beacon.
+    public static func fieldBeaconSector(_ frame: UInt16) -> Int {
+        3 - Int((frame ^ (frame >> 2)) & 3)
     }
 
     /// Fountain atoms carried by `frame`.
@@ -66,9 +55,10 @@ public enum PetalStream {
         let fieldAtoms = UInt32(PetalLane.field(0).atomCount)
         switch lane {
         case .field(let sector):
-            return base &+ UInt32(truncatingIfNeeded: sector) &* fieldAtoms
+            let offset = UInt32(truncatingIfNeeded: sector) &* fieldAtoms
+            return base &+ offset &- (sector > fieldBeaconSector(frame) ? 1 : 0)
         case .d:
-            return base + UInt32(PetalLayout.sectors) * fieldAtoms
+            return base + UInt32(PetalLayout.sectors) * fieldAtoms - 1
         }
     }
 
@@ -80,7 +70,8 @@ public enum PetalStream {
         _ lane: PetalLane,
         _ data: [UInt8],
         header: PetalLaneHeader,
-        count: Int
+        count: Int,
+        beacon: PetalBeacon? = nil
     ) -> PetalAtomPacket {
         let atoms = (0..<count).map { index -> [UInt8] in
             let start = PetalLane.headerLength + index * PetalLane.atomLength
@@ -89,36 +80,65 @@ public enum PetalStream {
         return PetalAtomPacket(
             header: header,
             firstID: laneFirstID(lane, frame: header.frame),
-            atoms: atoms
+            atoms: atoms,
+            beacon: beacon
         )
     }
 
-    /// Parses the data bytes of a field lane; `nil` for lane `D` or a length
-    /// mismatch.
+    /// Parses a field lane and rejects the entire lane if its beacon is invalid.
     public static func parseAtomLane(_ lane: PetalLane, data: [UInt8]) -> PetalAtomPacket? {
-        guard lane != .d, data.count == lane.dataLength else { return nil }
-        return parseAtoms(lane, data, header: parseHeader(data), count: lane.atomCount)
+        guard PetalLane.fields.contains(lane), data.count == lane.dataLength else { return nil }
+        let header = parseHeader(data)
+        guard lane == .field(fieldBeaconSector(header.frame)) else {
+            return parseAtoms(lane, data, header: header, count: lane.atomCount)
+        }
+        guard let beacon = parseBeacon(data, header: header, lane: lane) else { return nil }
+        return parseAtoms(lane, data, header: header, count: lane.atomCount - 1, beacon: beacon)
     }
 
-    /// Parses the data bytes of lane `D`.
-    ///
-    /// Returns `nil` on a length mismatch, an unknown beacon version or a
-    /// zero-length beacon.
+    /// Parses lane `D` and rejects malformed lengths or beacons.
     public static func parseDLane(_ data: [UInt8]) -> PetalDLane? {
         guard data.count == PetalLane.d.dataLength else { return nil }
         let header = parseHeader(data)
         guard isBeaconFrame(header.frame) else {
             return .atoms(parseAtoms(.d, data, header: header, count: PetalLane.d.atomCount))
         }
-        let body = Array(data[PetalLane.headerLength...])
-        guard body[0] == formatVersion else { return nil }
+        return parseBeacon(data, header: header, lane: .d).map(PetalDLane.beacon)
+    }
+
+    private static func beaconCheck(_ data: [UInt8], lane: PetalLane, body: [UInt8]) -> UInt32 {
+        var bytes = Array(data.prefix(PetalLane.headerLength))
+        switch lane {
+        case .field(let sector): bytes.append(UInt8(sector))
+        case .d: bytes.append(4)
+        }
+        bytes.append(contentsOf: body.prefix(9))
+        return IrohaPeerCRC32CV1.checksum(bytes)
+    }
+
+    private static func parseBeacon(_ data: [UInt8], header: PetalLaneHeader, lane: PetalLane) -> PetalBeacon? {
+        let body = Array(data.suffix(PetalLane.atomLength))
+        guard body[0] == formatVersion, header.tag == body[8], body[13...].allSatisfy({ $0 == 0 }) else {
+            return nil
+        }
         let length = UInt32(body[2]) << 16 | UInt32(body[3]) << 8 | UInt32(body[4])
-        guard length != 0 else { return nil }
-        let crc = UInt32(body[5]) << 24 | UInt32(body[6]) << 16 | UInt32(body[7]) << 8 | UInt32(body[8])
-        return .beacon(PetalBeacon(
-            header: header,
-            meta: PetalStreamMeta(kind: body[1], length: length, crc: crc)
-        ))
+        let check = body[9..<13].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard length != 0, check == beaconCheck(data, lane: lane, body: body) else { return nil }
+        let crc = body[5..<9].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return PetalBeacon(header: header, meta: PetalStreamMeta(kind: body[1], length: length, crc: crc))
+    }
+
+    fileprivate static func appendBeacon(_ meta: PetalStreamMeta, lane: PetalLane, to data: inout [UInt8]) {
+        let body: [UInt8] = [
+            formatVersion, meta.kind, UInt8(truncatingIfNeeded: meta.length >> 16),
+            UInt8(truncatingIfNeeded: meta.length >> 8), UInt8(truncatingIfNeeded: meta.length),
+            UInt8(truncatingIfNeeded: meta.crc >> 24), UInt8(truncatingIfNeeded: meta.crc >> 16),
+            UInt8(truncatingIfNeeded: meta.crc >> 8), meta.tag,
+        ]
+        let check = beaconCheck(data, lane: lane, body: body)
+        data.append(contentsOf: body)
+        for shift in [24, 16, 8, 0] { data.append(UInt8(truncatingIfNeeded: check >> shift)) }
+        data.append(contentsOf: [0, 0, 0])
     }
 }
 
@@ -196,7 +216,11 @@ public struct PetalAtomPacket: Equatable, Sendable {
     /// The 16-byte atoms.
     public let atoms: [[UInt8]]
 
-    public init(header: PetalLaneHeader, firstID: UInt32, atoms: [[UInt8]]) {
+    /// The checked beacon from the last slot of a rotating field lane.
+    public let beacon: PetalBeacon?
+
+    public init(header: PetalLaneHeader, firstID: UInt32, atoms: [[UInt8]], beacon: PetalBeacon? = nil) {
+        self.beacon = beacon
         self.header = header
         self.firstID = firstID
         self.atoms = atoms
@@ -316,21 +340,15 @@ public struct PetalStreamEncoder: Sendable {
         let fields = PetalLane.fields.map { lane -> [UInt8] in
             var data = header
             data.reserveCapacity(lane.dataLength)
-            appendAtoms(firstID: PetalStream.laneFirstID(lane, frame: frame), count: lane.atomCount, to: &data)
+            let carriesBeacon = lane == .field(PetalStream.fieldBeaconSector(frame))
+            let count = lane.atomCount - (carriesBeacon ? 1 : 0)
+            appendAtoms(firstID: PetalStream.laneFirstID(lane, frame: frame), count: count, to: &data)
+            if carriesBeacon { PetalStream.appendBeacon(meta, lane: lane, to: &data) }
             return data
         }
         var d = header
         if PetalStream.isBeaconFrame(frame) {
-            d.append(PetalStream.formatVersion)
-            d.append(meta.kind)
-            d.append(UInt8(truncatingIfNeeded: meta.length >> 16))
-            d.append(UInt8(truncatingIfNeeded: meta.length >> 8))
-            d.append(UInt8(truncatingIfNeeded: meta.length))
-            d.append(UInt8(truncatingIfNeeded: meta.crc >> 24))
-            d.append(UInt8(truncatingIfNeeded: meta.crc >> 16))
-            d.append(UInt8(truncatingIfNeeded: meta.crc >> 8))
-            d.append(UInt8(truncatingIfNeeded: meta.crc))
-            d.append(contentsOf: repeatElement(0, count: PetalLane.d.dataLength - d.count))
+            PetalStream.appendBeacon(meta, lane: .d, to: &d)
         } else {
             appendAtoms(firstID: PetalStream.laneFirstID(.d, frame: frame), count: PetalLane.d.atomCount, to: &d)
         }
@@ -380,7 +398,7 @@ public struct PetalStreamEncoder: Sendable {
 public struct PetalAssemblerLimits: Equatable, Sendable {
     /// Largest payload the receiver accepts.
     public var maximumPayloadLength: Int
-    /// Atoms buffered while waiting for the first beacon; zero disables the
+    /// Distinct atoms buffered while waiting for the first beacon. Zero disables the
     /// buffer.
     public var maximumPendingAtoms: Int
 
@@ -443,10 +461,11 @@ public struct PetalProgress: Equatable, Sendable {
 /// Receiver side: collects atoms from any lane of any frame.
 ///
 /// A beacon starts the active stream; atoms seen before the first beacon are
-/// buffered (bounded by ``PetalAssemblerLimits/maximumPendingAtoms``). A
+/// buffered once per tag, ID and byte sequence, up to
+/// ``PetalAssemblerLimits/maximumPendingAtoms``. A
 /// different stream replaces the active one only after two consecutive
-/// sightings of its beacon. A reassembled payload is released only when its
-/// CRC-32C matches the beacon; otherwise the elimination starts over and the
+/// sightings of its beacon with distinct frame counters. Payload delivery requires
+/// the CRC-32C to match the beacon. On failure, elimination starts over and the
 /// failure is counted. A completed stream is delivered exactly once; further
 /// atoms of it are ignored.
 public struct PetalStreamAssembler: Sendable {
@@ -456,7 +475,7 @@ public struct PetalStreamAssembler: Sendable {
         var done: Bool
     }
 
-    private struct PendingAtom: Sendable {
+    private struct PendingAtom: Equatable, Sendable {
         let tag: UInt8
         let id: UInt32
         let atom: [UInt8]
@@ -465,7 +484,7 @@ public struct PetalStreamAssembler: Sendable {
     private let limits: PetalAssemblerLimits
     private var active: Active?
     private var pending: [PendingAtom] = []
-    private var conflicting: (meta: PetalStreamMeta, sightings: UInt8)?
+    private var conflicting: PetalBeacon?
     private var completed: PetalCompletedPayload?
     private var atomsReceived: UInt32 = 0
     private var integrityFailures: UInt32 = 0
@@ -519,10 +538,10 @@ public struct PetalStreamAssembler: Sendable {
         }
     }
 
-    /// Offers a beacon read from lane `D`.
+    /// Offers a beacon from a field lane or lane `D`.
     public mutating func push(beacon: PetalBeacon) {
         let meta = beacon.meta
-        guard meta.length != 0, Int(meta.length) <= limits.maximumPayloadLength else { return }
+        guard beacon.header.tag == meta.tag, meta.length != 0, Int(meta.length) <= limits.maximumPayloadLength else { return }
         guard let current = active else {
             start(meta)
             return
@@ -531,22 +550,36 @@ public struct PetalStreamAssembler: Sendable {
             conflicting = nil
             return
         }
-        // A different stream: switch only after two consecutive sightings.
-        let seen: UInt8
-        if let candidate = conflicting, candidate.meta == meta {
-            seen = candidate.sightings &+ 1
-        } else {
-            seen = 1
-        }
-        if seen >= 2 {
+        // Two copies in one frame count as one sighting.
+        if let candidate = conflicting, candidate.meta == meta, candidate.header.frame != beacon.header.frame {
             start(meta)
         } else {
-            conflicting = (meta, seen)
+            conflicting = beacon
         }
     }
 
     /// Offers atoms read from a lane.
     public mutating func push(atoms packet: PetalAtomPacket) {
+        push(ring: nil, packets: [packet])
+    }
+
+    /// Resolve the identity before adding atoms, even when buffering is disabled.
+    /// Prefer the ring beacon if a torn capture contains several counters.
+    /// Returns false when this capture's checked identity was rejected.
+    @discardableResult
+    mutating func push(ring: PetalBeacon?, packets: [PetalAtomPacket]) -> Bool {
+        if let beacon = ring ?? packets.lazy.compactMap(\.beacon).first {
+            push(beacon: beacon)
+            guard active?.meta == beacon.meta else { return false }
+        }
+        for packet in packets {
+            if let beacon = packet.beacon, beacon.meta != active?.meta || beacon.header != packet.header { continue }
+            pushPacketAtoms(packet)
+        }
+        return true
+    }
+
+    private mutating func pushPacketAtoms(_ packet: PetalAtomPacket) {
         for (index, atom) in packet.atoms.enumerated() {
             let id = packet.firstID &+ UInt32(truncatingIfNeeded: index)
             if let current = active {
@@ -554,10 +587,12 @@ public struct PetalStreamAssembler: Sendable {
             } else {
                 // A zero limit disables buffering before the first beacon.
                 guard limits.maximumPendingAtoms > 0 else { continue }
+                let entry = PendingAtom(tag: packet.header.tag, id: id, atom: atom)
+                guard !pending.contains(entry) else { continue }
                 if pending.count >= limits.maximumPendingAtoms {
                     pending.removeFirst()
                 }
-                pending.append(PendingAtom(tag: packet.header.tag, id: id, atom: atom))
+                pending.append(entry)
             }
         }
     }

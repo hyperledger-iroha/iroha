@@ -53,11 +53,17 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
     let shell_out_dir = crate::shell::absolute_quote_path(out_dir)
         .wrap_err("validate localnet output path for shell handoff commands")?;
     let torii_url = request.public_host.torii_url(request.opts.base_api_port);
+    let launch_note = if request.validator_algorithm == Algorithm::MlDsa {
+        "Use the native launch scripts for this ML-DSA committee. The Docker Compose generator requires BLS-normal validators."
+    } else {
+        "`kagami docker --config-dir .` renders Docker Compose from this bundle. Every container mounts its validator's `nodes/peerN`."
+    };
     let readme = format!(
         concat!(
             "# Kagami localnet\n\n",
             "A disposable developer network: {peers} validators, `{consensus}` consensus, ",
             "chain `{chain}`.\n\n",
+            "- Sumeragi validator algorithm: `{validator_algorithm}`\n",
             "- Torii: {torii_url}\n",
             "- `client.toml`: the funded client signer; it pays fees in XOR (`xor#universal`), ",
             "deploys contracts and registers accounts.\n",
@@ -78,11 +84,12 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
             "bash ./stop.sh\n",
             "```\n\n",
             "`bash ./start.sh --peer-index N` starts one validator. Set `IROHAD_BIN` to choose ",
-            "the `iroha3d` binary. `kagami docker --config-dir .` renders Docker Compose from ",
-            "this bundle: every container mounts its validator's `{nodes}/peerN`.\n",
+            "the `iroha3d` binary. {launch_note}\n",
         ),
+        launch_note = launch_note,
         peers = peers,
         consensus = consensus_mode_label(request.opts.consensus_mode),
+        validator_algorithm = request.validator_algorithm,
         chain = request.chain_id,
         torii_url = torii_url,
         operator_key = OPERATOR_SIGNER_KEY_FILE,
@@ -105,6 +112,11 @@ pub(super) fn write_summary<T: Write>(
     let shell_out_dir = crate::shell::absolute_quote_path(out_dir)?;
     writeln!(writer, "out_dir: {}", out_dir.display())?;
     writeln!(writer, "chain_id: {}", request.chain_id)?;
+    writeln!(
+        writer,
+        "validator_algorithm: {}",
+        request.validator_algorithm
+    )?;
     writeln!(
         writer,
         "consensus_mode: {}",

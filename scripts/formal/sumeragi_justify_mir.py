@@ -111,8 +111,8 @@ def extracted(mir):
 # Reviewed normal blocks. `@name` marks a comparison or constant read from the MIR (OPERATORS).
 JUSTIFY_EXPECTED = {
     'onProposal': """()
-bb0: _90 = const false; _89 = const false; _92 = const false; _91 = const false; _90 = const true; _91 = const true; _89 = const true; _5 = copy Proposal.view; _7 = &_3; _87 = no_retag copy Core.crypto; _93 = copy (_87.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _8 = &(*_93); _6 = Proposal::block_hash(move _7, copy _8) => bb1;
-bb1: _10 = &_3; _88 = no_retag copy Core.crypto; _94 = copy (_88.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _11 = &(*_94); _9 = Proposal::att_digest(move _10, copy _11) => bb2;
+bb0: _90 = const false; _89 = const false; _92 = const false; _91 = const false; _90 = const true; _91 = const true; _89 = const true; _5 = copy Proposal.view; _7 = &_3; _87 = no_retag copy Core.crypto; _93 = copy (_87.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _8 = &(*_93); _6 = message::Proposal::block_hash(move _7, copy _8) => bb1;
+bb1: _10 = &_3; _88 = no_retag copy Core.crypto; _94 = copy (_88.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _11 = &(*_94); _9 = message::Proposal::att_digest(move _10, copy _11) => bb2;
 bb2: _14 = &Core.proposal; _13 = @Option::<Held>::as_ref(move _14) => bb3;
 bb3: _16 = &_5; _17 = &_6; _18 = &_9; _19 = &Proposal.sig; _15 = {closure on_proposal::{closure#0}} { w: move _16, bh: move _17, ad: move _18, p: move _19 }; _12 = @Option::<&Held>::is_some_and::<{closure on_proposal::{closure#0}}>(move _13, move _15) => bb4;
 bb4: switchInt(copy _12) -> [0: bb5, otherwise: bb10];
@@ -124,10 +124,10 @@ bb9: switchInt(copy _22) -> [0: bb39, otherwise: bb10];
 bb10: _31 = &_3; _30 = proposal::<impl Core>::check_held(copy _1, copy _31, copy _6, copy _9) => bb11;
 bb11: switchInt(move _30) -> [0: bb14, otherwise: bb12];
 bb12: switchInt(copy _12) -> [0: bb39, otherwise: bb13];
-bb13: _91 = const false; _34 = move Proposal.header; _89 = const false; _35 = move _4; _33 = PayloadManifest { header: move _34, availability: move _35 }; _32 = proposal::<impl Core>::on_manifest(copy _1, move _33) => bb65;
+bb13: _91 = const false; _34 = move Proposal.header; _89 = const false; _35 = move _4; _33 = PayloadManifest { header: move _34, availability: move _35 }; _32 = proposal::<impl Core>::on_manifest(copy _1, move _33) => bb71;
 bb14: _36 = copy Core.height; _38 = &_3; _37 = proposal::<impl Core>::check_justify(copy _1, copy _38) => bb15;
-bb15: _39 = discriminant(_37); switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb64];
-bb16: _40 = copy ((_37 as Some).0: message::Defect); _90 = const false; _91 = const false; _41 = move _3; _0 = proposal::<impl Core>::signed_defect(copy _1, move _41, copy _40) => bb66;
+bb15: _39 = discriminant(_37); switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb70];
+bb16: _40 = copy ((_37 as Some).0: message::Defect); _90 = const false; _91 = const false; _41 = move _3; _0 = proposal::<impl Core>::signed_defect(copy _1, move _41, copy _40) => bb72;
 bb17: _43 = &(*_1); _42 = Core::same_height(move _43, copy _36) => bb18;
 bb18: switchInt(move _42) -> [0: bb39, otherwise: bb19];
 bb19: _45 = &_3; _44 = proposal::<impl Core>::check_held(copy _1, copy _45, copy _6, copy _9) => bb20;
@@ -135,42 +135,44 @@ bb20: switchInt(move _44) -> [0: bb25, otherwise: bb21];
 bb21: _48 = &Core.proposal; _47 = @Option::<Held>::as_ref(move _48) => bb22;
 bb22: _50 = &_6; _51 = &_9; _49 = {closure on_proposal::{closure#1}} { bh: move _50, ad: move _51 }; _46 = @Option::<&Held>::is_some_and::<{closure on_proposal::{closure#1}}>(move _47, move _49) => bb23;
 bb23: switchInt(move _46) -> [0: bb39, otherwise: bb24];
-bb24: _91 = const false; _54 = move Proposal.header; _89 = const false; _55 = move _4; _53 = PayloadManifest { header: move _54, availability: move _55 }; _52 = proposal::<impl Core>::on_manifest(copy _1, move _53) => bb67;
+bb24: _91 = const false; _54 = move Proposal.header; _89 = const false; _55 = move _4; _53 = PayloadManifest { header: move _54, availability: move _55 }; _52 = proposal::<impl Core>::on_manifest(copy _1, move _53) => bb73;
 bb25: _57 = copy Core.view; _56 = @behind(copy _5, move _57); switchInt(move _56) -> [0: bb27, otherwise: bb26];
 bb26: _59 = &Core.wants; _60 = &_6; _58 = BTreeMap::<Hash32, Want>::contains_key::<Hash32>(move _59, copy _60) => bb28;
 bb27: _67 = copy Core.view; _66 = @ahead(copy _5, move _67); switchInt(move _66) -> [0: bb31, otherwise: bb39];
 bb28: switchInt(move _58) -> [0: bb39, otherwise: bb29];
 bb29: _64 = &Proposal.header; _63 = <BlockHeader as Clone>::clone(move _64) => bb30;
-bb30: _89 = const false; _65 = move _4; _62 = PayloadManifest { header: move _63, availability: move _65 }; _61 = proposal::<impl Core>::on_manifest(copy _1, move _62) => bb68;
+bb30: _89 = const false; _65 = move _4; _62 = PayloadManifest { header: move _63, availability: move _65 }; _61 = proposal::<impl Core>::on_manifest(copy _1, move _62) => bb74;
 bb31: _70 = &_3; _69 = proposal::<impl Core>::check_parent(copy _1, copy _70) => bb32;
 bb32: _72 = &(*_1); _73 = &_3; _74 = &_6; _71 = {closure on_proposal::{closure#2}} { self: move _72, p: move _73, bh: move _74 }; _68 = @Option::<Defect>::or_else::<{closure on_proposal::{closure#2}}>(move _69, move _71) => bb33;
-bb33: _75 = discriminant(_68); switchInt(move _75) -> [1: bb34, 0: bb35, otherwise: bb64];
-bb34: _76 = copy ((_68 as Some).0: message::Defect); _90 = const false; _91 = const false; _77 = move _3; _0 = proposal::<impl Core>::signed_defect(copy _1, move _77, copy _76) => bb69;
+bb33: _75 = discriminant(_68); switchInt(move _75) -> [1: bb34, 0: bb35, otherwise: bb70];
+bb34: _76 = copy ((_68 as Some).0: message::Defect); _90 = const false; _91 = const false; _77 = move _3; _0 = proposal::<impl Core>::signed_defect(copy _1, move _77, copy _76) => bb75;
 bb35: _80 = &Proposal.header; _79 = <BlockHeader as Clone>::clone(move _80) => bb36;
-bb36: _89 = const false; _81 = move _4; _92 = const true; _78 = PayloadManifest { header: move _79, availability: move _81 }; _83 = @Option::<&PublicKey>::Some(copy _2); _90 = const false; _91 = const false; _84 = move _3; _82 = proposal::<impl Core>::accept_proposal(copy _1, move _83, move _84, copy _6, copy _9) => bb37;
+bb36: _89 = const false; _81 = move _4; _92 = const true; _78 = PayloadManifest { header: move _79, availability: move _81 }; _83 = @Option::<&types::PublicKey>::Some(copy _2); _90 = const false; _91 = const false; _84 = move _3; _82 = proposal::<impl Core>::accept_proposal(copy _1, move _83, move _84, copy _6, copy _9) => bb37;
 bb37: _92 = const false; _86 = move _78; _85 = proposal::<impl Core>::on_manifest(copy _1, move _86) => bb38;
 bb38: _92 = const false; goto -> bb41;
 bb39: switchInt(copy _89) -> [0: bb40, otherwise: bb44];
-bb40: switchInt(copy _91) -> [0: bb53, otherwise: bb54];
+bb40: switchInt(copy _91) -> [0: bb57, otherwise: bb58];
 bb41: return;
 bb44: drop(_4) => bb40;
 bb45: _90 = const false; goto -> bb41;
-bb50: drop(Proposal.parent_qc) => bb45;
-bb51: switchInt(copy _90) -> [0: bb45, otherwise: bb50];
-bb52: drop(Proposal.justify) => bb51;
-bb53: switchInt(copy _90) -> [0: bb51, otherwise: bb52];
-bb54: drop(Proposal.header) => bb53;
-bb64: unreachable;
-bb65: goto -> bb39;
-bb66: goto -> bb39;
-bb67: goto -> bb39;
-bb68: goto -> bb39;
-bb69: goto -> bb39;""",
+bb52: drop(Proposal.sig) => bb45;
+bb53: switchInt(copy _90) -> [0: bb45, otherwise: bb52];
+bb54: drop(Proposal.parent_qc) => bb53;
+bb55: switchInt(copy _90) -> [0: bb53, otherwise: bb54];
+bb56: drop(Proposal.justify) => bb55;
+bb57: switchInt(copy _90) -> [0: bb55, otherwise: bb56];
+bb58: drop(Proposal.header) => bb57;
+bb70: unreachable;
+bb71: goto -> bb39;
+bb72: goto -> bb39;
+bb73: goto -> bb39;
+bb74: goto -> bb39;
+bb75: goto -> bb39;""",
     'headerCall': """@Option<Defect>
 bb0: _3 = no_retag copy (_1.0: &machine::Core); _4 = no_retag copy (_1.1: &message::Proposal); _5 = no_retag copy (_1.2: &types::Hash32); _2 = copy (*_5); _0 = proposal::<impl Core>::check_header(copy _3, copy _4, move _2) => bb1;
 bb1: return;""",
     'checkJustify': """@Option<Defect>
-bb0: _3 = copy Core.height; _4 = {closure check_justify::{closure#0}} { self: copy _1 }; _0 = Proposal::justify_defect::<{closure check_justify::{closure#0}}>(copy _2, move _3, move _4) => bb1;
+bb0: _3 = copy Core.height; _4 = {closure check_justify::{closure#0}} { self: copy _1 }; _0 = message::Proposal::justify_defect::<{closure check_justify::{closure#0}}>(copy _2, move _3, move _4) => bb1;
 bb1: _6 = &_0; _5 = @Option::<Defect>::is_none(move _6) => bb2;
 bb2: switchInt(move _5) -> [0: bb6, otherwise: bb3];
 bb3: _7 = &Proposal.justify; _8 = discriminant((*_7)); switchInt(move _8) -> [1: bb4, 0: bb6, otherwise: bb7];
@@ -204,7 +206,7 @@ bb15: drop(_3) => bb16;
 bb16: return;
 bb19: goto -> bb15;""",
     'checkHeader': """@Option<Defect>
-bb0: _4 = copy Core.instance; _5 = copy Core.height; _7 = copy (Core.tip.1: types::Hash32); _8 = copy (Core.tip.2: types::Hash32); _6 = (move _7, move _8); _9 = &Core.cfg; _10 = &Core.topo; _0 = Proposal::header_defect::<{closure check_header::{closure#0}}>(copy _2, move _4, move _5, move _6, copy _9, copy _10, copy _3, const ZeroSized: {closure check_header::{closure#0}}) => bb1;
+bb0: _4 = copy Core.instance; _5 = copy Core.height; _7 = copy (Core.tip.1: types::Hash32); _8 = copy (Core.tip.2: types::Hash32); _6 = (move _7, move _8); _9 = &Core.cfg; _10 = &Core.topo; _0 = message::Proposal::header_defect::<{closure check_header::{closure#0}}>(copy _2, move _4, move _5, move _6, copy _9, copy _10, copy _3, const ZeroSized: {closure check_header::{closure#0}}) => bb1;
 bb1: return;""",
     'enabled': """bool
 bb0: _3 = discriminant(_2); switchInt(move _3) -> [9: bb4, 10: bb4, @tcRuleDefect: bb2, 16: bb3, otherwise: bb1];
@@ -231,7 +233,7 @@ bb13: _60 = copy ((_52 as Some).0: &message::Qc); _62 = &_7; _63 = &Qc.block_has
 bb14: _64 = Defect::TcRule; _0 = core::bool::<impl bool>::then_some::<Defect>(move _61, move _64) => bb34;
 bb15: _68 = copy ((*_9).3: u64); _67 = Ne(move _68, copy _51); _69 = Defect::OriginView; _66 = (move _67, move _69); _72 = copy ((*_9).9: u32); _73 = Topology::leader(copy _6, copy _51) => bb16;
 bb16: _71 = Ne(move _72, move _73); _74 = Defect::Proposer; _70 = (move _71, move _74); _77 = &((*_9).10: @Vec<types::PublicKey>); _80 = &HeightConfig.committee; _79 = Topology::skipped_leader_keys(copy _6, copy _80, copy _51) => bb17;
-bb17: _78 = &_79; _76 = <@Vec<PublicKey> as PartialEq>::ne(move _77, move _78) => bb18;
+bb17: _78 = &_79; _76 = <@Vec<types::PublicKey> as PartialEq>::ne(move _77, move _78) => bb18;
 bb18: _81 = Defect::SkippedLeaders; _75 = (move _76, move _81); _65 = [move _66, move _70, move _75]; drop(_79) => bb19;
 bb19: _84 = <[(bool, Defect); 3] as IntoIterator>::into_iter(copy _65) => bb20;
 bb20: _83 = &mut _84; _86 = &_8; _85 = {closure header_defect::{closure#3}} { enabled: move _86 }; _82 = <std::array::IntoIter<(bool, Defect), 3> as Iterator>::find::<{closure header_defect::{closure#3}}>(move _83, move _85) => bb21;
@@ -258,7 +260,7 @@ bb1: _7 = @Option::<&TimeoutCert>::and_then::<&Qc, {closure accept_proposal::{cl
 bb2: _11 = &Proposal.view; _10 = {closure accept_proposal::{closure#1}} { p: move _11 }; _6 = @Option::<&Qc>::filter::<{closure accept_proposal::{closure#1}}>(move _7, move _10) => bb3;
 bb3: _12 = @Option::<&Qc>::map::<Hash32, {closure accept_proposal::{closure#2}}>(copy _6, const ZeroSized: {closure accept_proposal::{closure#2}}) => bb4;
 bb4: _16 = &Core.blocks; _17 = &_4; _15 = BTreeMap::<Hash32, AvailableBody>::contains_key::<Hash32>(move _16, copy _17) => bb5;
-bb5: _14 = Not(move _15); _19 = &(*_1); _20 = &Proposal.view; _21 = &_2; _22 = &_6; _18 = {closure accept_proposal::{closure#3}} { self: move _19, p: move _20, from: move _21, q: move _22 }; _13 = core::bool::<impl bool>::then::<@Vec<PublicKey>, {closure accept_proposal::{closure#3}}>(move _14, move _18) => bb6;
+bb5: _14 = Not(move _15); _19 = &(*_1); _20 = &Proposal.view; _21 = &_2; _22 = &_6; _18 = {closure accept_proposal::{closure#3}} { self: move _19, p: move _20, from: move _21, q: move _22 }; _13 = core::bool::<impl bool>::then::<@Vec<types::PublicKey>, {closure accept_proposal::{closure#3}}>(move _14, move _18) => bb6;
 bb6: _33 = const true; _34 = const false; _25 = move _3; _24 = Held { p: move _25, bh: copy _4, ad: copy _5, expected: copy _12 }; _23 = @Option::<Held>::Some(move _24); drop(Core.proposal) => bb7;
 bb7: Core.proposal = move _23; _27 = copy Core.now; _26 = @Option::<u64>::Some(move _27); Core.t_prop = move _26; _28 = discriminant(_13); switchInt(move _28) -> [1: bb9, 0: bb10, otherwise: bb18];
 bb9: _33 = const false; _29 = move ((_13 as Some).0: @Vec<types::PublicKey>); _31 = copy Core.height; _30 = machine::sync::<impl Core>::want(copy _1, copy _4, move _31, copy _29) => bb19;

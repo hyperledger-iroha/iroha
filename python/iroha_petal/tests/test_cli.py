@@ -28,7 +28,7 @@ def run(*argv: str):
 
 class CliTest(unittest.TestCase):
     def test_encode_then_decode_roundtrips_a_payload(self) -> None:
-        data = payload(100, 77)
+        data = payload(2_000, 77)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "payload.bin").write_bytes(data)
@@ -37,14 +37,14 @@ class CliTest(unittest.TestCase):
                 "--input", str(root / "payload.bin"),
                 "--output", str(root / "frames"),
                 "--kind", "5",
+                "--frames", "4",
                 "--size", "512",
                 "--supersample", "1",
             )  # fmt: skip
             self.assertEqual(status, 0, out)
             frames = sorted((root / "frames").iterdir())
-            # 7 source atoms fit in one systematic frame; the default doubles that, at least 4
             self.assertEqual([f.name for f in frames], [f"frame_{i:04d}.png" for i in range(4)])
-            self.assertIn("1 systematic frames", out)
+            self.assertIn("7 systematic frames", out)
             # frames may arrive in any order
             status, out, err = run(
                 "decode",
@@ -61,7 +61,7 @@ class CliTest(unittest.TestCase):
             # turn lanes are both read
             self.assertEqual(read_luma(frames[0]).height, 834)
             self.assertIn(
-                f"{frames[3].name}: D0123 (turn lanes 0123) (kana lanes P0K0P1K1); rank 0/0", err
+                f"{frames[3].name}: D0123 (turn lanes 0123) (kana lanes P0K0P1K1); rank 52/125", err
             )
             self.assertIn(
                 f"{frames[1].name}: D0123 (tracked) (turn lanes 0123) (kana lanes P0K0P1K1)", err

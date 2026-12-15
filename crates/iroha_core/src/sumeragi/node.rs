@@ -1378,13 +1378,8 @@ impl Prepared {
         );
         let signer =
             KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
-        let (_, beacon_key) = key_pair
-            .public_key()
-            .try_to_bytes()
+        let beacon_key = super::crypto::core_key(key_pair.public_key())
             .map_err(|error| NodeError::Key(error.to_string()))?;
-        let beacon_key: [u8; 48] = beacon_key.try_into().map_err(|_| {
-            NodeError::Key("native beacon identity must be the actual BLS key".into())
-        })?;
         let beacon_readiness = executor
             .attach_beacon(instance, Some(beacon_key), beacon_signer)
             .map_err(NodeError::from)?;

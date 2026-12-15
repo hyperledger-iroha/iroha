@@ -110,8 +110,19 @@ fun interface PetalWorkCost {
     }
 }
 
+/** Scanner feedback and suggested framing advice. Apps can localize by phase. */
+enum class PetalScanPhase(val guidance: String) {
+    SEARCHING("Fit all four blossoms in view."),
+    SYNCHRONIZING("Hold the card steady and in focus."),
+    RECEIVING("Keep the card in view."),
+    STALLED("Adjust the angle to avoid glare and bring the whole card into focus."),
+    COMPLETE("Transfer verified."),
+}
+
 /** The result of offering one camera frame. */
 class PetalScanOutcome internal constructor(
+    /** Scanner feedback for this capture. */
+    val phase: PetalScanPhase,
     /**
      * Why the frame produced nothing, when it did not. [PetalDecodeError.NO_ORIENTATION]
      * means a code was located but no lane could be read (too far, too blurry).
@@ -188,7 +199,6 @@ class PetalScanSession @JvmOverloads constructor(
     private val workspace = PetalWorkspace()
     private var startedMillis: Long? = null
     private var progressMillis = 0L
-    private var lastRank = 0
     private var lastPose: PetalDecodedFrame? = null
     private var lastPoseMillis = 0L
     private var frames = 0L
@@ -270,7 +280,7 @@ class PetalScanSession @JvmOverloads constructor(
     fun reset() {
         assembler.reset()
         startedMillis = null
-        lastRank = 0
+        progressMillis = 0L
         lastPose = null
         held.clear()
         forgetTurns()
@@ -297,6 +307,7 @@ class PetalScanSession @JvmOverloads constructor(
         ) {
             reset()
         }
+        val previousProgress = assembler.progress()
         frames += 1
         val pushStarted = System.nanoTime()
         val previous = lastPose
@@ -307,20 +318,20 @@ class PetalScanSession @JvmOverloads constructor(
         }
         if (followed != null) tracked += 1
         val result = if (followed != null) PetalDecodeResult(followed, null) else PetalDecoder.decode(image, limits.decode, workspace)
-        val frame = result.frame
         var lanes = ""
         var merged = ""
         var kanaRead = ""
         var turnedLanes = ""
-        if (frame != null) {
+        result.frame?.let { frame ->
             if (frame.inferredCorner != null) inferred += 1
             lastPose = frame
             lastPoseMillis = nowMillis
-            lanes = absorb(frame)
+            lanes = frame.lanes
+            if (!absorb(frame)) return@let
             var spent = cost(if (followed != null) PetalWork.Track else PetalWork.Search, pushStarted)
             val mergesBefore = merges
             var partStarted = System.nanoTime()
-            merged = merge(image, frame)
+            merged = merge(image, frame) ?: return@let
             if (merges > mergesBefore) spent += cost(PetalWork.Merge, partStarted)
             val bandsBefore = kanaTries
             partStarted = System.nanoTime()
@@ -337,16 +348,22 @@ class PetalScanSession @JvmOverloads constructor(
                 else -> ""
             }
         }
-        if (result.error != PetalDecodeError.NO_FINDERS && result.error != PetalDecodeError.UNSUPPORTED_IMAGE) {
-            located += 1
-        }
+        val found = result.error != PetalDecodeError.NO_FINDERS && result.error != PetalDecodeError.UNSUPPORTED_IMAGE
+        if (found) located += 1
         val progress = assembler.progress()
-        if (progress.rank > lastRank || (progress.meta != null && startedMillis == null)) {
+        if (progress.meta != previousProgress.meta) {
+            startedMillis = nowMillis
             progressMillis = nowMillis
-            if (startedMillis == null) startedMillis = nowMillis
+        } else if (progress.rank > previousProgress.rank) {
+            progressMillis = nowMillis
         }
-        lastRank = progress.rank
-        return PetalScanOutcome(result.error, lanes, merged, turnedLanes, kanaRead, progress, assembler.takeCompleted())
+        val phase = when {
+            progress.complete -> PetalScanPhase.COMPLETE
+            progress.meta == null -> if (found) PetalScanPhase.SYNCHRONIZING else PetalScanPhase.SEARCHING
+            saturatingElapsed(nowMillis, progressMillis) >= STALL_MILLIS -> PetalScanPhase.STALLED
+            else -> PetalScanPhase.RECEIVING
+        }
+        return PetalScanOutcome(phase, result.error, lanes, merged, turnedLanes, kanaRead, progress, assembler.takeCompleted())
     }
 
     /**
@@ -390,20 +407,21 @@ class PetalScanSession @JvmOverloads constructor(
         return read.toString()
     }
 
-    internal fun absorb(frame: PetalDecodedFrame): String {
+    /** A rejected identity rules out merging or gathering repair atoms from this capture. */
+    internal fun absorb(frame: PetalDecodedFrame): Boolean {
         val lanes = frame.lanes
         if (frame.d != null) laneD += 1
         fieldLanes += frame.fields.count { it != null }
         if (lanes.isNotEmpty()) readable += 1
         val previousMeta = assembler.progress().meta
-        frame.feed(assembler)
+        val accepted = frame.feed(assembler)
         // A short tag can collide: accepted metadata replacement starts a new capture cache.
         // Keep pre-beacon evidence when the first stream identity is learned.
         if (previousMeta != null && assembler.progress().meta != previousMeta) {
             held.clear()
             forgetTurns()
         }
-        return lanes
+        return accepted
     }
 
     /**
@@ -456,9 +474,10 @@ class PetalScanSession @JvmOverloads constructor(
 
     /**
      * Holds this capture's field evidence under its shown frame and, from the second capture on,
-     * merges the held captures of that frame.
+     * merges the held captures of that frame. A rejected identity returns `null`
+     * so that the caller also skips the turn and kana lanes.
      */
-    internal fun merge(image: PetalLuma, frame: PetalDecodedFrame): String {
+    internal fun merge(image: PetalLuma, frame: PetalDecodedFrame): String? {
         val shown = shownFrame(frame) ?: return ""
         val captures = held.firstOrNull { it.shown == shown } ?: Held(shown).also {
             if (held.size == MERGE_WINDOW) held.removeFirst()
@@ -478,16 +497,23 @@ class PetalScanSession @JvmOverloads constructor(
         merges += 1
         val results = PetalDecoder.mergeFields(captures.evidence, captures.done, workspace)
         val merged = StringBuilder(PetalLayout.SECTORS)
+        val packets = ArrayList<PetalAtomPacket>(PetalLayout.SECTORS)
         for (lane in PetalLane.FIELDS) {
             val packet = results[lane.sector]?.let { PetalStream.parseAtomLane(lane, it.dataView) } ?: continue
             // a merge offers only atoms of the shown frame it was made for
             if (packet.header != shown) continue
             captures.done[lane.sector] = true
-            assembler.pushAtoms(packet)
+            packets += packet
             mergedLanes += 1
             merged.append(lane.letter)
         }
         if (captures.complete) captures.evidence.clear()
+        val previousMeta = assembler.progress().meta
+        if (!assembler.pushPackets(null, packets)) return null
+        if (previousMeta != null && assembler.progress().meta != previousMeta) {
+            held.clear()
+            forgetTurns()
+        }
         return merged.toString()
     }
 
@@ -519,6 +545,9 @@ class PetalScanSession @JvmOverloads constructor(
         workCost.cost(work, (System.nanoTime() - startedNanos) / 1e6)
 
     companion object {
+        /** Time without rank growth before a locked stream asks the user to reframe. */
+        const val STALL_MILLIS = 1_500L
+
         /** How long a decoded pose stays usable for tracking the next frames. */
         const val TRACK_WINDOW_MILLIS = 500L
 

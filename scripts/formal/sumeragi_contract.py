@@ -59,6 +59,7 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn accept(", "fn receive("),
     },
     "Sumeragi.AvailabilitySafety": {
+        "types": ("pub fn signature_len(",),
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
             "fn content_end(", "fn unsigned_content(", "fn content_digest(", "fn row_digest(",
@@ -393,6 +394,25 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs": ("fn next_row_index(", "fn chunk("),
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn send(",),
     },
+    # DetachedSignatures proves slot-wise checking and exact lengths after
+    # authenticated selection. The backend relation is a hypothesis. Keep
+    # suite constants and every caller binding the statement under review.
+    "Sumeragi.DetachedSignatures": {
+        "types/signatures": (
+            "pub const ML_DSA_SIGNATURE_LEN:", "pub const MAX_ML_DSA_SIGNATURES:",
+            "pub const MAX_SIGNATURE_BUNDLE_BYTES:", "fn pq_length(",
+        ),
+        "crates/iroha_crypto/src/lib.rs": (
+            "pub const ML_DSA_65_PUBLIC_KEY_BYTES:", "pub const ML_DSA_65_SIGNATURE_BYTES:",
+        ),
+        "types": ("pub fn is_mldsa(", "pub fn new(mut keys: Vec<PublicKey>)"),
+        "crypto": ("fn verify_qc(", "fn verify_tc_inner(", "fn form_qc(", "fn form_tc("),
+        "crypto/mldsa": ("pub fn verify(", "pub fn aggregate(", "pub fn verify_aggregate(", "pub fn verify_aggregate_multi("),
+        "crates/iroha_crypto/src/consensus_signatures.rs": (
+            "const VOTE:", "const POP:", "pub fn consensus_pop_verify(",
+            "pub fn consensus_verify_mldsa(", "pub fn consensus_sign_mldsa(", "pub fn of_preimage(",
+        ),
+    },
     "Sumeragi.Committee": {
         "types": ("fn fault_threshold(", "fn quorum(", "fn keys_of(", "fn is_well_formed(&self, n:"),
         "crypto": ("fn verify_qc(", "fn verify_tc_inner(", "fn form_qc(", "fn form_tc("),
@@ -512,6 +532,10 @@ MODELS = {
         ),
     },
     "Sumeragi.Durability": {
+        "safety": (
+            "const BLS_SIGNATURE_SUITE:", "const ML_DSA_SIGNATURE_SUITE:", "fn signature_suite(",
+            "pub fn encode(&self, crypto:", "pub fn decode(crypto:",
+        ),
         "machine/mod": ("fn persist(",),
         "machine/restart": ("fn restore_round(",),
         "machine/intake": ("fn check_anchoring(",),
@@ -548,7 +572,10 @@ MODELS = {
         "topology": ("fn initial_stage(",),
     },
     "Sumeragi.CompiledValidateHeight": {
+        "availability/artifact": ("pub const MAX_AVAILABILITY_FRAME_BYTES:",),
+        "types": ("pub const MAX_PUBLIC_KEY_LEN:",),
         "pacemaker": (
+            "pub const FRAME_OVERHEAD:",
             "const fn minimum_transport_frame_bytes(", "fn validate_chain(", "fn validate_height(",
             "fn validate_height_parts(",
         ),

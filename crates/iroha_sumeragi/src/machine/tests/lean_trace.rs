@@ -112,7 +112,7 @@ impl Trace {
         if let Some(tc) = &r.high_tc {
             self.tc(time, peer, tc);
         }
-        if let (Some(v), Some(sig)) = (r.prepare, r.prepare_signature) {
+        if let (Some(v), Some(sig)) = (r.prepare, r.prepare_signature.clone()) {
             let msg = preimage::vote_preimage(
                 VoteKind::Prepare,
                 &I,

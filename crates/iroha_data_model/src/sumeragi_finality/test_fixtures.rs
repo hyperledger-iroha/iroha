@@ -1,4 +1,4 @@
-//! Genuine native BLS proof fixtures; caller-supplied results are synthetic, never executed World.
+//! Genuine native proof fixtures; caller-supplied results are synthetic, never executed World.
 use super::*;
 use crate::{
     account::AccountId,
@@ -55,6 +55,11 @@ impl Signer for FixtureSigner<'_> {
         &self.public
     }
     fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
+        if self.key.algorithm() == Algorithm::MlDsa {
+            let sig = iroha_crypto::consensus_sign_mldsa(self.key.private_key(), preimage)
+                .map_err(|_| SigningError::Refused)?;
+            return Signature::from_mldsa(sig.payload()).ok_or(SigningError::Refused);
+        }
         iroha_crypto::bls::consensus::sign_preimage(self.key.private_key(), preimage)
             .map(Signature)
             .map_err(|_| SigningError::Refused)
@@ -171,6 +176,36 @@ impl NativeFinalityFixture {
     /// Panics when the selected genesis time is zero or cannot have a successor.
     #[must_use]
     pub fn start_at(chain_id: &str, genesis_time_ms: u64) -> Self {
+        Self::start_with_suite(
+            chain_id,
+            genesis_time_ms,
+            Algorithm::BlsNormal,
+            Algorithm::Ed25519,
+        )
+    }
+
+    /// Author native ML-DSA-65 availability, votes and commit proofs from H1.
+    #[must_use]
+    pub fn start_pq_at(chain_id: &str, genesis_time_ms: u64) -> Self {
+        Self::start_with_suite(
+            chain_id,
+            genesis_time_ms,
+            Algorithm::MlDsa,
+            Algorithm::MlDsa,
+        )
+    }
+    /// Author a deterministic-height native ML-DSA-65 fixture.
+    #[must_use]
+    pub fn start_pq(chain_id: &str) -> Self {
+        Self::start_pq_at(chain_id, 1)
+    }
+
+    pub(super) fn start_with_suite(
+        chain_id: &str,
+        genesis_time_ms: u64,
+        suite: Algorithm,
+        genesis_suite: Algorithm,
+    ) -> Self {
         assert!(genesis_time_ms > 0 && genesis_time_ms < u64::MAX);
         Self::start_with_genesis_inputs(
             chain_id,
@@ -182,6 +217,8 @@ impl NativeFinalityFixture {
             None,
             Vec::new(),
             genesis_time_ms,
+            suite,
+            genesis_suite,
         )
     }
 
@@ -249,6 +286,8 @@ impl NativeFinalityFixture {
             Some(nexus_amx_context_hash),
             extra,
             1,
+            Algorithm::BlsNormal,
+            Algorithm::Ed25519,
         )
     }
 
@@ -270,6 +309,8 @@ impl NativeFinalityFixture {
             None,
             Vec::new(),
             1,
+            Algorithm::BlsNormal,
+            Algorithm::Ed25519,
         )
     }
 
@@ -284,12 +325,21 @@ impl NativeFinalityFixture {
         nexus_amx_context_hash: Option<[u8; 32]>,
         extra: Vec<InstructionBox>,
         genesis_time_ms: u64,
+        suite: Algorithm,
+        genesis_suite: Algorithm,
     ) -> Self {
         assert!(!chain_id.is_empty(), "fixture chain label must be selected");
         assert!((4..=31).contains(&committee_seats) && (committee_seats - 1).is_multiple_of(3));
         let mut keys: Vec<_> = (1..=committee_seats)
             .map(|seed| {
-                KeyPair::from_seed(vec![u8::try_from(seed).unwrap(); 32], Algorithm::BlsNormal)
+                // Keep validator test keys disjoint from public account, execution
+                // certificate and independent application-witness fixtures.
+                let seed = if suite == Algorithm::MlDsa {
+                    seed + 208
+                } else {
+                    seed
+                };
+                KeyPair::from_seed(vec![u8::try_from(seed).unwrap(); 32], suite)
             })
             .collect();
         keys.sort_by_key(|key| key.public_key().try_to_bytes().unwrap().1.to_vec());
@@ -297,10 +347,10 @@ impl NativeFinalityFixture {
             .iter()
             .map(|key| FinalityValidator {
                 public_key: key.public_key().clone(),
-                proof_of_possession: bls_normal_pop_prove(key.private_key()).unwrap(),
+                proof_of_possession: iroha_crypto::consensus_pop_prove(key.private_key()).unwrap(),
             })
             .collect();
-        let authority = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+        let authority = KeyPair::from_seed(vec![41; 32], genesis_suite);
         let metadata = ConsensusHandshakeMetadata {
             mode,
             block_cadence_ms: NonZeroU64::new(1000).unwrap(),
@@ -671,9 +721,12 @@ impl NativeFinalityFixture {
         };
         let shares: Vec<_> = self.keys[..quorum]
             .iter()
-            .map(|key| consensus::sign_preimage(key.private_key(), &qc.preimage()).unwrap())
+            .map(|key| {
+                let public = CoreKey::new(key.public_key().to_bytes().1.to_vec()).unwrap();
+                FixtureSigner { key, public }.sign(&qc.preimage()).unwrap()
+            })
             .collect();
-        qc.agg_sig = AggregateSignature(consensus::aggregate(&shares).unwrap());
+        qc.agg_sig = crypto.aggregate(&shares).unwrap();
         block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
             norito::encode_canonical(header).unwrap(),
             norito::encode_canonical(&qc).unwrap(),

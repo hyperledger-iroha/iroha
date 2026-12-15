@@ -2007,12 +2007,12 @@ pub(super) mod tests {
     /// the proof completes into the canonical delta, the leg payload with its signed
     /// availability certificate is admitted against the manifest, the policy and the governed
     /// validity limits, and the governed auditor opens the capsule to a plaintext whose openings
-    /// and ML-DSA signatures validate against the proved statement. The leg fits only the
-    /// 256 KiB class, so its policy fixes that class; a policy revision fixing the 64 KiB class
+    /// and ML-DSA signatures validate against the proved statement. The policy uses the smallest
+    /// fitting class of 64 KiB. A revision fixing the 16 KiB class
     /// refuses it with the typed size error. The assertions are those of the Ed25519
     /// owner-bundle test, the fixture's admission checks and the capsule round trip.
     #[test]
-    fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_256_kib_class() {
+    fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_64_kib_class() {
         use crate::privacy_engines::atomic_private_settlement::{
             audit::{
                 PrivateSettlementAuditCryptoErrorV1, open_private_settlement_audit_capsule_v1,
@@ -2022,7 +2022,7 @@ pub(super) mod tests {
                 ApsSettlementAccountsV1, aps_sidecar_material_fixture_with_accounts_v1,
             },
         };
-        use PrivateSettlementCapsulePaddingV1::{KiB64, KiB256};
+        use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
         use iroha_data_model::nexus::{
             PrivateSettlementLegPayloadV1, PrivateSettlementSidecarAvailabilityV1,
             private_settlement_capsule_canonical_upper_bound_v1,
@@ -2033,7 +2033,7 @@ pub(super) mod tests {
             1,
             0,
             ApsSettlementAccountsV1::with_algorithm(Algorithm::MlDsa),
-            KiB256,
+            KiB64,
         );
         for (account, key) in [
             (&fixture.plaintext.payer, &fixture.accounts.payer),
@@ -2059,17 +2059,17 @@ pub(super) mod tests {
             inputs,
         } = funded_wallet_case_from(&fixture);
 
-        // The class: only 256 KiB fits the ML-DSA leg.
+        // Pin the smallest governed class that fits this ML-DSA leg.
         let canonical_plaintext =
             Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
-        assert_eq!(canonical_plaintext.len(), 72_533);
-        assert_eq!(capsule.padding, KiB256);
-        assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
-        assert_eq!(policy.body.capsule_padding, KiB256);
-        // A policy revision fixing the 64 KiB class refuses the same leg.
+        assert_eq!(canonical_plaintext.len(), 45_500);
+        assert_eq!(capsule.padding, KiB64);
+        assert_eq!(capsule.ciphertext.len(), KiB64.ciphertext_bytes());
+        assert_eq!(policy.body.capsule_padding, KiB64);
+        // A policy revision fixing the 16 KiB class refuses the same leg.
         let mut smaller = policy.body.clone();
-        smaller.capsule_padding = KiB64;
-        let smaller = PrivateSettlementAuditPolicyV1::new(smaller).expect("a 64 KiB revision");
+        smaller.capsule_padding = KiB16;
+        let smaller = PrivateSettlementAuditPolicyV1::new(smaller).expect("a 16 KiB revision");
         let mut refusal_rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA leg below its class");
         assert_eq!(
             seal_private_settlement_audit_capsule_v1_with_rng(
@@ -2081,7 +2081,7 @@ pub(super) mod tests {
                 &smaller,
                 &mut refusal_rng,
             )
-            .expect_err("the 64 KiB class refuses the ML-DSA leg"),
+            .expect_err("the 16 KiB class refuses the ML-DSA leg"),
             PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize
         );
 
@@ -2220,7 +2220,7 @@ pub(super) mod tests {
         assert!(
             capsule_bytes
                 <= private_settlement_capsule_canonical_upper_bound_v1(
-                    u64::try_from(KiB256.plaintext_bytes()).expect("padding fits u64"),
+                    u64::try_from(KiB64.plaintext_bytes()).expect("padding fits u64"),
                     u64::try_from(policy.body.auditors.len()).expect("auditor count fits u64"),
                 )
         );

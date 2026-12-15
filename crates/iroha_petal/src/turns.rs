@@ -170,6 +170,7 @@ pub fn turn_packet(header: LaneHeader, sector: u8, data: &[u8]) -> Option<AtomPa
         return None;
     }
     Some(AtomPacket {
+        beacon: None,
         header,
         first_id: turn_first_id(header.frame, sector),
         atoms: atoms
@@ -935,7 +936,7 @@ mod tests {
         assert_eq!(turn_first_id(1, 3), (1 << 31) + 16 + 12);
         assert_eq!(turn_first_id(u16::MAX, 3) + 3, (1 << 31) + 16 * 65_535 + 15);
         // the base schedule stays far below the turn ids however long a stream runs
-        assert!(crate::stream::first_atom_id(u16::MAX) + 21 < TURN_ID_BASE);
+        assert!(crate::stream::first_atom_id(u16::MAX) + (crate::lanes::ATOMS_PER_FRAME as u32) < TURN_ID_BASE);
     }
 
     #[test]

@@ -378,7 +378,7 @@ def entry_call(st, name, a):
         args_are(a, "core.configs",term("closure","enter_height::{closure#1}","floor"))
         st.effects.append(("call","retain_configs"))
         return "unit"
-    mut = {"BTreeMap::<PublicKey, u64>::clear":("control_received","clear_control_received"),
+    mut = {"BTreeMap::<types::PublicKey, u64>::clear":("control_received","clear_control_received"),
            "BTreeSet::<(u64, u32)>::clear":("answered","clear_answered"),
            "BTreeMap::<Hash32, ExecState>::clear":("exec","clear_exec"),
            "BTreeSet::<EvKey>::clear":("reported","clear_reported")}
@@ -636,11 +636,11 @@ def key_call(st,n,a):
         v=clos_call(lib,a[1],"i")
         return term("lean",f"((committee.idxOf? pk).map (fun i => {key_lean(v)}))")
     if n in ("<std::vec::Vec<machine::LocalKey> as Deref>::deref",
-             "<std::vec::Vec<(usize, (&PublicKey, u64, bool))> as Deref>::deref",
-             "<std::vec::Vec<(&PublicKey, u64, bool)> as Deref>::deref",
+             "<std::vec::Vec<(usize, (&types::PublicKey, u64, bool))> as Deref>::deref",
+             "<std::vec::Vec<(&types::PublicKey, u64, bool)> as Deref>::deref",
              "core::slice::<impl [machine::LocalKey]>::iter",
-             "core::slice::<impl [(usize, (&PublicKey, u64, bool))]>::iter",
-             "<PublicKey as Clone>::clone","<std::option::Option<Qc> as Clone>::clone",
+             "core::slice::<impl [(usize, (&types::PublicKey, u64, bool))]>::iter",
+             "<types::PublicKey as Clone>::clone","<std::option::Option<Qc> as Clone>::clone",
              "<std::option::Option<SafetyRecord> as Clone>::clone","std::option::Option::<SafetyRecord>::as_ref",
              "<std::vec::Vec<machine::LocalKey> as DerefMut>::deref_mut"):
         require(len(a)==1, n)
@@ -653,23 +653,23 @@ def key_call(st,n,a):
         r=clos_call(lib,a[1],term("tuple","slot","k"))
         text=key_lean(r)
         return term("lean",f"(keys.zipIdx.filter (fun (k, slot) => {text}))")
-    if n.startswith("<Filter<Enumerate<") and n.endswith(" as Iterator>::map::<(usize, (&PublicKey, u64, bool)), select_keys::{closure#1}>"):
-        require(n == "<Filter<Enumerate<std::slice::Iter<'_, machine::LocalKey>>, select_keys::{closure#0}> as Iterator>::map::<(usize, (&PublicKey, u64, bool)), select_keys::{closure#1}>", n)
+    if n.startswith("<Filter<Enumerate<") and n.endswith(" as Iterator>::map::<(usize, (&types::PublicKey, u64, bool)), select_keys::{closure#1}>"):
+        require(n == "<Filter<Enumerate<std::slice::Iter<'_, machine::LocalKey>>, select_keys::{closure#0}> as Iterator>::map::<(usize, (&types::PublicKey, u64, bool)), select_keys::{closure#1}>", n)
         r=clos_call(lib,a[1],term("tuple","slot","k"))
         return term("lean",f"({key_lean(a[0])}.map (fun (k, slot) => {key_lean(r)}))")
-    if n in ("<std::iter::Map<Filter<Enumerate<std::slice::Iter<'_, machine::LocalKey>>, select_keys::{closure#0}>, select_keys::{closure#1}> as Iterator>::collect::<std::vec::Vec<(usize, (&PublicKey, u64, bool))>>",
-             "<std::iter::Map<std::slice::Iter<'_, (usize, (&PublicKey, u64, bool))>, select_keys::{closure#2}> as Iterator>::collect::<std::vec::Vec<(&PublicKey, u64, bool)>>",
+    if n in ("<std::iter::Map<Filter<Enumerate<std::slice::Iter<'_, machine::LocalKey>>, select_keys::{closure#0}>, select_keys::{closure#1}> as Iterator>::collect::<std::vec::Vec<(usize, (&types::PublicKey, u64, bool))>>",
+             "<std::iter::Map<std::slice::Iter<'_, (usize, (&types::PublicKey, u64, bool))>, select_keys::{closure#2}> as Iterator>::collect::<std::vec::Vec<(&types::PublicKey, u64, bool)>>",
              "<FilterMap<std::slice::Iter<'_, machine::LocalKey>, take_restore::{closure#1}> as Iterator>::collect::<std::vec::Vec<SafetyRecord>>"):
         require(len(a)==1,n)
         return a[0]
-    if n == "<std::slice::Iter<'_, (usize, (&PublicKey, u64, bool))> as Iterator>::map::<(&PublicKey, u64, bool), select_keys::{closure#2}>":
+    if n == "<std::slice::Iter<'_, (usize, (&types::PublicKey, u64, bool))> as Iterator>::map::<(&types::PublicKey, u64, bool), select_keys::{closure#2}>":
         v=clos_call(lib,a[1],term("tuple","slot","triple"))
         return term("lean",f"({key_lean(a[0])}.map (fun (slot, triple) => {key_lean(v)}))")
     if n == "select_signer":
         args_are(a[1:],term("attr","core.cfg","committee"),"core.height")
         st.choice = f"(choose {key_lean(a[0])} committee height)"
         return "choice"
-    if n == "<std::slice::Iter<'_, (usize, (&PublicKey, u64, bool))> as Iterator>::find_map::<(usize, u32), select_keys::{closure#3}>":
+    if n == "<std::slice::Iter<'_, (usize, (&types::PublicKey, u64, bool))> as Iterator>::find_map::<(usize, u32), select_keys::{closure#3}>":
         cl=a[1]
         require(cl[2:] == (term("attr","core.cfg","committee"),), cl)
         v=clos_call(lib,cl,term("tuple","slot",term("tuple","pk","abstain","anchored")),["committee"])
@@ -678,10 +678,10 @@ def key_call(st,n,a):
         v=clos_call(lib,a[1],term("tuple","s","i"))
         return term("lean",f"({key_lean(a[0])}.map (fun (s, i) => {key_lean(v)}))")
     if n in ("core::slice::<impl [machine::LocalKey]>::get::<usize>",
-             "core::slice::<impl [(usize, (&PublicKey, u64, bool))]>::get::<usize>"):
+             "core::slice::<impl [(usize, (&types::PublicKey, u64, bool))]>::get::<usize>"):
         require(len(a)==2,n)
         return term("get",*a)
-    if n == "std::option::Option::<&(usize, (&PublicKey, u64, bool))>::map_or::<usize, select_keys::{closure#4}>":
+    if n == "std::option::Option::<&(usize, (&types::PublicKey, u64, bool))>::map_or::<usize, select_keys::{closure#4}>":
         v=clos_call(lib,a[2],term("tuple","s","rest"))
         return term("lean",f"(({key_lean(a[0])}.map (fun (s, rest) => {key_lean(v)})).getD {key_lean(a[1])})")
     if n == "Core::local_fault":
@@ -694,13 +694,13 @@ def key_call(st,n,a):
     if n == "std::option::Option::<Me>::and_then::<&machine::LocalKey, select_keys::{closure#7}>":
         v=clos_call(lib,a[1],"meValue")
         return term("lean",f"({key_lean(a[0])}.bind (fun m => {key_lean(v)}))")
-    if n == "std::option::Option::<&machine::LocalKey>::map::<PublicKey, select_keys::{closure#8}>":
+    if n == "std::option::Option::<&machine::LocalKey>::map::<types::PublicKey, select_keys::{closure#8}>":
         v=clos_call(lib,a[1],"k")
         return term("lean",f"({key_lean(a[0])}.map (fun k => {key_lean(v)}))")
     if n == "SafetyRecord::fresh":
         args_are(a, "core.instance", term("attr","epoch","id"),"pk","core.height",term("attr","core.tip","commit_qc"))
         return "pk"  # public-key projection of the fresh record
-    if n == "std::option::Option::<PublicKey>::map::<SafetyRecord, select_keys::{closure#9}>":
+    if n == "std::option::Option::<types::PublicKey>::map::<SafetyRecord, select_keys::{closure#9}>":
         require(a[1][2:] == ("core.instance",), a)
         # The printer displays only the first of four same-named disjoint captures.
         # Check the live capture operands in the caller; keep only the key projection.
@@ -905,7 +905,7 @@ class _SignerValue:
     data: object
 
 
-_SIGNER_KEY = "(&PublicKey, u64, bool)"
+_SIGNER_KEY = "(&types::PublicKey, u64, bool)"
 _SIGNER_SAVED = "(usize, u32, u64, bool)"
 _SIGNER_ITEM = "(usize, &" + _SIGNER_KEY + ")"
 
@@ -964,7 +964,7 @@ class _SignerStep:
             i = int(m[2])
             if isinstance(obj.data, tuple) and i < len(obj.data):
                 field = obj.data[i]
-                if field.ty == m[3].replace("types::", ""):
+                if field.ty == m[3]:
                     return field
         if m := re.fullmatch(r"\((_\d+) as Some\)", raw):
             opt = read(m[1])
@@ -995,16 +995,16 @@ class _SignerStep:
 
     def call(self, name, args):
         calls = {
-            "core::slice::<impl [(&PublicKey, u64, bool)]>::iter": ("keys", "iter"),
-            "<std::slice::Iter<'_, (&PublicKey, u64, bool)> as Iterator>::enumerate": ("iter", "enum"),
-            "<Enumerate<std::slice::Iter<'_, (&PublicKey, u64, bool)>> as IntoIterator>::into_iter": ("enum", "enumerated keys"),
+            "core::slice::<impl [(&types::PublicKey, u64, bool)]>::iter": ("keys", "iter"),
+            "<std::slice::Iter<'_, (&types::PublicKey, u64, bool)> as Iterator>::enumerate": ("iter", "enum"),
+            "<Enumerate<std::slice::Iter<'_, (&types::PublicKey, u64, bool)>> as IntoIterator>::into_iter": ("enum", "enumerated keys"),
         }
         if name in calls:
             before, after = calls[name]
             if args == [_SignerValue(before, before)]:
                 return _SignerValue(after, after)
         elif name == "Committee::index_of":
-            if args == [_SignerValue("committee", "committee"), _signer_ref(_SignerValue("PublicKey", "pk"))]:
+            if args == [_SignerValue("committee", "committee"), _signer_ref(_SignerValue("types::PublicKey", "pk"))]:
                 member = _SignerValue("u32", "member") if self.has_member else None
                 return _signer_option("u32", member)
         elif name == "std::option::Option::<(usize, u32, u64, bool)>::is_some":
@@ -1058,7 +1058,7 @@ class _SignerStep:
             if c := re.fullmatch(r"(.+)\(([^()]*)\) -> \[return: (bb\d+), unwind continue\]", expr):
                 name, operands, dest = c.groups()
                 args = [read(arg) for arg in operands.split(", ")]
-                if name == "<Enumerate<std::slice::Iter<'_, (&PublicKey, u64, bool)>> as Iterator>::next":
+                if name == "<Enumerate<std::slice::Iter<'_, (&types::PublicKey, u64, bool)>> as Iterator>::next":
                     if args != [_signer_ref(_SignerValue("enumerated keys", "enumerated keys"))]:
                         raise Unsupported("select_signer advances an unrelated iterator")
                     if self.loop is not None or self.initial_found is None:
@@ -1068,7 +1068,7 @@ class _SignerStep:
                     # input, iterator and found value survive a backedge.
                     loop_locals = set(env) - {line.split(" = ")[0] for line in code}
                     env[self.initial_found] = self.saved
-                    row = _signer_tuple(_signer_ref(_SignerValue("PublicKey", "pk")),
+                    row = _signer_tuple(_signer_ref(_SignerValue("types::PublicKey", "pk")),
                                         _SignerValue("u64", "below"), _SignerValue("bool", "anchored"))
                     pair = _signer_tuple(_SignerValue("usize", "slot"), _signer_ref(row))
                     env[target] = _signer_option(_SIGNER_ITEM, pair if self.has_row else None)
@@ -1088,7 +1088,7 @@ class _SignerStep:
 
 def signer_program(mir):
     """Derive both empty-input and nonempty-input clauses of the recursive scan."""
-    header = "fn select_signer(_1: &[(&PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice {"
+    header = "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice {"
     if mir.count("\n" + header + "\n") != 1:
         raise Unsupported("unexpected select_signer signature")
     start = mir.index("\n" + header + "\n") + 1
@@ -1199,7 +1199,7 @@ def resume_view_program(mir):
                         ty, xs = read(args[0])
                         if ty == "iter" and len(xs) == int(m[1]):
                             return "flattened", xs
-                if m := re.fullmatch(r"<Flatten<std::array::IntoIter<std::option::Option<u64>, (\d+)>> as Iterator>::(max|min)", name):
+                if m := re.fullmatch(r"<std::iter::Flatten<std::array::IntoIter<std::option::Option<u64>, (\d+)>> as Iterator>::(max|min)", name):
                     if len(args) == 1:
                         ty, xs = read(args[0])
                         if ty == "flattened" and len(xs) == int(m[1]):
@@ -1515,7 +1515,7 @@ def _reset_program(mir):
             return super().rhs(raw)
     def call(st, name, args):
         places = {"BTreeSet::<u32>::clear": "core.repushed",
-                  "BTreeSet::<PublicKey>::clear":"core.request_pushed"}
+                  "BTreeSet::<types::PublicKey>::clear":"core.request_pushed"}
         require(name in places and args==[places[name]], (name,args))
         st.effects.append(("write",args[0],"empty"))
         return "unit"
@@ -1575,11 +1575,11 @@ def maintenance_program(lib):
         if n=="Committee::contains":
             args_are(a,"committee","pk")
             return "member"
-        if n=="BTreeMap::<PublicKey, u64>::clear":
+        if n=="BTreeMap::<types::PublicKey, u64>::clear":
             args_are(a,"core.probe")
             st.effects.append(("clear",))
             return "unit"
-        if n=="BTreeMap::<PublicKey, u64>::retain::<prune_probe::{closure#0}>":
+        if n=="BTreeMap::<types::PublicKey, u64>::retain::<prune_probe::{closure#0}>":
             args_are(a,"core.probe",term("closure","prune_probe::{closure#0}","committee"))
             predicate=application(lib,a[1][1],[term("closureEnv","committee"),"pk","height"],impossible,probe)
             require(predicate=="member",predicate)
@@ -1593,17 +1593,17 @@ def maintenance_program(lib):
             args_are(a,"core.keys",term("closure","any_unanchored::{closure#0}"))
             val=application(lib,a[1][1],[term("closureEnv"),"k"],impossible,probe)
             return term("lean","(keys.any (fun k => "+key_lean(val)+"))")
-        if n=="<std::slice::Iter<'_, machine::LocalKey> as Iterator>::map::<PublicKey, check_anchoring::{closure#0}>":
+        if n=="<std::slice::Iter<'_, machine::LocalKey> as Iterator>::map::<types::PublicKey, check_anchoring::{closure#0}>":
             args_are(a,"core.keys",term("closure","check_anchoring::{closure#0}"))
             val=application(lib,a[1][1],[term("closureEnv"),"k"],impossible,probe)
             return term("lean","(keys.map (fun k => "+key_lean(val)+"))")
-        if n=="<std::iter::Map<std::slice::Iter<'_, machine::LocalKey>, check_anchoring::{closure#0}> as Iterator>::collect::<std::vec::Vec<PublicKey>>":
+        if n=="<std::iter::Map<std::slice::Iter<'_, machine::LocalKey>, check_anchoring::{closure#0}> as Iterator>::collect::<std::vec::Vec<types::PublicKey>>":
             require(len(a)==1,n)
             return a[0]
-        if n=="<std::vec::Vec<PublicKey> as Deref>::deref":
+        if n=="<std::vec::Vec<types::PublicKey> as Deref>::deref":
             require(len(a)==1,n)
             return a[0]
-        if n=="core::slice::<impl [PublicKey]>::contains":
+        if n=="core::slice::<impl [types::PublicKey]>::contains":
             require(len(a)==2,n)
             return term("lean",f"({key_lean(a[0])}.contains {key_lean(a[1])})")
         if n=="anchored::<check_anchoring::{closure#1}>":
@@ -1614,7 +1614,7 @@ def maintenance_program(lib):
             own=application(lib,cl[1],[term("closureEnv",*cl[2:]),"pk"],impossible,probe)
             st.quorum=f"anchored c.committee (fun pk => {key_lean(own)}) probe tip"
             return "enough"
-        if n=="<u64 as Ord>::max":
+        if n=="<u64 as std::cmp::Ord>::max":
             require(len(a)==2,n)
             return term("lean",f"(max {key_lean(a[0])} {key_lean(a[1])})")
         if n=="<&mut std::vec::Vec<machine::LocalKey> as IntoIterator>::into_iter":
@@ -1710,6 +1710,7 @@ def pruneProbe {sig} :=
 
 
 def restore_round_program(mir):
+    reducer.check_signature_clones(mir)
 
     path = "crates/iroha_sumeragi/src/machine/restart.rs"
     top = "restore_round"
@@ -1884,7 +1885,7 @@ def restore_round_program(mir):
                 "types::Bitmap::ones":(("lock.signers",),"signers","bitmap_ones"),
                 "Round::in_set_b":(("round","index"),"setB","in_set_b"),
                 "timeout::<impl Core>::build_timeout":(("core","me","timeout.view","timeout.high_pqc"),"builtTimeout","build_timeout"),
-                "std::vec::Vec::<PublicKey>::new":((),"empty",""),
+                "std::vec::Vec::<types::PublicKey>::new":((),"empty",""),
                 "votes::<impl Core>::record_vote":(("core","me","Prepare",("tuple","prepare.block_hash","prepare.result")),"recordedVote","record_vote"),
                 "Core::signer_keys":(("core","wantedQc"),"sources","signer_keys"),
                 "propose::<impl Core>::propose":(("core",),"unit","propose"),
@@ -1923,7 +1924,9 @@ def restore_round_program(mir):
                 return args[0],"[]",keep
             if fn=="std::option::Option::<&Qc>::as_ref" or fn=="std::option::Option::<Qc>::as_ref":
                 check(("record.lock",)); return args[0],"[]",keep
-            if fn=="std::option::Option::<Signature>::is_some":
+            if fn=="<std::option::Option<IndividualWire> as Clone>::clone":
+                check(("record.prepare_signature",)); return args[0],"[]",keep
+            if fn=="std::option::Option::<IndividualWire>::is_some":
                 check(("record.prepare_signature",)); return has(args[0]),"[]",keep
             if fn=="std::option::Option::<Qc>::iter":
                 require(len(args)==1 and args[0] in ("record.lock","record.parent_commit_qc"),args)
@@ -1943,7 +1946,7 @@ def restore_round_program(mir):
             if fn=="Core::cache_cert_qc":
                 require(len(args)==2 and args[0]=="core" and args[1][0]=="cacheRow",args)
                 v=args[1][1]; return "unit",op("call","cache_"+member(v)),keep
-            if fn=="<u8 as Ord>::max":
+            if fn=="<u8 as std::cmp::Ord>::max":
                 require(len(args)==2 and args[0]=="core.stage" and args[1].isdigit(),args)
                 return "max(stage,"+args[1]+")","[]",keep
             if m:=re.fullmatch(r"std::option::Option::<(?:&Qc|Vote|TimeoutVote|RecordedVote|RecordedProposal|RecordedTimeout)>::(filter|and_then)::<(?:TimeoutVote, |Vote, )?(\{closure@[^}]+\})>",fn):

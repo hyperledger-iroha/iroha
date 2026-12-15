@@ -258,8 +258,8 @@ CLOSURE_CALLS = {
     "build": ["timeout::<impl Core>::build_timeout"],
     "prepareFilter": [],
     "proposalFilter": [],
-    "vote": ["std::option::Option::<Signature>::is_some", "votes::<impl Core>::record_vote",
-             "std::vec::Vec::<PublicKey>::new", "machine::sync::<impl Core>::want"],
+    "vote": ["std::option::Option::<IndividualWire>::is_some", "votes::<impl Core>::record_vote",
+             "std::vec::Vec::<types::PublicKey>::new", "machine::sync::<impl Core>::want"],
     "voteLive": ["Core::same_height"],
     "timeoutLive": ["Core::same_height"],
 }
@@ -445,8 +445,13 @@ def checked(mir):
                             r" \{ signed_prepare: move (_\d+), self: copy _1, me: move (_\d+) \};",
                             "record_vote closure environment")
     _, _, sref = single_def(blocks, venv[1], r"&(_\d+);", "signed_prepare reference")
-    _, _, ssrc = single_def(blocks, sref[1], r"copy \(_2\.(\d+): std::option::Option<types::Signature>\);",
-                            "signed_prepare source")
+    reducer.check_signature_clones(mir)
+    clone_bb, _, clone = single_def(
+        blocks, sref[1], r"<std::option::Option<IndividualWire> as Clone>::clone\(move (_\d+)\) "
+        r"-> \[return: bb\d+, unwind: bb\d+\];", "signed_prepare clone")
+    _, _, ssrc = single_def(
+        blocks, clone[1], r"&\(_2\.(\d+): std::option::Option<types::signatures::IndividualWire>\);",
+        "signed_prepare source")
     require(name_of(lay, "SafetyRecord", int(ssrc[1])) == "prepare_signature",
             "record_vote gate is not record.prepare_signature")
     single_def(blocks, venv[2], r"&_8;", "record_vote closure signer")
@@ -454,7 +459,7 @@ def checked(mir):
 
     # --- order: the restoration writes dominate the safety store, which dominates record_vote ---
     for label, b in (("resume_view", rbb), ("high_pqc", hbb), ("timeout_view", tbb), ("view guard", gbb),
-                     ("prepare filter", kbb), ("timeout rebuild", bbb)):
+                     ("prepare filter", kbb), ("timeout rebuild", bbb), ("signed_prepare clone", clone_bb)):
         require(b in dom[sbb], f"{label} bb{b} does not dominate the safety store bb{sbb}")
     require(sbb in dom[obb] and obb in dom[vcbb] and sbb in dom[vcbb],
             "safety store, mine.timeout and record_vote are not in order")
@@ -579,8 +584,8 @@ def vote_closure(mir, lay, name):
     _, args, ret, blocks, _ = items(mir)[name]
     require(args.endswith("_2: RecordedVote") and ret == "std::option::Option<Vote>", f"{name} signature")
     require(sorted(blocks) == [0, 1, 2, 3, 4, 5, 6], f"{name} blocks")
-    require(blocks[0] == ["_13 = no_retag copy (_1.0: &std::option::Option<types::Signature>);",
-                          "_3 = std::option::Option::<Signature>::is_some(copy _13) -> [return: bb1, unwind continue];"],
+    require(blocks[0] == ["_13 = no_retag copy (_1.0: &std::option::Option<types::signatures::IndividualWire>);",
+                          "_3 = std::option::Option::<IndividualWire>::is_some(copy _13) -> [return: bb1, unwind continue];"],
             f"{name} gate")
     require(blocks[1] == ["switchInt(move _3) -> [0: bb3, otherwise: bb2];"], f"{name} branch")
     rows = blocks[2]
@@ -600,7 +605,7 @@ def vote_closure(mir, lay, name):
     second = name_of(lay, "RecordedVote", int(b[1]))
     require(first in lean and second in lean, f"{name} value fields {first} {second}")
     # The unsigned branch only asks for the body and returns None.
-    require(blocks[3][-1] == "_12 = std::vec::Vec::<PublicKey>::new() -> [return: bb4, unwind continue];"
+    require(blocks[3][-1] == "_12 = std::vec::Vec::<types::PublicKey>::new() -> [return: bb4, unwind continue];"
             and blocks[4] == ["_9 = machine::sync::<impl Core>::want(copy _16, move _10, move _11, move _12) "
                               "-> [return: bb5, unwind continue];"]
             and blocks[5] == ["_0 = std::option::Option::<Vote>::None;", "goto -> bb6;"]

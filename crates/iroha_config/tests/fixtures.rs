@@ -2725,7 +2725,7 @@ fn gost_config_rejects_tc26_consensus_keys() {
     let message = strip_ansi_codes(&format!("{error:?}"));
     assert_contains!(
         message,
-        "public_key/private_key must be BLS-normal for consensus"
+        "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus"
     );
 }
 #[test]

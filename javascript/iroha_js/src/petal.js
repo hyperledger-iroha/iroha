@@ -1,6 +1,6 @@
 // Petal Stream: the Sakura-storm optical transport.
 //
-// A Petal frame (format 5) is a card: a square code whose data lives in
+// A Petal frame (format 6) is a card: a square code whose data lives in
 // independent lanes, with a band of katakana tiles above and below it. In the
 // square, the dots on three concentric rings (lane D), and a storm of 3,376
 // petals on concentric bands inside them, cut into four sectors (lanes F0-F3),
@@ -8,8 +8,8 @@
 // are turned carries a turn lane (T0-T3). The petals inside the SORA `天` are
 // drawn white and the others pink, over a faint `天`. Each band's 298 data
 // tiles show one bit as their polarity (lanes P0, P1) and four as their
-// katakana (lanes K0, K1). Every lane is one Reed-Solomon codeword, so any
-// lane that reads cleanly yields fountain-coded payload atoms.
+// katakana (lanes K0, K1). A rotating sector carries a beacon on every
+// frame. Lane D carries a second beacon every fourth frame.
 //
 // This module is a port of the `iroha_petal` Rust reference: the encoder is
 // bit-exact (shared fixtures) and the decoder follows the reference step by
@@ -175,6 +175,7 @@ export {
   PetalStreamAssembler,
   PetalStreamEncoder,
   atomsInFrame,
+  fieldBeaconSector,
   firstAtomId,
   isBeaconFrame,
   laneFirstId,
@@ -236,7 +237,7 @@ export {
   readKana,
 } from "./petal/kana.js";
 export { petalCardHeight, petalDrawList, renderPetalFrame } from "./petal/render.js";
-export { PetalScanSession } from "./petal/session.js";
+export { PetalScanSession, STALL_MS as PETAL_STALL_MS } from "./petal/session.js";
 export {
   PetalCameraScanner,
   PetalStreamPlayer,

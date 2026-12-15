@@ -7,7 +7,10 @@ verify a prefix. Only a validator occupying the authenticated native and
 post-quantum slot can contribute its vote.
 
 The native Sumeragi certificate and a second exact ML-DSA-65 quorum are both
-required. The validator selects the next execution from local State and
+required. On a native ML-DSA-65 committee the verifier also requires an
+ML-DSA-65 authority on the signed genesis block and its transactions.
+Stock wallets require this native suite throughout the prefix.
+The validator selects the next execution from local State and
 durable Kura. Every vote binds the executed decision, genesis, preceding
 authenticated digest, current ordered assignments and any successor
 assignment. A mirror can delay progress by withholding votes. It cannot

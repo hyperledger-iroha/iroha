@@ -849,3 +849,97 @@ fn private_settlement_tagged_v1_dtos_have_exact_closed_variants() {
         BTreeSet::from(["pending", "finalized", "aborted"])
     );
 }
+
+#[test]
+fn priced_swap_routes_require_exact_account_signatures_and_bounded_norito_frames() {
+    use iroha_torii_shared::{
+        private_swap::{PRICED_RESPONSE_MAX_BYTES_V1, PrivateSwapRouteV1::*},
+        route_catalog::private_settlement,
+    };
+
+    const VOTE: &str = "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1";
+    let document = canonical_document();
+    let paths = document["paths"].as_object().unwrap();
+    let routes = [
+        (
+            Availability,
+            "PricedUploadV1",
+            "iroha_core::private_swap::PricedAvailabilityShareV1",
+        ),
+        (Prepare, "PricedPrepareV1", VOTE),
+        (Commit, "PricedCommitV1", VOTE),
+        (
+            Pool,
+            "PricedPoolQueryV1",
+            "iroha_core::private_swap::transport::PricedPoolViewV1",
+        ),
+        (
+            Bundle,
+            "PricedBundleQueryV1",
+            "iroha_core::private_swap::transport::PricedBundleViewV1",
+        ),
+    ];
+    assert_eq!(routes.len(), private_settlement::PRICED_ROUTES.len());
+    assert_eq!(
+        paths
+            .keys()
+            .filter(|path| path.starts_with("/v1/nexus/private-swaps/"))
+            .count(),
+        routes.len()
+    );
+    for (route, request, response) in routes {
+        let descriptor = private_settlement::PRICED_ROUTES
+            .iter()
+            .find(|r| r.path() == route.path())
+            .unwrap();
+        let operation = openapi_operation(&document, route.path(), "post");
+        assert_eq!(
+            operation["x-iroha-route-auth"]["stableRouteId"].as_str(),
+            Some(descriptor.stable_route_id())
+        );
+        assert_eq!(
+            operation["x-iroha-route-auth"]["authentication"].as_str(),
+            Some("canonical_account_signature")
+        );
+        assert_eq!(
+            operation["x-iroha-canonical-auth-v1"]["body_hash_bound"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            operation["x-iroha-canonical-auth-v1"]["exact_request_target"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            operation["x-iroha-redaction-v1"]["request_body_must_not_be_logged"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(operation["requestBody"]["required"].as_bool(), Some(true));
+        let request_name = format!("iroha_core::private_swap::transport::{request}");
+        for (content, name, limit) in [
+            (
+                &operation["requestBody"]["content"],
+                request_name.as_str(),
+                route.request_limit(),
+            ),
+            (
+                &operation["responses"]["200"]["content"],
+                response,
+                PRICED_RESPONSE_MAX_BYTES_V1,
+            ),
+        ] {
+            assert_eq!(content.as_object().unwrap().len(), 1);
+            let schema = &content["application/x-norito"]["schema"];
+            assert_eq!(schema["format"].as_str(), Some("binary"));
+            assert_eq!(schema["x-iroha-norito-schema"].as_str(), Some(name));
+            assert_eq!(schema["x-iroha-norito-frame"].as_str(), Some(name));
+            assert_eq!(schema["maxLength"].as_u64(), Some(limit as u64));
+        }
+        for status in [
+            "200", "400", "401", "403", "404", "406", "413", "415", "429", "503",
+        ] {
+            assert!(private_settlement_response_is_private_no_store(
+                operation, status
+            ));
+        }
+    }
+}

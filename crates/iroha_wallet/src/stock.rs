@@ -25,10 +25,14 @@ use iroha_data_model::{
 use iroha_primitives::numeric::Quantity;
 use norito::codec::Encode;
 
+#[path = "stock_entry.rs"]
+mod entry;
+pub use entry::{stock_checkpoint_result_v1, validate_stock_lobby_v1};
 #[path = "stock_evidence.rs"]
 mod evidence;
 pub use evidence::{
-    StockEvidenceV1, StockFinalityPolicyV1, StockPositionV1, StockSourceV1, StockSuccessorV1,
+    StockEvidenceV1, StockFinalityPolicyV1, StockHistoryPageV1, StockHistoryV1, StockObservationV1,
+    StockPositionV1, StockSourceV1, StockSuccessorV1,
 };
 
 #[path = "stock_signing.rs"]
@@ -88,7 +92,7 @@ pub struct VerifiedStockReadV1<'a> {
 
 impl StockTrustV1 {
     /// Bind an externally provisioned roster to its inclusive height interval.
-    /// Each pair is (BLS-normal consensus key, independent ML-DSA-65 witness key).
+    /// Each pair is (ML-DSA-65 consensus key, independent ML-DSA-65 witness key).
     ///
     /// # Errors
     /// Rejects invalid committee geometry, duplicate keys and malformed policy bounds.
@@ -114,7 +118,8 @@ impl StockTrustV1 {
         );
         for (index, (consensus, witness)) in validators.iter().enumerate() {
             ensure!(
-                consensus.try_algorithm().ok() == Some(Algorithm::BlsNormal)
+                consensus.try_algorithm().ok() == Some(Algorithm::MlDsa)
+                    && !validators.iter().any(|(key, _)| key == witness)
                     && witness.try_algorithm().ok() == Some(Algorithm::MlDsa),
                 "unexpected Stock validator algorithms"
             );
@@ -159,7 +164,13 @@ impl StockTrustV1 {
             "wrong Stock network, session or profile"
         );
         ensure!(
-            proof.committee.len() == self.validators.len()
+            verifier.native_is_mldsa()
+                && !self
+                    .validators
+                    .iter()
+                    .any(|(consensus, witness)| verifier.keys().contains(consensus)
+                        || verifier.keys().contains(witness))
+                && proof.committee.len() == self.validators.len()
                 && proof
                     .committee
                     .iter()
@@ -214,7 +225,10 @@ impl StockTrustV1 {
         }
         // Both publisher and verifier replay their own selected state. A mirror
         // can supply a witness but cannot supply the expected proof or awards.
-        let settlement = if session.phase == GamePhaseV1::Settled {
+        let settlement = if matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Playing) {
+            validate_stock_lobby_v1(session)?;
+            None
+        } else if session.phase == GamePhaseV1::Settled {
             ensure!(
                 session
                     .terminal_at_height

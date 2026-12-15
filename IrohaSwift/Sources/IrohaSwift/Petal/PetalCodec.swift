@@ -4,7 +4,7 @@ import Foundation
 // and the cell layout of the five lanes, the turns on top of them and the
 // katakana tiles of the card's bands. This file is a line-by-line port of
 // `crates/iroha_petal/src/{prng,rs,lanes}.rs`; the shared golden vectors in
-// `fixtures/petal/petal_stream_v5.json` pin every byte.
+// `fixtures/petal/petal_stream_v6.json` pin every byte.
 
 /// Failures of the Petal lane codec.
 public enum PetalCodecError: Error, Equatable, LocalizedError, Sendable {
@@ -352,7 +352,7 @@ public enum PetalLane: Hashable, Sendable {
     /// Bytes of the per-lane header (`tag`, `frame` high, `frame` low).
     public static let headerLength = 3
     /// Most atoms one frame can carry (the four field lanes and lane `D`).
-    public static let atomsPerFrame = 21
+    public static let atomsPerFrame = 20
     /// Field cells of a sector that carry no bit (they stay dark).
     public static let spareSectorCells = PetalLayout.sectorCellCount - 105 * 8
 
@@ -375,7 +375,7 @@ public enum PetalLane: Hashable, Sendable {
     /// Data bytes (header plus atoms or beacon).
     public var dataLength: Int { wordLength - parityLength }
 
-    /// Atoms the lane carries; lane `D` carries one only on non-beacon frames.
+    /// Number of 16-byte slots. Each beacon occupies one slot.
     public var atomCount: Int {
         switch self {
         case .d: return 1
@@ -487,8 +487,8 @@ public struct PetalFrameCells: Equatable, Sendable {
     /// The glyph (`0..<16`, see ``PetalGlyphs``) every katakana tile shows, in
     /// ``PetalLayout/kanaTiles`` order.
     public private(set) var kanaGlyphs: [UInt8]
-    /// Whether every katakana tile is light (filled, glyph in ink) rather than
-    /// dark (glyph in pink), in ``PetalLayout/kanaTiles`` order.
+    /// Whether each katakana tile has a light fill and an ink glyph,
+    /// in ``PetalLayout/kanaTiles`` order.
     public private(set) var kanaLight: [Bool]
 
     /// Builds the cells from the transmitted codewords of lane `D` and the

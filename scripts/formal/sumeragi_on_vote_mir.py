@@ -54,16 +54,16 @@ OUTPUT = common.ROOT / "formal/lean/Sumeragi/CompiledOnVoteProgram.lean"
 METHOD = "on_vote"
 
 VERIFY_CALL = re.compile(
-    r"_(\d+) = Verifier::<'_>::verify_vote\(move _(\d+), copy _(\d+)\) -> \[return: bb(\d+), unwind continue\];")
+    r"_(\d+) = Verifier::<'_>::verify_vote\(move _(\d+), copy _(\d+)\) -> \[return: bb(\d+), unwind: bb53\];")
 INSERT_CALL = re.compile(
-    r"_(\d+) = votes::<impl Core>::pool_insert\(copy _1, copy _(\d+)\) -> \[return: bb(\d+), unwind continue\];")
+    r"_(\d+) = votes::<impl Core>::pool_insert\(copy _1, copy _(\d+)\) -> \[return: bb(\d+), unwind: bb53\];")
 VERIFIER_CALL = re.compile(
-    r"_(\d+) = Core::verifier\(move _(\d+), copy _(\d+)\) -> \[return: bb(\d+), unwind continue\];")
+    r"_(\d+) = Core::verifier\(move _(\d+), copy _(\d+)\) -> \[return: bb(\d+), unwind: bb53\];")
 IS_ERR_CALL = re.compile(
-    r"_(\d+) = std::result::Result::<\(\), CertError>::is_err\(move _(\d+)\) -> \[return: bb(\d+), unwind continue\];")
+    r"_(\d+) = std::result::Result::<\(\), CertError>::is_err\(move _(\d+)\) -> \[return: bb(\d+), unwind: bb53\];")
 
 # The guards of the reviewed body (block numbers are fixed by `decode_caller`).
-GUARDS = {1, 3, 4, 5, 6, 9, 11, 15, 18, 21, 23, 25, 34, 38, 39}
+GUARDS = {1, 3, 4, 5, 6, 9, 11, 15, 18, 21, 23, 25, 34, 38, 39, 44, 47, 49}
 
 
 def insist(value, message):
@@ -120,8 +120,8 @@ def check_calls(mir, blocks):
     insist(int(verify[4]) == err_block, "verify_vote does not return into the is_err block")
     insist(f"_{err[2]} = &_{verify[1]};" in blocks[err_block][1], "is_err does not test verify_vote's result")
     tested = blocks[int(err[3])][1]
-    insist(tested == [f"switchInt(move _{err[1]}) -> [0: bb39, otherwise: bb42];"]
-           or tested == [f"switchInt(move _{err[1]}) -> [0: bb42, otherwise: bb39];"],
+    insist(tested == [f"switchInt(move _{err[1]}) -> [0: bb39, otherwise: bb49];"]
+           or tested == [f"switchInt(move _{err[1]}) -> [0: bb49, otherwise: bb39];"],
            "the verification result is not switched on directly")
     insist(int(err[3]) == 38, "verification test block")
     ibody = blocks[insert_block][1]
@@ -149,7 +149,7 @@ def reach(graph, target):
         def options(name):
             insist(len(b.successors) == 3, f"bb{i} is not a variant switch")
             yes, no, impossible = b.successors
-            insist(graph[impossible].successors == () and impossible == 46, f"variant dispatch bb{i}")
+            insist(graph[impossible].successors == () and impossible == 58, f"variant dispatch bb{i}")
             return pool.condition(name, goto(yes), goto(no))
 
         def rel(left, right):
@@ -168,9 +168,9 @@ def reach(graph, target):
                 return boolean(state["window"])
             if i == 9:
                 return boolean(rel("x.signer", "n"))
-            if i in {11, 15, 18, 23}:
+            if i in {11, 15, 18, 23, 44, 47}:
                 return boolean(f"replyGuard{i}")
-            if i in {21, 25}:
+            if i in {21, 25, 49}:
                 return options(f"replyVariant{i}")
             if i == 34:
                 return boolean("(slot.any (fun old => poolSameValue old x))")

@@ -500,9 +500,9 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
 }
 
 // The fixed native geometry bounds this borrowed credential view. Original PoPs stay in
-// the creation frame. TODO(S8): fund BLS parsing/cache and schedule-returned config clones;
+// the creation frame. TODO(S8): fund validator key parsing/cache and schedule-returned config clones;
 // the source/config owner here does not account for those independent allocations.
-fn admit_lane_authority(
+pub(crate) fn admit_lane_authority(
     crypto: &BlsCrypto,
     authority: &LaneAuthority,
 ) -> Result<(), Attempt<io::Error>> {
@@ -510,9 +510,9 @@ fn admit_lane_authority(
         iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT] = std::array::from_fn(|_| None);
     let mut count = 0;
     authority
-        .visit_members(|key, proof| {
+        .visit_members(|algorithm, key, proof| {
             let slot = members.get_mut(count).ok_or(LanePayloadError::Source)?;
-            let key = iroha_crypto::PublicKey::from_bytes(iroha_crypto::Algorithm::BlsNormal, key)
+            let key = iroha_crypto::PublicKey::from_bytes(algorithm, key)
                 .map_err(|_| LanePayloadError::Source)?;
             *slot = Some((key, proof));
             count += 1;

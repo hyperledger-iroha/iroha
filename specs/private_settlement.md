@@ -411,8 +411,12 @@ SHA3 dependency; the FRI and ZK-ACE verifiers rebuild their terminal trees
 this way.
 
 Private row preparation retains at most 4,096 frames and 32 MiB of complete
-framed bytes per batch. Exact length admission precedes allocation; payload
-buffers, cloned hash cores and partial block buffers are wiped on drop. Ordered
+framed bytes per batch. The prover partitions the ordered leaf buffer into
+at most 256 disjoint ranges. Each range reuses space for two rows, or one
+at a frame limit of one. The range count respects both limits even if all
+workers run simultaneously. Odd batches keep their scalar last row. Exact
+length admission precedes allocation. The prover wipes payload buffers,
+cloned hash cores and partial block buffers on drop. Ordered
 CPU/Rayon hashing uses the existing Core `simd` feature for the SHA3 dependency's
 runtime-detected ARM acceleration, with the deterministic software path on
 other supported hardware. The prover has one outer suite and no digest-device
@@ -430,9 +434,19 @@ not depend on this choice.
 For native column extension, the forward FFT uses the public coefficient count.
 Grouping degrees modulo the largest power of two within that count leaves at
 most two terms per group. Evaluating these constant or linear polynomials
-directly skips the first FFT stages over padding. In the quartic extension
-field, multiplication sums the low and high limbs for each output coefficient
+directly skips the first FFT stages over padding. The forward transform stores
+each public twiddle `w` as `w * 2^64 mod p` in the same power table allocation.
+Montgomery reduction yields the ordinary canonical product at every butterfly.
+The trace, masks and committed values keep their canonical representation.
+In the quartic extension field, multiplication sums the low and high limbs
+for each output coefficient
 before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
+
+The SHA-256 constraints evaluate the same polynomials at arbitrary field
+points. Each 32-bit word accumulates in at most 96 bits before reduction.
+For schedule selection, the prover sums the two 64-bit product limbs
+separately over at most 64 rounds. Combining them with `2^64 = 2^32 - 1 mod p`
+gives a value below `2^102`, so a single 128-bit reduction suffices.
 
 The prover retains the coefficients of the masked trace columns and quotient
 chunks when it constructs their commitments. The base and auxiliary columns
@@ -766,7 +780,13 @@ after normalizing only the retry-equivalent Collecting/Audited lifecycle and
 height, then returns the actually signed middle-height response; it never
 rewrites an authenticated height after verification. The authority-bootstrap
 compatibility method is not a production trust anchor. Approval delivery is
-then attempted at all four authority-ordered endpoints. Each durable
+then attempted at all four authority-ordered endpoints. On each validator,
+the auditor view and active policy come from one committed snapshot. After
+the sidecar reads, the validator checks the tip and policy again. Only a
+height advance permits a fresh local authorization pass, at most twice,
+before the single durable approval write. A rollback, rejection or continued
+movement fails closed. This never repeats the POST, write or signature.
+Each durable
 acknowledgement carries a separate purpose-separated BLS responder attestation
 binding the network, exact signed approval digest, payload, authority/roster,
 complete acknowledgement view, lifecycle, node-authoritative height, and
@@ -1357,7 +1377,7 @@ could be reclaimed earlier, and the store cannot tell such material apart:
 and auditor reads of a record end at its retention height at the latest.
 
 Admission and custody have separate lifetimes. Committed policy decides
-whether new work may start (Torii's `private_settlement_admission_open_v1`,
+whether new work may start (Torii's `private_settlement_admission_open_at_view_v1`,
 core's `ensure_private_settlement_admitted_v1`): the share, promotion, vote,
 certificate-handoff, auditor-approval and Register paths. Reads of existing
 custody never consult it: committee-proof, auditor-capsule, the retained-leg
@@ -1462,6 +1482,13 @@ closed. The exact-row entry point `reconcile_terminal_state` keeps refusing a
 height below the record's as an invalid transition.
 
 ## Prepared Rust SDK operation
+
+The Rust request constructor verifies the canonical restricted bytes against
+each availability body's digest and size before it retains the material.
+Clones share immutable data. The workflow uses those verified content addresses
+across checkpoint reads. Every certificate snapshot still has to match every
+leg, authority and signature. A new request or direct promotion validates the
+caller-supplied bytes again.
 
 `AccountClient::private_settlement` uses the existing durable workflow owner for
 caller-retained prepared artifacts. It persists the exact availability snapshot
@@ -2470,6 +2497,33 @@ signed request and its response must name the expected bundle, leg and digest.
 
 Finality catch-up can read one height ahead. Each HTTP read costs one unit
 of the caller's budget, including a speculative read discarded on failure.
+Preparation and settlement share the allowance (64 reads by default).
+
+Torii's single-height and interval GETs can require the full shared query
+memory pool. An original read that encounters contention releases both
+worker permits before waiting in the bounded memory queue. It must reclaim
+both workers immediately upon receipt of memory or give the memory back.
+The queue shares the request's original time limit, and a zero queue timeout
+keeps admission nonblocking. A read with an inherited reservation keeps
+the existing memory charge and limits.
+
+The account-signed private context POST reads exactly one current cut.
+Only a typed admission refusal or a matching `query_capacity_exceeded`
+HTTP 429 can trigger a repeat. Both share the two-repeat signed-request
+budget. A capacity refusal needs the same single header and envelope
+agreement as a finality read below. Each retry signs the original height
+and selector bytes with a fresh nonce under the original deadline.
+An unclassified query validation failure, a quota or permission denial,
+and a bad proof are terminal. No approval or carrier is resubmitted.
+
+On a global proof GET, Torii's HTTP 429 `query_capacity_exceeded` permits
+up to five repeats at that height. The reject header and bounded error
+envelope must agree, and a single `Retry-After` of 1–5 seconds must match
+the envelope. The client waits at least the server delay, with a backoff
+floor of one second on the first wait, two on the second and four thereafter.
+Both the wait and the repeated GET use the original deadline,
+the earlier of the inherited deadline and the configured request timeout
+when present. This policy never repeats a submission or a failed proof check.
 Only the next contiguous verified decision can advance the durable checkpoint.
 The client publishes it before exposing the new cursor. A saved terminal
 decision can still be recovered with no new reads.
@@ -3599,7 +3653,10 @@ validator. A read can reserve the entire default finality working set.
 The next read overlaps local verification and durable publication of the
 preceding height. Each read still consumes one unit of the original budget.
 Errors are observed in height order and a failed publication cannot advance
-the authenticated cursor.
+the authenticated cursor. For a fresh successor the wallet can export the
+checkpoint from the same authenticated proof witness before releasing it.
+A different proof at the same height still undergoes independent verification.
+An enclosing decoder budget retains both original validation passes and charges.
 
 The three-leg happy-day diagnostic joins all three authenticated auditor
 reads, checks each view against the original durable wallet material, then
@@ -3611,7 +3668,9 @@ same three-leg happy-day workflow with the protocol-default one-second
 cadence signed in genesis and in each participant policy. The original
 correctness and restart tests retain four seconds. Both paths require all
 sixteen validator observations, original carrier verification and replay
-checks. Record the cadence and exact entrypoint with every observation.
+checks. The harness reads each peer's prefix in intervals of at most sixteen
+heights under the same response byte limit. The target proof remains an
+independent request. Record the cadence and exact entrypoint with every observation.
 
 Separate ignored tests in `atomic_private_settlement_latency.rs` compare
 matched transparent and private transfers, vary the number of data spaces
@@ -3668,6 +3727,17 @@ without delaying the next wallet step. Timing ends when the wallet returns the S
 financial receipt. The harness then confirms every peer serves that exact receipt. The preparation clock includes authenticated context reads, proving and
 durable publication. Availability ends at observation of all promoted capsules.
 Auditor response spans the first capsule observation through the last approval.
+An independent auditor attempts the first capsule read immediately. While
+waiting for promotion it checks for wallet completion and the original
+deadline before every pass. The first delay is 10 ms. Subsequent delays
+double with a bundle-specific offset up to 320 ms. A longer typed admission
+delay takes precedence within the remaining time. This pacing applies only
+to authenticated capsule reads. The one-call observer checks an authenticated
+quorum and then the exact Collecting view at each pinned endpoint before
+the single approval fan-out. Validators may report different authenticated
+heights. The fourth member must have promoted the original material because
+the observer subsequently checks proofs from every member. The protocol's
+approval quorum is unchanged.
 Committee verification spans the independent all-member proof reads. Prepare spans
 the wallet’s durable availability checkpoint through its durable Prepare certificates. The registration
 and Commit clocks use completion of the original journal steps. Concurrent leg

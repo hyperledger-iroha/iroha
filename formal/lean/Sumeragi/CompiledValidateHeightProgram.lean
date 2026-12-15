@@ -55,7 +55,7 @@ def codecShape (l : Layout) (payload : Nat) : Except Error Shape := Id.run do
   if max (max chunks encoded) (k * (m + 3)) ≥ 2^64 then return .error .layout
   return .ok ⟨chunks,encoded⟩
 
-def minimumFrame (size : Nat) : Nat := (size + 528448)
+def minimumFrame (size : Nat) : Nat := (size + 11940244)
 
 def layout (l : Layout) : Except Error Unit :=
   if (within (2, 262144) l.row.toNat) then
@@ -95,7 +95,7 @@ def chain (c : Chain) (budget : Nat) : Except Error Unit :=
     if (c.retry.toNat = 0) then
       .error .zeroRetry
     else
-      if (c.maxBlock.toNat + 264224 ≥ 2^32) then
+      if (c.maxBlock.toNat + 5970122 ≥ 2^32) then
         .error .transport
       else
         if ((minimumFrame c.maxBlock.toNat) > budget) then

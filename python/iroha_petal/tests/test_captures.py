@@ -1,7 +1,7 @@
 # Copyright 2026 Hyperledger Iroha Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Golden camera captures in ``fixtures/petal/petal_captures_v5.json``.
+"""Golden camera captures in ``fixtures/petal/petal_captures_v6.json``.
 
 Every conforming decoder must read the lanes named in ``must_decode``, the turn
 lanes named in ``must_turn`` and the kana lanes named in ``must_kana``, must
@@ -197,8 +197,8 @@ class CaptureTest(unittest.TestCase):
         cls.doc = captures_fixture()
 
     def test_the_fixture_carries_its_captures_tracks_merges_and_negatives(self) -> None:
-        self.assertEqual(self.doc["fixture_version"], 5)
-        self.assertEqual(self.doc["format"], "petal-captures-v5")
+        self.assertEqual(self.doc["fixture_version"], 6)
+        self.assertEqual(self.doc["format"], "petal-captures-v6")
         self.assertEqual([c["name"] for c in self.doc["captures"]], CAPTURE_NAMES)
         self.assertEqual([t["name"] for t in self.doc["tracks"]], TRACK_NAMES)
         self.assertEqual([m["name"] for m in self.doc["merges"]], ["noisy-480p"])
@@ -264,7 +264,7 @@ class CaptureTest(unittest.TestCase):
         turned = {c["name"]: c["reference_turned"] for c in self.doc["captures"]}
         # the sharp cameras, the mirrored, covered and cut-off captures and the sharp upright
         # phone read every turn lane; the older upright phone three, the over-exposed capture
-        # one; the soft, blurred, veiled and distorted none
+        # two, and the soft, blurred, veiled and distorted none
         for name in (
             "clean-512",
             "modern-720p-rotated",
@@ -276,7 +276,7 @@ class CaptureTest(unittest.TestCase):
         ):
             self.assertEqual(turned[name], "0123", name)
         self.assertEqual(turned["upright-legacy-720p"], "123")
-        self.assertEqual(turned["overexposed-540p"], "1")
+        self.assertEqual(turned["overexposed-540p"], "2")
         for name in (
             "legacy-540p-tilted",
             "soft-480p-blur1.9",
@@ -290,17 +290,19 @@ class CaptureTest(unittest.TestCase):
         for pair in self.doc["tracks"]:
             self.assertEqual(pair["reference_turned"], "0123", pair["name"])
         by_name = {c["name"]: c for c in self.doc["captures"]}
-        # the shadow band reads its turn lanes with 3 to 9 corrections, exactly as the
+        # the shadow band reads its turn lanes with 1 to 6 corrections, exactly as the
         # reference reads them
         image = luma_of(by_name["shadow-band-540p"])
         results = read_turns(image, decode_frame(image))
         self.assertEqual(
-            [(r.corrected, r.erasures) for r in results], [(5, 0), (6, 0), (3, 0), (9, 0)]
+            [(r.corrected, r.erasures) for r in results], [(6, 0), (6, 0), (1, 0), (6, 0)]
         )
-        # the over-exposed capture reads one with 10 corrections of its 11, as the reference
+        # The overexposed capture recovers one lane with two erasures.
         image = luma_of(by_name["overexposed-540p"])
         results = read_turns(image, decode_frame(image))
-        self.assertEqual([(r.corrected, r.erasures) for r in results if r is not None], [(10, 0)])
+        self.assertEqual(
+            [(r.corrected, r.erasures) for r in results if r is not None], [(12, 2)]
+        )
 
     def test_the_golden_kana_lanes_cover_the_cameras_the_spec_names(self) -> None:
         kana = {c["name"]: c["reference_kana"] for c in self.doc["captures"]}
@@ -310,6 +312,7 @@ class CaptureTest(unittest.TestCase):
         for name in ("upright-720p", "upright-legacy-720p", "upright-soft-720p"):
             self.assertEqual(kana[name], "P0K0P1K1", name)
         self.assertEqual(kana["upright-480p"], "P0P1K1")
+        self.assertEqual(kana["soft-480p-blur1.9"], "P0")
         self.assertEqual((kana["clean-512"], kana["veiled-720p"]), ("P0K0P1K1", "P0K0P1K1"))
         self.assertEqual((kana["modern-720p-rotated"], kana["cut-corner-720p"]), ("P1K1", "P0K0"))
         must = {c["name"]: c["must_kana"] for c in self.doc["captures"] if c["must_kana"]}
@@ -330,6 +333,7 @@ class CaptureTest(unittest.TestCase):
             ("upright-legacy-720p", [(0, 0), (15, 0), (0, 0), (10, 0)]),
             ("upright-480p", [(12, 8), None, (0, 0), (0, 0)]),
             ("overexposed-540p", [None, None, (12, 8), None]),
+            ("soft-480p-blur1.9", [(12, 8), None, None, None]),
         ):
             capture = by_name[name]
             image = luma_of(capture)

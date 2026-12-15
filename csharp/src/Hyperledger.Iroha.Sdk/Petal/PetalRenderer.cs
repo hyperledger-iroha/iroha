@@ -8,23 +8,39 @@ public readonly record struct PetalColor(byte R, byte G, byte B);
 
 /// <summary>Colours of a Petal picture.</summary>
 /// <param name="Background">Background (black by default), also the gutters between katakana tiles and the fill of dark tiles.</param>
-/// <param name="Light">Finders, the petals inside the <c>天</c> and the fill of light katakana tiles.</param>
-/// <param name="Pink">Sakura pink of the ring dots, of the petals outside the <c>天</c> and of the glyphs on dark tiles.</param>
-/// <param name="Backdrop">The faint <c>天</c> drawn under the petals (a tenth of the light colour).</param>
+/// <param name="Light">Finder petals, the petals inside the <c>天</c> and the fill of light katakana tiles.</param>
+/// <param name="Pink">Finder cores and stamens, petals outside the <c>天</c> and the inner gradient stop.</param>
+/// <param name="Backdrop">The faint <c>天</c> drawn under the petals.</param>
 /// <param name="Ink">The glyphs on light katakana tiles.</param>
 public sealed record PetalPalette(PetalColor Background, PetalColor Light, PetalColor Pink, PetalColor Backdrop, PetalColor Ink)
 {
+    /// <summary>Outer ring and outermost rows of dark-tile glyphs.</summary>
+    public PetalColor Ice { get; init; } = new(136, 222, 255);
+
     /// <summary>
-    /// The reference palette: background <c>(0, 0, 0)</c>, light
-    /// <c>(250, 235, 244)</c>, pink <c>(245, 175, 208)</c>, backdrop <c>(25, 24, 24)</c>,
-    /// ink <c>(20, 4, 14)</c>.
+    /// The reference palette shared by the software and vector renderers.
     /// </summary>
     public static PetalPalette Default { get; } = new(
         new PetalColor(0, 0, 0),
-        new PetalColor(250, 235, 244),
-        new PetalColor(245, 175, 208),
-        new PetalColor(25, 24, 24),
-        new PetalColor(20, 4, 14));
+        new PetalColor(255, 238, 255),
+        new PetalColor(255, 168, 216),
+        new PetalColor(38, 10, 78),
+        new PetalColor(17, 3, 32));
+
+    internal PetalColor RingColor(int ring) => Gradient(ring, PetalLayout.RingCount - 1);
+
+    internal PetalColor DarkGlyphColor(int index)
+    {
+        var tile = PetalLayout.KanaTiles[index];
+        const int last = PetalLayout.KanaRows - 1;
+        return Gradient(tile.Band == 0 ? last - tile.Row : tile.Row, last);
+    }
+
+    private PetalColor Gradient(int step, int last)
+    {
+        byte Mix(byte pink, byte ice) => (byte)((pink * (last - step) + ice * step + last / 2) / last);
+        return new PetalColor(Mix(Pink.R, Ice.R), Mix(Pink.G, Ice.G), Mix(Pink.B, Ice.B));
+    }
 }
 
 /// <summary>Software rendering options.</summary>
@@ -86,7 +102,8 @@ public sealed record PetalRenderOptions
 /// drawn in the light colour, the others in sakura pink, over a faint backdrop of the <c>天</c>
 /// itself, so the character shows through the storm of petals. Above and below that square, the
 /// card's two bands show rows of katakana tiles (see <see cref="PetalKana"/>): a light tile filled
-/// light with its glyph in ink, a dark tile black with its glyph in pink, black gutters between them.
+/// light with its glyph in ink, a dark tile black with its glyph shaded from pink to ice as its
+/// row moves away from the square. The rings follow the same gradient from inner to outer.
 /// </para>
 /// <para>
 /// In the square each sample is shaded in this order: finders, ring dots, petals, the backdrop,
@@ -219,7 +236,7 @@ public static class PetalRenderer
             {
                 (true, true) => palette.Ink,
                 (false, true) => palette.Light,
-                (true, false) => palette.Pink,
+                (true, false) => palette.DarkGlyphColor(tile),
                 _ => palette.Background,
             };
         }
@@ -230,8 +247,21 @@ public static class PetalRenderer
             foreach (var finder in PetalLayout.FinderCenterTable)
             {
                 var (fx, fy) = (x - finder.X, y - finder.Y);
-                if (Math.Sqrt(fx * fx + fy * fy) <= PetalLayout.FinderOuter)
-                    return PetalLayout.FinderLit(fx, fy) ? palette.Light : palette.Background;
+                var distance = Math.Sqrt(fx * fx + fy * fy);
+                if (distance > PetalLayout.FinderOuter)
+                    continue;
+                if (!PetalLayout.FinderLit(fx, fy))
+                    return palette.Background;
+                if (distance <= PetalLayout.FinderCore)
+                    return palette.Pink;
+                foreach (var stamen in PetalLayout.FinderStamenOffsets)
+                {
+                    var (sx, sy) = (fx - stamen.X, fy - stamen.Y);
+                    if (sx * sx + sy * sy <= PetalLayout.FinderStamenRadius * PetalLayout.FinderStamenRadius)
+                        return palette.Pink;
+                }
+
+                return palette.Light;
             }
 
             var (dx, dy) = (x - PetalLayout.Center, y - PetalLayout.Center);
@@ -252,7 +282,7 @@ public static class PetalRenderer
                 var angle = Math.Tau * slot / slots;
                 var (px, py) = (ringRadius * Math.Cos(angle), ringRadius * Math.Sin(angle));
                 if (Math.Sqrt((dx - px) * (dx - px) + (dy - py) * (dy - py)) <= PetalLayout.DotRadius)
-                    return palette.Pink;
+                    return palette.RingColor(ring);
             }
 
             // petals, then the faint 天 under them

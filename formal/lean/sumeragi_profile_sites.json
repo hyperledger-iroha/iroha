@@ -36,7 +36,7 @@
    "lean": [
     "Sumeragi.ProfileSites.minimum_frame_fits"
    ],
-   "note": "minimum_transport_frame_bytes: max_block_bytes as u64 + 2 * FRAME_OVERHEAD (pacemaker.rs:42). The constant product and the sum of a u32 and 528448 fit u64."
+   "note": "minimum_transport_frame_bytes: max_block_bytes as u64 + 2 * FRAME_OVERHEAD (pacemaker.rs:48). The constant product and the sum of a u32 and 11940244 fit u64."
   },
   "report-cap": {
    "class": "unreachable",
@@ -64,7 +64,7 @@
    "lean": [
     "Sumeragi.ProfileSites.proxy_tail_release_index"
    ],
-   "note": "Round::proxy_tail's self.order[self.q - 1] (topology.rs:333). With q = 0 the dev build panics at the subtraction; the release index wraps to usize::MAX, which no vector reaches, so the bounds check panics. Neither build returns normally; the compiled theorems cover normal returns."
+   "note": "Round::proxy_tail's self.order[self.q - 1] (topology.rs:347). With q = 0 the dev build panics at the subtraction; the release index wraps to usize::MAX, which no vector reaches, so the bounds check panics. Neither build returns normally; the compiled theorems cover normal returns."
   },
   "ones-index": {
    "class": "unreachable",
@@ -75,7 +75,7 @@
     "Sumeragi.ProfileSites.ones_index_fits_of_len",
     "Sumeragi.ProfileSites.ones_index_fits_record"
    ],
-   "note": "Bitmap::ones's byte_index * 8 (types.rs:237). On the CompiledSignerKeys path keysOf runs positions only after widthOK, so byte_index * 8 < n + 8. restore_round (restart.rs:309) iterates a restored record's bitmap without a width check: there the bound rests on the bitmap being below 2^61 bytes (SafetyRecord::decode accepts at most 2^20), which no compiled program establishes."
+   "note": "Bitmap::ones's byte_index * 8 (types.rs:224). On the CompiledSignerKeys path keysOf runs positions only after widthOK, so byte_index * 8 < n + 8. restore_round (restart.rs:309) iterates a restored record's bitmap without a width check: there the bound rests on the bitmap being below 2^61 bytes (SafetyRecord::decode accepts at most 2^20), which no compiled program establishes."
   },
   "bitmap-get-shift": {
    "class": "unreachable",
@@ -84,7 +84,7 @@
     "Sumeragi.ProfileSites.mod_eight_small",
     "Sumeragi.ProfileSites.u8_shift_right"
    ],
-   "note": "Bitmap::get's byte >> (index % 8) (types.rs:215, std Shr impl inheriting the check): the amount is below 8 and the generated bitmapGet equals the release u8 shift."
+   "note": "Bitmap::get's byte >> (index % 8) (types.rs:202, std Shr impl inheriting the check): the amount is below 8 and the generated bitmapGet equals the release u8 shift."
   },
   "bitmap-well-shift": {
    "class": "unreachable",
@@ -93,7 +93,7 @@
     "Sumeragi.ProfileSites.u8_shift_right_eq_zero",
     "Sumeragi.ProfileSites.mod_eight_small"
    ],
-   "note": "Bitmap::is_well_formed's last >> (n % 8) (types.rs:247): the amount is below 8 and the generated bitmapWell equals the release u8 shift."
+   "note": "Bitmap::is_well_formed's last >> (n % 8) (types.rs:234): the amount is below 8 and the generated bitmapWell equals the release u8 shift."
   },
   "ones-shift": {
    "class": "unreachable",
@@ -101,7 +101,7 @@
     "Sumeragi.ProfileSites.selectedBit_release",
     "Sumeragi.ProfileSites.shift_amounts_small"
    ],
-   "note": "Bitmap::ones's byte >> bit for bit in 0..8u32 (types.rs:236): the amount is below 8 and the generated selectedBit equals the release u8 shift."
+   "note": "Bitmap::ones's byte >> bit for bit in 0..8u32 (types.rs:223): the amount is below 8 and the generated selectedBit equals the release u8 shift."
   },
   "set-shift": {
    "class": "unreachable",
@@ -110,14 +110,14 @@
     "Sumeragi.ProfileSites.bitmapSet_release",
     "Sumeragi.ProfileSites.u8_shift_left_one"
    ],
-   "note": "Bitmap::set's 1 << (index % 8) on u8 (types.rs:221): the checked amount is below 8, the result fits a byte, and the generated bitmapSet equals the release u8 operations."
+   "note": "Bitmap::set's 1 << (index % 8) on u8 (types.rs:209): the checked amount is below 8, the result fits a byte, and the generated bitmapSet equals the release u8 operations."
   },
   "sync-limits": {
    "class": "unreachable",
    "lean": [
     "Sumeragi.ProfileSites.sync_limits_fit"
    ],
-   "note": "on_sync_response's 2 * usize::from(sync_batch) and 2 * usize::try_from(sync_max_bytes) (sync.rs:339-340): sync_batch is u16 and sync_max_bytes u32 (api.rs:68,72), so both products fit usize on the 64-bit target."
+   "note": "on_sync_response's 2 * usize::from(sync_batch) and 2 * usize::try_from(sync_max_bytes) (sync.rs:340-341): sync_batch is u16 and sync_max_bytes u32 (api.rs:68,72), so both products fit usize on the 64-bit target."
   },
   "fetch-cursor": {
    "class": "unreachable",
@@ -126,7 +126,7 @@
     "Sumeragi.ProfileSites.fetch_cursor_step",
     "Sumeragi.ProfileSites.fetch_cursor_fits_of_vec"
    ],
-   "note": "fetch's cursor + i (sync.rs:598) and cursor + count (sync.rs:610). The cursor is written only as 0 (sync.rs:573) or (cursor + count) % len with len > 0 (sync.rs:610), so it stays below the source vector's length bound 2^63, and count <= len. The write discipline is a source fact, checked by reading every write of Want::cursor; no compiled program establishes it."
+   "note": "fetch's cursor + i (sync.rs:599) and cursor + count (sync.rs:611). The cursor is written only as 0 (sync.rs:574) or (cursor + count) % len with len > 0 (sync.rs:611), so it stays below the source vector's length bound 2^63, and count <= len. The write discipline is a source fact, checked by reading every write of Want::cursor; no compiled program establishes it."
   },
   "buffer-charges": {
    "class": "unreachable",
@@ -134,14 +134,14 @@
     "Sumeragi.ProfileSites.buffer_charges_fit",
     "Sumeragi.ProfileSites.sum_le_length_mul"
    ],
-   "note": "The usize sums of buffered sync charges in keep_buffer_contiguous (sync.rs:270) and process_sync_buffer (sync.rs:424), std Sum inheriting the caller's checks. Admission requires buffer.len() < 2 * sync_batch and charge <= 2 * sync_max_bytes (sync.rs:393-394) and the reinsertion at sync.rs:477 returns a taken entry, so at most 2 * (2^16 - 1) charges of at most 2 * (2^32 - 1) each. Source facts, not compiled."
+   "note": "The usize sums of buffered sync charges in keep_buffer_contiguous (sync.rs:271) and process_sync_buffer (sync.rs:425), std Sum inheriting the caller's checks. Admission requires buffer.len() < 2 * sync_batch and charge <= 2 * sync_max_bytes (sync.rs:394-395) and the reinsertion at sync.rs:479 returns a taken entry, so at most 2 * (2^16 - 1) charges of at most 2 * (2^32 - 1) each. Source facts, not compiled."
   },
   "vote-value-count": {
    "class": "unreachable",
    "lean": [
     "Sumeragi.ProfileSites.count_fits"
    ],
-   "note": "retry_certificates' per-value vote counter entry.0 += 1 (votes.rs:216): each count is the number of votes in one bounded slot pool with that value, at most the pool's length."
+   "note": "retry_certificates' per-value vote counter entry.0 += 1 (votes.rs:222): each count is the number of votes in one bounded slot pool with that value, at most the pool's length."
   },
   "quorum-sub": {
    "class": "unreachable",
@@ -150,7 +150,7 @@
     "Sumeragi.QuorumArithmetic.quorumChecked",
     "Sumeragi.QuorumArithmetic.quorumUnchecked"
    ],
-   "note": "quorum's n - fault_threshold(n) on usize (types.rs:279; read through form_tc and the QC/TC verifiers). fault_threshold(n) = n.saturating_sub(1) / 3 <= n, so the checked subtraction never fails. QuorumArithmetic proves it for every 64-bit n over the arithmetic gate's programs for the same functions (sumeragi_arithmetic_ir.py, from LLVM IR): faultThreshold gives (n - 1) / 3, quorumChecked (the nuw subtraction the dev build emits) and quorumUnchecked (the plain modular subtraction of a release build) both give n - (n - 1) / 3. The CTFE body's checks are always on and are counted, not listed."
+   "note": "quorum's n - fault_threshold(n) on usize (types.rs:266; read through form_tc and the QC/TC verifiers). fault_threshold(n) = n.saturating_sub(1) / 3 <= n, so the checked subtraction never fails. QuorumArithmetic proves it for every 64-bit n over the arithmetic gate's programs for the same functions (sumeragi_arithmetic_ir.py, from LLVM IR): faultThreshold gives (n - 1) / 3, quorumChecked (the nuw subtraction the dev build emits) and quorumUnchecked (the plain modular subtraction of a release build) both give n - (n - 1) / 3. The CTFE body's checks are always on and are counted, not listed."
   },
   "flatten-count": {
    "class": "unreachable",
@@ -171,12 +171,12 @@
    "lean": [
     "Sumeragi.ProfileSites.default_sizes_fit"
    ],
-   "note": "LocalParams::default's sync_max_bytes 16 * 1024 * 1024 + FRAME_OVERHEAD (api.rs:110) and ChainParams::default's max_block_bytes 16 * 1024 * 1024 (types.rs:406), on u32. Read through the aggregate layout searches (sumeragi_reducer_mir.fields) of the enter and validate-height translators. Every operand is a literal, FRAME_OVERHEAD (264224) or an earlier step, which --check re-reads from the MIR (PREMISES); default_sizes_fit: every step is below 2^32."
+   "note": "LocalParams::default's sync_max_bytes 16 * 1024 * 1024 + FRAME_OVERHEAD (api.rs:110) and ChainParams::default's max_block_bytes 16 * 1024 * 1024 (types.rs:398), on u32. Read through the aggregate layout searches (sumeragi_reducer_mir.fields) of the enter and validate-height translators. Every operand is a literal, FRAME_OVERHEAD (5970122) or an earlier step, which --check re-reads from the MIR (PREMISES); default_sizes_fit: every step is below 2^32."
   },
   "author-table": {
    "class": "syntactic-read",
    "lean": [],
-   "note": "PayloadAuthoring::prepare's table arithmetic (author.rs:146, 166-167, 173, 175: the table capacity, the digest prefix length, the signatures already written, position - 1 and the row-hash range). Its only reader is the sign-site translator, which takes from prepare the signing call, its signer parameter and the provenance of the signed bytes (a frozen array built by statement); it emits a site table and no program over prepare's blocks, and no Lean hypothesis cites that table. The release build's MIR differs at these sites only by the assert terminators, which add or remove no call or write, so the table is the same in both builds. --check fails if another translator starts reading prepare (PREMISES)."
+   "note": "PayloadAuthoring::prepare's table arithmetic (author.rs:147, 167-168, 174, 176: the table capacity, the digest prefix length, the signatures already written, position - 1 and the row-hash range). Its only reader is the sign-site translator, which takes from prepare the signing call, its signer parameter and the provenance of the signed bytes (a frozen array built by statement); it emits a site table and no program over prepare's blocks, and no Lean hypothesis cites that table. The release build's MIR differs at these sites only by the assert terminators, which add or remove no call or write, so the table is the same in both builds. --check fails if another translator starts reading prepare (PREMISES)."
   }
  },
  "scans": [
@@ -207,7 +207,7 @@
   "flush_mir [whole text: find, re.findall, re.finditer]",
   "form_tc_mir [whole text: endswith, find, pattern.finditer, pattern.match, re.findall, re.finditer]",
   "form_tc_mir: pool_mir.<genexpr> < pool_mir.mir_index < pool_mir.header_matches < pool_mir.bitmap_program < form_tc_mir.extracted < form_tc_mir.generate < reducer_refinement.programs",
-  "formation_mir [whole text: find, pattern.match, re.finditer]",
+  "formation_mir [whole text: find, pattern.match, re.findall, re.finditer]",
   "formation_mir: pool_mir.<genexpr> < pool_mir.mir_index < pool_mir.header_matches < pool_mir.caller_item < pool_mir.decode_caller < formation_mir.program < reducer_refinement.programs",
   "install_mir [whole text: find, re.findall, re.finditer]",
   "intake_mir [whole text: find, index, pattern.finditer, re.findall, re.finditer, rfind]",
@@ -215,7 +215,7 @@
   "learn_mir [whole text: find, pattern.finditer, re.findall]",
   "learn_mir: learn_mir.call_sites < learn_mir.extracted < learn_mir.generate < reducer_refinement.programs",
   "learn_mir: learn_mir.writers < learn_mir.extracted < learn_mir.generate < reducer_refinement.programs",
-  "on_vote_mir [whole text: find, pattern.match, re.finditer]",
+  "on_vote_mir [whole text: find, pattern.match, re.findall, re.finditer]",
   "on_vote_mir: pool_mir.<genexpr> < pool_mir.mir_index < pool_mir.header_matches < pool_mir.caller_item < pool_mir.decode_caller < on_vote_mir.generate < reducer_refinement.programs",
   "own_proposal_mir [whole text: find, pattern.finditer, re.findall, re.finditer]",
   "own_proposal_mir: cert_cache_mir.parse < own_proposal_mir._field_writers < own_proposal_mir.state_writers < own_proposal_mir.extracted < own_proposal_mir.generate < reducer_refinement.programs",
@@ -227,7 +227,7 @@
   "own_proposal_mir: own_proposal_mir.high_tc_writers < own_proposal_mir.extracted < own_proposal_mir.generate < reducer_refinement.programs",
   "plan_mir [whole text: find, re.findall, re.finditer]",
   "plan_validation_mir [whole text: find, re.findall, re.finditer]",
-  "pool_mir [whole text: endswith, find, pattern.match, re.finditer]",
+  "pool_mir [whole text: endswith, find, pattern.match, re.findall, re.finditer]",
   "pool_mir: pool_mir.<genexpr> < pool_mir.mir_index < pool_mir.header_matches < pool_mir._collection_closure < pool_mir._collection_programs < pool_mir.collection_program < pool_mir.program < reducer_refinement.programs",
   "record_check_mir [whole text: find, re.findall, re.finditer]",
   "record_check_mir: record_check_mir.<genexpr> < record_check_mir.callers < record_check_mir.generate < reducer_refinement.programs",
@@ -295,7 +295,21 @@
     "division": 0,
     "unwrap": 0,
     "panic": 0,
-    "const-eval overflow": 6
+    "const-eval overflow": 10
+   }
+  },
+  "const MAX_AVAILABILITY_FRAME_BYTES: usize =": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "validate_height_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 4
    }
   },
   "const MAX_DA_CHUNK_SIZE_BYTES: u32 =": {
@@ -352,6 +366,20 @@
     "unwrap": 0,
     "panic": 0,
     "const-eval overflow": 0
+   }
+  },
+  "const MAX_SIGNATURE_BUNDLE_BYTES: usize =": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "validate_height_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 1
    }
   },
   "const TAG_SIG: &[u8] =": {
@@ -790,7 +818,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn Signer::sign_prepare(_1: &Self, _2: &PrepareSigningRequest, _3: &ExecutionAdmission) -> std::result::Result<Signature, SigningError>": {
+  "fn Signer::sign_prepare(_1: &Self, _2: &PrepareSigningRequest, _3: &ExecutionAdmission) -> std::result::Result<IndividualWire, SigningError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -804,7 +832,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn Signer::sign_proposal(_1: &Self, _2: &ProposalSigningRequest, _3: &ProposalAdmission) -> std::result::Result<Signature, SigningError>": {
+  "fn Signer::sign_proposal(_1: &Self, _2: &ProposalSigningRequest, _3: &ProposalAdmission) -> std::result::Result<IndividualWire, SigningError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -818,7 +846,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn aggregate_certificate(_1: &dyn Crypto, _2: &[Signature]) -> std::result::Result<AggregateSignature, FormError>": {
+  "fn aggregate_certificate(_1: &dyn crypto::Crypto, _2: &[IndividualWire]) -> std::result::Result<AggregateWire, FormError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -893,7 +921,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>": {
+  "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -977,6 +1005,31 @@
     "const-eval overflow": 0
    }
   },
+  "fn bytes::<impl at crates/iroha_sumeragi/src/bytes.rs>::clone(_1: &ByteSequence<S>) -> ByteSequence<S>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn bytes::shared::<impl at crates/iroha_sumeragi/src/bytes/shared.rs>::admitted_to(_1: &ByteSequence<SharedBytes<D>>, _2: &AllocationBudget) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -991,7 +1044,32 @@
     "const-eval overflow": 0
    }
   },
-  "fn check_recommit(_1: &dyn Crypto, _2: &Committee, _3: &EpochConfig, _4: u64, _5: &SafetyRecord) -> std::result::Result<&Qc, HaltReason>": {
+  "fn bytes::shared::<impl at crates/iroha_sumeragi/src/bytes/shared.rs>::clone(_1: &SharedBytes<D>) -> SharedBytes<D>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn check_recommit(_1: &dyn crypto::Crypto, _2: &Committee, _3: &EpochConfig, _4: u64, _5: &SafetyRecord) -> std::result::Result<&Qc, HaltReason>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1095,7 +1173,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn control::<impl at crates/iroha_sumeragi/src/machine/control.rs>::on_application_control(_1: &mut Core, _2: &PublicKey, _3: ApplicationControl) -> ()": {
+  "fn control::<impl at crates/iroha_sumeragi/src/machine/control.rs>::on_application_control(_1: &mut Core, _2: &types::PublicKey, _3: ApplicationControl) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1149,7 +1227,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::key(_1: &Verifier<'_>, _2: &Hash32, _3: &EpochId, _4: u32) -> std::result::Result<&PublicKey, CertError>": {
+  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::key(_1: &Verifier<'_>, _2: &Hash32, _3: &EpochId, _4: u32) -> std::result::Result<&types::PublicKey, CertError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1168,7 +1246,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::new(_1: &dyn Crypto, _2: &Hash32, _3: &EpochId, _4: &Committee) -> Verifier<'_>": {
+  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::new(_1: &dyn crypto::Crypto, _2: &Hash32, _3: &EpochId, _4: &Committee) -> Verifier<'_>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1313,7 +1391,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::verify_tc_inner::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: (std::option::Option<u64>, std::vec::Vec<&PublicKey>)) -> (std::vec::Vec<&PublicKey>, std::vec::Vec<u8>)": {
+  "fn crypto::<impl at crates/iroha_sumeragi/src/crypto.rs>::verify_tc_inner::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: (std::option::Option<u64>, std::vec::Vec<&types::PublicKey>)) -> (std::vec::Vec<&types::PublicKey>, std::vec::Vec<u8>)": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1484,7 +1562,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::complete(_1: BodyRestoration<Source>, _2: &AllocationBudget, _3: &dyn Crypto) -> std::result::Result<AvailableBody<Source>, (BodyRestoration<Source>, RestorationError)>": {
+  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::complete(_1: BodyRestoration<Source>, _2: &AllocationBudget, _3: &dyn crypto::Crypto) -> std::result::Result<AvailableBody<Source>, (BodyRestoration<Source>, RestorationError)>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1526,7 +1604,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::hash(_1: &AvailableBody<Source>, _2: &dyn Crypto) -> Hash32": {
+  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::hash(_1: &AvailableBody<Source>, _2: &dyn crypto::Crypto) -> Hash32": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1833,7 +1911,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn form_qc(_1: &dyn Crypto, _2: usize, _3: &[&Vote]) -> std::result::Result<Qc, FormError>": {
+  "fn form_qc(_1: &dyn crypto::Crypto, _2: usize, _3: &[&Vote]) -> std::result::Result<Qc, FormError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1880,7 +1958,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn form_qc::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: &&Vote) -> Signature": {
+  "fn form_qc::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: &&Vote) -> IndividualWire": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1894,7 +1972,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn form_tc(_1: &dyn Crypto, _2: usize, _3: &[&TimeoutVote]) -> std::result::Result<TimeoutCert, FormError>": {
+  "fn form_tc(_1: &dyn crypto::Crypto, _2: usize, _3: &[&TimeoutVote]) -> std::result::Result<TimeoutCert, FormError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -1970,7 +2048,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn form_tc::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: &&TimeoutVote) -> Signature": {
+  "fn form_tc::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/crypto.rs}, _2: &&TimeoutVote) -> IndividualWire": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2072,7 +2150,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn history::<impl at crates/iroha_sumeragi/src/machine/history.rs>::proposal_claim(_1: &Core, _2: &SafetyRecord, _3: &Proposal) -> std::option::Option<Claim>": {
+  "fn history::<impl at crates/iroha_sumeragi/src/machine/history.rs>::proposal_claim(_1: &Core, _2: &SafetyRecord, _3: &message::Proposal) -> std::option::Option<Claim>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2668,7 +2746,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::answer_probe(_1: &mut Core, _2: &PublicKey, _3: u64) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::answer_probe(_1: &mut Core, _2: &types::PublicKey, _3: u64) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2851,7 +2929,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::check_anchoring::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &machine::LocalKey) -> PublicKey": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::check_anchoring::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &machine::LocalKey) -> types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2871,7 +2949,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::check_anchoring::{closure#1}(_1: &{closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &PublicKey) -> bool": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::check_anchoring::{closure#1}(_1: &{closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2891,7 +2969,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_committed_height(_1: &mut Core, _2: &PublicKey, _3: &WireMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_committed_height(_1: &mut Core, _2: &types::PublicKey, _3: &WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2909,7 +2987,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2932,7 +3010,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &Echo, _3: u64) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &message::Echo, _3: u64) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -2968,7 +3046,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3005,7 +3083,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3024,7 +3102,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_proposal(_1: &mut Core, _2: &PublicKey, _3: ProposalMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_proposal(_1: &mut Core, _2: &types::PublicKey, _3: ProposalMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3062,7 +3140,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3081,7 +3159,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_status(_1: &mut Core, _2: &PublicKey, _3: Status) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3232,7 +3310,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry(_1: &mut Core, _2: &PublicKey) -> &mut Peer": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry(_1: &mut Core, _2: &types::PublicKey) -> &mut Peer": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3250,7 +3328,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &(&PublicKey, &Peer)) -> (bool, u64)": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: &(&types::PublicKey, &Peer)) -> (bool, u64)": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3268,7 +3346,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: (&PublicKey, &Peer)) -> PublicKey": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::peer_entry::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/intake.rs}, _2: (&types::PublicKey, &Peer)) -> types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3322,7 +3400,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::reply_status(_1: &mut Core, _2: &PublicKey) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::reply_status(_1: &mut Core, _2: &types::PublicKey) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3358,7 +3436,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &PublicKey, _3: &Status) -> ()": {
+  "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &types::PublicKey, _3: &Status) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -3594,7 +3672,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::broadcast(_1: &mut Core, _2: std::vec::Vec<PublicKey>, _3: WireMessage) -> ()": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::broadcast(_1: &mut Core, _2: std::vec::Vec<types::PublicKey>, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4286,7 +4364,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::is_local_key(_1: &Core, _2: &PublicKey) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::is_local_key(_1: &Core, _2: &types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4341,7 +4419,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::key_of_slot(_1: &Core, _2: usize) -> std::option::Option<&PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::key_of_slot(_1: &Core, _2: usize) -> std::option::Option<&types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4358,7 +4436,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::key_of_slot::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::LocalKey) -> &PublicKey": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::key_of_slot::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &machine::LocalKey) -> &types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4397,7 +4475,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::member_key(_1: &Core, _2: u32) -> std::option::Option<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::member_key(_1: &Core, _2: u32) -> std::option::Option<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4416,7 +4494,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::members_except_me(_1: &Core) -> std::vec::Vec<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::members_except_me(_1: &Core) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4434,7 +4512,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::members_except_me::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&PublicKey) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::members_except_me::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4512,7 +4590,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies(_1: &Core) -> Filter<std::iter::Chain<std::iter::Map<std::iter::Chain<std::iter::Chain<std::iter::Map<std::collections::vec_deque::Iter<'_, PendingApply>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::option::IntoIter<(u64, Hash32)>>, std::iter::Map<std::collections::btree_map::Iter<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs}>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::iter::Map<std::iter::Chain<std::iter::Map<Flatten<std::array::IntoIter<std::option::Option<&Qc>, 2>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::option::IntoIter<(u64, Hash32)>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::named_bodies(_1: &Core) -> Filter<std::iter::Chain<std::iter::Map<std::iter::Chain<std::iter::Chain<std::iter::Map<std::collections::vec_deque::Iter<'_, PendingApply>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::option::IntoIter<(u64, Hash32)>>, std::iter::Map<std::collections::btree_map::Iter<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs}>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::iter::Map<std::iter::Chain<std::iter::Map<std::iter::Flatten<std::array::IntoIter<std::option::Option<&Qc>, 2>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>, std::option::IntoIter<(u64, Hash32)>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>>, {closure@crates/iroha_sumeragi/src/machine/mod.rs}>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4868,7 +4946,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients(_1: &Core, _2: bool) -> std::vec::Vec<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients(_1: &Core, _2: bool) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4887,7 +4965,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of(_1: &Core, _2: u64, _3: bool) -> std::vec::Vec<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of(_1: &Core, _2: u64, _3: bool) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4906,7 +4984,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &u32) -> std::option::Option<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &u32) -> std::option::Option<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4925,7 +5003,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &PublicKey) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -4944,7 +5022,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&PublicKey) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::recipients_of::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &&types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5035,7 +5113,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::send(_1: &mut Core, _2: PublicKey, _3: WireMessage) -> ()": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::send(_1: &mut Core, _2: types::PublicKey, _3: WireMessage) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5054,7 +5132,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::sign(_1: &mut Core, _2: usize, _3: SigningKind, _4: u64, _5: u64, _6: &[u8]) -> std::option::Option<Signature>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::sign(_1: &mut Core, _2: usize, _3: SigningKind, _4: u64, _5: u64, _6: &[u8]) -> std::option::Option<IndividualWire>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5116,7 +5194,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys(_1: &Core, _2: &Qc) -> std::vec::Vec<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys(_1: &Core, _2: &Qc) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5140,7 +5218,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &HeightConfig) -> std::option::Option<std::vec::Vec<&PublicKey>>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &HeightConfig) -> std::option::Option<std::vec::Vec<&types::PublicKey>>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5164,7 +5242,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: std::vec::Vec<&PublicKey>) -> std::vec::Vec<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signer_keys::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: std::vec::Vec<&types::PublicKey>) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5188,7 +5266,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signing_outcome(_1: &mut Core, _2: SigningKind, _3: u64, _4: u64, _5: std::result::Result<Signature, SigningError>) -> std::option::Option<Signature>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::signing_outcome(_1: &mut Core, _2: SigningKind, _3: u64, _4: u64, _5: std::result::Result<IndividualWire, SigningError>) -> std::option::Option<IndividualWire>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5224,7 +5302,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: u32) -> std::option::Option<PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: u32) -> std::option::Option<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5241,7 +5319,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &PublicKey) -> bool": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: &types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5275,7 +5353,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: Me) -> std::option::Option<&PublicKey>": {
+  "fn machine::<impl at crates/iroha_sumeragi/src/machine/mod.rs>::status::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/mod.rs}, _2: Me) -> std::option::Option<&types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5557,7 +5635,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::fetch::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: usize) -> std::option::Option<PublicKey>": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::fetch::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: usize) -> std::option::Option<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5792,7 +5870,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::note_empty(_1: &mut Core, _2: &PublicKey) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::note_empty(_1: &mut Core, _2: &types::PublicKey) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5866,7 +5944,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &PublicKey, _3: SyncResponse) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &types::PublicKey, _3: SyncResponse) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5904,7 +5982,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &(PublicKey, u64, u64)) -> bool": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &(types::PublicKey, u64, u64)) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -5996,7 +6074,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::serve_sync(_1: &mut Core, _2: PublicKey, _3: &SyncRequest) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::serve_sync(_1: &mut Core, _2: types::PublicKey, _3: &SyncRequest) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6014,7 +6092,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters(_1: &Core, _2: &Hash32) -> std::vec::Vec<PublicKey>": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters(_1: &Core, _2: &Hash32) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6032,7 +6110,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &(&PublicKey, &Peer)) -> bool": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &(&types::PublicKey, &Peer)) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6050,7 +6128,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: (&PublicKey, &Peer)) -> PublicKey": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::status_reporters::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: (&types::PublicKey, &Peer)) -> types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6068,7 +6146,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::sync_hint(_1: &mut Core, _2: &Qc, _3: &PublicKey) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::sync_hint(_1: &mut Core, _2: &Qc, _3: &types::PublicKey) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6105,7 +6183,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want(_1: &mut Core, _2: Hash32, _3: u64, _4: std::vec::Vec<PublicKey>) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want(_1: &mut Core, _2: Hash32, _3: u64, _4: std::vec::Vec<types::PublicKey>) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6124,7 +6202,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &PublicKey) -> ()": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &types::PublicKey) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6142,7 +6220,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &PublicKey) -> bool": {
+  "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: &types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6256,25 +6334,6 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "intake_mir"
-   ],
-   "independent": {
-    "bounds": 0,
-    "division": 0,
-    "unwrap": 0,
-    "panic": 0,
-    "const-eval overflow": 0
-   }
-  },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::clone(_1: &Proposal) -> Proposal": {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "readers": [
-    "build_state_mir",
-    "intake_mir",
-    "justify_mir",
-    "learn_mir",
-    "timeout_link_mir",
-    "timeout_pool_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6405,6 +6464,64 @@
     "const-eval overflow": 0
    }
   },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::clone(_1: &Vote) -> Vote": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "cache_writers_mir",
+    "cert_cache_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
+    "resend_mir",
+    "signing_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::clone(_1: &VoteKind) -> VoteKind": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
+    "resend_mir",
+    "signing_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::clone(_1: &message::Proposal) -> message::Proposal": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "intake_mir",
+    "justify_mir",
+    "learn_mir",
+    "own_proposal_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::default() -> Status": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -6458,7 +6575,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>": {
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6532,7 +6649,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::justify_defect(_1: &Proposal, _2: u64, _3: impl FnMut(&TimeoutCert) -> bool) -> std::option::Option<Defect>": {
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::justify_defect(_1: &message::Proposal, _2: u64, _3: impl FnMut(&TimeoutCert) -> bool) -> std::option::Option<Defect>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6660,25 +6777,6 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "intake_mir"
-   ],
-   "independent": {
-    "bounds": 0,
-    "division": 0,
-    "unwrap": 0,
-    "panic": 0,
-    "const-eval overflow": 0
-   }
-  },
-  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::try_deserialize(_1: &Archived<Proposal>) -> std::result::Result<Proposal, norito::Error>": {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "readers": [
-    "build_state_mir",
-    "intake_mir",
-    "justify_mir",
-    "learn_mir",
-    "timeout_link_mir",
-    "timeout_pool_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6832,7 +6930,31 @@
    "crate": "iroha_sumeragi",
    "readers": [
     "cache_writers_mir",
-    "cert_cache_mir"
+    "cert_cache_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
+    "resend_mir",
+    "signing_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::try_deserialize(_1: &Archived<message::Proposal>) -> std::result::Result<message::Proposal, norito::Error>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "intake_mir",
+    "justify_mir",
+    "learn_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -6886,7 +7008,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal(_1: &mut Core, _2: std::option::Option<&PublicKey>, _3: Proposal, _4: Hash32, _5: Hash32) -> ()": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal(_1: &mut Core, _2: std::option::Option<&types::PublicKey>, _3: message::Proposal, _4: Hash32, _5: Hash32) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -6963,7 +7085,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}) -> std::vec::Vec<PublicKey>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::accept_proposal::{closure#3}(_1: {closure@crates/iroha_sumeragi/src/machine/proposal.rs}) -> std::vec::Vec<types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7041,7 +7163,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_header(_1: &Core, _2: &Proposal, _3: Hash32) -> std::option::Option<Defect>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_header(_1: &Core, _2: &message::Proposal, _3: Hash32) -> std::option::Option<Defect>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7079,7 +7201,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held(_1: &mut Core, _2: &Proposal, _3: Hash32, _4: Hash32) -> bool": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_held(_1: &mut Core, _2: &message::Proposal, _3: Hash32, _4: Hash32) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7116,7 +7238,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_justify(_1: &mut Core, _2: &Proposal) -> std::option::Option<Defect>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_justify(_1: &mut Core, _2: &message::Proposal) -> std::option::Option<Defect>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7163,7 +7285,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_parent(_1: &mut Core, _2: &Proposal) -> std::option::Option<Defect>": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::check_parent(_1: &mut Core, _2: &message::Proposal) -> std::option::Option<Defect>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7291,7 +7413,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_block_request(_1: &mut Core, _2: PublicKey, _3: u64, _4: Hash32) -> ()": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_block_request(_1: &mut Core, _2: types::PublicKey, _3: u64, _4: Hash32) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7438,7 +7560,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal(_1: &mut Core, _2: &PublicKey, _3: Proposal, _4: ByteSequence<SharedBytes<AvailabilityDomain>>) -> ()": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::on_proposal(_1: &mut Core, _2: &types::PublicKey, _3: message::Proposal, _4: ByteSequence<SharedBytes<AvailabilityDomain>>) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -7606,7 +7728,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::signed_defect(_1: &mut Core, _2: Proposal, _3: Defect) -> ()": {
+  "fn proposal::<impl at crates/iroha_sumeragi/src/machine/proposal.rs>::signed_defect(_1: &mut Core, _2: message::Proposal, _3: Defect) -> ()": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8369,7 +8491,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &SafetyRecord) -> std::option::Option<Signature>": {
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#2}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &SafetyRecord) -> std::option::Option<IndividualWire>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8464,7 +8586,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#7}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &Arc<dyn Signer>) -> std::result::Result<Signature, SigningError>": {
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#7}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: &Arc<dyn Signer>) -> std::result::Result<IndividualWire, SigningError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8483,7 +8605,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#8}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: std::result::Result<Signature, SigningError>) -> std::option::Option<Signature>": {
+  "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal::{closure#8}(_1: {closure@crates/iroha_sumeragi/src/machine/propose.rs}, _2: std::result::Result<IndividualWire, SigningError>) -> std::option::Option<IndividualWire>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8593,7 +8715,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn read_record(_1: &dyn Crypto, _2: &Hash32, _3: &PublicKey, _4: &RecordState) -> std::result::Result<std::option::Option<SafetyRecord>, RecordError>": {
+  "fn read_record(_1: &dyn crypto::Crypto, _2: &Hash32, _3: &types::PublicKey, _4: &RecordState) -> std::result::Result<std::option::Option<SafetyRecord>, safety::RecordError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8696,7 +8818,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core": {
+  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -8809,7 +8931,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::new(_1: LocalParams, _2: Init, _3: std::vec::Vec<Arc<dyn Signer>>, _4: Box<dyn Crypto>, _5: AllocationBudget, _6: u64) -> std::result::Result<(Core, std::vec::Vec<Action>), ConfigError>": {
+  "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::new(_1: LocalParams, _2: Init, _3: std::vec::Vec<Arc<dyn Signer>>, _4: Box<dyn crypto::Crypto>, _5: AllocationBudget, _6: u64) -> std::result::Result<(Core, std::vec::Vec<Action>), ConfigError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9637,7 +9759,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::prune_probe::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &PublicKey, _3: &mut u64) -> bool": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::prune_probe::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &types::PublicKey, _3: &mut u64) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9731,7 +9853,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: (usize, &machine::LocalKey)) -> (usize, (&PublicKey, u64, bool))": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: (usize, &machine::LocalKey)) -> (usize, (&types::PublicKey, u64, bool))": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9749,7 +9871,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&PublicKey, u64, bool))) -> (&PublicKey, u64, bool)": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&types::PublicKey, u64, bool))) -> (&types::PublicKey, u64, bool)": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9767,7 +9889,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&PublicKey, u64, bool))) -> std::option::Option<(usize, u32)>": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&types::PublicKey, u64, bool))) -> std::option::Option<(usize, u32)>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9803,7 +9925,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&PublicKey, u64, bool))) -> usize": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#4}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &(usize, (&types::PublicKey, u64, bool))) -> usize": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9877,7 +9999,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#8}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &machine::LocalKey) -> PublicKey": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#8}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &machine::LocalKey) -> types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -9895,7 +10017,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#9}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: PublicKey) -> SafetyRecord": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::select_keys::{closure#9}(_1: {closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: types::PublicKey) -> SafetyRecord": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10021,7 +10143,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::topology_of::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &&DemotionRecord) -> (u64, &[PublicKey])": {
+  "fn round::<impl at crates/iroha_sumeragi/src/machine/round.rs>::topology_of::{closure#0}(_1: &{closure@crates/iroha_sumeragi/src/machine/round.rs}, _2: &&DemotionRecord) -> (u64, &[types::PublicKey])": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10070,7 +10192,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency(_1: &SafetyRecord) -> std::result::Result<(), RecordError>": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::check_consistency(_1: &SafetyRecord) -> std::result::Result<(), safety::RecordError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10256,7 +10378,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::decode(_1: &dyn Crypto, _2: &[u8]) -> std::result::Result<SafetyRecord, RecordError>": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::decode(_1: &dyn crypto::Crypto, _2: &[u8]) -> std::result::Result<SafetyRecord, safety::RecordError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10270,7 +10392,21 @@
     "const-eval overflow": 0
    }
   },
-  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::fresh(_1: Hash32, _2: EpochId, _3: PublicKey, _4: u64, _5: std::option::Option<Qc>) -> SafetyRecord": {
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::encode(_1: &SafetyRecord, _2: &dyn crypto::Crypto) -> std::result::Result<std::vec::Vec<u8>, safety::RecordError>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::fresh(_1: Hash32, _2: EpochId, _3: types::PublicKey, _4: u64, _5: std::option::Option<Qc>) -> SafetyRecord": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -10442,6 +10578,20 @@
     "const-eval overflow": 0
    }
   },
+  "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::try_deserialize(_1: &Archived<RecordEnvelope>) -> std::result::Result<RecordEnvelope, norito::Error>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::try_deserialize(_1: &Archived<RecordedProposal>) -> std::result::Result<RecordedProposal, norito::Error>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -10545,11 +10695,125 @@
     "const-eval overflow": 0
    }
   },
-  "fn select_signer(_1: &[(&PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice": {
+  "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
     "enter_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn signature_suite(_1: &types::PublicKey) -> &[u8]": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn signatures::<impl at crates/iroha_sumeragi/src/types/signatures.rs>::clone(_1: &AggregateWire) -> AggregateWire": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn signatures::<impl at crates/iroha_sumeragi/src/types/signatures.rs>::clone(_1: &IndividualWire) -> IndividualWire": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn signatures::<impl at crates/iroha_sumeragi/src/types/signatures.rs>::clone(_1: &SignatureBytes<MAX>) -> SignatureBytes<MAX>": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn signatures::<impl at crates/iroha_sumeragi/src/types/signatures.rs>::clone(_1: &signatures::Storage) -> signatures::Storage": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "form_tc_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "own_proposal_mir",
+    "pool_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
    ],
    "independent": {
     "bounds": 0,
@@ -11508,7 +11772,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::probe_tick::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &&PublicKey) -> bool": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::probe_tick::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &&types::PublicKey) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11618,7 +11882,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &(&PublicKey, &Peer)) -> bool": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &(&types::PublicKey, &Peer)) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11654,7 +11918,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: (&PublicKey, &Peer)) -> std::option::Option<(u32, PublicKey)>": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#2}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: (&types::PublicKey, &Peer)) -> std::option::Option<(u32, types::PublicKey)>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -11672,7 +11936,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &(u32, PublicKey)) -> bool": {
+  "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal::{closure#3}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/timers.rs}, _2: &(u32, types::PublicKey)) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12107,6 +12371,42 @@
     "const-eval overflow": 0
    }
   },
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::clone(_1: &EpochId) -> EpochId": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
+    "resend_mir",
+    "signing_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::clone(_1: &Hash32) -> Hash32": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
+    "resend_mir",
+    "signing_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::clone(_1: &HeightConfig) -> HeightConfig": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -12134,7 +12434,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::clone(_1: &PublicKey) -> PublicKey": {
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::clone(_1: &types::PublicKey) -> types::PublicKey": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12246,7 +12546,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::get(_1: &Committee, _2: u32) -> std::option::Option<&PublicKey>": {
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::get(_1: &Committee, _2: u32) -> std::option::Option<&types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12300,6 +12600,20 @@
     "const-eval overflow": 0
    }
   },
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::is_mldsa(_1: &types::PublicKey) -> bool": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "record_check_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::is_well_formed(_1: &types::Bitmap, _2: usize) -> bool": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -12320,7 +12634,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::keys_of(_1: &Committee, _2: &types::Bitmap) -> std::option::Option<std::vec::Vec<&PublicKey>>": {
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::keys_of(_1: &Committee, _2: &types::Bitmap) -> std::option::Option<std::vec::Vec<&types::PublicKey>>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12339,7 +12653,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::keys_of::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/types.rs}, _2: u32) -> std::option::Option<&PublicKey>": {
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::keys_of::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/types.rs}, _2: u32) -> std::option::Option<&types::PublicKey>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -12378,7 +12692,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::new(_1: std::vec::Vec<PublicKey>) -> std::result::Result<Committee, CommitteeError>": {
+  "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::new(_1: std::vec::Vec<types::PublicKey>) -> std::result::Result<Committee, CommitteeError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -13030,6 +13344,9 @@
     "build_state_mir",
     "cache_writers_mir",
     "cert_cache_mir",
+    "formation_mir",
+    "on_vote_mir",
+    "pool_mir",
     "resend_mir",
     "restore_view_mir",
     "sign_sites_mir",
@@ -13083,7 +13400,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/votes.rs}, _2: &SafetyRecord) -> std::option::Option<Signature>": {
+  "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote::{closure#1}(_1: {closure@crates/iroha_sumeragi/src/machine/votes.rs}, _2: &SafetyRecord) -> std::option::Option<IndividualWire>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -13188,7 +13505,26 @@
     "const-eval overflow": 0
    }
   },
-  "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::retry_certificates::{closure#0}::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/votes.rs}, _2: (usize, Vote)) -> std::option::Option<Vote>": {
+  "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::retry_certificates::{closure#0}::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/machine/votes.rs}) -> (usize, Vote)": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "formation_mir",
+    "resend_mir",
+    "restore_view_mir",
+    "signing_trace_mir",
+    "view_invariant_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::retry_certificates::{closure#0}::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/votes.rs}, _2: (usize, Vote)) -> std::option::Option<Vote>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -13474,9 +13810,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -13485,9 +13821,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -13496,9 +13832,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb25",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -13507,38 +13843,10 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb57",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:146",
-   "op": "add",
-   "types": [
-    "usize",
-    "usize"
-   ],
-   "detail": "",
-   "verdict": "author-table"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb58",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:146",
-   "op": "add",
-   "types": [
-    "usize",
-    "usize"
-   ],
-   "detail": "",
-   "verdict": "author-table"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb59",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:146",
-   "op": "mul",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:147",
+   "op": "add",
    "types": [
     "usize",
     "usize"
@@ -13549,9 +13857,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb60",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:146",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:147",
    "op": "add",
    "types": [
     "usize",
@@ -13563,9 +13871,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb92",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:166",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb61",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:147",
    "op": "mul",
    "types": [
     "usize",
@@ -13577,9 +13885,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb93",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:166",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb62",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:147",
    "op": "add",
    "types": [
     "usize",
@@ -13591,9 +13899,37 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb94",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:167",
+   "op": "mul",
+   "types": [
+    "usize",
+    "usize"
+   ],
+   "detail": "",
+   "verdict": "author-table"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb95",
    "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:167",
+   "op": "add",
+   "types": [
+    "usize",
+    "usize"
+   ],
+   "detail": "",
+   "verdict": "author-table"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb97",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:168",
    "op": "sub",
    "types": [
     "usize",
@@ -13605,24 +13941,10 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb105",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:173",
-   "op": "sub",
-   "types": [
-    "usize",
-    "usize"
-   ],
-   "detail": "",
-   "verdict": "author-table"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb107",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:175",
-   "op": "mul",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:174",
+   "op": "sub",
    "types": [
     "usize",
     "usize"
@@ -13633,37 +13955,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb108",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:175",
-   "op": "add",
-   "types": [
-    "usize",
-    "usize"
-   ],
-   "detail": "",
-   "verdict": "author-table"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
    "block": "bb109",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:175",
-   "op": "add",
-   "types": [
-    "usize",
-    "usize"
-   ],
-   "detail": "",
-   "verdict": "author-table"
-  },
-  {
-   "section": "reducer",
-   "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb110",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:175",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:176",
    "op": "mul",
    "types": [
     "usize",
@@ -13675,9 +13969,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb111",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:175",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb110",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:176",
    "op": "add",
    "types": [
     "usize",
@@ -13689,9 +13983,51 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb152",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb111",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:176",
+   "op": "add",
+   "types": [
+    "usize",
+    "usize"
+   ],
+   "detail": "",
+   "verdict": "author-table"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb112",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:176",
+   "op": "mul",
+   "types": [
+    "usize",
+    "usize"
+   ],
+   "detail": "",
+   "verdict": "author-table"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb113",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:176",
+   "op": "add",
+   "types": [
+    "usize",
+    "usize"
+   ],
+   "detail": "",
+   "verdict": "author-table"
+  },
+  {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb161",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -13700,9 +14036,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb153",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb162",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -13711,9 +14047,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
-   "block": "bb154",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-232",
+   "item": "fn author::<impl at crates/iroha_sumeragi/src/availability/artifact/author.rs>::prepare(_1: &mut PayloadAuthoring, _2: Hash32, _3: &HeightConfig, _4: &AllocationBudget, _5: &dyn crypto::Crypto, _6: &dyn Signer) -> std::result::Result<(), AuthoringError>",
+   "block": "bb163",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/author.rs:102-238",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -13920,7 +14256,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb1",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:align",
@@ -13931,7 +14267,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb2",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:align",
@@ -13942,7 +14278,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb5",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:align",
@@ -13953,7 +14289,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb18",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:null",
@@ -13964,7 +14300,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb19",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:null",
@@ -13975,7 +14311,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb20",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:null",
@@ -13986,7 +14322,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb21",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:null",
@@ -13997,7 +14333,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_current(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb24",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:142-151",
    "op": "ub:align",
@@ -14008,7 +14344,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &Echo, _3: u64) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &message::Echo, _3: u64) -> ()",
    "block": "bb10",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:276-303",
    "op": "ub:align",
@@ -14019,7 +14355,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &Echo, _3: u64) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &message::Echo, _3: u64) -> ()",
    "block": "bb12",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:276-303",
    "op": "ub:align",
@@ -14030,7 +14366,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &Echo, _3: u64) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &message::Echo, _3: u64) -> ()",
    "block": "bb33",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:276-303",
    "op": "ub:null-ref",
@@ -14041,7 +14377,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &Echo, _3: u64) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_echo(_1: &mut Core, _2: &message::Echo, _3: u64) -> ()",
    "block": "bb34",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:276-303",
    "op": "ub:null-ref",
@@ -14052,7 +14388,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb18",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:14-59",
    "op": "ub:align",
@@ -14063,7 +14399,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb21",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:14-59",
    "op": "ub:align",
@@ -14074,7 +14410,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb73",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:14-59",
    "op": "ub:null",
@@ -14085,7 +14421,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb74",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:14-59",
    "op": "ub:null-ref",
@@ -14096,7 +14432,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb5",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:102-116",
    "op": "ub:align",
@@ -14107,7 +14443,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_next_height(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb28",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:102-116",
    "op": "ub:null",
@@ -14118,7 +14454,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb11",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:62-85",
    "op": "ub:align",
@@ -14129,7 +14465,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &PublicKey, _3: WireMessage) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::on_round_message(_1: &mut Core, _2: &types::PublicKey, _3: WireMessage) -> ()",
    "block": "bb38",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:62-85",
    "op": "ub:null-ref",
@@ -14140,7 +14476,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &PublicKey, _3: &Status) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &types::PublicKey, _3: &Status) -> ()",
    "block": "bb32",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:395-425",
    "op": "ub:align",
@@ -14151,7 +14487,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &PublicKey, _3: &Status) -> ()",
+   "item": "fn intake::<impl at crates/iroha_sumeragi/src/machine/intake.rs>::repush_on_request(_1: &mut Core, _2: &types::PublicKey, _3: &Status) -> ()",
    "block": "bb53",
    "line": "crates/iroha_sumeragi/src/machine/intake.rs:395-425",
    "op": "ub:null",
@@ -14167,7 +14503,7 @@
    "line": "crates/iroha_sumeragi/src/machine/mod.rs:714-737",
    "op": "callee",
    "types": [],
-   "detail": "iterator count/sum: <Flatten<std::slice::Iter<'_, std::option::Option<TimeoutVote>>> as Iterator>::count",
+   "detail": "iterator count/sum: <std::iter::Flatten<std::slice::Iter<'_, std::option::Option<TimeoutVote>>> as Iterator>::count",
    "verdict": "flatten-count"
   },
   {
@@ -14338,7 +14674,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::fetch(_1: &mut Core, _2: Hash32) -> ()",
    "block": "bb22",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:582-622",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:583-623",
    "op": "add",
    "types": [
     "usize",
@@ -14350,9 +14686,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::fetch::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: usize) -> std::option::Option<PublicKey>",
+   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::fetch::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/machine/sync.rs}, _2: usize) -> std::option::Option<types::PublicKey>",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:598-598",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:599-599",
    "op": "add",
    "types": [
     "usize",
@@ -14366,18 +14702,18 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::keep_buffer_contiguous(_1: &mut Core, _2: u64) -> ()",
    "block": "bb8",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:259-273",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:260-274",
    "op": "callee",
    "types": [],
-   "detail": "iterator count/sum: <std::iter::Map<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs:270:53: 270:63}> as Iterator>::sum::<usize>",
+   "detail": "iterator count/sum: <std::iter::Map<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs:271:53: 271:63}> as Iterator>::sum::<usize>",
    "verdict": "buffer-charges"
   },
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &PublicKey, _3: SyncResponse) -> ()",
+   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &types::PublicKey, _3: SyncResponse) -> ()",
    "block": "bb15",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:339",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:340",
    "op": "mul",
    "types": [
     "usize",
@@ -14389,9 +14725,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &PublicKey, _3: SyncResponse) -> ()",
+   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::on_sync_response(_1: &mut Core, _2: &types::PublicKey, _3: SyncResponse) -> ()",
    "block": "bb18",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:340",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:341",
    "op": "mul",
    "types": [
     "usize",
@@ -14405,10 +14741,10 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::process_sync_buffer(_1: &mut Core) -> ()",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:419-493",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:420-494",
    "op": "callee",
    "types": [],
-   "detail": "iterator count/sum: <std::iter::Map<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs:424:51: 424:61}> as Iterator>::sum::<usize>",
+   "detail": "iterator count/sum: <std::iter::Map<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry>, {closure@crates/iroha_sumeragi/src/machine/sync.rs:425:51: 425:61}> as Iterator>::sum::<usize>",
    "verdict": "buffer-charges"
   },
   {
@@ -14416,7 +14752,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::process_sync_buffer(_1: &mut Core) -> ()",
    "block": "bb19",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:419-493",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:420-494",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -14427,7 +14763,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::process_sync_buffer(_1: &mut Core) -> ()",
    "block": "bb25",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:419-493",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:420-494",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -14438,7 +14774,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::process_sync_buffer(_1: &mut Core) -> ()",
    "block": "bb102",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:419-493",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:420-494",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -14449,7 +14785,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::process_sync_buffer(_1: &mut Core) -> ()",
    "block": "bb103",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:419-493",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:420-494",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -14458,9 +14794,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &PublicKey) -> ()",
+   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &types::PublicKey) -> ()",
    "block": "bb36",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:497-542",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:498-543",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -14469,9 +14805,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &PublicKey) -> ()",
+   "item": "fn machine::sync::<impl at crates/iroha_sumeragi/src/machine/sync.rs>::want_sync_responder(_1: &mut Core, _2: Hash32, _3: &types::PublicKey) -> ()",
    "block": "bb49",
-   "line": "crates/iroha_sumeragi/src/machine/sync.rs:497-542",
+   "line": "crates/iroha_sumeragi/src/machine/sync.rs:498-543",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -14480,7 +14816,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
+   "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
    "block": "bb1",
    "line": "crates/iroha_sumeragi/src/message.rs:179-231",
    "op": "ub:align",
@@ -14491,7 +14827,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
+   "item": "fn message::<impl at crates/iroha_sumeragi/src/message.rs>::header_defect(_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), _5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool) -> std::option::Option<Defect>",
    "block": "bb31",
    "line": "crates/iroha_sumeragi/src/message.rs:179-231",
    "op": "ub:null-ref",
@@ -14504,7 +14840,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn minimum_transport_frame_bytes(_1: u32) -> u64",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/pacemaker.rs:42",
+   "line": "crates/iroha_sumeragi/src/pacemaker.rs:48",
    "op": "mul",
    "types": [
     "u64",
@@ -14518,7 +14854,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn minimum_transport_frame_bytes(_1: u32) -> u64",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/pacemaker.rs:42",
+   "line": "crates/iroha_sumeragi/src/pacemaker.rs:48",
    "op": "add",
    "types": [
     "u64",
@@ -14630,7 +14966,7 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb91",
+   "block": "bb97",
    "line": "crates/iroha_sumeragi/src/machine/propose.rs:397-521",
    "op": "ub:null",
    "types": [],
@@ -14641,7 +14977,7 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb92",
+   "block": "bb98",
    "line": "crates/iroha_sumeragi/src/machine/propose.rs:397-521",
    "op": "ub:null-ref",
    "types": [],
@@ -14652,7 +14988,7 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn propose::<impl at crates/iroha_sumeragi/src/machine/propose.rs>::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>) -> ()",
-   "block": "bb93",
+   "block": "bb99",
    "line": "crates/iroha_sumeragi/src/machine/propose.rs:397-521",
    "op": "ub:null-ref",
    "types": [],
@@ -14664,7 +15000,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn quorum(_1: usize) -> usize",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/types.rs:279",
+   "line": "crates/iroha_sumeragi/src/types.rs:266",
    "op": "sub",
    "types": [
     "usize",
@@ -14676,7 +15012,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
+   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
    "block": "bb15",
    "line": "crates/iroha_sumeragi/src/machine/restart.rs:176",
    "op": "sub",
@@ -14690,7 +15026,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
+   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
    "block": "bb24",
    "line": "crates/iroha_sumeragi/src/machine/restart.rs:148-268",
    "op": "ub:align",
@@ -14701,7 +15037,7 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
+   "item": "fn restart::<impl at crates/iroha_sumeragi/src/machine/restart.rs>::blank(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core",
    "block": "bb109",
    "line": "crates/iroha_sumeragi/src/machine/restart.rs:148-268",
    "op": "ub:null",
@@ -15369,7 +15705,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:428-433",
+   "line": "crates/iroha_sumeragi/src/safety.rs:438-443",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15380,7 +15716,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:428-433",
+   "line": "crates/iroha_sumeragi/src/safety.rs:438-443",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15391,7 +15727,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:449-457",
+   "line": "crates/iroha_sumeragi/src/safety.rs:459-467",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15402,7 +15738,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/safety.rs:449-457",
+   "line": "crates/iroha_sumeragi/src/safety.rs:459-467",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15413,7 +15749,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:441-446",
+   "line": "crates/iroha_sumeragi/src/safety.rs:451-456",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15424,7 +15760,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/safety.rs:441-446",
+   "line": "crates/iroha_sumeragi/src/safety.rs:451-456",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15433,23 +15769,23 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn select_signer(_1: &[(&PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
+   "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/safety.rs:543-563",
+   "line": "crates/iroha_sumeragi/src/safety.rs:553-573",
    "op": "callee",
    "types": [],
-   "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, (&PublicKey, u64, bool)> as Iterator>::enumerate",
+   "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, (&types::PublicKey, u64, bool)> as Iterator>::enumerate",
    "verdict": "enumerate"
   },
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn select_signer(_1: &[(&PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
+   "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/safety.rs:543-563",
+   "line": "crates/iroha_sumeragi/src/safety.rs:553-573",
    "op": "callee",
    "types": [],
-   "detail": "Enumerate counter: <Enumerate<std::slice::Iter<'_, (&PublicKey, u64, bool)>> as Iterator>::next",
+   "detail": "Enumerate counter: <Enumerate<std::slice::Iter<'_, (&types::PublicKey, u64, bool)>> as Iterator>::next",
    "verdict": "enumerate"
   },
   {
@@ -15501,7 +15837,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal(_1: &mut Core) -> ()",
    "block": "bb30",
-   "line": "crates/iroha_sumeragi/src/machine/timers.rs:250-288",
+   "line": "crates/iroha_sumeragi/src/machine/timers.rs:253-291",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15512,7 +15848,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn timers::<impl at crates/iroha_sumeragi/src/machine/timers.rs>::repush_proposal(_1: &mut Core) -> ()",
    "block": "bb52",
-   "line": "crates/iroha_sumeragi/src/machine/timers.rs:250-288",
+   "line": "crates/iroha_sumeragi/src/machine/timers.rs:253-291",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15537,7 +15873,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::default() -> ChainParams",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/types.rs:406",
+   "line": "crates/iroha_sumeragi/src/types.rs:398",
    "op": "mul",
    "types": [
     "u32",
@@ -15551,7 +15887,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::default() -> ChainParams",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/types.rs:406",
+   "line": "crates/iroha_sumeragi/src/types.rs:398",
    "op": "mul",
    "types": [
     "u32",
@@ -15565,7 +15901,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::get::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/types.rs}, _2: &u8) -> bool",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/types.rs:215-215",
+   "line": "crates/iroha_sumeragi/src/types.rs:202-202",
    "op": "callee",
    "types": [],
    "detail": "operator impl: <&u8 as Shr<usize>>::shr",
@@ -15576,7 +15912,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::is_well_formed(_1: &types::Bitmap, _2: usize) -> bool",
    "block": "bb11",
-   "line": "crates/iroha_sumeragi/src/types.rs:242-250",
+   "line": "crates/iroha_sumeragi/src/types.rs:229-237",
    "op": "callee",
    "types": [],
    "detail": "operator impl: <&u8 as Shr<usize>>::shr",
@@ -15587,7 +15923,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::ones(_1: &types::Bitmap) -> FlatMap<Enumerate<std::slice::Iter<'_, u8>>, std::iter::Map<Filter<std::ops::Range<u32>, {closure@crates/iroha_sumeragi/src/types.rs}>, {closure@crates/iroha_sumeragi/src/types.rs}>, {closure@crates/iroha_sumeragi/src/types.rs}>",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/types.rs:233-239",
+   "line": "crates/iroha_sumeragi/src/types.rs:220-226",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, u8> as Iterator>::enumerate",
@@ -15598,7 +15934,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::ones::{closure#0}::{closure#0}(_1: &mut {closure@crates/iroha_sumeragi/src/types.rs}, _2: &u32) -> bool",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/types.rs:236-236",
+   "line": "crates/iroha_sumeragi/src/types.rs:223-223",
    "op": "callee",
    "types": [],
    "detail": "operator impl: <&u8 as Shr<&u32>>::shr",
@@ -15609,7 +15945,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::ones::{closure#0}::{closure#1}(_1: &mut {closure@crates/iroha_sumeragi/src/types.rs}, _2: u32) -> u32",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/types.rs:237-237",
+   "line": "crates/iroha_sumeragi/src/types.rs:224-224",
    "op": "mul",
    "types": [
     "usize",
@@ -15623,7 +15959,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn types::<impl at crates/iroha_sumeragi/src/types.rs>::set::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/types.rs}, _2: &mut u8) -> bool",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/types.rs:221-221",
+   "line": "crates/iroha_sumeragi/src/types.rs:208-208",
    "op": "shl",
    "types": [
     "u8",
@@ -15637,7 +15973,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn validate_height(_1: &HeightConfig, _2: u64) -> std::result::Result<(), ConfigError>",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/pacemaker.rs:186-188",
+   "line": "crates/iroha_sumeragi/src/pacemaker.rs:192-194",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15648,7 +15984,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn validate_height(_1: &HeightConfig, _2: u64) -> std::result::Result<(), ConfigError>",
    "block": "bb2",
-   "line": "crates/iroha_sumeragi/src/pacemaker.rs:186-188",
+   "line": "crates/iroha_sumeragi/src/pacemaker.rs:192-194",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -15658,8 +15994,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::raise_stage(_1: &mut Core, _2: u8) -> ()",
-   "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:496-523",
+   "block": "bb8",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:498-528",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter (constructed): <std::array::IntoIter<std::option::Option<Vote>, 2> as Iterator>::enumerate",
@@ -15669,8 +16005,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::raise_stage(_1: &mut Core, _2: u8) -> ()",
-   "block": "bb9",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:496-523",
+   "block": "bb11",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:498-528",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter: <Enumerate<std::array::IntoIter<std::option::Option<Vote>, 2>> as Iterator>::next",
@@ -15681,7 +16017,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15692,7 +16028,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
    "block": "bb23",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15702,8 +16038,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
-   "block": "bb57",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "block": "bb61",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15713,8 +16049,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
-   "block": "bb74",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "block": "bb89",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15724,8 +16060,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
-   "block": "bb75",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "block": "bb90",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -15735,8 +16071,8 @@
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "item": "fn votes::<impl at crates/iroha_sumeragi/src/machine/votes.rs>::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32)) -> std::option::Option<Vote>",
-   "block": "bb76",
-   "line": "crates/iroha_sumeragi/src/machine/votes.rs:365-475",
+   "block": "bb91",
+   "line": "crates/iroha_sumeragi/src/machine/votes.rs:367-477",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",

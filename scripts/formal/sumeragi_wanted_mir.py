@@ -23,7 +23,7 @@ TYPES = "crates/iroha_sumeragi/src/types.rs"
 
 METHODS = {
     "wanted": (SYNC, "wanted_body_hash", "&Core, _2: &AvailableBody"),
-    "hash": (CUSTODY, "hash", "&AvailableBody<Source>, _2: &dyn Crypto"),
+    "hash": (CUSTODY, "hash", "&AvailableBody<Source>, _2: &dyn crypto::Crypto"),
     "header": (CUSTODY, "header", "&AvailableBody<Source>"),
     "source": (CUSTODY, "source", "&AvailableBody<Source>"),
     "pool": (CUSTODY, "admitted_to", "&AvailableBody<Source>, _2: &AllocationBudget"),

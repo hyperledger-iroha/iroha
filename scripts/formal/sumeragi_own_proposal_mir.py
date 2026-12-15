@@ -118,13 +118,35 @@ OPERATORS = {
     "reqOp": ("authored", r"_27 = (Ne|Eq)\(copy _2, copy _25\)", EQ),
     "templateHeight": ("authored", r"_45 = (Ne|Eq)\(move _46, move _47\)", EQ),
     "originView": ("authored", r"_48 = (Ne|Eq)\(move _49, move _50\)", EQ),
-    "heldOp": ("send", r"_137 = @Option::<Held>::(is_none|is_some)\(move _138\)", ("is_none", "is_some")),
+    "heldOp": ("send", r"_139 = @Option::<Held>::(is_none|is_some)\(move _140\)", ("is_none", "is_some")),
     "resendView": ("resendMatch", r"_3 = (Eq|Ne)\(move _4, move _5\)", EQ),
     "resendHash": ("resendMatch", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _6, copy _8\)", ("eq", "ne")),
 }
 
 
+def check_proposal_clone(mir):
+    """Bind both outgoing copies to the complete locally signed proposal."""
+    reader.check_signature_clones(mir)
+    item = reader.method(mir, "crates/iroha_sumeragi/src/message.rs", "clone",
+                         "(_1: &message::Proposal) -> message::Proposal")
+    rows = {key: " ".join(block) for key, block in reader.blocks(item).items()}
+    require(rows == {
+        "bb0": "_3 = &((*_1).0: types::Hash32); _2 = <Hash32 as Clone>::clone(copy _3) -> [return: bb1, unwind continue];",
+        "bb1": "_5 = &((*_1).1: u64); _4 = copy (*_5); _7 = &((*_1).2: u64); _6 = copy (*_7); "
+               "_9 = &((*_1).3: message::BlockHeader); _8 = <BlockHeader as Clone>::clone(copy _9) -> [return: bb2, unwind continue];",
+        "bb2": "_11 = &((*_1).4: std::option::Option<message::TimeoutCert>); "
+               "_10 = <std::option::Option<TimeoutCert> as Clone>::clone(copy _11) -> [return: bb3, unwind: bb8];",
+        "bb3": "_13 = &((*_1).5: std::option::Option<message::Qc>); "
+               "_12 = <std::option::Option<Qc> as Clone>::clone(copy _13) -> [return: bb4, unwind: bb7];",
+        "bb4": "_15 = &((*_1).6: types::signatures::IndividualWire); "
+               "_14 = <IndividualWire as Clone>::clone(copy _15) -> [return: bb5, unwind: bb6];",
+        "bb5": "_0 = message::Proposal { instance: move _2, height: move _4, view: move _6, header: move _8, "
+               "justify: move _10, parent_qc: move _12, sig: move _14 }; return;",
+    }, "unreviewed proposal clone")
+
+
 def programs(mir):
+    check_proposal_clone(mir)
     return {alias: common.program(mir, PROPOSE, name, None, STRUCTS) for alias, name in PROGRAMS.items()}
 
 
@@ -507,27 +529,28 @@ bb0: _3 = &mut FreshBuild.admission; _0 = @Option::<ProposalAdmission>::take(mov
 bb1: return;""",
     'block': """()
 bb0: _39 = const false; _38 = const false; _39 = const true; _38 = const true; _6 = &(*_1); _5 = propose::<impl Core>::leader_eligible(move _6) => bb1;
-bb1: _7 = discriminant(_5); switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb27];
+bb1: _7 = discriminant(_5); switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb29];
 bb2: _4 = copy ((_5 as Some).0: machine::Me); _8 = Build::Idle; Core.build = move _8; _9 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb4;
-bb3: drop(_3) => bb20;
+bb3: drop(_3) => bb22;
 bb4: Core.fresh_build = move _9; Core.repropose = const false; _11 = &_2; _37 = no_retag copy Core.crypto; _40 = copy (_37.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _12 = &(*_40); _10 = AvailableBody::hash(move _11, copy _12) => bb6;
 bb6: _15 = &_2; _14 = <AvailableBody as Clone>::clone(move _15) => bb7;
 bb7: _13 = proposal::<impl Core>::put_body(copy _1, copy _10, move _14) => bb8;
 bb8: _17 = &mut Core.safety; _16 = @Option::<SafetyRecord>::as_mut(move _17) => bb9;
-bb9: _18 = discriminant(_16); switchInt(move _18) -> [1: bb10, 0: bb18, otherwise: bb27];
+bb9: _18 = discriminant(_16); switchInt(move _18) -> [1: bb10, 0: bb20, otherwise: bb29];
 bb10: _19 = move ((_16 as Some).0: &mut safety::SafetyRecord); _22 = &SafetyRecord.proposal; _21 = @Option::<RecordedProposal>::as_ref(move _22) => bb11;
 bb11: _24 = &Core.view; _25 = &_10; _26 = &_3; _23 = {closure propose_block::{closure#0}} { self: move _24, bh: move _25, justify: move _26 }; _20 = @Option::<&RecordedProposal>::is_none_or::<{closure propose_block::{closure#0}}>(move _21, move _23) => bb12;
-bb12: switchInt(move _20) -> [0: bb14, otherwise: bb13];
-bb13: _27 = @Option::<Signature>::None; SafetyRecord.proposal_signature = move _27; goto -> bb14;
-bb14: _30 = copy Core.view; _32 = &_3; _31 = <@Option<TimeoutCert> as Clone>::clone(move _32) => bb15;
-bb15: _29 = RecordedProposal { view: move _30, block_hash: copy _10, justify: move _31 }; _28 = @Option::<RecordedProposal>::Some(move _29); drop(SafetyRecord.proposal) => bb16;
-bb16: SafetyRecord.proposal = move _28; goto -> bb18;
-bb18: _33 = Core::persist(copy _1) => bb19;
-bb19: _39 = const false; _35 = move _2; _38 = const false; _36 = move _3; _34 = propose::<impl Core>::send_proposal(copy _1, copy _4, move _35, move _36) => bb28;
-bb20: drop(_2) => bb21;
-bb21: return;
-bb27: unreachable;
-bb28: goto -> bb21;""",
+bb12: switchInt(move _20) -> [0: bb16, otherwise: bb13];
+bb13: _27 = @Option::<IndividualWire>::None; drop(SafetyRecord.proposal_signature) => bb14;
+bb14: SafetyRecord.proposal_signature = move _27; goto -> bb16;
+bb16: _30 = copy Core.view; _32 = &_3; _31 = <@Option<TimeoutCert> as Clone>::clone(move _32) => bb17;
+bb17: _29 = RecordedProposal { view: move _30, block_hash: copy _10, justify: move _31 }; _28 = @Option::<RecordedProposal>::Some(move _29); drop(SafetyRecord.proposal) => bb18;
+bb18: SafetyRecord.proposal = move _28; goto -> bb20;
+bb20: _33 = Core::persist(copy _1) => bb21;
+bb21: _39 = const false; _35 = move _2; _38 = const false; _36 = move _3; _34 = propose::<impl Core>::send_proposal(copy _1, copy _4, move _35, move _36) => bb30;
+bb22: drop(_2) => bb23;
+bb23: return;
+bb29: unreachable;
+bb30: goto -> bb23;""",
     'blockRecord': """bool
 bb0: _4 = copy RecordedProposal.view; _9 = no_retag copy (_1.0: &u64); _5 = copy (*_9); _3 = Ne(move _4, move _5); switchInt(move _3) -> [0: bb1, otherwise: bb3];
 bb1: _7 = &RecordedProposal.block_hash; _10 = no_retag copy (_1.1: &types::Hash32); _6 = <Hash32 as PartialEq>::ne(move _7, copy _10) => bb2;
@@ -536,18 +559,18 @@ bb3: _0 = const true; goto -> bb5;
 bb4: _8 = &RecordedProposal.justify; _11 = no_retag copy (_1.2: &@Option<message::TimeoutCert>); _0 = <@Option<TimeoutCert> as PartialEq>::ne(move _8, copy _11) => bb5;
 bb5: return;""",
     'send': """()
-bb0: _153 = const false; _152 = const false; _151 = const false; _148 = const false; _150 = const false; _149 = const false; _153 = const true; _152 = const true; _7 = &Core.safety; _6 = @Option::<SafetyRecord>::as_ref(move _7) => bb1;
+bb0: _156 = const false; _155 = const false; _154 = const false; _153 = const false; _150 = const false; _152 = const false; _151 = const false; _156 = const true; _155 = const true; _7 = &Core.safety; _6 = @Option::<SafetyRecord>::as_ref(move _7) => bb1;
 bb1: _5 = @Option::<&SafetyRecord>::and_then::<Qc, {closure send_proposal::{closure#0}}>(move _6, const ZeroSized: {closure send_proposal::{closure#0}}) => bb2;
-bb2: _151 = const true; _9 = &_3; _142 = no_retag copy Core.crypto; _154 = copy (_142.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _10 = &(*_154); _8 = AvailableBody::hash(move _9, copy _10) => bb3;
-bb3: _143 = no_retag copy Core.crypto; _155 = copy (_143.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _12 = &(*_155); _14 = &_4; _13 = @Option::<TimeoutCert>::as_ref(move _14) => bb4;
+bb2: _154 = const true; _9 = &_3; _144 = no_retag copy Core.crypto; _157 = copy (_144.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _10 = &(*_157); _8 = AvailableBody::hash(move _9, copy _10) => bb3;
+bb3: _145 = no_retag copy Core.crypto; _158 = copy (_145.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _12 = &(*_158); _14 = &_4; _13 = @Option::<TimeoutCert>::as_ref(move _14) => bb4;
 bb4: _16 = &_5; _15 = @Option::<Qc>::as_ref(move _16) => bb5;
 bb5: _11 = att_digest(copy _12, move _13, move _15) => bb6;
-bb6: _18 = &Core.instance; _144 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _156 = copy (_144.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _169 = copy _156 as *const () (PtrToPtr); _170 = copy _169 as usize (Transmute); _171 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _172 = BitAnd(copy _170, copy _171); _173 = Eq(copy _172, const 0_usize); assert(copy _173, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _170) success bb93;
+bb6: _18 = &Core.instance; _146 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _159 = copy (_146.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _172 = copy _159 as *const () (PtrToPtr); _173 = copy _172 as usize (Transmute); _174 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _175 = BitAnd(copy _173, copy _174); _176 = Eq(copy _175, const 0_usize); assert(copy _176, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _173) success bb99;
 bb7: _27 = &Core.safety; _26 = @Option::<SafetyRecord>::as_ref(move _27) => bb8;
 bb8: _29 = &Core.view; _30 = &_8; _31 = &_4; _28 = {closure send_proposal::{closure#1}} { self: move _29, bh: move _30, justify: move _31 }; _25 = @Option::<&SafetyRecord>::filter::<{closure send_proposal::{closure#1}}>(move _26, move _28) => bb9;
-bb9: _24 = @Option::<&SafetyRecord>::and_then::<Signature, {closure send_proposal::{closure#2}}>(move _25, const ZeroSized: {closure send_proposal::{closure#2}}) => bb10;
-bb10: _33 = discriminant(_24); switchInt(move _33) -> [1: bb11, 0: bb12, otherwise: bb97];
-bb11: _34 = copy ((_24 as Some).0: types::Signature); _32 = copy _34; goto -> bb48;
+bb9: _24 = @Option::<&SafetyRecord>::and_then::<IndividualWire, {closure send_proposal::{closure#2}}>(move _25, const ZeroSized: {closure send_proposal::{closure#2}}) => bb10;
+bb10: _33 = discriminant(_24); switchInt(move _33) -> [1: bb11, 0: bb12, otherwise: bb103];
+bb11: _34 = move ((_24 as Some).0: types::signatures::IndividualWire); _153 = const true; _32 = move _34; goto -> bb51;
 bb12: _39 = &(*_1); _38 = proposal::<impl Core>::certified_results(move _39, copy _8) => bb13;
 bb13: _37 = &_38; _36 = @Vec::<Hash32>::is_empty(move _37) => bb14;
 bb14: switchInt(move _36) -> [0: bb16, otherwise: bb15];
@@ -556,14 +579,14 @@ bb16: drop(_38) => bb17;
 bb17: _35 = const true; goto -> bb21;
 bb18: _42 = &_4; _41 = @Option::<TimeoutCert>::as_ref(move _42) => bb19;
 bb19: _40 = @Option::<&TimeoutCert>::and_then::<&Qc, {closure send_proposal::{closure#3}}>(move _41, const ZeroSized: {closure send_proposal::{closure#3}}) => bb20;
-bb20: _44 = &Core.instance; _45 = &Core.height; _145 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _157 = copy (_145.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _164 = copy _157 as *const () (PtrToPtr); _165 = copy _164 as usize (Transmute); _166 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _167 = BitAnd(copy _165, copy _166); _168 = Eq(copy _167, const 0_usize); assert(copy _168, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _165) success bb92;
+bb20: _44 = &Core.instance; _45 = &Core.height; _147 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _160 = copy (_147.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _167 = copy _160 as *const () (PtrToPtr); _168 = copy _167 as usize (Transmute); _169 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _170 = BitAnd(copy _168, copy _169); _171 = Eq(copy _170, const 0_usize); assert(copy _171, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _168) success bb98;
 bb21: _49 = copy _35; switchInt(move _49) -> [0: bb24, otherwise: bb22];
 bb22: _50 = copy Me.slot; _51 = SigningKind::Proposal; _52 = copy Core.height; _53 = copy Core.view; _55 = &_17; _54 = <@Vec<u8> as Deref>::deref(copy _55) => bb23;
-bb23: _48 = Core::sign(copy _1, move _50, move _51, move _52, move _53, copy _54) => bb98;
+bb23: _48 = Core::sign(copy _1, move _50, move _51, move _52, move _53, copy _54) => bb104;
 bb24: _58 = &Core.proposal_admission; _57 = @Option::<(Hash32, ProposalAdmission)>::as_ref(move _58) => bb25;
 bb25: _60 = &_8; _59 = {closure send_proposal::{closure#5}} { bh: move _60 }; _56 = @Option::<&(Hash32, ProposalAdmission)>::filter::<{closure send_proposal::{closure#5}}>(move _57, move _59) => bb26;
-bb26: _61 = discriminant(_56); switchInt(move _61) -> [1: bb27, 0: bb38, otherwise: bb97];
-bb27: _146 = no_retag copy ((_56 as Some).0: &(types::Hash32, proposal_admission::ProposalAdmission)); _62 = &((*_146).1: proposal_admission::ProposalAdmission); _64 = copy Core.instance; _147 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _158 = copy (_147.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _159 = copy _158 as *const () (PtrToPtr); _160 = copy _159 as usize (Transmute); _161 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _162 = BitAnd(copy _160, copy _161); _163 = Eq(copy _162, const 0_usize); assert(copy _163, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _160) success bb91;
+bb26: _61 = discriminant(_56); switchInt(move _61) -> [1: bb27, 0: bb38, otherwise: bb103];
+bb27: _148 = no_retag copy ((_56 as Some).0: &(types::Hash32, proposal_admission::ProposalAdmission)); _62 = &((*_148).1: proposal_admission::ProposalAdmission); _64 = copy Core.instance; _149 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _161 = copy (_149.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _162 = copy _161 as *const () (PtrToPtr); _163 = copy _162 as usize (Transmute); _164 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _165 = BitAnd(copy _163, copy _164); _166 = Eq(copy _165, const 0_usize); assert(copy _166, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _163) success bb97;
 bb28: _68 = copy ((*_69).6: types::Hash32); _73 = &_3; _72 = AvailableBody::header(move _73) => bb29;
 bb29: _71 = copy ((*_72).4: types::Hash32); _76 = &_3; _75 = AvailableBody::header(move _76) => bb30;
 bb30: _74 = copy ((*_75).5: types::Hash32); _79 = &_3; _78 = AvailableBody::payload(move _79) => bb31;
@@ -571,53 +594,55 @@ bb31: _77 = <ByteSequence<SharedBytes<PayloadDomain>> as Clone>::clone(copy _78)
 bb32: _63 = ProposalSigningRequest { instance: move _64, epoch: move _65, height: move _66, view: move _67, block_hash: copy _8, payload_hash: move _68, parent_hash: move _71, parent_result: move _74, attachments_digest: copy _11, certified: const false, payload: move _77 }; _84 = &Core.keys; _83 = <@Vec<machine::LocalKey> as Deref>::deref(move _84) => bb33;
 bb33: _85 = copy Me.slot; _82 = core::slice::<impl [machine::LocalKey]>::get::<usize>(copy _83, move _85) => bb34;
 bb34: _81 = @Option::<&machine::LocalKey>::and_then::<&Arc<dyn Signer>, {closure send_proposal::{closure#6}}>(move _82, const ZeroSized: {closure send_proposal::{closure#6}}) => bb35;
-bb35: _87 = &_63; _86 = {closure send_proposal::{closure#7}} { request: move _87, admission: copy _62 }; _80 = @Option::<&Arc<dyn Signer>>::map::<std::result::Result<Signature, SigningError>, {closure send_proposal::{closure#7}}>(move _81, move _86) => bb36;
-bb36: _88 = {closure send_proposal::{closure#8}} { self: copy _1 }; _48 = @Option::<std::result::Result<Signature, SigningError>>::and_then::<Signature, {closure send_proposal::{closure#8}}>(copy _80, move _88) => bb37;
+bb35: _87 = &_63; _86 = {closure send_proposal::{closure#7}} { request: move _87, admission: copy _62 }; _80 = @Option::<&Arc<dyn Signer>>::map::<std::result::Result<IndividualWire, SigningError>, {closure send_proposal::{closure#7}}>(move _81, move _86) => bb36;
+bb36: _88 = {closure send_proposal::{closure#8}} { self: copy _1 }; _48 = @Option::<std::result::Result<IndividualWire, SigningError>>::and_then::<IndividualWire, {closure send_proposal::{closure#8}}>(copy _80, move _88) => bb37;
 bb37: drop(_63) => bb41;
 bb38: _91 = &_3; _90 = <AvailableBody as Clone>::clone(move _91) => bb39;
 bb39: _89 = propose::<impl Core>::request_proposal_admission(copy _1, copy _8, move _90) => bb40;
-bb40: _48 = @Option::<Signature>::None; goto -> bb41;
-bb41: _94 = discriminant(_48); switchInt(move _94) -> [1: bb43, 0: bb42, otherwise: bb97];
-bb42: _92 = @Option::<Hash32>::Some(copy _8); Core.resend_recorded = move _92; drop(_17) => bb69;
-bb43: _93 = copy ((_48 as Some).0: types::Signature); _96 = &mut Core.safety; _95 = @Option::<SafetyRecord>::as_mut(move _96) => bb44;
-bb44: _97 = discriminant(_95); switchInt(move _97) -> [1: bb45, 0: bb46, otherwise: bb97];
-bb45: _98 = move ((_95 as Some).0: &mut safety::SafetyRecord); _99 = @Option::<Signature>::Some(copy _93); SafetyRecord.proposal_signature = move _99; goto -> bb46;
-bb46: _100 = Core::persist(copy _1) => bb47;
-bb47: _32 = copy _93; goto -> bb48;
-bb48: _101 = @Option::<ProposalRecovery>::None; Core.proposal_recovery = move _101; _102 = @Option::<(Hash32, ProposalAdmission)>::None; drop(Core.proposal_admission) => bb49;
-bb49: Core.proposal_admission = move _102; _103 = @Option::<Hash32>::None; Core.resend_recorded = move _103; _105 = copy Core.instance; _106 = copy Core.height; _107 = copy Core.view; _110 = &_3; _109 = AvailableBody::header(move _110) => bb51;
-bb51: _108 = <BlockHeader as Clone>::clone(copy _109) => bb52;
-bb52: _152 = const false; _111 = move _4; _151 = const false; _112 = move _5; _113 = copy _32; _148 = const true; _104 = Proposal { instance: move _105, height: move _106, view: move _107, header: move _108, justify: move _111, parent_qc: move _112, sig: move _113 }; _115 = &(*_1); _114 = Core::recipients(move _115, const true) => bb53;
-bb53: _150 = const true; _118 = &_114; _117 = <@Vec<PublicKey> as Clone>::clone(move _118) => bb54;
-bb54: _149 = const true; _123 = &_104; _122 = <Proposal as Clone>::clone(move _123) => bb55;
-bb55: _126 = &_3; _125 = AvailableBody::availability(move _126) => bb56;
-bb56: _124 = <ByteSequence<SharedBytes<AvailabilityDomain>> as Clone>::clone(copy _125) => bb57;
-bb57: _121 = ProposalMessage { proposal: move _122, availability: move _124 }; _120 = Box::<ProposalMessage>::new(move _121) => bb58;
-bb58: _119 = WireMessage::Proposal(move _120); _149 = const false; _116 = Core::broadcast(copy _1, move _117, move _119) => bb59;
-bb59: _149 = const false; _128 = &mut Core.out; _150 = const false; _130 = move _114; _153 = const false; _131 = move _3; _129 = Action::DisseminatePayload { peers: move _130, body: move _131 }; _127 = @Vec::<Action>::push(move _128, move _129) => bb60;
-bb60: _134 = &_104; _133 = <Proposal as Clone>::clone(move _134) => bb61;
-bb61: _132 = @Option::<Proposal>::Some(move _133); drop((Core.mine.0: @Option<message::Proposal>)) => bb62;
-bb62: (Core.mine.0: @Option<message::Proposal>) = move _132; _136 = copy Core.now; _135 = @Option::<u64>::Some(move _136); Core.proposal_sent_at = move _135; _138 = &Core.proposal; _137 = @Option::<Held>::@heldOp(move _138) => bb64;
-bb64: switchInt(move _137) -> [0: bb66, otherwise: bb65];
-bb65: _140 = @Option::<&PublicKey>::None; _148 = const false; _141 = move _104; _139 = proposal::<impl Core>::accept_proposal(copy _1, move _140, move _141, copy _8, copy _11) => bb99;
-bb66: _150 = const false; switchInt(copy _148) -> [0: bb67, otherwise: bb79];
-bb67: _148 = const false; drop(_17) => bb68;
-bb68: _151 = const false; goto -> bb72;
-bb69: drop(_5) => bb70;
-bb70: _151 = const false; drop(_4) => bb71;
-bb71: drop(_3) => bb72;
-bb72: return;
-bb79: drop(_104) => bb67;
-bb91: _184 = copy _158 as *const () (PtrToPtr); _185 = copy _184 as usize (Transmute); _186 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _187 = Eq(copy _185, const 0_usize); _188 = BitAnd(copy _187, copy _186); _189 = Not(copy _188); assert(copy _189, "null pointer dereference occurred") success bb96;
-bb92: _179 = copy _157 as *const () (PtrToPtr); _180 = copy _179 as usize (Transmute); _181 = Eq(copy _180, const 0_usize); _182 = BitAnd(copy _181, const true); _183 = Not(copy _182); assert(copy _183, "null reference produced") success bb95;
-bb93: _174 = copy _156 as *const () (PtrToPtr); _175 = copy _174 as usize (Transmute); _176 = Eq(copy _175, const 0_usize); _177 = BitAnd(copy _176, const true); _178 = Not(copy _177); assert(copy _178, "null reference produced") success bb94;
-bb94: _19 = &((*_156).1: types::EpochId); _20 = copy Core.height; _21 = copy Core.view; _22 = &_8; _23 = &_11; _17 = prop_preimage(copy _18, copy _19, move _20, move _21, copy _22, copy _23) => bb7;
-bb95: _46 = &((*_157).1: types::EpochId); _47 = &_8; _43 = {closure send_proposal::{closure#4}} { self: move _44, bh: move _45 }; _35 = @Option::<&Qc>::is_some_and::<{closure send_proposal::{closure#4}}>(move _40, move _43) => bb100;
-bb96: _65 = copy ((*_158).1: types::EpochId); _66 = copy Core.height; _67 = copy Core.view; _70 = &_3; _69 = AvailableBody::header(move _70) => bb28;
-bb97: unreachable;
-bb98: goto -> bb41;
-bb99: goto -> bb66;
-bb100: goto -> bb21;""",
+bb40: _48 = @Option::<IndividualWire>::None; goto -> bb41;
+bb41: _94 = discriminant(_48); switchInt(move _94) -> [1: bb43, 0: bb42, otherwise: bb103];
+bb42: _92 = @Option::<Hash32>::Some(copy _8); Core.resend_recorded = move _92; _153 = const false; drop(_17) => bb72;
+bb43: _93 = move ((_48 as Some).0: types::signatures::IndividualWire); _96 = &mut Core.safety; _95 = @Option::<SafetyRecord>::as_mut(move _96) => bb44;
+bb44: _97 = discriminant(_95); switchInt(move _97) -> [1: bb45, 0: bb49, otherwise: bb103];
+bb45: _98 = move ((_95 as Some).0: &mut safety::SafetyRecord); _101 = &_93; _100 = <IndividualWire as Clone>::clone(move _101) => bb46;
+bb46: _99 = @Option::<IndividualWire>::Some(move _100); drop(SafetyRecord.proposal_signature) => bb47;
+bb47: SafetyRecord.proposal_signature = move _99; goto -> bb49;
+bb49: _102 = Core::persist(copy _1) => bb50;
+bb50: _153 = const true; _32 = move _93; goto -> bb51;
+bb51: _103 = @Option::<ProposalRecovery>::None; Core.proposal_recovery = move _103; _104 = @Option::<(Hash32, ProposalAdmission)>::None; drop(Core.proposal_admission) => bb52;
+bb52: Core.proposal_admission = move _104; _105 = @Option::<Hash32>::None; Core.resend_recorded = move _105; _107 = copy Core.instance; _108 = copy Core.height; _109 = copy Core.view; _112 = &_3; _111 = AvailableBody::header(move _112) => bb54;
+bb54: _110 = <BlockHeader as Clone>::clone(copy _111) => bb55;
+bb55: _155 = const false; _113 = move _4; _154 = const false; _114 = move _5; _153 = const false; _115 = move _32; _150 = const true; _106 = message::Proposal { instance: move _107, height: move _108, view: move _109, header: move _110, justify: move _113, parent_qc: move _114, sig: move _115 }; _117 = &(*_1); _116 = Core::recipients(move _117, const true) => bb56;
+bb56: _152 = const true; _120 = &_116; _119 = <@Vec<types::PublicKey> as Clone>::clone(move _120) => bb57;
+bb57: _151 = const true; _125 = &_106; _124 = <message::Proposal as Clone>::clone(move _125) => bb58;
+bb58: _128 = &_3; _127 = AvailableBody::availability(move _128) => bb59;
+bb59: _126 = <ByteSequence<SharedBytes<AvailabilityDomain>> as Clone>::clone(copy _127) => bb60;
+bb60: _123 = ProposalMessage { proposal: move _124, availability: move _126 }; _122 = Box::<ProposalMessage>::new(move _123) => bb61;
+bb61: _121 = WireMessage::Proposal(move _122); _151 = const false; _118 = Core::broadcast(copy _1, move _119, move _121) => bb62;
+bb62: _151 = const false; _130 = &mut Core.out; _152 = const false; _132 = move _116; _156 = const false; _133 = move _3; _131 = Action::DisseminatePayload { peers: move _132, body: move _133 }; _129 = @Vec::<Action>::push(move _130, move _131) => bb63;
+bb63: _136 = &_106; _135 = <message::Proposal as Clone>::clone(move _136) => bb64;
+bb64: _134 = @Option::<message::Proposal>::Some(move _135); drop((Core.mine.0: @Option<message::Proposal>)) => bb65;
+bb65: (Core.mine.0: @Option<message::Proposal>) = move _134; _138 = copy Core.now; _137 = @Option::<u64>::Some(move _138); Core.proposal_sent_at = move _137; _140 = &Core.proposal; _139 = @Option::<Held>::@heldOp(move _140) => bb67;
+bb67: switchInt(move _139) -> [0: bb69, otherwise: bb68];
+bb68: _142 = @Option::<&types::PublicKey>::None; _150 = const false; _143 = move _106; _141 = proposal::<impl Core>::accept_proposal(copy _1, move _142, move _143, copy _8, copy _11) => bb105;
+bb69: _152 = const false; switchInt(copy _150) -> [0: bb70, otherwise: bb83];
+bb70: _150 = const false; _153 = const false; drop(_17) => bb71;
+bb71: _154 = const false; goto -> bb75;
+bb72: drop(_5) => bb73;
+bb73: _154 = const false; drop(_4) => bb74;
+bb74: drop(_3) => bb75;
+bb75: return;
+bb83: drop(_106) => bb70;
+bb97: _187 = copy _161 as *const () (PtrToPtr); _188 = copy _187 as usize (Transmute); _189 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _190 = Eq(copy _188, const 0_usize); _191 = BitAnd(copy _190, copy _189); _192 = Not(copy _191); assert(copy _192, "null pointer dereference occurred") success bb102;
+bb98: _182 = copy _160 as *const () (PtrToPtr); _183 = copy _182 as usize (Transmute); _184 = Eq(copy _183, const 0_usize); _185 = BitAnd(copy _184, const true); _186 = Not(copy _185); assert(copy _186, "null reference produced") success bb101;
+bb99: _177 = copy _159 as *const () (PtrToPtr); _178 = copy _177 as usize (Transmute); _179 = Eq(copy _178, const 0_usize); _180 = BitAnd(copy _179, const true); _181 = Not(copy _180); assert(copy _181, "null reference produced") success bb100;
+bb100: _19 = &((*_159).1: types::EpochId); _20 = copy Core.height; _21 = copy Core.view; _22 = &_8; _23 = &_11; _17 = prop_preimage(copy _18, copy _19, move _20, move _21, copy _22, copy _23) => bb7;
+bb101: _46 = &((*_160).1: types::EpochId); _47 = &_8; _43 = {closure send_proposal::{closure#4}} { self: move _44, bh: move _45 }; _35 = @Option::<&Qc>::is_some_and::<{closure send_proposal::{closure#4}}>(move _40, move _43) => bb106;
+bb102: _65 = copy ((*_161).1: types::EpochId); _66 = copy Core.height; _67 = copy Core.view; _70 = &_3; _69 = AvailableBody::header(move _70) => bb28;
+bb103: unreachable;
+bb104: goto -> bb41;
+bb105: goto -> bb69;
+bb106: goto -> bb21;""",
     'sendParent': """@Option<Qc>
 bb0: _3 = &SafetyRecord.parent_commit_qc; _0 = <@Option<Qc> as Clone>::clone(move _3) => bb1;
 bb1: return;""",
@@ -632,8 +657,9 @@ bb2: switchInt(move _6) -> [0: bb4, otherwise: bb3];
 bb3: _8 = &RecordedProposal.justify; _11 = no_retag copy (_1.2: &@Option<message::TimeoutCert>); _0 = <@Option<TimeoutCert> as PartialEq>::eq(move _8, copy _11) => bb5;
 bb4: _0 = const false; goto -> bb5;
 bb5: return;""",
-    'sendSignature': """@Option<Signature>
-bb0: _0 = copy SafetyRecord.proposal_signature; return;""",
+    'sendSignature': """@Option<IndividualWire>
+bb0: _3 = &SafetyRecord.proposal_signature; _0 = <@Option<IndividualWire> as Clone>::clone(move _3) => bb1;
+bb1: return;""",
     'sendHigh': """@Option<&Qc>
 bb0: _3 = &TimeoutCert.high_pqc; _0 = @Option::<Qc>::as_ref(move _3) => bb1;
 bb1: return;""",
@@ -654,11 +680,11 @@ bb1: return;""",
     'sendSigner': """@Option<&Arc<dyn Signer>>
 bb0: _3 = &((*_2).1: @Option<std::sync::Arc<dyn crypto::Signer>>); _0 = @Option::<Arc<dyn Signer>>::as_ref(move _3) => bb1;
 bb1: return;""",
-    'sendSign': """std::result::Result<Signature, SigningError>
+    'sendSign': """std::result::Result<IndividualWire, SigningError>
 bb0: _3 = <Arc<dyn Signer> as Deref>::deref(copy _2) => bb1;
 bb1: _4 = no_retag copy (_1.0: &proposal_admission::ProposalSigningRequest); _5 = no_retag copy (_1.1: &proposal_admission::ProposalAdmission); _0 = <dyn Signer as Signer>::sign_proposal(copy _3, copy _4, copy _5) => bb2;
 bb2: return;""",
-    'sendOutcome': """@Option<Signature>
+    'sendOutcome': """@Option<IndividualWire>
 bb0: _6 = no_retag copy (_1.0: &mut machine::Core); _3 = SigningKind::Proposal; _7 = no_retag copy (_1.0: &mut machine::Core); _4 = copy Core.height; _8 = no_retag copy (_1.0: &mut machine::Core); _5 = copy Core.view; _0 = Core::signing_outcome(copy _6, move _3, move _4, move _5, copy _2) => bb1;
 bb1: return;""",
     'resend': """()

@@ -1000,6 +1000,20 @@ fn result_of_preimage_bounds_and_unparseable_header_return_none() {
         let label = text_of(row, "label");
         let preimage = row_preimage(row, all);
         let result = result_of_preimage(&preimage);
+        // The external SCCP V1 maximum is enforced by iroha_sccp. Its first
+        // oversized vector is within the native PQ budget and must hash normally.
+        if preimage.len() == 65_537 {
+            assert!(field(row, "r").is_null());
+            let (header, body) = preimage.split_at(X_LEN);
+            assert_eq!(
+                result,
+                Some(outer_result(
+                    &SccpFinalityHeaderV1::parse(header).unwrap(),
+                    &body_digest(body)
+                ))
+            );
+            continue;
+        }
         if field(row, "r").is_null() {
             assert_eq!(result, None, "{label}");
             none += 1;
@@ -1019,7 +1033,7 @@ fn result_of_preimage_bounds_and_unparseable_header_return_none() {
     }
     assert!(some > 0 && none > 0);
 
-    // The bounds, directly: 222 ≤ len ≤ 65 536 and a header that parses.
+    // The bounds, directly: 222 ≤ len ≤ 524 288 and a header that parses.
     let x = header(&non_rotation_example());
     let with_body = |body_len: usize| {
         let mut preimage = x.as_bytes().to_vec();
@@ -1065,8 +1079,8 @@ fn result_of_preimage_bounds_and_unparseable_header_return_none() {
 
 #[test]
 fn max_result_body_bytes_is_preimage_bound_minus_header() {
-    assert_eq!(MAX_RESULT_PREIMAGE_BYTES, 65_536);
-    assert_eq!(MAX_RESULT_BODY_BYTES, 65_315);
+    assert_eq!(MAX_RESULT_PREIMAGE_BYTES, 524_288);
+    assert_eq!(MAX_RESULT_BODY_BYTES, 524_067);
     assert_eq!(X_LEN + MAX_RESULT_BODY_BYTES, MAX_RESULT_PREIMAGE_BYTES);
     // The reader applies the same bound before it looks at the body.
     let x = header(&non_rotation_example());

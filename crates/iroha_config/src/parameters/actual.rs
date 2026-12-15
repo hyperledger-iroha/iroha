@@ -305,7 +305,7 @@ impl_default!(Lifecycle => {
 /// Owner-only secret file with a fixed name under `<data_dir>/secrets/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeSecretFile {
-    /// Validator BLS private key.
+    /// Validator consensus private key.
     Validator,
     /// `SoraNet` transport Ed25519 private key.
     Transport,
@@ -6702,8 +6702,8 @@ pub struct TrustedPeers {
     pub myself: Peer,
     /// Other trusted peers.
     pub others: UniqueVec<Peer>,
-    /// Proof-of-Possession (`PoP`) for validator BLS keys, keyed by public key.
-    /// Only BLS trusted peers with explicit valid entries form the validator
+    /// Proofs of possession for ML-DSA-65 or BLS-normal validator keys.
+    /// Only trusted peers with explicit valid entries form the validator
     /// roster. An empty map yields no validators, and entries cannot introduce
     /// peers outside the trusted-peer set.
     pub pops: std::collections::BTreeMap<PublicKey, Vec<u8>>,

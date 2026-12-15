@@ -4520,16 +4520,19 @@ pub(crate) mod valid {
             }
             Ok(())
         }
-        fn is_bls_normal_public_key(public_key: &PublicKey) -> bool {
-            crate::crypto_util::is_bls_normal_public_key(public_key)
+        fn is_consensus_public_key(public_key: &PublicKey) -> bool {
+            matches!(
+                public_key.try_algorithm(),
+                Ok(iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa)
+            )
         }
         fn verify_leader_signature(
             block: &SignedBlock,
             topology: &Topology,
         ) -> Result<(), SignatureVerificationError> {
             use SignatureVerificationError::{LeaderMissing, UnknownSignature};
-            // Enforce BLS-normal for leader
-            if !Self::is_bls_normal_public_key(topology.leader().public_key()) {
+            // Enforce the validator signing suite for leader
+            if !Self::is_consensus_public_key(topology.leader().public_key()) {
                 return Err(LeaderMissing);
             }
             let Some(signature) = topology
@@ -4548,7 +4551,7 @@ pub(crate) mod valid {
             block: &SignedBlock,
             topology: &Topology,
         ) -> Result<(), SignatureVerificationError> {
-            // Enforce BLS-normal for validator roles in Set A + Set B (including proxy tail).
+            // Enforce the validator signing suite for validator roles in Set A + Set B (including proxy tail).
             let valid_roles: &[Role] =
                 &[Role::ValidatingPeer, Role::SetBValidator, Role::ProxyTail];
             topology
@@ -4559,7 +4562,10 @@ pub(crate) mod valid {
                         usize::try_from(signature.index()).map_err(|_err| UnknownSignatory)?;
                     let signatory: &PeerId =
                         topology.as_ref().get(signatory).ok_or(UnknownSignatory)?;
-                    if !Self::is_bls_normal_public_key(signatory.public_key()) {
+                    if !Self::is_consensus_public_key(signatory.public_key())
+                        || signatory.public_key().try_algorithm().ok()
+                            != topology.leader().public_key().try_algorithm().ok()
+                    {
                         return Err(UnknownSignature);
                     }
                     signature
@@ -4633,7 +4639,10 @@ pub(crate) mod valid {
                 let role = topology.role(peer);
                 match role {
                     Role::Leader | Role::ValidatingPeer | Role::ProxyTail | Role::SetBValidator => {
-                        if !Self::is_bls_normal_public_key(peer.public_key()) {
+                        if !Self::is_consensus_public_key(peer.public_key())
+                            || peer.public_key().try_algorithm().ok()
+                                != topology.leader().public_key().try_algorithm().ok()
+                        {
                             return Err(SignatureVerificationError::UnknownSignature);
                         }
                         signature
@@ -4666,12 +4675,28 @@ pub(crate) mod valid {
                 let role = topology.role(peer);
                 match role {
                     Role::Leader | Role::ValidatingPeer | Role::ProxyTail | Role::SetBValidator => {
-                        if !Self::is_bls_normal_public_key(peer.public_key()) {
+                        if !Self::is_consensus_public_key(peer.public_key()) {
                             return Err(SignatureVerificationError::UnknownSignature);
                         }
                         let pop = pops
                             .get(peer.public_key())
                             .ok_or(SignatureVerificationError::MissingPop)?;
+                        if peer.public_key().try_algorithm().ok()
+                            != topology.leader().public_key().try_algorithm().ok()
+                        {
+                            return Err(SignatureVerificationError::UnknownSignature);
+                        }
+                        if peer.public_key().try_algorithm().ok()
+                            == Some(iroha_crypto::Algorithm::MlDsa)
+                        {
+                            iroha_crypto::consensus_pop_verify(peer.public_key(), pop)
+                                .map_err(|_| SignatureVerificationError::UnknownSignature)?;
+                            signature
+                                .signature()
+                                .verify_hash(peer.public_key(), hash)
+                                .map_err(|_| SignatureVerificationError::UnknownSignature)?;
+                            continue;
+                        }
                         let signature_payload = signature.signature().payload();
                         iroha_crypto::Signature::try_from_bytes(signature_payload)
                             .map_err(|_| SignatureVerificationError::UnknownSignature)?;
@@ -4760,7 +4785,7 @@ pub(crate) mod valid {
                 if !record.is_live_at(height, overlap_grace_blocks, expiry_grace_blocks) {
                     continue;
                 }
-                if Self::is_bls_normal_public_key(&record.public_key) {
+                if Self::is_consensus_public_key(&record.public_key) {
                     let Some(pop) = record.pop.as_ref() else {
                         return Err(SignatureVerificationError::MissingPop);
                     };
@@ -5515,7 +5540,7 @@ pub(crate) mod valid {
                 drop(state_block);
                 return WithEvents::new(Err((Box::new(block), Box::new(error))));
             }
-            if let Some(initial) = state_block.genesis_child_runtime.as_ref()
+            if let Some(initial) = state_block.genesis_runtime_foundation.as_ref()
                 && let Err(error) = initial.require_unchanged(&state_block)
             {
                 drop(state_block);
@@ -5901,7 +5926,7 @@ pub(crate) mod valid {
                 }
                 if !skip_block_signatures {
                     Self::verify_leader_signature(block, topology)?;
-                    // Enforce BLS-normal for validator signatures (Set A + Set B).
+                    // Enforce the validator signing suite for validator signatures (Set A + Set B).
                     Self::verify_validator_signatures(block, topology)?;
                     Self::verify_no_undefined_signatures(block, topology)?;
                     Self::verify_unique_signers(block)?;
@@ -8677,8 +8702,8 @@ pub(crate) mod valid {
         fn bls_normal_public_key_check_uses_checked_algorithm_access() {
             let bls_key = checked_seeded_keypair(b"checked-bls-key", Algorithm::BlsNormal);
             let ed25519_key = checked_seeded_keypair(b"checked-ed25519-key", Algorithm::Ed25519);
-            assert!(ValidBlock::is_bls_normal_public_key(bls_key.public_key()));
-            assert!(!ValidBlock::is_bls_normal_public_key(
+            assert!(ValidBlock::is_consensus_public_key(bls_key.public_key()));
+            assert!(!ValidBlock::is_consensus_public_key(
                 ed25519_key.public_key()
             ));
         }

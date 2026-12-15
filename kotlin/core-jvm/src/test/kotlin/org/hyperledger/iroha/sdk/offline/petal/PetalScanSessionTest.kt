@@ -252,12 +252,41 @@ class PetalScanSessionTest {
         val session = PetalScanSession()
         val outcome = session.push(finders, 0)
         assertEquals(PetalDecodeError.NO_ORIENTATION, outcome.error)
+        assertEquals(PetalScanPhase.SYNCHRONIZING, outcome.phase)
         assertEquals(1L, session.stats().located)
         assertEquals(0L, session.stats().readable)
         // a frame with no code at all is not "located"
         session.push(PetalLuma(320, 240), 100)
         assertEquals(1L, session.stats().located)
         assertEquals(2L, session.stats().frames)
+    }
+
+    @Test
+    fun scanFeedbackFollowsRankAndResetsTimersOnStreamChange() {
+        val first = PetalStreamEncoder(payload(4000), 1)
+        val next = PetalStreamEncoder(payload(5000), 2)
+        val limits = PetalScanLimits(absoluteTimeoutMillis = 2_000)
+        val session = PetalScanSession(limits)
+        val blank = PetalLuma(320, 240)
+        val image = square(first, 1).toLuma()
+        assertEquals(PetalScanPhase.SEARCHING, session.push(blank, 0).phase)
+        val lock = session.push(image, 10)
+        assertEquals(PetalScanPhase.RECEIVING, lock.phase)
+        assertEquals(first.meta.sourceAtoms, lock.progress.sourceAtoms)
+        assertEquals(PetalScanPhase.RECEIVING, session.push(image, 1_509).phase)
+        val stalled = session.push(image, 1_510)
+        assertEquals(PetalScanPhase.STALLED, stalled.phase)
+        assertTrue(stalled.phase.guidance.contains("angle"))
+        assertEquals(PetalScanPhase.RECEIVING, session.push(square(first, 2).toLuma(), 1_550).phase)
+        session.push(square(next, 0).toLuma(), 1_600)
+        val switched = session.push(square(next, 1).toLuma(), 1_650)
+        assertEquals(next.meta, switched.progress.meta)
+        assertEquals(PetalScanPhase.RECEIVING, session.push(blank, 3_149).phase)
+        assertEquals(PetalScanPhase.STALLED, session.push(blank, 3_150).phase)
+        session.reset()
+        val small = PetalStreamEncoder(payload(100), 3)
+        assertEquals(PetalScanPhase.COMPLETE, session.push(square(small, 0).toLuma(), 3_200).phase)
+        assertEquals(PetalScanPhase.COMPLETE, session.push(blank, 4_800).phase)
     }
 
     @Test
@@ -301,12 +330,14 @@ class PetalScanSessionTest {
         val stats = session.stats()
         assertEquals(merged.length.toLong(), stats.mergedLanes)
         assertTrue(stats.merges >= 1)
-        // the merged atoms wait for the beacon, whose lane D the same camera reads
-        assertEquals(0L, session.progress().atomsReceived)
+        // Frame 5's merged field beacon locks the stream before lane D repeats it.
+        assertTrue(merged.contains('3'))
+        assertEquals(encoder.meta, session.progress().meta)
+        assertTrue(session.progress().atomsReceived >= 5L * merged.length - 1)
         val beacon = PetalCameraSimulator.capture(render(encoder, 4), config.copy(seed = 1205))
         session.push(beacon, 200)
         assertEquals(encoder.meta, session.progress().meta)
-        assertTrue(session.progress().atomsReceived >= 5L * merged.length)
+        assertTrue(session.progress().atomsReceived >= 5L * merged.length - 1)
     }
 
     /**
@@ -420,6 +451,8 @@ class PetalScanSessionTest {
             assertEquals("0123", session.turn(oldImage, oldFull))
             session.absorb(newPartial)
             session.absorb(newPartial)
+            assertEquals(old.meta, session.progress().meta, "a repeated counter is one sighting")
+            session.absorb(withoutFields(assertNotNull(PetalDecoder.decode(render(new, 4).toLuma()).frame)))
             assertEquals(new.meta, session.progress().meta)
             assertTrue(session.held.isEmpty())
             assertTrue(session.tried.isEmpty(), "a new stream forgets the turn lanes tried")
@@ -541,8 +574,9 @@ class PetalScanSessionTest {
         // still progressing, but the stream started more than 2 s ago
         val late = session.push(render(encoder, 2).toLuma(), 2_600)
         assertEquals(null, late.error)
-        assertTrue(late.progress.rank <= PetalStream.atomsInFrame(2), "rank restarted: ${late.progress.rank}")
-        assertNull(late.progress.meta, "frame 2 carries no beacon, so the stream identity is forgotten")
+        val fresh = PetalScanSession().push(render(encoder, 2).toLuma(), 2_600)
+        assertEquals(fresh.progress.rank, late.progress.rank)
+        assertEquals(encoder.meta, late.progress.meta, "frame 2 immediately reacquires the field beacon")
     }
 
     @Test

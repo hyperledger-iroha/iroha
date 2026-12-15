@@ -906,11 +906,9 @@ const PRE_MAGIC: &[u8; 4] = b"I2P2";
 const PRE_VERSION: u8 = 5;
 const SORANET_TRANSPORT_DELEGATION_CHALLENGE_BYTES: usize = 32;
 const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1_952;
-/// Exact first-release allocation ceiling for one complete V5 certificate and proof frame.
-///
-/// The current canonical V5 wire image is exactly 4,459 bytes without a channel binding and
-/// 4,525 bytes with one. The latter is the admitted transport shape and defines the ceiling.
-const MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES: usize = 4_525;
+/// Bounded V5 delegation with an ML-DSA-65 validator identity, full certificate
+/// signature, independent online key, channel binding and canonical framing.
+const MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES: usize = 12 * 1024;
 const SORANET_TRANSPORT_CERTIFICATE_SIGNATURE_DOMAIN: &[u8] =
     b"iroha:p2p:soranet-transport-certificate:v5|";
 const SORANET_TRANSPORT_CERTIFICATE_DIGEST_DOMAIN: &[u8] =
@@ -950,7 +948,7 @@ struct SignedSoranetTransportDelegationV5 {
     certificate: SignedSoranetTransportCertificateV5,
     proof: SignedSoranetTransportProofV5,
 }
-/// Process-lifetime BLS authorization and dual online-authentication signer.
+/// Process-lifetime validator authorization and dual online-authentication signer.
 #[derive(Debug)]
 pub(crate) struct LocalSoranetTransportCertificateV5 {
     signed_certificate: SignedSoranetTransportCertificateV5,
@@ -1019,7 +1017,10 @@ pub(crate) fn create_soranet_transport_certificate_v5(
     network_id: &iroha_data_model::NetworkId,
 ) -> Result<Arc<LocalSoranetTransportCertificateV5>, crate::Error> {
     use crate::SoranetTransportDelegationError as DelegationError;
-    if node_key_pair.algorithm() != iroha_crypto::Algorithm::BlsNormal {
+    if !matches!(
+        node_key_pair.algorithm(),
+        iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+    ) {
         return Err(DelegationError::LocalNodeAlgorithmMismatch {
             found: node_key_pair.algorithm(),
         }
@@ -1031,7 +1032,9 @@ pub(crate) fn create_soranet_transport_certificate_v5(
         }
         .into());
     }
-    if relay_authentication_mldsa65_key_pair.algorithm() != iroha_crypto::Algorithm::MlDsa {
+    if relay_authentication_mldsa65_key_pair.public_key() == node_key_pair.public_key()
+        || relay_authentication_mldsa65_key_pair.algorithm() != iroha_crypto::Algorithm::MlDsa
+    {
         return Err(Error::HandshakeSoranet(format!(
             "local SoraNet online-authentication identity must be ML-DSA-65, found {:?}",
             relay_authentication_mldsa65_key_pair.algorithm()
@@ -1218,7 +1221,10 @@ fn verify_soranet_transport_delegation_v5(
         .public_key()
         .try_algorithm()
         .map_err(|error| DelegationError::NonCanonicalEncoding(error.to_string()))?;
-    if node_algorithm != iroha_crypto::Algorithm::BlsNormal {
+    if !matches!(
+        node_algorithm,
+        iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+    ) {
         return Err(DelegationError::NodeAlgorithmMismatch {
             found: node_algorithm,
         }
@@ -1267,7 +1273,12 @@ fn verify_soranet_transport_delegation_v5(
             relay_authentication_public_key.len()
         )));
     }
-    let expected_signature_len = iroha_crypto::Algorithm::BlsNormal.signature_payload_len();
+    if expected_peer_id.public_key().to_bytes().1 == relay_authentication_public_key {
+        return Err(Error::HandshakeSoranet(
+            "online authentication must use a separate key".into(),
+        ));
+    }
+    let expected_signature_len = node_algorithm.signature_payload_len();
     if signed.certificate.node_signature.len() != expected_signature_len {
         return Err(DelegationError::NodeSignatureLength {
             expected: expected_signature_len,
@@ -7104,7 +7115,7 @@ mod state {
             if let Err(e) = write_server_pre_handshake_header(&mut connection.write).await {
                 return Err(crate::Error::from(e));
             }
-            // The process-lifetime BLS certificate is cached at Network
+            // The process-lifetime validator certificate is cached at Network
             // startup. An unauthenticated connection therefore triggers only a
             // cheap Ed25519 proof over its nonce and exact transport binding.
             let local_transport_delegation = sign_soranet_transport_delegation_v5(
@@ -7291,7 +7302,10 @@ mod state {
             let write_half = &mut connection.write;
             let our_addr = our_public_address;
             let (alg, pk_bytes) = key_pair.public_key().to_bytes();
-            if alg != iroha_crypto::Algorithm::BlsNormal {
+            if !matches!(
+                alg,
+                iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+            ) {
                 return Err(crate::Error::HandshakeNodeAlgorithmMismatch { found: alg });
             }
             let mut hello = HandshakeHello {
@@ -7430,7 +7444,7 @@ mod state {
                 )
             };
             let remote_pub_key =
-                match PublicKey::from_bytes(iroha_crypto::Algorithm::BlsNormal, &public_key) {
+                match PublicKey::from_bytes(local_peer_id.public_key().algorithm(), &public_key) {
                     Ok(pk) => pk,
                     Err(e) => return Err(crate::Error::from(iroha_crypto::error::Error::from(e))),
                 };

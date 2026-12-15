@@ -731,6 +731,8 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule"
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule"
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof"
+                    | "/v1/nexus/private-swaps/bundle"
+                    | "/v1/nexus/private-swaps/pool"
                     | "/v1/nexus/staking/prepare"
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"

@@ -173,7 +173,7 @@ pub mod data_dir {
             "privacy_bootle_lantern_issuer",
         ),
     ];
-    /// Validator BLS private key (`private_key_file`).
+    /// Validator consensus private key (`private_key_file`).
     pub const VALIDATOR_KEY: &str = "validator.key";
     /// `SoraNet` transport Ed25519 private key (`soranet_transport_private_key_file`). A
     /// node-local identity: `iroha3d` creates it when absent and not pinned
@@ -1179,8 +1179,9 @@ pub mod network {
     pub const DEFERRED_SEND_TTL_MS: u64 = 1_500;
     /// Maximum deferred outbound frames retained per peer while session is missing.
     pub const DEFERRED_SEND_MAX_PER_PEER: usize = 256;
-    /// Maximum stream-wire bytes retained per peer by deferred outbound frames.
-    pub const DEFERRED_SEND_MAX_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
+    /// Retain a 32 MiB progress frame and a separate 2 MiB safety frame,
+    /// including the stream prefix and AEAD expansion on each.
+    pub const DEFERRED_SEND_MAX_BYTES_PER_PEER: usize = 36 * 1024 * 1024;
     /// Maximum stream-wire bytes retained by all deferred outbound peer queues together.
     pub const DEFERRED_SEND_MAX_BYTES_TOTAL: usize = 128 * 1024 * 1024;
     /// Idle timeout before expiring accept throttle buckets.
@@ -1228,15 +1229,16 @@ pub mod network {
     /// decryption itself reuses the source allocation. The actor adds one maximum control-frame
     /// safety charge and one maximum route-qualified semantic-progress frame charge as disjoint
     /// reserves; each authenticated peer separately gets one such progress charge bounded by the
-    /// connection cap.
+    /// connection cap. The four high writer classes reserve plaintext and
+    /// encryption copies of 2, 32, 32 and 2 MiB, plus framing and control.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES: NonZeroUsize =
-        nonzero!(128 * 1024 * 1024_usize);
+        nonzero!(144 * 1024 * 1024_usize);
     /// Maximum low-priority stream wire bytes retained per peer, including frame prefixes; the
     /// inbound transport mirrors this as separate process-wide source and alignment-scratch pools.
-    /// This funds plaintext and encryption copies for both 17 MiB `BlockSync` and gossip
+    /// This funds plaintext and encryption copies for 32 MiB `BlockSync` and 17 MiB gossip
     /// classes, plus their bounded envelopes, without sharing either class's reservation.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES: NonZeroUsize =
-        nonzero!(72 * 1024 * 1024_usize);
+        nonzero!(104 * 1024 * 1024_usize);
     /// Maximum encrypted high-priority outbound frames retained per peer.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES: NonZeroUsize = nonzero!(8192_usize);
     /// Maximum encrypted low-priority outbound frames retained per peer.
@@ -1281,26 +1283,18 @@ pub mod network {
     /// Default hop limit for relayed frames.
     pub const RELAY_TTL: u8 = 8;
     /// Complete plaintext P2P frame ceiling used by the largest topic classes.
-    pub const MAX_PLAINTEXT_FRAME_BYTES: NonZeroUsize = nonzero!(17 * 1024 * 1024_usize); // 17 MiB
+    pub const MAX_PLAINTEXT_FRAME_BYTES: NonZeroUsize = nonzero!(32 * 1024 * 1024_usize); // 32 MiB
     /// Nonce and authentication-tag bytes added by the first-release
     /// ChaCha20-Poly1305 transport.
     pub const DEFAULT_AEAD_FRAME_OVERHEAD_BYTES: usize = 12 + 16;
     // Maximum allowed encrypted frame size for peer messages (bytes).
     /// Maximum encrypted frame size for peer messages in bytes.
     ///
-    /// The plaintext ceiling is 17 MiB. Sumeragi proposals, manifests and sync entries carry
-    /// signed metadata and the availability table, never the payload, and payload rows are
-    /// at most 256 KiB, so the largest Sumeragi frame is a sync response. Startup keeps the
-    /// local `sync_max_bytes` within the chain frame limit (16 MiB of payload plus
-    /// `2 * FRAME_OVERHEAD`, 17,305,664 bytes) minus one allowance. The largest
-    /// transaction-gossip frame, a 10,485,760-byte signed transaction in its signed relay and
-    /// Data envelope, is 10,486,244 bytes. Both leave room within 17 MiB for the bounded P2P
-    /// wrappers while every retained frame allocation stays finite.
-    /// The encrypted ceiling includes AEAD expansion in addition to the full
-    /// 17 MiB plaintext topic cap; keeping these as distinct constants avoids
-    /// making the default geometry invalid by exactly one nonce and tag.
+    /// The 32 MiB plaintext ceiling includes the 16 MiB block payload, two
+    /// complete ML-DSA availability and certificate allowances and P2P framing.
+    /// The encrypted cap additionally includes nonce and tag expansion.
     pub const MAX_FRAME_BYTES: NonZeroUsize =
-        nonzero!(17 * 1024 * 1024_usize + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES);
+        nonzero!(MAX_PLAINTEXT_FRAME_BYTES.get() + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES);
     // Per-topic caps describe complete canonical plaintext frames.
     /// Maximum frame size for consensus control traffic.
     ///
@@ -1312,21 +1306,20 @@ pub mod network {
     ///
     /// Sumeragi votes, certificates, timeouts, status and requests use the consensus-safety
     /// topic with this cap; proposals and manifests use the consensus-payload topic, which
-    /// shares the block-sync cap. At the generic core bounds (1,024 members, 128-byte keys) a
-    /// complete timeout certificate is 18,075 bytes and a status 19,303 bytes, far below 2 MiB
-    /// with the bounded P2P envelope overhead.
+    /// shares the block-sync cap. The control cap includes the validator signatures
+    /// and the P2P envelope.
     pub const MAX_FRAME_BYTES_CONTROL: NonZeroUsize = nonzero!(2 * 1024 * 1024_usize);
     /// Maximum frame size for block sync / consensus payload traffic.
     pub const MAX_FRAME_BYTES_BLOCK_SYNC: NonZeroUsize = MAX_PLAINTEXT_FRAME_BYTES;
     /// Maximum complete transaction-gossip frame, including signed relay metadata.
     /// This carries the maximum committed transaction under the global plaintext ceiling.
-    pub const MAX_FRAME_BYTES_TX_GOSSIP: NonZeroUsize = MAX_PLAINTEXT_FRAME_BYTES;
+    pub const MAX_FRAME_BYTES_TX_GOSSIP: NonZeroUsize = nonzero!(17 * 1024 * 1024_usize);
     /// Maximum frame size for peer gossip.
     pub const MAX_FRAME_BYTES_PEER_GOSSIP: NonZeroUsize = nonzero!(65_536_usize); // 64 KiB
     /// Maximum frame size for health-check channel messages.
     pub const MAX_FRAME_BYTES_HEALTH: NonZeroUsize = nonzero!(32_768_usize); // 32 KiB
     /// Maximum Connect relay envelope, separate from health/diagnostic traffic.
-    pub const MAX_FRAME_BYTES_CONNECT: NonZeroUsize = nonzero!(131_072_usize); // 128 KiB
+    pub const MAX_FRAME_BYTES_CONNECT: NonZeroUsize = nonzero!(262_144_usize); // 256 KiB
     /// Maximum frame size for other miscellaneous topics.
     pub const MAX_FRAME_BYTES_OTHER: NonZeroUsize = nonzero!(131_072_usize); // 128 KiB
     // TCP options
@@ -3927,14 +3920,18 @@ pub mod connect {
     /// account's public key (`specs/account_id_commitment.md` section 6.4).
     /// A frame at the bound, once relayed, fits the default P2P Connect topic
     /// cap ([`RELAY_P2P_OVERHEAD_MAX_BYTES`]).
-    pub const FRAME_MAX_BYTES: usize = 96_000;
+    /// A full eight-player cooperative Stock checkpoint needs 118,826 bytes
+    /// with ML-DSA-65 signatures and the encrypted sign-request envelope.
+    pub const FRAME_MAX_BYTES: usize = 192 * 1024;
     /// Upper bound of the bytes a Connect frame gains when Torii relays it to
     /// peers: the sealed relay envelope and the P2P broadcast frame around the
     /// frame's bare encoding. A node that relays (`relay_enabled` with the
     /// `broadcast` strategy) must keep `torii.connect.frame_max_bytes` plus
     /// this within `network.max_frame_bytes_connect`; configuration refuses
     /// it otherwise.
-    pub const RELAY_P2P_OVERHEAD_MAX_BYTES: usize = 1_024;
+    /// Includes the largest native validator origin and signature plus
+    /// canonical relay, P2P and authenticated envelope framing.
+    pub const RELAY_P2P_OVERHEAD_MAX_BYTES: usize = 16 * 1024;
     const _: () = assert!(
         FRAME_MAX_BYTES + RELAY_P2P_OVERHEAD_MAX_BYTES
             <= super::network::MAX_FRAME_BYTES_CONNECT.get()
@@ -4420,7 +4417,7 @@ pub mod sumeragi {
     /// Grace window after declared consensus-key expiry.
     pub const KEY_EXPIRY_GRACE_BLOCKS: u64 = 0;
     /// Allowed consensus signing algorithms.
-    pub const KEY_ALLOWED_ALGOS: &[Algorithm] = &[Algorithm::BlsNormal];
+    pub const KEY_ALLOWED_ALGOS: &[Algorithm] = &[Algorithm::BlsNormal, Algorithm::MlDsa];
     /// Default list of allowed consensus signing algorithms.
     pub fn key_allowed_algorithms() -> Vec<Algorithm> {
         KEY_ALLOWED_ALGOS.to_vec()

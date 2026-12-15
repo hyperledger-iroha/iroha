@@ -2,7 +2,7 @@
 //
 // The decoder locates the corner finders (four, or three with the fourth
 // inferred), derives a pose for each orientation hypothesis, ranks the
-// orientations by how well the ring gates line up (lane D must check out),
+// orientations by how well the ring gates line up,
 // then reads the dots and the petal field. Every petal is one bit: its level,
 // normalised by the finder levels, is compared with a threshold computed for
 // its codeword and colour class (the petals inside the `天` are lighter than
@@ -798,10 +798,14 @@ export class PetalDecodedFrame {
     return this.d === null ? null : parseDLane(this.d.data);
   }
 
-  /** The beacon, when lane D decoded on a beacon frame. */
+  /** A checked beacon from the rings or a field sector. */
   beacon() {
     const lane = this.dLane();
-    return lane !== null && lane.type === "beacon" ? lane.beacon : null;
+    if (lane?.type === "beacon") return lane.beacon;
+    for (const packet of this.atomPackets()) {
+      if (packet.beacon) return packet.beacon;
+    }
+    return null;
   }
 
   /** Atom packets from every lane that decoded (the field lanes, then D). */
@@ -819,17 +823,10 @@ export class PetalDecodedFrame {
     return packets;
   }
 
-  /** Offers everything this frame carries to `assembler` (D first, then the field lanes). */
+  /** Returns false if the assembler declined the capture's preferred beacon. */
   feed(assembler) {
     const lane = this.dLane();
-    if (lane !== null) {
-      assembler.pushDLane(lane);
-    }
-    FIELD_LANES.forEach((name, sector) => {
-      const result = this.fields[sector];
-      const packet = result === null ? null : parseAtomLane(name, result.data);
-      if (packet !== null) assembler.pushAtoms(packet);
-    });
+    return assembler._pushPackets(lane?.beacon, this.atomPackets());
   }
 }
 
@@ -920,7 +917,7 @@ export function decodeFrameResult(image, options) {
  * One finder set: an inferred corner is first refined against the rings; the orientation
  * hypotheses are ranked by gate score under their plain poses; lane D is tried under the best
  * three whose gate score is at least 0.2 (the field is then read with the distortion search), then
- * the field lanes under the best four.
+ * the field lanes under all allowed orientations.
  */
 function decodeCandidate(image, options, set) {
   const corners = set.inferred === null ? set.corners : refineInferredCorner(image, set.corners, set.inferred);
@@ -955,13 +952,11 @@ function decodeCandidate(image, options, set) {
       );
     }
   }
-  // 2. fall back to the field lanes under the most promising orientations: a wrong orientation
+  // 2. When the rings are missing, gate scores can tie across all rotations and mirrors. A wrong orientation
   //    reads permuted petals, which no field codeword accepts. Strong lens distortion can hide
   //    both lane D and the field from a plain pose, so the distortion is searched under the best
   //    orientation whose gates line up even when its plain pose reads nothing.
-  const fallbacks = scored.slice(0, 4);
-  for (let index = 0; index < fallbacks.length; index += 1) {
-    const candidate = fallbacks[index];
+  for (const [index, candidate] of scored.entries()) {
     const inferred = inferredAt(candidate.rotation, candidate.mirrored);
     const plain = readFieldAt(image, candidate.dstX, candidate.dstY, 0, inferred, LEVELS_PLAIN);
     if (plain === null) {
@@ -998,7 +993,7 @@ function decodeCandidate(image, options, set) {
  * The finder candidates are tried in order: four corner blossoms, or three that form a corner
  * with the fourth inferred (hidden by a finger, a glare or the edge of the frame; reported in
  * `inferredCorner`). Orientations are ranked by the ring gates; lane D is tried under the best
- * three, the field lanes under the best four. Every petal is thresholded per codeword and colour
+ * three, the field lanes under all allowed orientations. Every petal is thresholded per codeword and colour
  * class; the pose is searched for lens distortion while field lanes stay unread, and lanes the
  * finder levels cannot read (shadows, glare, banding, veiling light) are read again from local
  * levels. An orientation is accepted when lane D or a field lane decodes.

@@ -22,7 +22,7 @@ public enum PetalKanaLane
 /// <summary>What one katakana tile shows.</summary>
 /// <param name="Glyph">Glyph (symbol), 0 to 15 (see <see cref="PetalGlyphs.GlyphChars"/>).</param>
 /// <param name="Light">
-/// Light (filled with the light colour, glyph in ink) rather than dark (black, glyph in pink).
+/// Light (light fill, glyph in ink) or dark (black, glyph shaded from pink to ice by row).
 /// </param>
 public readonly record struct PetalKanaSymbol(byte Glyph, bool Light);
 
@@ -97,7 +97,7 @@ public sealed class PetalBandReading
 /// <item><term>K0, K1 (glyph)</term><description>298 data tiles × 4 bits (one of sixteen katakana) / 149 B / 116 B / 33 B</description></item>
 /// </list>
 /// <para>
-/// A light tile is filled light with its glyph in ink; a dark tile is black with its glyph in pink.
+/// A light tile has a glyph in ink. A dark tile has a coloured glyph on black, shaded from pink to ice by row.
 /// Data tile <c>i</c> of a band (its tiles that are not pilots, in reading order) shows bit
 /// <c>i</c> of the band's polarity codeword (most significant bit first; the last two data tiles,
 /// beyond the codeword, are light) and nibble <c>i</c> of its glyph codeword (the high nibble of

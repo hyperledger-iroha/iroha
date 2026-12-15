@@ -71,7 +71,7 @@ ROOTS = {
     "restore": (RESTART, "(_1: &mut Core, _2: &[RecordState]) -> ()"),
 }
 FREE = {
-    "read_record": "fn read_record(_1: &dyn Crypto, _2: &Hash32, _3: &PublicKey, _4: &RecordState) -> std::result::Result<std::option::Option<SafetyRecord>, RecordError>",
+    "read_record": "fn read_record(_1: &dyn crypto::Crypto, _2: &Hash32, _3: &types::PublicKey, _4: &RecordState) -> std::result::Result<std::option::Option<SafetyRecord>, safety::RecordError>",
     "recommit_candidate": "fn recommit_candidate(_1: &[std::option::Option<SafetyRecord>], _2: u64) -> std::option::Option<&SafetyRecord>",
 }
 
@@ -372,7 +372,7 @@ class Walk:
             v = self.read(m[2], env)
             require(v.t == "SafetyRecord", v)
             return V(f".{m[1].lower()} {wrap(v.e)}", "Plan")
-        if m := re.fullmatch(r"RecordError::(WrongInstance|WrongKey)", s):
+        if m := re.fullmatch(r"safety::RecordError::(WrongInstance|WrongKey)", s):
             return V("." + m[1][0].lower() + m[1][1:], "RecordError")
         if m := re.fullmatch(r"HaltReason::(SafetyRecordCorrupt|SafetyRecordInconsistent)", s):
             return V("." + m[1][0].lower() + m[1][1:], "HaltReason")
@@ -568,13 +568,13 @@ class Walk:
             return V(f"checkedAdd {wrap(a[0].e)} {a[1].e}", "Opt:u64"), effects
         if n == "<std::option::Option<u64> as Try>::branch":
             return V(a[0].e, "TryOption"), effects
-        if n == "<std::result::Result<SafetyRecord, RecordError> as Try>::branch":
+        if n == "<std::result::Result<SafetyRecord, safety::RecordError> as Try>::branch":
             require(a[0].t == "Decoded", a)
             return V(a[0].e, "TryResult"), effects
         if n == "<std::option::Option<&SafetyRecord> as FromResidual<std::option::Option<Infallible>>>::from_residual":
             require(a[0].t == "residualNone", a)
             return V("none", "Opt:SafetyRecord"), effects
-        if n == "<std::result::Result<std::option::Option<SafetyRecord>, RecordError> as FromResidual<std::result::Result<Infallible, RecordError>>>::from_residual":
+        if n == "<std::result::Result<std::option::Option<SafetyRecord>, safety::RecordError> as FromResidual<std::result::Result<Infallible, safety::RecordError>>>::from_residual":
             require(a[0].t == "residual", a)
             return V(f".error {wrap(a[0].e)}", "ResultVal"), effects
         if n in ("Box::<SafetyRecord>::new", "std::option::Option::<&SafetyRecord>::cloned",
@@ -586,7 +586,7 @@ class Walk:
         if n == "SafetyRecord::decode":
             require(a[0].t == "Crypto", a)
             return V(f"decode {wrap(a[1].e)}", "Decoded"), effects
-        if n in ("<&Hash32 as PartialEq>::ne", "<&PublicKey as PartialEq>::ne", "<EpochId as PartialEq>::ne"):
+        if n in ("<&Hash32 as PartialEq>::ne", "<&types::PublicKey as PartialEq>::ne", "<EpochId as PartialEq>::ne"):
             return V(f"{wrap(a[0].e)} != {wrap(a[1].e)}", "bool"), effects
         if n in ("<EpochId as PartialEq>::eq", "<(Hash32, Hash32) as PartialEq>::eq", "<VoteKind as PartialEq>::eq"):
             return V(f"{wrap(a[0].e)} == {wrap(a[1].e)}", "bool"), effects
@@ -649,7 +649,7 @@ class Walk:
         if n == "<std::slice::Iter<'_, std::option::Option<SafetyRecord>> as Iterator>::flatten":
             require(a[0].t == "Iter:Opt:SafetyRecord", a)
             return V(f"{wrap(a[0].e)}.filterMap id", "Flat:SafetyRecord"), effects
-        if n == "<Flatten<std::slice::Iter<'_, std::option::Option<SafetyRecord>>> as Iterator>::find::<{closure}>":
+        if n == "<std::iter::Flatten<std::slice::Iter<'_, std::option::Option<SafetyRecord>>> as Iterator>::find::<{closure}>":
             require(a[0].t == "Flat:SafetyRecord" and a[1].t == "closure", a)
             x = self.fresh("rec")
             body = self.closure_body(a[1], [V(x, "SafetyRecord")])

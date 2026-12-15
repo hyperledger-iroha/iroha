@@ -325,6 +325,10 @@ pub const FINDER_CENTERS: [(f32, f32); 4] =
     [(72.0, 72.0), (952.0, 72.0), (952.0, 952.0), (72.0, 952.0)];
 /// Radius of the finder's solid centre disc.
 pub const FINDER_CORE: f32 = 12.0;
+/// Distance from the finder centre to each pink stamen, along a petal axis.
+pub const FINDER_STAMEN_DISTANCE: f32 = 26.0;
+/// Radius of each stamen within a finder petal.
+pub const FINDER_STAMEN_RADIUS: f32 = 6.0;
 /// Number of petals of a finder blossom.
 pub const FINDER_PETALS: usize = 5;
 /// Distance from the finder centre to each petal centre.

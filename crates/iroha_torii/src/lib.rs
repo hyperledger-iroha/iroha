@@ -7015,31 +7015,30 @@ impl QueryAdmissionPermit {
         self
     }
 }
+/// Take both worker permits without queuing or retaining a partial grant.
+fn try_acquire_query_admission(app: &AppState, heavy: bool) -> Option<QueryAdmissionPermit> {
+    let heavy = heavy
+        .then(|| app.query_heavy_inflight.clone().try_acquire_owned())
+        .transpose()
+        .ok()?;
+    Some(QueryAdmissionPermit {
+        _query: app.query_inflight.clone().try_acquire_owned().ok()?,
+        heavy,
+        body: None,
+        fanout_memory: current_query_fanout_memory_for_state(app),
+    })
+}
+fn query_admission_capacity_limit() -> Error {
+    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+        iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+    ))
+}
 async fn acquire_query_admission(
     app: &AppState,
     heavy: bool,
 ) -> Result<QueryAdmissionPermit, Error> {
-    fn capacity_limit() -> Error {
-        Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
-        ))
-    }
     if app.query_queue_timeout.is_zero() {
-        let heavy = heavy
-            .then(|| app.query_heavy_inflight.clone().try_acquire_owned())
-            .transpose()
-            .map_err(|_| capacity_limit())?;
-        let query = app
-            .query_inflight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| capacity_limit())?;
-        return Ok(QueryAdmissionPermit {
-            _query: query,
-            heavy,
-            body: None,
-            fanout_memory: current_query_fanout_memory_for_state(app),
-        });
+        return try_acquire_query_admission(app, heavy).ok_or_else(query_admission_capacity_limit);
     }
     let acquire = async {
         let heavy = if heavy {
@@ -7048,7 +7047,7 @@ async fn acquire_query_admission(
                     .clone()
                     .acquire_owned()
                     .await
-                    .map_err(|_| capacity_limit())?,
+                    .map_err(|_| query_admission_capacity_limit())?,
             )
         } else {
             None
@@ -7058,7 +7057,7 @@ async fn acquire_query_admission(
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| capacity_limit())?;
+            .map_err(|_| query_admission_capacity_limit())?;
         Ok(QueryAdmissionPermit {
             _query: query,
             heavy,
@@ -7068,7 +7067,7 @@ async fn acquire_query_admission(
     };
     tokio::time::timeout(app.query_queue_timeout, acquire)
         .await
-        .map_err(|_| capacity_limit())?
+        .map_err(|_| query_admission_capacity_limit())?
 }
 fn rate_limit_key(
     headers: &axum::http::HeaderMap,
@@ -26301,16 +26300,40 @@ async fn finite_finality_response(
         app.authenticated_api_token_principal(&headers),
     );
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    let mut admission = acquire_query_admission(app.as_ref(), true).await?;
+    // Both worker and memory admission spend the original queue window. The
+    // outer HTTP deadline continues to cover preparation and response egress.
+    let now = tokio::time::Instant::now();
+    let route_deadline = tokio::time::Instant::from_std(deadline);
+    if now >= route_deadline {
+        return Ok(route_timeout_error_response(format));
+    }
+    let queue_deadline = now
+        + query_admission_remaining(&app)
+            .min(app.query_queue_timeout)
+            .min(route_deadline - now);
+    let admission = if app.query_queue_timeout.is_zero() {
+        try_acquire_query_admission(&app, true).ok_or_else(query_admission_capacity_limit)?
+    } else {
+        let grant = tokio::time::timeout_at(queue_deadline, acquire_query_admission(&app, true))
+            .await
+            .map_err(|_| query_admission_capacity_limit())??;
+        if tokio::time::Instant::now() >= queue_deadline {
+            return Err(query_admission_capacity_limit());
+        }
+        grant
+    };
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
-    // These local GETs have no signed-query body. Account for that only when
-    // acquiring their original reservation; an existing outer request keeps its
-    // complete original geometry and is never replaced or enlarged.
-    if admission.fanout_memory.is_none() {
-        admission.fanout_memory = Some(match try_acquire_native_finality_memory(&app) {
-            Ok(reservation) => reservation,
-            Err(response) => return Ok(response),
-        });
+    let admission = match acquire_finite_finality_memory(&app, admission, queue_deadline).await {
+        Ok(admission) => admission,
+        Err(response) => return Ok(response),
+    };
+    // Tokio may poll an immediately ready acquisition after the timer fired.
+    // Never hand a late admission to the physical producer.
+    if tokio::time::Instant::now() >= route_deadline {
+        return Ok(route_timeout_error_response(format));
+    }
+    if !app.query_queue_timeout.is_zero() && tokio::time::Instant::now() >= queue_deadline {
+        return Ok(query_fanout_memory_exhausted());
     }
     #[cfg(feature = "telemetry")]
     if principal.is_some() {
@@ -36599,6 +36622,8 @@ pub struct ToriiRuntimeDeps {
     build_identity: iroha_core::release_identity::BuildIdentity,
     telemetry: routing::MaybeTelemetry,
     #[cfg(feature = "app_api")]
+    ml_dsa_consensus: bool,
+    #[cfg(feature = "app_api")]
     private_settlement_availability_signer:
         Option<Arc<iroha_core::private_settlement::PrivateSettlementAvailabilitySignerV1>>,
     #[cfg(feature = "app_api")]
@@ -36732,6 +36757,8 @@ impl ToriiRuntimeDeps {
             build_identity,
             telemetry,
             #[cfg(feature = "app_api")]
+            ml_dsa_consensus: false,
+            #[cfg(feature = "app_api")]
             private_settlement_availability_signer: None,
             #[cfg(feature = "app_api")]
             private_settlement_phase_signer: None,
@@ -36830,6 +36857,16 @@ impl ToriiRuntimeDeps {
     fn into_emergency_fast(self) -> Self {
         Self::new(self.build_identity, self.telemetry)
     }
+    /// Select native ML-DSA consensus. BLS-only atomic private sidecars
+    /// are unavailable in this profile. The strict store and signer checks
+    /// for deployments of the private sidecar protocol are unchanged.
+    #[cfg(feature = "app_api")]
+    #[must_use]
+    pub fn with_ml_dsa_consensus(mut self) -> Self {
+        self.ml_dsa_consensus = true;
+        self
+    }
+
     /// Attach the node-owned bounded BLS signer for private-settlement DA shares.
     ///
     /// The capability exposes only fsync-after-store availability signing and
@@ -40194,6 +40231,7 @@ impl Torii {
                 ))
                 .authenticated_in_handler(HandlerAuthentication::CanonicalAccountSignature),
         );
+        private_settlement::priced::mount(builder, &runtime);
         builder.route(
             &routes::AVAILABILITY_SHARE,
             catalog_post(private_settlement::handler_availability_share)
@@ -41756,7 +41794,7 @@ ingress,
         let private_settlement_runtime = private_settlement::PrivateSettlementToriiRuntimeV1::open(
             state.as_ref(),
             &(kura.store_root()),
-            emergency_fast,
+            emergency_fast || runtime_deps.ml_dsa_consensus,
             runtime_deps.private_settlement_availability_signer.clone(),
             runtime_deps.private_settlement_phase_signer.clone(),
         )

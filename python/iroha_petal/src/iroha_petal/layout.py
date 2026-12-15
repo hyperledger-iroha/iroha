@@ -85,9 +85,12 @@ __all__ = [
     "FINDER_PETAL_DISTANCE",
     "FINDER_PETAL_RADIUS",
     "FINDER_NOTCH_RADIUS",
+    "FINDER_STAMEN_DISTANCE",
+    "FINDER_STAMEN_RADIUS",
     "FINDER_OUTER",
     "finder_petal_centers",
     "finder_notch_centers",
+    "finder_stamen_centers",
     "finder_lit",
     "petal_lit",
     "KANA_TILE",
@@ -502,6 +505,10 @@ FINDER_PETAL_DISTANCE = 34.0
 FINDER_PETAL_RADIUS = 26.0
 #: Radius of the notch cut into each petal tip.
 FINDER_NOTCH_RADIUS = 6.0
+#: Distance from the finder centre to each pink stamen.
+FINDER_STAMEN_DISTANCE = 26.0
+#: Radius of each pink stamen.
+FINDER_STAMEN_RADIUS = 6.0
 #: Outer radius of a finder blossom (tip of a petal).
 FINDER_OUTER = 60.0
 
@@ -520,6 +527,10 @@ _PETALS = tuple(
 _NOTCHES = tuple(
     (FINDER_OUTER * math.cos(angle), FINDER_OUTER * math.sin(angle)) for angle in _PETAL_ANGLES
 )
+_STAMENS = tuple(
+    (FINDER_STAMEN_DISTANCE * math.cos(angle), FINDER_STAMEN_DISTANCE * math.sin(angle))
+    for angle in _PETAL_ANGLES
+)
 
 
 def finder_petal_centers() -> Tuple[Tuple[float, float], ...]:
@@ -530,6 +541,11 @@ def finder_petal_centers() -> Tuple[Tuple[float, float], ...]:
 def finder_notch_centers() -> Tuple[Tuple[float, float], ...]:
     """Notch centres (one at each petal tip) relative to the finder centre."""
     return _NOTCHES
+
+
+def finder_stamen_centers() -> Tuple[Tuple[float, float], ...]:
+    """Stamen centres relative to the finder centre, on the five petal axes."""
+    return _STAMENS
 
 
 def finder_lit(dx: float, dy: float) -> bool:

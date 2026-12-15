@@ -165,7 +165,10 @@ impl FakeCrypto {
     fn sum(sigs: &[Signature]) -> AggregateSignature {
         let mut acc = [0u8; SIGNATURE_LEN];
         for sig in sigs {
-            add_into(&mut acc, &sig.0);
+            add_into(
+                &mut acc,
+                sig.bls().expect("fixed-width simulator signature"),
+            );
         }
         AggregateSignature(acc)
     }
@@ -183,7 +186,7 @@ impl Crypto for FakeCrypto {
     fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
         let agg = Self::sum(sigs);
         if let Some(log) = &self.log {
-            log.record_aggregate(agg, sigs.to_vec());
+            log.record_aggregate(agg.clone(), sigs.to_vec());
         }
         Ok(agg)
     }
@@ -357,7 +360,7 @@ impl Signer for FakeSigner {
     fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
         let sig = fake_sig(&self.key, preimage);
         if let Some(log) = &self.log {
-            log.record_signature(&self.key, preimage, sig);
+            log.record_signature(&self.key, preimage, sig.clone());
         }
         Ok(sig)
     }
@@ -540,7 +543,7 @@ impl FakeValidators {
             .filter(|t| t.high_pqc.is_some())
             .max_by(|a, b| a.hq().cmp(&b.hq()).then(b.signer.cmp(&a.signer)))
             .and_then(|t| t.high_pqc.clone());
-        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig).collect();
+        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig.clone()).collect();
         TimeoutCert {
             epoch: crate::testing::TEST_EPOCH.id,
             instance: *instance,
@@ -954,12 +957,12 @@ mod tests {
         assert!(!crypto.verify(b.public_key(), b"m", &sig_a));
         assert!(!crypto.verify(a.public_key(), b"n", &sig_a));
         let agg = crypto
-            .aggregate(&[sig_a, sig_b])
+            .aggregate(&[sig_a.clone(), sig_b.clone()])
             .expect("fixture aggregation succeeds");
         assert_eq!(
             agg,
             crypto
-                .aggregate(&[sig_b, sig_a])
+                .aggregate(&[sig_b, sig_a.clone()])
                 .expect("fixture aggregation succeeds"),
             "order independent"
         );
@@ -1015,7 +1018,7 @@ mod tests {
         assert!(crypto.verify(signer.public_key(), b"bye", &forged));
         assert!(!log.was_signed(signer.public_key(), b"bye"));
         let agg = crypto
-            .aggregate(&[sig])
+            .aggregate(std::slice::from_ref(&sig))
             .expect("fixture aggregation succeeds");
         assert_eq!(log.aggregate_parts(&agg), Some(vec![sig]));
         assert_eq!(log.signatures_by(signer.public_key()).len(), 1);

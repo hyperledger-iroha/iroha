@@ -9,6 +9,10 @@ mod bls_decode_cache;
 #[cfg(test)]
 mod captured_schema_tests;
 mod confidential;
+mod consensus_signatures;
+pub use consensus_signatures::{ConsensusContext, consensus_pop_prove, consensus_pop_verify};
+#[cfg(feature = "pqc")]
+pub use consensus_signatures::{consensus_sign_mldsa, consensus_verify_mldsa};
 #[cfg(feature = "pqc")]
 pub mod confidential_memo;
 /// Authenticated, process-local spooling for bounded confidential chunks.

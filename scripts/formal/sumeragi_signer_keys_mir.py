@@ -29,7 +29,7 @@ METHODS = {
     "keys_of": (TYPES, "keys_of", "&Committee, _2: &types::Bitmap"),
     "n": (TYPES, "n", "&Committee"),
     "get": (TYPES, "get", "&Committee, _2: u32"),
-    "clone_key": (TYPES, "clone", "&PublicKey"),
+    "clone_key": (TYPES, "clone", "&types::PublicKey"),
     "well_formed": (TYPES, "is_well_formed", "&types::Bitmap, _2: usize"),
     "ones": (TYPES, "ones", "&types::Bitmap"),
 }
@@ -64,7 +64,7 @@ def programs(mir):
     aliases = {}
     for alias, (path, name) in CLOSURES.items():
         closure = r"(\{closure@" + re.escape(path) + r":\d+:\d+: \d+:\d+\})"
-        abi = {"select": ("", "&HeightConfig"), "own": ("", "std::vec::Vec<&PublicKey>"),
+        abi = {"select": ("", "&HeightConfig"), "own": ("", "std::vec::Vec<&types::PublicKey>"),
                "member": ("&mut ", "u32"), "byte": ("&mut ", "(usize, &u8)"),
                "bit": ("&mut ", "&u32"), "index": ("&mut ", "u32")}[alias]
         raw, match = item(mir, path, name, abi[0] + closure + ", _2: " + re.escape(abi[1]))
@@ -108,18 +108,18 @@ def check(actual, expected):
 # Audited normal instructions. The return type on the first line also binds the
 # caller's iterator/closure instantiation to the body checked here.
 EXPECTED = {
-    "clone_key": """PublicKey
+    "clone_key": """types::PublicKey
 bb0: _3 = &((*_1).0: @Vec<u8>); _2 = <@Vec<u8> as Clone>::clone(copy _3) => bb1;
-bb1: _0 = PublicKey(move _2); return;""",
-    "select": """@Option<@Vec<&PublicKey>>
+bb1: _0 = types::PublicKey(move _2); return;""",
+    "select": """@Option<@Vec<&types::PublicKey>>
 bb0: _3 = &HeightConfig.committee; _5 = no_retag copy (_1.0: &message::Qc); _4 = &Qc.signers; _0 = Committee::keys_of(move _3, copy _4) => bb1;
 bb1: return;""",
-    "own": """@Vec<PublicKey>
-bb0: _4 = <@Vec<&PublicKey> as IntoIterator>::into_iter(copy _2) => bb1;
-bb1: _3 = <std::vec::IntoIter<&PublicKey> as Iterator>::cloned::<'_, PublicKey>(move _4) => bb2;
-bb2: _0 = <Cloned<std::vec::IntoIter<&PublicKey>> as Iterator>::collect::<@Vec<PublicKey>>(move _3) => bb3;
+    "own": """@Vec<types::PublicKey>
+bb0: _4 = <@Vec<&types::PublicKey> as IntoIterator>::into_iter(copy _2) => bb1;
+bb1: _3 = <std::vec::IntoIter<&types::PublicKey> as Iterator>::cloned::<'_, types::PublicKey>(move _4) => bb2;
+bb2: _0 = <Cloned<std::vec::IntoIter<&types::PublicKey>> as Iterator>::collect::<@Vec<types::PublicKey>>(move _3) => bb3;
 bb3: return;""",
-    "member": """@Option<&PublicKey>
+    "member": """@Option<&types::PublicKey>
 bb0: _3 = no_retag copy ((*_1).0: &types::Committee); _0 = Committee::get(copy _3, copy _2) => bb1;
 bb1: return;""",
     "byte": """@Map<Filter<@Range<u32>, @bit>, @index>
@@ -134,11 +134,11 @@ bb0: _5 = copy ((*_1).0: usize); _6 = MulWithOverflow(copy _5, const 8_usize); a
 bb1: _4 = move (_6.0: usize); _3 = index_of(move _4) => bb2;
 bb2: _0 = core::num::<impl u32>::saturating_add(move _3, copy _2) => bb3;
 bb3: return;""",
-    "signer_keys": """@Vec<PublicKey>
+    "signer_keys": """@Vec<types::PublicKey>
 bb0: _6 = copy Qc.height; _5 = Core::config(copy _1, move _6) => bb1;
-bb1: _7 = @select { qc: copy _2 }; _4 = @Option::<&HeightConfig>::and_then::<@Vec<&PublicKey>, @select>(move _5, move _7) => bb2;
-bb2: _3 = @Option::<@Vec<&PublicKey>>::map::<@Vec<PublicKey>, @own>(move _4, const ZeroSized: @own) => bb3;
-bb3: _0 = @Option::<@Vec<PublicKey>>::unwrap_or_default(move _3) => bb4;
+bb1: _7 = @select { qc: copy _2 }; _4 = @Option::<&HeightConfig>::and_then::<@Vec<&types::PublicKey>, @select>(move _5, move _7) => bb2;
+bb2: _3 = @Option::<@Vec<&types::PublicKey>>::map::<@Vec<types::PublicKey>, @own>(move _4, const ZeroSized: @own) => bb3;
+bb3: _0 = @Option::<@Vec<types::PublicKey>>::unwrap_or_default(move _3) => bb4;
 bb4: return;""",
     "config": """@Option<&HeightConfig>
 bb0: _4 = &Core.configs; _5 = &_2; _3 = BTreeMap::<u64, ConfigSlot>::get::<u64>(move _4, copy _5) => bb1;
@@ -150,22 +150,22 @@ bb1: unreachable;
 bb2: _0 = @Option::<&HeightConfig>::None; goto -> bb4;
 bb3: _3 = &(((*_1) as Ready).0: types::HeightConfig); _0 = @Option::<&HeightConfig>::Some(copy _3); goto -> bb4;
 bb4: return;""",
-    "keys_of": """@Option<@Vec<&PublicKey>>
+    "keys_of": """@Option<@Vec<&types::PublicKey>>
 bb0: _4 = Committee::n(copy _1) => bb1;
 bb1: _3 = types::Bitmap::is_well_formed(copy _2, move _4) => bb2;
 bb2: switchInt(move _3) -> [0: bb4, otherwise: bb3];
 bb3: _6 = types::Bitmap::ones(copy _2) => bb5;
-bb4: _0 = @Option::<@Vec<&PublicKey>>::None; goto -> bb7;
-bb5: _7 = @member { self: copy _1 }; _5 = <FlatMap<Enumerate<std::slice::Iter<'_, u8>>, @Map<Filter<@Range<u32>, @bit>, @index>, @byte> as Iterator>::map::<@Option<&PublicKey>, @member>(move _6, move _7) => bb6;
-bb6: _0 = <@Map<FlatMap<Enumerate<std::slice::Iter<'_, u8>>, @Map<Filter<@Range<u32>, @bit>, @index>, @byte>, @member> as Iterator>::collect::<@Option<@Vec<&PublicKey>>>(move _5) => bb7;
+bb4: _0 = @Option::<@Vec<&types::PublicKey>>::None; goto -> bb7;
+bb5: _7 = @member { self: copy _1 }; _5 = <FlatMap<Enumerate<std::slice::Iter<'_, u8>>, @Map<Filter<@Range<u32>, @bit>, @index>, @byte> as Iterator>::map::<@Option<&types::PublicKey>, @member>(move _6, move _7) => bb6;
+bb6: _0 = <@Map<FlatMap<Enumerate<std::slice::Iter<'_, u8>>, @Map<Filter<@Range<u32>, @bit>, @index>, @byte>, @member> as Iterator>::collect::<@Option<@Vec<&types::PublicKey>>>(move _5) => bb7;
 bb7: return;""",
     "n": """usize
-bb0: _2 = &Committee.members; _0 = @Vec::<PublicKey>::len(move _2) => bb1;
+bb0: _2 = &Committee.members; _0 = @Vec::<types::PublicKey>::len(move _2) => bb1;
 bb1: return;""",
-    "get": """@Option<&PublicKey>
-bb0: _4 = &Committee.members; _3 = <@Vec<PublicKey> as Deref>::deref(move _4) => bb1;
+    "get": """@Option<&types::PublicKey>
+bb0: _4 = &Committee.members; _3 = <@Vec<types::PublicKey> as Deref>::deref(move _4) => bb1;
 bb1: _5 = usize_of(copy _2) => bb2;
-bb2: _0 = core::slice::<impl [PublicKey]>::get::<usize>(copy _3, move _5) => bb3;
+bb2: _0 = core::slice::<impl [types::PublicKey]>::get::<usize>(copy _3, move _5) => bb3;
 bb3: return;""",
     "well_formed": """bool
 bb0: _5 = &((*_1).0: @Vec<u8>); _4 = @Vec::<u8>::len(move _5) => bb1;

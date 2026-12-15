@@ -68,15 +68,15 @@ private def roundBytes (t : Capture) :=
 
 /-- Extract the signer bytes immediately before the nested 96-byte signature
 field in the compact QC frame. The caller checks the entire canonical frame
-and its checksum. Both inner field lengths fit a single byte. -/
+and its checksum. The outer field length is compact. The signature has an eight-byte sequence count. -/
 def readBitmap (frame : Bytes) (width : Nat) : Option Bytes := do
-  guard (width + 98 ≤ frame.length)
-  let suffix := frame.drop (frame.length - (width + 98))
-  guard ((suffix.drop width).take 2 == [97,96])
+  guard (width + 105 ≤ frame.length)
+  let suffix := frame.drop (frame.length - (width + 105))
+  guard ((suffix.drop width).take 9 == [104,96,0,0,0,0,0,0,0])
   return suffix.take width
 
 theorem bitmapSuffix (before bitmap sig : Bytes) (size : sig.length = 96) :
-    readBitmap (before ++ bitmap ++ ([97,96] ++ sig)) bitmap.length = some bitmap := by
+    readBitmap (before ++ bitmap ++ ([104,96,0,0,0,0,0,0,0] ++ sig)) bitmap.length = some bitmap := by
   simp [readBitmap,List.append_assoc,size,guard]
 
 /-- Reconstruct each full Norito packet and the tagged QC digest consumed by
@@ -104,7 +104,7 @@ def verifies (t : Capture) : Bool := (do
   guard (CertificateBitmap.wellFormed t.size bitmap && CertificateBitmap.ones bitmap == voters &&
     CertificateBitmap.countOnes bitmap == t.threshold)
   let qcHash := ApplyHeader.digest (ascii "sumeragi/qc" ++ [3] ++ domain ++ frame.block ++ frame.result ++
-    big 4 width ++ bitmap ++ agg)
+    big 4 width ++ bitmap ++ big 4 agg.length ++ agg)
   guard (qcHash == some frame.qc)
   let identity := VoteAuthentication.byteIdentity
   let fields : Fields := ⟨.commit,identity t.instanceId,identity (big 8 t.epoch ++ t.context),

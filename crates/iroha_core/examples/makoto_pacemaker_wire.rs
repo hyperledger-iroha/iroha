@@ -470,7 +470,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let full = r;
     let mut bad: Vec<SafetyRecord> = Vec::new();
     let mut x = fresh.clone();
-    x.prepare_signature = full.prepare_signature;
+    x.prepare_signature = full.prepare_signature.clone();
     bad.push(x);
     let mut x = full.clone();
     x.lock.as_mut().unwrap().kind = VoteKind::Commit;
@@ -507,7 +507,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.prepare.as_mut().unwrap().result = Hash32([0x54; 32]);
     bad.push(x);
     let mut x = full.clone();
-    x.proposal_signature = x.prepare_signature;
+    x.proposal_signature = x.prepare_signature.clone();
     bad.push(x);
     let mut inputs: Vec<Vec<u8>> = good
         .iter()

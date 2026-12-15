@@ -1514,7 +1514,7 @@ def _saturating_capacity(item: Item, row: dict) -> str | None:
 
 
 # FRAME_OVERHEAD as the validate-height translator folds it (ProfileSites.minimum_frame_fits).
-FRAME_OVERHEAD = 264224
+FRAME_OVERHEAD = 5970122
 # The u32 steps `ProfileSites.default_sizes_fit` proves: 16 * 1024 * 1024 (+ FRAME_OVERHEAD).
 DEFAULT_SIZE_STEPS = {("Mul", 16, 1024), ("Mul", 16 * 1024, 1024), ("Add", 16 * 1024 * 1024, FRAME_OVERHEAD)}
 

@@ -194,7 +194,7 @@ impl<'a> CheckedElectionView<'a> {
     #[cfg(test)]
     /// Readiness of an already frozen seat ignores a later voluntary election exit request.
     /// Its actual tenure, custody and frozen minimum remain binding through the target epoch.
-    /// Mutable fresh BLS registration is deliberately not consulted here.
+    /// Mutable fresh validator registration is deliberately not consulted here.
     pub(super) fn ready(
         &self,
         peer: &PeerId,
@@ -278,7 +278,7 @@ impl<'a> CheckedElectionView<'a> {
 
     /// Rank every custody-eligible candidate without allocating a pool-sized ranking buffer.
     /// E+1 prepares the target beacon transcript after this E election; selection requires
-    /// the exact consented BLS identity and real `PoP`, never future beacon-share readiness.
+    /// the exact consented validator identity and real `PoP`, never future beacon-share readiness.
     pub(super) fn select(
         &self,
         network: NetworkId,
@@ -409,7 +409,10 @@ fn selection_pop<'a>(
     first: u64,
     last: u64,
 ) -> Result<Option<&'a [u8]>, String> {
-    if peer.public_key().algorithm() != Algorithm::BlsNormal {
+    if !matches!(
+        peer.public_key().algorithm(),
+        Algorithm::BlsNormal | Algorithm::MlDsa
+    ) {
         return Ok(None);
     }
     let mut found: Option<&[u8]> = None;
@@ -429,7 +432,7 @@ fn selection_pop<'a>(
             .pop
             .as_deref()
             .ok_or("candidate consensus key lacks its original PoP")?;
-        iroha_crypto::bls_normal_pop_verify(peer.public_key(), pop)
+        iroha_crypto::consensus_pop_verify(peer.public_key(), pop)
             .map_err(|error| error.to_string())?;
         if found.is_some_and(|previous| previous != pop) {
             return Err("candidate key has conflicting original proofs".into());

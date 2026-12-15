@@ -21,7 +21,17 @@ pub const MAX_RECORD_BYTES: usize = 1 << 20;
 
 // Current protocol identities, not negotiated versions. A changed suite or certified-result
 // contract must change its identity here; records from another identity are never migrated.
-const SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v1\0SHA-256(preimage)\0BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\0consensus-and-rs16-allowlist/v1";
+const BLS_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0SHA-256(preimage)\0BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\0consensus-and-rs16-allowlist/v1";
+const ML_DSA_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0ML-DSA-65\0iroha.sumeragi.consensus.v1\0detached-roster-order\0consensus-and-rs16-allowlist/v1";
+
+fn signature_suite(key: &PublicKey) -> &'static [u8] {
+    if key.is_mldsa() {
+        ML_DSA_SIGNATURE_SUITE
+    } else {
+        BLS_SIGNATURE_SUITE
+    }
+}
+
 const CERTIFIED_RESULT_CONTRACT: &[u8] = b"sumeragi/safety/certified-result/v1\0SHA-256(RESULT_TAG||SccpFinalityHeaderV1||H_iroha(RESULT_BODY_TAG||ExecutionResultCommitment))";
 
 /// Current-only durable envelope. The checksum covers the identities and the entire record.
@@ -135,7 +145,7 @@ impl SafetyRecord {
     /// Propagates a Norito serialization failure.
     pub fn encode(&self, crypto: &dyn Crypto) -> Result<Vec<u8>, RecordError> {
         let envelope = RecordEnvelope {
-            signature_suite: crypto.hash(SIGNATURE_SUITE),
+            signature_suite: crypto.hash(signature_suite(&self.key)),
             certified_result_contract: crypto.hash(CERTIFIED_RESULT_CONTRACT),
             record: self.clone(),
         };
@@ -163,7 +173,7 @@ impl SafetyRecord {
         let envelope: RecordEnvelope =
             norito::decode_canonical(frame).map_err(|_| RecordError::Decode)?;
         if !cfg!(sumeragi_mutation = "MS56")
-            && (envelope.signature_suite != crypto.hash(SIGNATURE_SUITE)
+            && (envelope.signature_suite != crypto.hash(signature_suite(&envelope.record.key))
                 || envelope.certified_result_contract != crypto.hash(CERTIFIED_RESULT_CONTRACT))
         {
             return Err(RecordError::WrongProtocol);
@@ -183,7 +193,7 @@ impl SafetyRecord {
         if cfg!(sumeragi_mutation = "MS73") {
             return true;
         }
-        match (self.prepare, self.prepare_signature) {
+        match (self.prepare, self.prepare_signature.as_ref()) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(vote), Some(signature)) => crypto.verify(
@@ -197,7 +207,7 @@ impl SafetyRecord {
                     &vote.block_hash,
                     &vote.result,
                 ),
-                &signature,
+                signature,
             ),
         }
     }
@@ -207,7 +217,7 @@ impl SafetyRecord {
         if cfg!(sumeragi_mutation = "MS77") {
             return true;
         }
-        match (&self.proposal, self.proposal_signature) {
+        match (&self.proposal, self.proposal_signature.as_ref()) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(proposal), Some(signature)) => crypto.verify(
@@ -224,7 +234,7 @@ impl SafetyRecord {
                         self.parent_commit_qc.as_ref(),
                     ),
                 ),
-                &signature,
+                signature,
             ),
         }
     }
@@ -646,6 +656,35 @@ mod tests {
     }
 
     #[test]
+    fn safety_record_binds_the_validator_suite_before_restart() {
+        use crate::crypto::mldsa::tests::{Native, roster};
+        let (committee, _) = roster();
+        let record = SafetyRecord::fresh(
+            I,
+            crate::testing::TEST_EPOCH.id,
+            committee.members()[0].clone(),
+            1,
+            None,
+        );
+        let bytes = record.encode(&Native).unwrap();
+        let mut envelope: RecordEnvelope =
+            norito::decode_canonical(&bytes[..bytes.len() - 32]).unwrap();
+        assert_eq!(
+            envelope.signature_suite,
+            Native.hash(ML_DSA_SIGNATURE_SUITE)
+        );
+        assert_eq!(SafetyRecord::decode(&Native, &bytes), Ok(record));
+        envelope.signature_suite = Native.hash(BLS_SIGNATURE_SUITE);
+        let mut forged = norito::encode_canonical(&envelope).unwrap();
+        let checksum = Native.hash(&forged);
+        forged.extend_from_slice(checksum.as_bytes());
+        assert_eq!(
+            SafetyRecord::decode(&Native, &forged),
+            Err(RecordError::WrongProtocol)
+        );
+    }
+
+    #[test]
     fn det_s56_safety_record_refuses_other_protocol_identity() {
         let v = FakeValidators::new(4, 1, None);
         let record = full_record(&v, 10);
@@ -654,7 +693,7 @@ mod tests {
                 signature_suite: v.crypto.hash(if different_suite {
                     b"another consensus signature suite"
                 } else {
-                    SIGNATURE_SUITE
+                    signature_suite(&record.key)
                 }),
                 certified_result_contract: v.crypto.hash(if different_suite {
                     CERTIFIED_RESULT_CONTRACT

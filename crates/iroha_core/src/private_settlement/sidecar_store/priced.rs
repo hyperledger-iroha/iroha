@@ -40,11 +40,16 @@
 //! has not expired at the staging height holds one of its keys. Both indexes
 //! are rebuilt at open, so the checks hold across a restart.
 //!
-//! TODO: an inventory kind for certified priced custody and peer repair for
-//! missing local records.
+//! Independent inventory slots pin the complete APL1 and APQ1 bytes across
+//! reopen. The APL1 commitment includes the shared address and its deadline.
+//! An operator can restore missing records from a trusted restricted source
+//! through `PrivateSettlementFileSidecarStoreV1::repair_priced_custody_from_v1`.
+//! Recovery never copies new obligations, shortens a deadline or signs a vote.
 
 #[path = "priced_material.rs"]
 mod material;
+#[path = "priced_repair.rs"]
+mod repair;
 #[path = "retention.rs"]
 mod retention;
 use iroha_data_model::{
@@ -59,6 +64,7 @@ use std::collections::BTreeMap;
 
 use norito::codec::{Decode, Encode};
 
+use super::inventory::PricedRecordV1;
 use super::{
     Hash, PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1,
     PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1, PrivateDirectory,
@@ -134,6 +140,7 @@ struct PricedLocalIndexV1 {
     body: PricedAvailabilityBodyV1,
     sponsor: AccountId,
     local_digest: Hash,
+    file_digest: Hash,
     bytes: u64,
 }
 
@@ -155,6 +162,8 @@ pub(super) struct PricedCustodyIndexV1 {
     staged: BTreeMap<Hash, PricedVerifiedLegV1>,
     /// Legs whose matching Prepare certificate was observed in committed State.
     registered: std::collections::BTreeSet<Hash>,
+    /// Last staged key examined by the bounded registration worker.
+    reconciliation_cursor: Option<Hash>,
     /// Local retention pins, keyed independently even if both routes share a member.
     held: BTreeMap<Hash, PricedLocalIndexV1>,
     /// Admissions currently verifying proofs, by the same leg key.
@@ -166,6 +175,23 @@ pub(super) struct PricedCustodyIndexV1 {
 }
 
 impl PricedCustodyIndexV1 {
+    /// Match every decoded obligation to exactly one independent inventory slot.
+    pub(super) fn inventory_records_v1(&self) -> Result<BTreeMap<PricedRecordV1, Hash>, Error> {
+        let mut records = BTreeMap::new();
+        for (&key, held) in &self.held {
+            records.insert(PricedRecordV1::Local(key), held.file_digest);
+            if let Some(verified) = self.staged.get(&key) {
+                let bytes = encode_priced_staged_record_v1(
+                    verified,
+                    held.pin()?,
+                    self.registered.contains(&key),
+                )?;
+                records.insert(PricedRecordV1::Prepare(key), Hash::new(&bytes));
+            }
+        }
+        Ok(records)
+    }
+
     /// Records and canonical bytes of every priced record.
     pub(super) fn usage(&self) -> SidecarUsageV1 {
         SidecarUsageV1 {
@@ -472,13 +498,27 @@ impl PrivateSettlementFileSidecarStoreV1 {
         {
             return Err(Error::Conflict);
         }
+        state.inventory.check_priced(
+            &self.inventory_directory,
+            PricedRecordV1::Local(key),
+            held.file_digest,
+        )?;
+        state.inventory.ensure_slot_available()?;
         let staged_bytes = encode_priced_staged_record_v1(verified, held.pin()?, false)?;
         let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
         state.poisoned = true;
-        self.persist_priced_record_v1(
-            directory,
-            &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
-            &staged_bytes,
+        state.inventory.change_priced(
+            self,
+            PricedRecordV1::Prepare(key),
+            None,
+            Some(Hash::new(&staged_bytes)),
+            || {
+                self.persist_priced_record_v1(
+                    directory,
+                    &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
+                    &staged_bytes,
+                )
+            },
         )?;
         state.priced.staged.insert(key, verified.clone());
         state.priced.canonical_bytes += staged_bytes.len() as u64;
@@ -510,6 +550,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             directory,
             &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
             PRICED_STAGED_PREPARE_MAX_BYTES_V1,
+        )?;
+        state.inventory.check_priced(
+            &self.inventory_directory,
+            PricedRecordV1::Prepare(key),
+            Hash::new(bytes.as_slice()),
         )?;
         let pin = state.priced.held.get(&key).ok_or(Error::Corrupt)?.pin()?;
         if bytes.as_slice()

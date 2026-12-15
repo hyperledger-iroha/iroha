@@ -107,9 +107,10 @@ class MergeTest(unittest.TestCase):
                 self.assertEqual(stats.field_lanes, 0)
                 self.assertEqual(stats.merged_lanes, len(recovered))
                 self.assertGreater(stats.merges, 0)
-                # the merged atoms wait for the beacon of their stream
-                self.assertIsNone(session.progress().meta)
-                self.assertEqual(session.progress().atoms_received, 0)
+                # The merged field beacon starts reception before a ring beacon arrives.
+                self.assertIn("3", recovered)
+                self.assertEqual(session.progress().meta, one_pass().meta)
+                self.assertGreaterEqual(session.progress().atoms_received, 5 * len(recovered) - 1)
                 session.push(source(one_pass(), 20), 500)
                 self.assertEqual(session.progress().meta, one_pass().meta)
                 self.assertGreaterEqual(session.progress().atoms_received, 5 * len(recovered))
@@ -171,14 +172,14 @@ class MergeTest(unittest.TestCase):
                 )
         self.assertEqual(status, 1)  # these captures contain one shown frame, not a whole stream
         # the first capture reads the polarity lane of the band below the square; the second
-        # capture's merge recovers lane 0, the third's lane 1, the last's lane 3 (as the
+        # capture's merge recovers lane 0, the third's lane 1, the last's lanes 2 and 3 (as the
         # reference session reads these captures)
         self.assertIn("00.pgm: D (kana lanes P1);", err.getvalue())
         self.assertIn("01.pgm: D (tracked) (merged 0);", err.getvalue())
-        self.assertIn("02.pgm: D (tracked) (merged 1);", err.getvalue())
-        self.assertIn("03.pgm: D (tracked) (merged 3);", err.getvalue())
+        self.assertIn("02.pgm: D (tracked) (merged 13); rank 16/188", err.getvalue())
+        self.assertIn("03.pgm: D (tracked) (merged 2); rank 21/188", err.getvalue())
         self.assertIn(
-            "0 field lanes, 0 turn lanes, 1 kana lanes; 3 merges, 3 merged field lanes",
+            "0 field lanes, 0 turn lanes, 1 kana lanes; 3 merges, 4 merged field lanes",
             err.getvalue(),
         )
 
@@ -247,6 +248,25 @@ class MergeTest(unittest.TestCase):
         new_image = source(new, 0)
         old_full = decode_frame(old_image)
         new_partial = replace(decode_frame(new_image), fields=NO_FIELDS)
+        new_confirm = replace(decode_frame(source(new, 4)), fields=NO_FIELDS)
+        conflict = ScanSession()
+        conflict._absorb(replace(old_full, fields=NO_FIELDS))
+        rejected = conflict.push(new_image, 10)
+        self.assertEqual(rejected.progress.meta, old.meta)
+        self.assertEqual(rejected.progress.atoms_received, 0)
+        self.assertEqual(rejected.lanes, "D0123")
+        self.assertEqual(conflict.stats().field_lanes, 4)
+        self.assertEqual((conflict.stats().kana_tries, conflict.stats().turn_tries), (0, 0))
+        self.assertFalse(conflict._held)
+
+        # A field beacon recovered only by merging can also confirm the switch.
+        repair = source(new, 1)
+        partial = replace(decode_frame(repair), fields=NO_FIELDS)
+        self.assertEqual(conflict._merge(repair, partial), "")
+        self.assertEqual(conflict._merge(repair, partial), "0123")
+        self.assertEqual(conflict.progress().meta, new.meta)
+        self.assertFalse(conflict._held)
+
         for was_complete in (False, True):
             session = ScanSession()
             previous = old_full if was_complete else replace(old_full, fields=NO_FIELDS)
@@ -255,6 +275,8 @@ class MergeTest(unittest.TestCase):
             self.assertNotEqual(len(session._held), 0)
             session._absorb(new_partial)
             session._absorb(new_partial)
+            self.assertEqual(session.progress().meta, old.meta)
+            session._absorb(new_confirm)
             self.assertEqual(session.progress().meta, new.meta)
             self.assertEqual(len(session._held), 0)
             self.assertEqual(session._merge(new_image, new_partial), "")

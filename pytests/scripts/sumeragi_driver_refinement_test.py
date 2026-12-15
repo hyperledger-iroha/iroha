@@ -248,7 +248,7 @@ def test_live_driver_correspondence(gate, live, lean):
     ("recordSnapshot", "record.lock.clone_from", "record.timeout = None; record.lock.clone_from"),
     ("prepareArm", "vote.result == result", "true"),
     ("prepareArm", "if admission.result() != result", "if false"),
-    ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature);", "self.safety.as_mut()?.prepare_signature = None;"),
+    ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature.clone());", "self.safety.as_mut()?.prepare_signature = None;"),
     ("prepareSigner", "admission.check(request)?;", "let _ = admission;"),
     ("admissionCheck", "self.0.check(request)", "Ok(())"),
     ("verifyPrepareSignature", "&self.key,", "&another_key,"),

@@ -26,12 +26,12 @@ use crate::turns::{TURN_WORD, carrier_order, carrier_position, carriers, turn_la
 pub const ATOM_LEN: usize = 16;
 /// Bytes of the per-lane header (`tag`, `frame` high, `frame` low).
 pub const LANE_HEADER_LEN: usize = 3;
-/// Atoms carried by lane `D` on frames that do not carry a beacon.
+/// Atoms carried by lane `D` when the rings do not carry a beacon.
 pub const D_ATOMS: usize = 1;
-/// Atoms carried by each field lane.
+/// Atom slots per field lane. One sector uses its last slot for a beacon.
 pub const FIELD_ATOMS: usize = 5;
 /// Most atoms one frame can carry (the four field lanes and lane `D`).
-pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS + D_ATOMS;
+pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS - 1 + D_ATOMS;
 
 /// Codeword length of lane `D` in bytes.
 pub const D_WORD: usize = D_BITS / 8;
@@ -105,7 +105,7 @@ impl Lane {
         self.word_len() - self.parity_len()
     }
 
-    /// Atoms carried (lane `D`: on frames without a beacon).
+    /// Atom slots before reserving space for beacons.
     #[must_use]
     pub const fn atoms(self) -> usize {
         match self {
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(D_WORD, 30);
         assert_eq!((D_DATA, FIELD_DATA), (19, 83));
         assert_eq!(SPARE_SECTOR_CELLS, 4);
-        assert_eq!(ATOMS_PER_FRAME, 21);
+        assert_eq!(ATOMS_PER_FRAME, 20);
     }
 
     #[test]

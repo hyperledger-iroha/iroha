@@ -68,7 +68,7 @@ impl LaneAuthorityRead {
         let mut construction = Construction::new(demand, budget)?;
         let mut members =
             ChargedBuffer::from_reservation(raw.count, &mut construction.reservation)?;
-        raw.visit(|key, _pop| {
+        raw.visit(|_, key, _pop| {
             let mut bytes =
                 ChargedBuffer::from_reservation(key.len(), &mut construction.reservation)?;
             bytes.append(key).map_err(|_| LanePayloadError::Source)?;
@@ -242,13 +242,13 @@ impl LaneAuthority {
     /// into bounded stack storage. `PoPs` borrow the original retained creation record.
     pub(crate) fn visit_members<'a>(
         &'a self,
-        mut visit: impl FnMut(&[u8], &'a [u8]) -> Result<(), LanePayloadError>,
+        visit: impl FnMut(iroha_crypto::Algorithm, &[u8], &'a [u8]) -> Result<(), LanePayloadError>,
     ) -> Result<(), LanePayloadError> {
         let encoded = self
             .source
             .lane_record(&self.incarnation)?
             .ok_or(LanePayloadError::Source)?;
-        RawAuthority::parse(encoded)?.visit(|key, pop| visit(key, pop))
+        RawAuthority::parse(encoded)?.visit(visit)
     }
 }
 

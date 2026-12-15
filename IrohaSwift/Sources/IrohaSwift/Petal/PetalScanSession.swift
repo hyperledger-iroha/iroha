@@ -76,8 +76,26 @@ public enum PetalWork: Equatable, Sendable {
     case turns
 }
 
+/// Scanner feedback based on the card position and independent atoms received.
+public enum PetalScanPhase: String, Sendable {
+    case searching, synchronizing, receiving, stalled, complete
+
+    /// Suggested framing advice. Apps can localize this by phase.
+    public var guidance: String {
+        switch self {
+        case .searching: return "Fit all four blossoms in view."
+        case .synchronizing: return "Hold the card steady and in focus."
+        case .receiving: return "Keep the card in view."
+        case .stalled: return "Adjust the angle to avoid glare and bring the whole card into focus."
+        case .complete: return "Transfer verified."
+        }
+    }
+}
+
 /// The result of offering one camera frame to a ``PetalScanSession``.
 public struct PetalScanOutcome: Equatable, Sendable {
+    /// Scanner feedback for this capture.
+    public let phase: PetalScanPhase
     /// Why the frame produced nothing, when it did not.
     /// ``PetalDecodeError/noOrientation`` means a code was located but no lane
     /// could be read (too far, too blurry).
@@ -155,6 +173,8 @@ public struct PetalScanOutcome: Equatable, Sendable {
 /// to ``init(limits:workCost:)`` puts a model's costs in place of the measured
 /// times, as tests do.
 public struct PetalScanSession: Sendable {
+    /// Time without rank growth before a locked stream asks the user to reframe.
+    public static let stallMilliseconds: UInt64 = 1_500
     /// How long a decoded pose stays usable for tracking the next frames.
     public static let trackWindowMilliseconds: UInt64 = 500
     /// Shown frames whose captures are held for merging.
@@ -183,7 +203,6 @@ public struct PetalScanSession: Sendable {
     public private(set) var stats = PetalScanStats()
     private var startedMilliseconds: UInt64?
     private var progressMilliseconds: UInt64 = 0
-    private var lastRank = 0
     /// The last frame that decoded and when it was captured.
     private var lastPose: (frame: PetalDecodedFrame, at: UInt64)?
     /// The captures of one shown frame held for merging.
@@ -243,7 +262,7 @@ public struct PetalScanSession: Sendable {
     public mutating func reset() {
         assembler.reset()
         startedMilliseconds = nil
-        lastRank = 0
+        progressMilliseconds = 0
         lastPose = nil
         held.removeAll()
         forgetTurns()
@@ -266,6 +285,7 @@ public struct PetalScanSession: Sendable {
             || Self.elapsed(now, since: start) > limits.absoluteTimeoutMilliseconds {
             reset()
         }
+        let previous = assembler.progress
         stats.frames &+= 1
         let pushStarted = DispatchTime.now().uptimeNanoseconds
         var tracked: PetalDecodedFrame?
@@ -276,19 +296,21 @@ public struct PetalScanSession: Sendable {
         let result = tracked.map { Result.success($0) } ?? PetalDecoder.decodeResult(image, options: limits.decode)
         let error: PetalDecodeError?
         let lanes: String
-        let merged: String
-        let turned: String
-        let kana: String
+        var merged = ""
+        var turned = ""
+        var kana = ""
         switch result {
         case .success(let frame):
             error = nil
             if frame.inferredCorner != nil { stats.inferred &+= 1 }
             lastPose = (frame, now)
-            lanes = absorb(frame)
+            lanes = frame.laneLetters
+            guard absorb(frame) else { break }
             var spent = cost(tracked != nil ? .track : .search, since: pushStarted)
             let mergesBefore = stats.merges
             var partStarted = DispatchTime.now().uptimeNanoseconds
-            merged = merge(image, frame: frame)
+            guard let recovered = merge(image, frame: frame) else { break }
+            merged = recovered
             if stats.merges != mergesBefore { spent += cost(.merge, since: partStarted) }
             let bandsBefore = stats.kanaTries
             partStarted = DispatchTime.now().uptimeNanoseconds
@@ -303,25 +325,31 @@ public struct PetalScanSession: Sendable {
                 let triesBefore = stats.turnTries
                 turned = turn(image, frame: frame)
                 if stats.turnTries != triesBefore { stats.spareTurns &+= 1 }
-            } else {
-                turned = ""
             }
         case .failure(let failure):
             error = failure
             lanes = ""
-            merged = ""
-            turned = ""
-            kana = ""
         }
         // A code was seen unless no finders were found or the image was unusable.
-        if error != .noFinders && error != .unsupportedImage { stats.located &+= 1 }
+        let located = error != .noFinders && error != .unsupportedImage
+        if located { stats.located &+= 1 }
         let progress = assembler.progress
-        if progress.rank > lastRank || (progress.meta != nil && startedMilliseconds == nil) {
+        if progress.meta != previous.meta {
+            startedMilliseconds = now
             progressMilliseconds = now
-            if startedMilliseconds == nil { startedMilliseconds = now }
+        } else if progress.rank > previous.rank {
+            progressMilliseconds = now
         }
-        lastRank = progress.rank
+        let phase: PetalScanPhase
+        if progress.complete {
+            phase = .complete
+        } else if progress.meta != nil {
+            phase = Self.elapsed(now, since: progressMilliseconds) >= Self.stallMilliseconds ? .stalled : .receiving
+        } else {
+            phase = located ? .synchronizing : .searching
+        }
         return PetalScanOutcome(
+            phase: phase,
             error: error,
             lanes: lanes,
             merged: merged,
@@ -336,13 +364,14 @@ public struct PetalScanSession: Sendable {
         now >= start ? now - start : 0
     }
 
-    mutating func absorb(_ frame: PetalDecodedFrame) -> String {
+    /// A rejected identity rules out merging or gathering repair atoms from this capture.
+    mutating func absorb(_ frame: PetalDecodedFrame) -> Bool {
         let lanes = frame.laneLetters
         if frame.d != nil { stats.laneD &+= 1 }
         stats.fieldLanes &+= UInt32(frame.fields.reduce(0) { $0 + ($1 == nil ? 0 : 1) })
         if !lanes.isEmpty { stats.readable &+= 1 }
         let previousMeta = assembler.progress.meta
-        frame.feed(&assembler)
+        let accepted = frame.feed(&assembler)
         // The tag is only eight bits: two streams can share a tag and frame
         // counter. Once the assembler accepts a different full stream identity,
         // none of the previous stream's evidence, completed-lane flags or turn lanes apply.
@@ -350,7 +379,7 @@ public struct PetalScanSession: Sendable {
             held.removeAll()
             forgetTurns()
         }
-        return lanes
+        return accepted
     }
 
     /// The header of lane data; `nil` when it is too short to hold one.
@@ -451,8 +480,9 @@ public struct PetalScanSession: Sendable {
 
     /// Holds this capture's field evidence under its shown frame and, from the
     /// second capture on, merges the held captures of that frame. Recovered
-    /// atoms must name exactly that frame.
-    mutating func merge(_ image: PetalLuma, frame: PetalDecodedFrame) -> String {
+    /// atoms must name exactly that frame. A rejected identity returns `nil`
+    /// so that the caller also skips the turn and kana lanes.
+    mutating func merge(_ image: PetalLuma, frame: PetalDecodedFrame) -> String? {
         guard let shown = Self.shownFrame(frame) else { return "" }
         let index: Int
         if let existing = held.firstIndex(where: { $0.shown == shown }) {
@@ -478,17 +508,24 @@ public struct PetalScanSession: Sendable {
         stats.merges &+= 1
         let results = PetalDecoder.mergeFields(held[index].evidence, skip: held[index].done)
         var merged = ""
+        var packets: [PetalAtomPacket] = []
         for (sector, result) in results.enumerated() {
             let lane = PetalLane.field(sector)
             guard let result, let packet = PetalStream.parseAtomLane(lane, data: result.data) else { continue }
             // a merge offers only atoms of the shown frame it was made for
             if packet.header != shown { continue }
             held[index].done[sector] = true
-            assembler.push(atoms: packet)
+            packets.append(packet)
             stats.mergedLanes &+= 1
             merged.append(lane.letter)
         }
         if !held[index].done.contains(false) { held[index].evidence.removeAll() }
+        let previousMeta = assembler.progress.meta
+        guard assembler.push(ring: nil, packets: packets) else { return nil }
+        if let previousMeta, assembler.progress.meta != previousMeta {
+            held.removeAll()
+            forgetTurns()
+        }
         return merged
     }
 }

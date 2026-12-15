@@ -49,7 +49,7 @@ def _encode(args: argparse.Namespace) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     systematic = encoder.systematic_frames()
-    frames = args.frames if args.frames is not None else max(4, 2 * systematic)
+    frames = args.frames if args.frames is not None else encoder.recommended_loop_frames()
     if not 1 <= frames <= 65_536:
         print("error: --frames must be within 1..=65536", file=sys.stderr)
         return 2
@@ -215,10 +215,11 @@ def _inspect(args: argparse.Namespace) -> int:
                 f"kana lane {lane.value}: ok ({result.corrected} corrected, {result.erasures} "
                 f"erased, frame {found.header.frame}) {result.data.hex()}"
             )
-    if isinstance(lane_d, Beacon):
-        meta = lane_d.meta
+    beacon = frame.beacon()
+    if beacon is not None:
+        meta = beacon.meta
         print(
-            f"beacon: frame {lane_d.header.frame}, kind {meta.kind}, length {meta.length}, "
+            f"beacon: frame {beacon.header.frame}, kind {meta.kind}, length {meta.length}, "
             f"crc32c 0x{meta.crc:08x}"
         )
     for sector, result in enumerate(turns):
@@ -257,7 +258,7 @@ def _parser() -> argparse.ArgumentParser:
     encode.add_argument(
         "--frames",
         type=int,
-        help="number of frames (default: twice the systematic frames, at least 4)",
+        help="number of frames (default: one-sector recovery budget rounded to a 16-frame cycle)",
     )
     encode.add_argument(
         "--size",

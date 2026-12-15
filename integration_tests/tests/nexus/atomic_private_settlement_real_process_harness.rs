@@ -8359,7 +8359,7 @@ fn capture_fault_state_observation(
 fn capture_fault_state_snapshot(network: &Network, label: &str) -> Result<FaultStateSnapshotV1> {
     let peers = network.all_peers().cloned().enumerate().collect();
     // Each process has an independent read-only endpoint. Preserve every peer and
-    // its input index while bounding concurrency exactly as receipt/finality reads.
+    // its input index while bounding concurrency exactly as for pending receipt reads.
     let validators = collect_bounded_observations(peers, TEST_STACK_BYTES, |(peer_index, peer)| {
         capture_fault_state_observation(peer_index, &peer)
     })
@@ -10099,21 +10099,22 @@ fn collect_signed_rs16_finality_using(
         })
         .collect::<Result<Vec<_>>>()?;
     let jobs = peers.iter().cloned().enumerate().collect();
-    let responses = collect_bounded_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
-        let client = peer.client();
-        let response = (|| -> Result<_> {
-            let root_scope =
-                iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
-                    .sumeragi_context
-                    .root_scope;
-            let proof = client
-                .client()
-                .get_sumeragi_finality_proof(height, root_scope)?;
-            let certified = certified_at(index, peer.id(), pids[index], &client)?;
-            Ok((proof, certified))
-        })();
-        (peer.id(), response)
-    });
+    let responses =
+        peer_observation::collect_finality_observations(jobs, TEST_STACK_BYTES, |(index, peer)| {
+            let client = peer.client();
+            let response = (|| -> Result<_> {
+                let root_scope =
+                    iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
+                        .sumeragi_context
+                        .root_scope;
+                let proof = client
+                    .client()
+                    .get_sumeragi_finality_proof(height, root_scope)?;
+                let certified = certified_at(index, peer.id(), pids[index], &client)?;
+                Ok((proof, certified))
+            })();
+            (peer.id(), response)
+        });
     let mut observations = 0_u64;
     let mut anchor = observation.prior_anchor();
     let mut files = Vec::new();
@@ -10234,38 +10235,6 @@ fn collect_signed_rs16_finality_using(
     ))
 }
 
-/// A bounded prefix of the current process log; appends cannot alter retained evidence.
-#[cfg(unix)]
-fn transport_log_prefix(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::MetadataExt as _;
-    let before = fs::symlink_metadata(path)?;
-    ensure!(
-        before.is_file() && !before.file_type().is_symlink() && before.len() <= 64 * 1024 * 1024,
-        "invalid transport log source"
-    );
-    let mut file = File::open(path)?;
-    let opened = file.metadata()?;
-    ensure!(
-        before.dev() == opened.dev() && before.ino() == opened.ino(),
-        "transport log source replaced"
-    );
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(before.len())
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == before.len() && file.metadata()?.len() >= before.len(),
-        "transport log truncated"
-    );
-    // A logger may be appending one unrelated line after the observed application.
-    if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-        bytes.truncate(end + 1);
-    } else {
-        bytes.clear();
-    }
-    Ok(bytes)
-}
-
 #[cfg(unix)]
 fn verify_signed_rs16_transport(
     network: &Network,
@@ -10340,8 +10309,24 @@ fn verify_signed_rs16_transport(
         .strip_prefix(network.env_dir())?
         .to_str()
         .ok_or_else(|| eyre!("transport source path is not UTF-8"))?;
-    let bytes = transport_log_prefix(path)?;
-    let verified = transport_evidence::verify(&bytes, &expected)?;
+    // The node publishes State before logging the application. Its stdout
+    // drainer also writes each newline separately. Keep any wait on the clock.
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    let mut waits = 0;
+    let (bytes, verified) = transport_evidence::verify_live(path, &expected, || {
+        if Instant::now() >= cutoff {
+            return false;
+        }
+        waits += 1;
+        std::thread::sleep(Duration::from_millis(50));
+        Instant::now() < cutoff
+    })?;
+    if waits > 0 {
+        eprintln!(
+            "RS16 transport flush peer={} height={} waits={waits}",
+            snapshot.index, header.height
+        );
+    }
     let value = norito::json!({
         "peer_index": (snapshot.index), "peer": (peer_id), "pid": (pid),
         "run_id": (run_id), "stdout_path": (stdout_path), "log_artifact": (log_artifact),
@@ -13223,7 +13208,9 @@ fn native_history_reader<T>(
     tip: u64,
     mut fetch: impl FnMut(NonZeroU64, NonZeroU64) -> Result<Vec<T>>,
 ) -> impl FnMut(NonZeroU64) -> Result<T> {
-    const WINDOW: u64 = 8;
+    // The common nine-block prefix fits one interval. The SDK still checks the
+    // original response byte limit and 64-height protocol ceiling per request.
+    const WINDOW: u64 = 16;
     let mut pending = Vec::new().into_iter();
     let mut next = 1_u64;
     move |at| {
@@ -13252,24 +13239,83 @@ fn native_history_reader<T>(
 
 #[test]
 fn history_reader_bounds_intervals_and_rejects_gaps_or_wrong_counts() {
-    let mut ranges = Vec::new();
-    {
-        let mut read = native_history_reader(17, |first, last| {
-            ranges.push((first.get(), last.get()));
-            Ok((first.get()..=last.get()).collect::<Vec<_>>())
-        });
-        for h in 1..=17 {
-            assert_eq!(read(NonZeroU64::new(h).unwrap()).unwrap(), h);
+    for (tip, expected) in [
+        (9, vec![(1, 9)]),
+        (16, vec![(1, 16)]),
+        (17, vec![(1, 16), (17, 17)]),
+        (33, vec![(1, 16), (17, 32), (33, 33)]),
+    ] {
+        let mut ranges = Vec::new();
+        {
+            let mut read = native_history_reader(tip, |first, last| {
+                ranges.push((first.get(), last.get()));
+                Ok((first.get()..=last.get()).collect::<Vec<_>>())
+            });
+            for h in 1..=tip {
+                assert_eq!(read(NonZeroU64::new(h).unwrap()).unwrap(), h);
+            }
+            assert!(read(NonZeroU64::new(tip + 1).unwrap()).is_err());
         }
-        assert!(read(NonZeroU64::new(18).unwrap()).is_err());
+        assert_eq!(ranges, expected);
     }
-    assert_eq!(ranges, [(1, 8), (9, 16), (17, 17)]);
+    let mut reordered = native_history_reader(17, |_, _| Ok(vec![(); 16]));
+    reordered(NonZeroU64::MIN).unwrap();
+    assert!(reordered(NonZeroU64::new(3).unwrap()).is_err());
+    assert!(reordered(NonZeroU64::MIN).is_err());
     for count in [1, 3] {
         let mut read = native_history_reader(2, |_, _| Ok(vec![(); count]));
         assert!(read(NonZeroU64::MIN).is_err());
     }
     let mut read = native_history_reader::<()>(2, |_, _| panic!("must not skip genesis"));
     assert!(read(NonZeroU64::new(2).unwrap()).is_err());
+}
+
+// The SDK interval reader already calls decode_checked on *each* response
+// before returning. Keep its original frame private until we compare the
+// signed genesis scope. These checks confer no trust in the peer's committee:
+// CertifiedPrefix below still authenticates the entire history independently.
+mod history_row {
+    use super::{NonZeroU64, Result, SdkClient, ensure};
+    use iroha::data_model::{
+        block::consensus::SumeragiRootScope, sumeragi_finality::SumeragiFinalityProof,
+    };
+
+    pub(super) struct Checked(SumeragiRootScope, SumeragiFinalityProof);
+
+    impl Checked {
+        pub(super) fn interval(
+            client: &SdkClient,
+            from: NonZeroU64,
+            to: NonZeroU64,
+            scope: SumeragiRootScope,
+        ) -> Result<Vec<Self>> {
+            Ok(client
+                .get_sumeragi_finality_interval(from, to, scope)?
+                .into_iter()
+                .map(|proof| Self(scope, proof))
+                .collect())
+        }
+
+        pub(super) fn from_proof(
+            scope: SumeragiRootScope,
+            proof: SumeragiFinalityProof,
+        ) -> Result<Self> {
+            proof.decode_checked(scope.into())?;
+            Ok(Self(scope, proof))
+        }
+
+        pub(super) fn frame(self, scope: SumeragiRootScope, height: u64) -> Result<Vec<u8>> {
+            ensure!(
+                self.0 == scope,
+                "native history scope differs from signed genesis"
+            );
+            ensure!(
+                self.1.height() == height,
+                "native history proof differs from requested height"
+            );
+            Ok(self.1.block_wire)
+        }
+    }
 }
 
 fn authenticated_native_history(
@@ -13295,7 +13341,7 @@ fn authenticated_native_history(
             height,
             deadline,
             native_history_reader(height, |from, to| {
-                client.get_sumeragi_finality_interval(from, to, root_scope)
+                history_row::Checked::interval(&client, from, to, root_scope)
             }),
         )
     })();
@@ -13350,9 +13396,7 @@ fn certified_native_history_from_proofs(
     network_id: iroha::data_model::NetworkId,
     height: u64,
     deadline: Instant,
-    mut fetch: impl FnMut(
-        NonZeroU64,
-    ) -> Result<iroha::data_model::sumeragi_finality::SumeragiFinalityProof>,
+    mut fetch: impl FnMut(NonZeroU64) -> Result<history_row::Checked>,
 ) -> Result<Vec<iroha_core::sumeragi::certified_chain::CertifiedBlock>> {
     const MAX_NATIVE_HISTORY_HEIGHT: u64 = 4_096;
     ensure!(
@@ -13371,13 +13415,9 @@ fn certified_native_history_from_proofs(
             Instant::now() < deadline,
             "native history verification deadline elapsed"
         );
-        let proof = fetch(NonZeroU64::new(at).expect("history heights start at one"))?;
-        ensure!(
-            proof.height() == at,
-            "native history proof differs from requested height"
-        );
-        proof.decode_checked(root_scope.into())?;
-        let block = iroha::data_model::block::decode_framed_signed_block(&proof.block_wire)?;
+        let frame = fetch(NonZeroU64::new(at).expect("history heights start at one"))?
+            .frame(root_scope, at)?;
+        let block = iroha::data_model::block::decode_framed_signed_block(&frame)?;
         let block = iroha::data_model::block::SharedSignedBlock::try_new(block, &budget)
             .map_err(|(_, error)| error)?;
         if at == 1 {
@@ -13447,6 +13487,16 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                 .collect::<Vec<_>>();
             let chain_id = view.chain_id().clone();
             drop(view);
+            let scope = iroha_genesis::signed_genesis_consensus_metadata(chain.genesis())
+                .unwrap()
+                .sumeragi_context
+                .root_scope;
+            assert!(
+                history_row::Checked::from_proof(scope, proofs[0].clone())
+                    .unwrap()
+                    .frame(scope, 2)
+                    .is_err()
+            );
             let verify =
                 |height, proofs: &[iroha::data_model::sumeragi_finality::SumeragiFinalityProof]| {
                     certified_native_history_from_proofs(
@@ -13460,6 +13510,7 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                                 .get(height.get() as usize - 1)
                                 .cloned()
                                 .ok_or_else(|| eyre!("requested proof is missing"))
+                                .and_then(|proof| history_row::Checked::from_proof(scope, proof))
                         },
                     )
                 };

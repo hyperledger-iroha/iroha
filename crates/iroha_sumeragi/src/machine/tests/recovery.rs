@@ -424,7 +424,7 @@ fn restart_matching_proposal_high_pqc_preserves_certified_execution() {
             );
             assert_eq!(
                 h.durable().unwrap().proposal_signature,
-                Some(published[0].sig)
+                Some(published[0].sig.clone())
             );
         }
     }

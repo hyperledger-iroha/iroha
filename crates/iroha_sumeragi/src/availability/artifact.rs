@@ -13,7 +13,7 @@ use crate::{
     bytes::{ByteDomain, ByteSequence, SharedBytes, SharedDomain},
     crypto::Crypto,
     message::BlockHeader,
-    types::{Hash32, HeightConfig, SIGNATURE_LEN, Signature},
+    types::{Hash32, HeightConfig, ML_DSA_SIGNATURE_LEN, SIGNATURE_LEN, Signature},
 };
 pub use custody::{
     AvailabilitySource, AvailableBody, BodyRestoration, RestorationError, VerifiedMaterial,
@@ -23,7 +23,7 @@ use iroha_primitives::erasure::rs16::compact::CompactShape;
 
 /// Maximum exact inner frame; the canonical Norito envelope is additional.
 pub const MAX_AVAILABILITY_FRAME_BYTES: usize =
-    4 + SIGNATURE_LEN + MAX_DA_CHUNK_COUNT as usize * (32 + SIGNATURE_LEN);
+    4 + ML_DSA_SIGNATURE_LEN + MAX_DA_CHUNK_COUNT as usize * (32 + ML_DSA_SIGNATURE_LEN);
 /// Canonical immutable signed availability table domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvailabilityDomain {}
@@ -73,7 +73,9 @@ impl AvailabilityFrame {
         };
         let count = u32::from_be_bytes(count.try_into().expect("four bytes")) as usize;
         (2..=MAX_DA_CHUNK_COUNT as usize).contains(&count)
-            && bytes.len() == 4 + SIGNATURE_LEN + count * (32 + SIGNATURE_LEN)
+            && [SIGNATURE_LEN, ML_DSA_SIGNATURE_LEN]
+                .into_iter()
+                .any(|width| bytes.len() == 4 + width + count * (32 + width))
     }
 }
 
@@ -116,13 +118,17 @@ fn content_end(chunks: usize) -> usize {
 }
 
 /// Exact unsigned table bytes, borrowed without decoded-list or payload concatenation.
-fn unsigned_content(bytes: &[u8], shape: CompactShape) -> Result<&[u8], AvailabilityError> {
+fn unsigned_content(
+    bytes: &[u8],
+    shape: CompactShape,
+    signature_len: usize,
+) -> Result<&[u8], AvailabilityError> {
     let chunks = shape.chunk_count();
     let count = bytes.get(..4).ok_or(AvailabilityError::Frame)?;
     if chunks == 0
         || chunks > MAX_DA_CHUNK_COUNT as usize
         || u32::from_be_bytes(count.try_into().expect("four bytes")) as usize != chunks
-        || bytes.len() != 4 + SIGNATURE_LEN + chunks * (32 + SIGNATURE_LEN)
+        || bytes.len() != 4 + signature_len + chunks * (32 + signature_len)
     {
         return Err(AvailabilityError::Frame);
     }
@@ -224,7 +230,8 @@ pub fn verify_availability<'a>(
         .da_layout
         .shape(u64::from(header.payload_len))
         .map_err(|_| AvailabilityError::Shape)?;
-    let content = unsigned_content(bytes, shape)?;
+    let signature_len = author.signature_len();
+    let content = unsigned_content(bytes, shape, signature_len)?;
     if content_digest(crypto, content) != header.availability_digest {
         return Err(AvailabilityError::Digest);
     }
@@ -235,17 +242,17 @@ pub fn verify_availability<'a>(
         shape,
         block_hash,
     };
-    let signature = Signature(
-        bytes[content.len()..content.len() + SIGNATURE_LEN]
-            .try_into()
-            .expect("exact frame"),
-    );
+    let signature = Signature::from_bytes(&bytes[content.len()..content.len() + signature_len])
+        .ok_or(AvailabilityError::Frame)?;
     let (bytes, used) = statement(header, block_hash, None);
     if !crypto.verify(author, &bytes[..used], &signature) {
         return Err(AvailabilityError::Signature);
     }
     for index in 0..shape.chunk_count() {
-        let (hash, signature) = value.authorization(index).expect("bounded index");
+        let hash = value.row_commitment(index).expect("bounded index");
+        let at = content.len() + signature_len * (index + 1);
+        let signature = Signature::from_bytes(&value.bytes[at..at + signature_len])
+            .ok_or(AvailabilityError::Frame)?;
         let length = shape.chunk_range(index).expect("bounded index").len();
         let (bytes, used) = statement(
             header,
@@ -264,39 +271,25 @@ pub fn verify_availability<'a>(
 }
 
 impl VerifiedAvailability<'_> {
-    fn authorization(&self, index: usize) -> Option<(Hash32, Signature)> {
-        if index >= self.shape.chunk_count() {
-            return None;
-        }
-        let hash_at = 4 + index * 32;
-        let signature_at = content_end(self.shape.chunk_count()) + SIGNATURE_LEN * (index + 1);
-        let bytes = self.bytes;
-        Some((
-            Hash32(
-                bytes[hash_at..hash_at + 32]
-                    .try_into()
-                    .expect("exact frame"),
-            ),
-            Signature(
-                bytes[signature_at..signature_at + SIGNATURE_LEN]
-                    .try_into()
-                    .expect("exact frame"),
-            ),
-        ))
-    }
     /// Check an actual received row against its original authorization, before counting custody.
     pub fn accepts_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {
         self.shape
             .chunk_range(index)
             .is_some_and(|range| range.len() == row.len())
-            && self.authorization(index).is_some_and(|(hash, _)| {
+            && self.row_commitment(index).is_some_and(|hash| {
                 cfg!(sumeragi_mutation = "MS20") || row_digest(crypto, row) == hash
             })
     }
     /// Exact signed row commitment for a bounded portable reader retaining verified metadata.
     /// A commitment alone proves no received bytes, padding or native available-body custody.
     pub fn row_commitment(&self, index: usize) -> Option<Hash32> {
-        self.authorization(index).map(|(hash, _)| hash)
+        if index >= self.shape.chunk_count() {
+            return None;
+        }
+        let at = 4 + index * 32;
+        Some(Hash32(
+            self.bytes[at..at + 32].try_into().expect("exact frame"),
+        ))
     }
     /// Exact public geometry, after signed layout and protocol-cap validation. The caller owns
     /// `shape.encoded_bytes()` bytes and `shape.workspace_words()` u16 scratch elements.

@@ -301,11 +301,16 @@ fn main() {
                                         }
                                     }
                                 }
+                                let base_bytes = f
+                                    .atom_packets()
+                                    .iter()
+                                    .map(|p| 16 * p.atoms.len())
+                                    .sum::<usize>();
                                 let mut t = tally.lock().expect("tally");
                                 t[0] += usize::from(d || fields > 0);
                                 t[1] += usize::from(d);
                                 t[2] += fields;
-                                t[3] += 80 * fields + 64 * turns + 12 * usize::from(d) + kana_bytes;
+                                t[3] += base_bytes + 64 * turns + kana_bytes;
                                 t[4] += turns;
                                 t[5] += kana;
                                 t[6] += kana_bytes;

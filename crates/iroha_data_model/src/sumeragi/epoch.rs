@@ -1,6 +1,6 @@
 //! Complete native validator epochs and the boundary results authorized by their incumbents.
 //!
-//! A generation owns the ordered BLS roster; a scheduling authorization owns an epoch and its
+//! A generation owns the ordered consensus roster; a scheduling authorization owns an epoch and its
 //! bounds. These bodies contain no certificate and therefore cannot authenticate themselves.
 
 mod authorization;
@@ -27,7 +27,7 @@ pub const MAX_VALIDATORS: usize = 31;
 const EPOCH_DOMAIN: &[u8] = b"iroha:native-validator-epoch:v1";
 const SEAT_DOMAIN: &[u8] = b"iroha:validator-seat:v1";
 
-/// One equal-vote BLS member and its original proof of possession.
+/// One equal-vote consensus member and its original proof of possession.
 #[derive(
     Clone,
     Debug,
@@ -43,7 +43,7 @@ const SEAT_DOMAIN: &[u8] = b"iroha:validator-seat:v1";
 #[norito(deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1")]
 pub struct ValidatorCommitteeMemberV1 {
-    /// Canonical BLS-normal peer identity.
+    /// Canonical validator peer identity.
     pub validator: PeerId,
     /// Original 96-byte proof for this exact peer, retained across scheduling epochs.
     pub proof_of_possession: Vec<u8>,
@@ -75,7 +75,7 @@ pub struct ValidatorEpochContextV1 {
     pub mode: ConsensusMode,
     /// Exact scheduling epoch, bounds, validator generation, predecessor and beacon binding.
     pub authorization: ValidatorEpochAuthorizationV1,
-    /// Canonically ordered, equal-vote committee and original BLS proofs.
+    /// Canonically ordered, equal-vote committee and original consensus proofs.
     pub committee: Vec<ValidatorCommitteeMemberV1>,
     /// Fresh boundary-derived leader randomness; genesis uses its signed initial seed.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
@@ -83,7 +83,7 @@ pub struct ValidatorEpochContextV1 {
 }
 
 impl ValidatorEpochContextV1 {
-    /// Validate the complete roster, every ordered BLS proof and its authorized generation.
+    /// Validate the complete roster, every ordered consensus proof and its authorized generation.
     ///
     /// This does not establish finality. The caller must authenticate signed genesis or the
     /// exact predecessor boundary's native certificate before accepting the context.
@@ -272,7 +272,7 @@ impl ValidatorEpochBoundaryV1 {
 /// Failures are never recorded.
 ///
 /// # Errors
-/// Rejects invalid committee size, non-BLS identities, duplicates/order, or invalid proofs.
+/// Rejects invalid committee size, unsupported identities, duplicates/order, or invalid proofs.
 pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), String> {
     let n = members.len();
     if !(4..=MAX_VALIDATORS).contains(&n) || !(n - 1).is_multiple_of(3) {
@@ -285,21 +285,19 @@ pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), 
             .public_key()
             .try_to_bytes()
             .map_err(|error| error.to_string())?;
-        if algorithm != Algorithm::BlsNormal
-            || key.len() != 48
-            || previous.is_some_and(|previous| previous >= key)
-            || member.proof_of_possession.len() != 96
+        if !matches!(
+            (algorithm, key.len()),
+            (Algorithm::BlsNormal, 48) | (Algorithm::MlDsa, 1952)
+        ) || previous.is_some_and(|previous| previous.len() != key.len() || previous >= key)
+            || member.proof_of_possession.len() != algorithm.signature_payload_len()
         {
-            return Err("native committee key order or proof shape is invalid".into());
+            return Err("native committee suite, order or proof shape is invalid".into());
         }
-        let pair = verified_pops::pair(key, &member.proof_of_possession);
-        if !verified_pops::contains(&pair) {
-            iroha_crypto::verify_bls_normal_pop_borrowed(
-                member.validator.public_key(),
-                &member.proof_of_possession,
-            )
-            .map_err(|error| error.into_error().to_string())?;
-            verified_pops::insert(pair);
+        let proof = &member.proof_of_possession;
+        if !verified_pops::contains(key, proof) {
+            iroha_crypto::consensus_pop_verify(member.validator.public_key(), proof)
+                .map_err(|error| error.to_string())?;
+            verified_pops::insert(key, proof);
         }
         previous = Some(key);
     }
@@ -307,48 +305,44 @@ pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), 
 }
 
 mod verified_pops {
-    //! Bounded record of verified BLS proofs of possession: the exact 48-byte key and 96-byte
-    //! proof of each pair that verified. Only successful verifications enter it.
-
+    //! Exact successful key/proof pairs only. Suite widths are checked before lookup.
     use std::sync::{Mutex, PoisonError};
-
-    /// The committees of several epochs at `MAX_VALIDATORS` seats each.
     const CAPACITY: usize = 128;
-    const PAIR: usize = 48 + 96;
-
-    struct Ring {
-        pairs: [[u8; PAIR]; CAPACITY],
-        len: usize,
-        next: usize,
+    struct Entry {
+        key: [u8; 1952],
+        proof: [u8; 3309],
+        key_len: usize,
     }
-
-    static VERIFIED: Mutex<Ring> = Mutex::new(Ring {
-        pairs: [[0; PAIR]; CAPACITY],
-        len: 0,
-        next: 0,
-    });
-
-    pub(super) fn pair(key: &[u8], proof: &[u8]) -> [u8; PAIR] {
-        let mut pair = [0_u8; PAIR];
-        pair[..48].copy_from_slice(key);
-        pair[48..].copy_from_slice(proof);
-        pair
+    static VERIFIED: Mutex<([Entry; CAPACITY], usize)> = Mutex::new((
+        [const {
+            Entry {
+                key: [0; 1952],
+                proof: [0; 3309],
+                key_len: 0,
+            }
+        }; CAPACITY],
+        0,
+    ));
+    pub(super) fn contains(key: &[u8], proof: &[u8]) -> bool {
+        VERIFIED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .iter()
+            .any(|p| {
+                p.key_len == key.len()
+                    && p.key[..key.len()] == *key
+                    && p.proof[..proof.len()] == *proof
+            })
     }
-
-    pub(super) fn contains(pair: &[u8; PAIR]) -> bool {
-        let ring = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        ring.pairs[..ring.len].contains(pair)
-    }
-
-    pub(super) fn insert(pair: [u8; PAIR]) {
+    pub(super) fn insert(key: &[u8], proof: &[u8]) {
         let mut ring = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        if ring.pairs[..ring.len].contains(&pair) {
-            return;
-        }
-        let next = ring.next;
-        ring.pairs[next] = pair;
-        ring.next = (next + 1) % CAPACITY;
-        ring.len = (ring.len + 1).min(CAPACITY);
+        let index = ring.1;
+        let pair = &mut ring.0[index];
+        pair.key_len = key.len();
+        pair.key[..key.len()].copy_from_slice(key);
+        pair.proof[..proof.len()].copy_from_slice(proof);
+        ring.1 = (index + 1) % CAPACITY;
     }
 }
 
@@ -359,7 +353,7 @@ mod verified_pops {
 /// domain-separated input. The caller authenticates all supplied inputs from the B prestate.
 ///
 /// # Errors
-/// Rejects a zero network/seed, invalid scheduling arithmetic or a non-BLS peer.
+/// Rejects a zero network/seed, invalid scheduling arithmetic or a unsupported peer.
 pub fn validator_seat_rank(
     network: NetworkId,
     selection_epoch: u64,
@@ -370,7 +364,10 @@ pub fn validator_seat_rank(
     if network.as_bytes() == &[0; 32]
         || seed == [0; 32]
         || selection_epoch.checked_add(2) != Some(target_epoch)
-        || peer.public_key().try_algorithm() != Ok(Algorithm::BlsNormal)
+        || !matches!(
+            peer.public_key().try_algorithm(),
+            Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+        )
     {
         return Err("invalid native validator election rank context".into());
     }

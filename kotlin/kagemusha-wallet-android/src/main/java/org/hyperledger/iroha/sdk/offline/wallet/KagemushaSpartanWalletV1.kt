@@ -8,6 +8,7 @@ import org.hyperledger.iroha.sdk.offline.IrohaPeerPayloadProfile
 import org.hyperledger.iroha.sdk.offline.IrohaPeerPayloadKind
 import org.hyperledger.iroha.sdk.offline.IrohaPeerWireMessageV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerSpartanOpenRequestV3
+import org.hyperledger.iroha.sdk.offline.IrohaPeerSpartanPqMessageV1
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -167,6 +168,35 @@ class KagemushaSpartanWalletV1 internal constructor(
         return prepareOwned(KagemushaSpartanOperationV1.RECEIVE, requestId, payment.encode())
     }
 
+    // Native validates the admitted local enrollment, both peer originals and
+    // all required endorsements before issuing a normal custody review token.
+    @JvmSynthetic
+    internal fun preparePq(
+        exchange: SpartanPqExchangeV1,
+        request: IrohaPeerSpartanPqMessageV1, requestId: ByteArray?,
+        payment: IrohaPeerSpartanPqMessageV1?,
+    ): KagemushaSpartanReviewV1 {
+        check(!retainedOutputsOnly)
+        require((requestId == null) == (payment == null))
+        val id = requestId?.copyOf() ?: byteArrayOf()
+        val expected = if (payment == null) KagemushaSpartanOperationV1.SEND else KagemushaSpartanOperationV1.RECEIVE
+        val reply = call {
+            NativeSpartanBridge.preparePq(
+                owner.exchangeHandle(), slot.copyOf(), expected.ordinal + 1,
+                exchange.authority.policyDigest(), exchange.authority.issuerKey(),
+                exchange.receiver.credential(), exchange.receiver.publicKey(), exchange.receiverAuthorization(),
+                exchange.payer.credential(), exchange.payer.publicKey(), exchange.payerAuthorization(),
+                request.original(), request.signature(), id,
+                payment?.original() ?: byteArrayOf(), payment?.signature() ?: byteArrayOf(),
+            )
+        }
+        return decodeReview(reply) { token, bytes ->
+            val projection = KagemushaSpartanReviewProjectionV1(bytes)
+            if (projection.operation != expected) invalidSpartanOutput()
+            KagemushaSpartanReviewV1(this, token, projection)
+        }
+    }
+
     /** Prepare one deferred ArchiveSent from the exact receipt retained for this Send. */
     fun prepareArchiveSent(sendOperationId: ByteArray, credited: IrohaPeerWireMessageV1): KagemushaSpartanReviewV1 {
         require(!retainedOutputsOnly)
@@ -234,14 +264,18 @@ class KagemushaSpartanWalletV1 internal constructor(
         val head = predecessorHead.copyOf()
         try {
             val reply = call { NativeSpartanBridge.prepare(owner.exchangeHandle(), identity, privateInput, head) }
-            reply.requireShape(82, null, token = true)
-            return try {
-                decode(reply.sequenceLow, reply.bytes())
-            } catch (failure: Throwable) {
-                try { discard(reply.sequenceLow) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-                throw failure
-            }
+            return decodeReview(reply, decode)
         } finally { privateInput.fill(0) }
+    }
+
+    private fun <T> decodeReview(reply: KagemushaSpartanReplyV1, decode: (Long, ByteArray) -> T): T {
+        reply.requireShape(82, null, token = true)
+        return try {
+            decode(reply.sequenceLow, reply.bytes())
+        } catch (failure: Throwable) {
+            try { discard(reply.sequenceLow) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
     }
 
     /** Reconcile durable selection and read the retained original. Retry only these exact Payment bytes. */
@@ -352,6 +386,27 @@ class KagemushaSpartanWalletV1 internal constructor(
         val reply = call { NativeSpartanBridge.verifyPayment(owner.exchangeHandle(), original) }
         reply.requireShape(83, 514)
         return KagemushaSpartanVerifiedPaymentV1(reply.bytes())
+    }
+
+    /** Re-read the complete proven enrollment before endorsing a released operation after restart. */
+    @JvmSynthetic
+    internal fun verifyPqPayment(
+        exchange: SpartanPqExchangeV1,
+        originId: ByteArray,
+        original: IrohaPeerWireMessageV1,
+        request: IrohaPeerSpartanPqMessageV1,
+    ) {
+        val hosted = IrohaPeerSpartanOpenRequestV3(request.message.canonicalPayload.bytes)
+        val reply = call {
+            NativeSpartanBridge.verifyPqPayment(
+                owner.exchangeHandle(), slot.copyOf(), if (exchange.isReceiver) 4 else 3, originId.copyOf(),
+                request.original(), original.encode(), exchange.payer.credential(),
+            )
+        }
+        reply.requireShape(83, 514)
+        val verified = KagemushaSpartanVerifiedPaymentV1(reply.bytes())
+        require(verified.matches(hosted)) { "Payment differs from the hosted Request" }
+        exchange.transcript.requireCompletedRequest(verified.request())
     }
 
     internal fun debitPrompt(token: Long, terms: (Int) -> String): KagemushaSpartanDebitPromptV1 {
@@ -957,9 +1012,17 @@ internal object NativeSpartanBridge {
     @JvmStatic external fun confirm(handle: Long, token: Long, message: ByteArray, der: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun time(handle: Long, slot: ByteArray, selector: Int, token: Long, first: ByteArray, second: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun prepare(handle: Long, slot: ByteArray, witness: ByteArray, head: ByteArray): KagemushaSpartanReplyV1?
+    @JvmStatic external fun preparePq(handle: Long, slot: ByteArray, kind: Int,
+        policy: ByteArray, issuer: ByteArray,
+        receiver: ByteArray, receiverKey: ByteArray, receiverAuthorization: ByteArray,
+        payer: ByteArray, payerKey: ByteArray, payerAuthorization: ByteArray,
+        request: ByteArray, requestSignature: ByteArray, requestId: ByteArray,
+        payment: ByteArray, paymentSignature: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun execute(handle: Long, token: Long): KagemushaSpartanReplyV1?
     @JvmStatic external fun output(handle: Long, slot: ByteArray, operation: ByteArray, part: Int): KagemushaSpartanReplyV1?
     @JvmStatic external fun verifyPayment(handle: Long, payment: ByteArray): KagemushaSpartanReplyV1?
+    @JvmStatic external fun verifyPqPayment(handle: Long, slot: ByteArray, kind: Int, originId: ByteArray,
+        request: ByteArray, payment: ByteArray, payer: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun discard(handle: Long, token: Long): KagemushaSpartanReplyV1?
     @JvmStatic external fun beginAccountWithAccountKey(handle: Long, credential: ByteArray, certificate: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun authorizeAccountWithAccountKey(handle: Long, accountPublicKey: ByteArray, signature: ByteArray): KagemushaSpartanReplyV1?

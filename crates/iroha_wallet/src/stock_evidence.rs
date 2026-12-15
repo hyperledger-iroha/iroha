@@ -9,6 +9,7 @@ use super::{
 use eyre::{Result, ensure, eyre};
 use iroha_data_model::{block::decode_framed_signed_block, sumeragi_finality::FinalityValidator};
 use norito::codec::Encode;
+use std::sync::Arc;
 
 /// Deployment trust anchors installed independently of the app and proof mirror.
 /// The genesis, chain, native committee, PQ assignments and Stock epoch form one pin.
@@ -74,6 +75,7 @@ pub struct StockPositionV1 {
 }
 
 /// Authenticated output for wallet review. Does not authorize signing.
+#[derive(Clone)]
 pub struct StockSourceV1 {
     /// New authenticated position.
     pub tip: StockPositionV1,
@@ -88,7 +90,7 @@ pub struct StockSourceV1 {
 impl StockFinalityPolicyV1 {
     /// Maximum canonical deployment policy size.
     pub const MAX_POLICY_BYTES: usize = 34 * 1024 * 1024;
-    /// Maximum canonical complete proof size for this wallet reader.
+    /// Maximum size of one archive, history page or observation, in bytes.
     pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
 
     /// Authenticate the complete Global history and exact Stock row. Only the
@@ -105,102 +107,356 @@ impl StockFinalityPolicyV1 {
         session_id: Hash,
         previous: Option<StockPositionV1>,
     ) -> Result<StockSourceV1> {
+        let mut history = StockHistoryV1::new(policy, network, previous)?;
+        let evidence: StockEvidenceV1 = decode_frame(evidence)?;
+        // A self-contained archive has its original frame bound. It need not
+        // have the decision count of a single transport page.
+        history.append(
+            StockHistoryPageV1 {
+                genesis: Some(evidence.genesis),
+                successors: evidence.successors,
+            },
+            *history.trust.heights.end(),
+        )?;
+        history.verify_observation(
+            StockObservationV1 {
+                session: evidence.session,
+                membership: evidence.membership,
+                responses: evidence.responses,
+            },
+            session_id,
+        )
+    }
+}
+
+fn decode_frame<T>(frame: &[u8]) -> Result<T>
+where
+    T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+{
+    ensure!(
+        (1..=StockFinalityPolicyV1::MAX_EVIDENCE_BYTES).contains(&frame.len()),
+        "invalid Stock evidence frame size"
+    );
+    Ok(norito::decode_canonical_with_limits(
+        frame,
+        norito::canonical_decode_limits(frame.len()),
+    )?)
+}
+
+/// A bounded run of consecutive Global decisions. Only the first page carries
+/// the original genesis result. The receiver derives all heights from proofs.
+#[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_wallet::stock::StockHistoryPageV1")]
+pub struct StockHistoryPageV1 {
+    /// Required at height one and forbidden on every subsequent page.
+    pub genesis: Option<SumeragiFinalityProof>,
+    /// Every subsequent decision, including its exact ordered execution quorum.
+    pub successors: Vec<StockSuccessorV1>,
+}
+
+/// Witnessed row at the reader's current tip. There is no publisher-chosen
+/// checkpoint, height, network, or trusted roster in this frame.
+#[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_wallet::stock::StockObservationV1")]
+pub struct StockObservationV1 {
+    /// Original game session.
+    pub session: GameSessionRecordV1,
+    /// State membership proof for the exact canonical session.
+    pub membership: StockMembershipV1,
+    /// Canonical, individually signed Stock witness frames.
+    pub responses: Vec<Vec<u8>>,
+}
+
+/// In-process verified Global prefix. Only locally authenticated state can
+/// initialize a clone. A prior position constrains replay and never skips it.
+/// Retains bounded verifier state, the last proof and at most one reviewed row.
+#[derive(Clone)]
+pub struct StockHistoryV1 {
+    trust: Arc<StockTrustV1>,
+    previous: Option<StockPositionV1>,
+    opening_floor: u64,
+    verifier: SumeragiPqVerifierV1,
+    proof: Option<Arc<SumeragiFinalityProof>>,
+    approval: Option<Arc<StockSourceV1>>,
+}
+
+impl StockHistoryPageV1 {
+    /// Hard limit including genesis, if present.
+    pub const MAX_DECISIONS: usize = 256;
+
+    fn count(&self) -> usize {
+        self.successors.len() + usize::from(self.genesis.is_some())
+    }
+
+    /// Encode one page independently of any archive or subsequent page.
+    /// The recipient must still verify the entire page on its own lineage.
+    ///
+    /// # Errors
+    /// Rejects empty, excessive, noncontiguous or unencodable pages.
+    pub fn encode_frame(&self) -> Result<Vec<u8>> {
         ensure!(
-            (1..=Self::MAX_POLICY_BYTES).contains(&policy.len())
-                && (1..=Self::MAX_EVIDENCE_BYTES).contains(&evidence.len()),
-            "invalid Stock frame size"
+            (1..=Self::MAX_DECISIONS).contains(&self.count()),
+            "invalid Stock history page count"
         );
-        let pins: Self = norito::decode_canonical_with_limits(
+        let mut prior = self.genesis.as_ref().map(SumeragiFinalityProof::height);
+        ensure!(
+            prior.is_none_or(|height| height == 1),
+            "invalid Stock genesis height"
+        );
+        for step in &self.successors {
+            let height = step.proof.height();
+            ensure!(
+                height > 1 && prior.is_none_or(|p| p.checked_add(1) == Some(height)),
+                "invalid Stock successor height"
+            );
+            prior = Some(height);
+        }
+        encode_frame(self)
+    }
+}
+
+impl StockObservationV1 {
+    /// Encode an observation without retaining the original history.
+    ///
+    /// # Errors
+    /// Rejects unencodable or oversized observations.
+    pub fn encode_frame(&self) -> Result<Vec<u8>> {
+        encode_frame(self)
+    }
+}
+
+fn encode_frame<T: norito::NoritoSerialize>(value: &T) -> Result<Vec<u8>> {
+    let size = norito::canonical_frame_len(value)?;
+    ensure!(
+        size <= StockFinalityPolicyV1::MAX_EVIDENCE_BYTES,
+        "Stock evidence frame exceeds byte limit"
+    );
+    let frame = norito::encode_canonical(value)?;
+    ensure!(frame.len() == size, "Stock frame size changed");
+    Ok(frame)
+}
+
+impl StockEvidenceV1 {
+    /// Split an archive into independently bounded canonical history pages.
+    /// This publisher helper does not authenticate the data it encodes.
+    ///
+    /// # Errors
+    /// Rejects invalid limits, unencodable data and any decision too large for a page.
+    pub fn history_pages(&self, max_decisions: usize) -> Result<Vec<Vec<u8>>> {
+        ensure!(
+            (1..=StockHistoryPageV1::MAX_DECISIONS).contains(&max_decisions),
+            "invalid Stock page decision limit"
+        );
+        let mut pages = Vec::new();
+        let mut page = StockHistoryPageV1 {
+            genesis: Some(self.genesis.clone()),
+            successors: Vec::new(),
+        };
+        // Count each standalone frame once. Its header is a conservative
+        // allowance for the sequence item's framing. Check the actual encoded
+        // page at publication as well, including the single-decision case.
+        let mut size = norito::canonical_frame_len(&page)?;
+        for step in &self.successors {
+            let next = norito::canonical_frame_len(step)?;
+            if page.count() == max_decisions
+                || size.saturating_add(next) > StockFinalityPolicyV1::MAX_EVIDENCE_BYTES
+            {
+                pages.push(page.encode_frame()?);
+                page.genesis = None;
+                page.successors.clear();
+                size = norito::canonical_frame_len(&page)?;
+            }
+            page.successors.push(step.clone());
+            size = size.saturating_add(next);
+        }
+        pages.push(page.encode_frame()?);
+        Ok(pages)
+    }
+
+    /// Encode only the witnessed row for an independently synchronized reader.
+    ///
+    /// # Errors
+    /// Rejects unencodable or oversized observations.
+    pub fn observation_bytes(&self) -> Result<Vec<u8>> {
+        let observation = StockObservationV1 {
+            session: self.session.clone(),
+            membership: self.membership.clone(),
+            responses: self.responses.clone(),
+        };
+        observation.encode_frame()
+    }
+}
+
+impl StockHistoryV1 {
+    /// Start with the wallet's independently pinned native ML-DSA deployment.
+    /// A previous position is enforced at its exact height during replay.
+    ///
+    /// # Errors
+    /// Rejects malformed policy, invalid trust anchors or an unreachable position.
+    pub fn new(
+        policy: &[u8],
+        network: NetworkId,
+        previous: Option<StockPositionV1>,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=StockFinalityPolicyV1::MAX_POLICY_BYTES).contains(&policy.len()),
+            "invalid Stock policy size"
+        );
+        let pins: StockFinalityPolicyV1 = norito::decode_canonical_with_limits(
             policy,
             norito::canonical_decode_limits(policy.len()),
         )?;
         ensure!(network == pins.network, "wrong Stock deployment network");
-        let evidence: StockEvidenceV1 = norito::decode_canonical_with_limits(
-            evidence,
-            norito::canonical_decode_limits(evidence.len()),
-        )?;
-        pins.authenticate(evidence, session_id, previous)
-    }
-
-    fn authenticate(
-        self,
-        evidence: StockEvidenceV1,
-        session_id: Hash,
-        previous: Option<StockPositionV1>,
-    ) -> Result<StockSourceV1> {
-        let height = 1 + u64::try_from(evidence.successors.len())?;
         ensure!(
-            height >= 2
-                && (self.first..=self.last).contains(&height)
-                && previous.is_none_or(|p| (2..=height).contains(&p.height)),
-            "Stock height is missing, stale or outside policy"
-        );
-        ensure!(
-            evidence.session.network_id == self.network
-                && evidence.session.session_id == session_id,
-            "unexpected Stock selection"
+            previous.is_none_or(|p| (2..=pins.last).contains(&p.height)),
+            "invalid previous Stock position"
         );
         let trust = StockTrustV1::from_pinned_roster(
-            self.network,
-            self.chain.clone(),
-            self.schema,
-            self.first..=self.last,
-            self.witnesses,
+            network,
+            pins.chain,
+            pins.schema,
+            pins.first..=pins.last,
+            pins.witnesses,
         )?;
-        let n = trust.validators.len();
-        ensure!(
-            evidence.responses.len() == n - (n - 1) / 3,
-            "wrong Stock witness count"
-        );
-        let genesis = decode_framed_signed_block(&self.genesis)
+        let genesis = decode_framed_signed_block(&pins.genesis)
             .map_err(|_| eyre!("invalid Stock genesis"))?;
-        let mut verifier = SumeragiPqVerifierV1::new(
+        let verifier = SumeragiPqVerifierV1::new(
             &genesis,
-            self.network,
-            &self.chain,
-            self.initial,
-            self.initial_keys,
+            network,
+            &trust.chain,
+            pins.initial,
+            pins.initial_keys,
         )
         .map_err(|_| eyre!("invalid Stock trust anchors"))?;
-        verifier
-            .verify_genesis(&evidence.genesis)
-            .map_err(|_| eyre!("invalid Stock genesis decision"))?;
-        for step in &evidence.successors {
-            let block = verifier
+        ensure!(
+            verifier.native_is_mldsa(),
+            "Stock requires native ML-DSA finality"
+        );
+        Ok(Self {
+            trust: Arc::new(trust),
+            previous,
+            opening_floor: previous.map_or(0, |p| p.height),
+            verifier,
+            proof: None,
+            approval: None,
+        })
+    }
+
+    /// Last processed height. Zero means empty and one is only a genesis seed.
+    #[must_use]
+    pub fn height(&self) -> u64 {
+        self.verifier.authenticated_height().unwrap_or(0)
+    }
+
+    /// Verify an entire page, ending no later than the caller's target height.
+    /// The prefix and any retained approval are unchanged on failure.
+    ///
+    /// # Errors
+    /// Rejects an out-of-policy target, a malformed, empty or oversized page,
+    /// gaps, replay, invalid finality or divergence from the prior read.
+    pub fn advance(&mut self, page: &[u8], through: u64) -> Result<u64> {
+        let page: StockHistoryPageV1 = decode_frame(page)?;
+        ensure!(
+            (1..=StockHistoryPageV1::MAX_DECISIONS).contains(&page.count()),
+            "invalid Stock history page count"
+        );
+        let mut staged = self.clone();
+        let height = staged.append(page, through)?;
+        *self = staged;
+        Ok(height)
+    }
+
+    // Operate only on private, disposable state so a late error cannot install
+    // even a valid part of the page or its boundary key transition.
+    fn append(&mut self, page: StockHistoryPageV1, through: u64) -> Result<u64> {
+        ensure!(
+            through <= *self.trust.heights.end()
+                && self
+                    .height()
+                    .checked_add(u64::try_from(page.count())?)
+                    .is_some_and(|end| end <= through),
+            "Stock history exceeds target or policy"
+        );
+        ensure!(
+            page.genesis.is_some() == (self.height() == 0),
+            "Stock genesis required exactly once"
+        );
+        if let Some(genesis) = page.genesis {
+            self.verifier
+                .verify_genesis(&genesis)
+                .map_err(|_| eyre!("invalid Stock genesis decision"))?;
+        }
+        for step in page.successors {
+            let block = self
+                .verifier
                 .verify(&step.proof, step.next_keys.as_deref(), &step.votes)
                 .map_err(|_| eyre!("invalid Stock finality successor"))?;
-            if let Some(prior) = previous.filter(|p| p.height == block.height()) {
+            if let Some(prior) = self.previous.filter(|p| p.height == block.height()) {
                 ensure!(
-                    verifier.tip_digest() == Some(&prior.digest),
+                    self.verifier.tip_digest() == Some(&prior.digest),
                     "Stock finality diverges from prior read"
                 );
             }
+            self.proof = Some(Arc::new(step.proof));
         }
-        let proof = &evidence
-            .successors
-            .last()
-            .ok_or_else(|| eyre!("missing Stock tip"))?
-            .proof;
-        let value = evidence.session.encode();
+        Ok(self.height())
+    }
+
+    /// Authenticate an exact session at the current tip without changing approvals.
+    ///
+    /// # Errors
+    /// Rejects a missing or stale tip, an out-of-epoch proof, or any invalid
+    /// membership, game history or witness quorum.
+    pub fn authenticate(&self, observation: &[u8], session_id: Hash) -> Result<StockSourceV1> {
+        self.verify_observation(decode_frame(observation)?, session_id)
+    }
+
+    fn verify_observation(
+        &self,
+        observation: StockObservationV1,
+        session_id: Hash,
+    ) -> Result<StockSourceV1> {
+        let height = self.height();
         ensure!(
-            value.len() <= 4 * 1024 * 1024,
+            self.trust.heights.contains(&height)
+                && self.previous.is_none_or(|p| p.height <= height),
+            "Stock height is missing, stale or outside policy"
+        );
+        let proof = self
+            .proof
+            .as_deref()
+            .ok_or_else(|| eyre!("missing Stock tip"))?;
+        ensure!(
+            observation.session.network_id == self.trust.network
+                && observation.session.session_id == session_id,
+            "unexpected Stock selection"
+        );
+        let n = self.trust.validators.len();
+        ensure!(
+            observation.responses.len() == n - (n - 1) / 3,
+            "wrong Stock witness count"
+        );
+        ensure!(
+            observation.session.encode().len() <= 4 * 1024 * 1024,
             "Stock row exceeds wallet limit"
         );
-        let mut collector = trust
+        let mut collector = self
+            .trust
             .prepare(
-                &verifier,
+                &self.verifier,
                 proof,
-                &evidence.membership,
+                &observation.membership,
                 session_id,
-                &evidence.session,
+                &observation.session,
             )?
             .collect_witnesses();
-        for response in &evidence.responses {
+        for response in &observation.responses {
             collector.accept(response)?;
         }
         let verified = collector.finish()?;
         let creation_time_ms = verified.block.header().creation_time_ms;
-        let digest = *verifier
+        let digest = *self
+            .verifier
             .tip_digest()
             .ok_or_else(|| eyre!("missing Stock lineage digest"))?;
         Ok(StockSourceV1 {
@@ -208,12 +464,88 @@ impl StockFinalityPolicyV1 {
             creation_time_ms,
             block: verified.block,
             settlement: verified.settlement,
-            session: evidence.session,
+            session: observation.session,
         })
+    }
+
+    /// Authenticate and retain an immutable copy of the row for a later receipt.
+    /// The returned value is independent of the retained review.
+    ///
+    /// # Errors
+    /// Authentication failure leaves any previous review intact.
+    pub fn review(&mut self, observation: &[u8], session_id: Hash) -> Result<StockSourceV1> {
+        let prior = self.authenticate(observation, session_id)?;
+        self.opening_floor = prior.tip.height;
+        self.approval = Some(Arc::new(prior.clone()));
+        Ok(prior)
+    }
+
+    /// Forget the reviewed row, preserving progress and the opening replay floor.
+    pub fn clear_review(&mut self) {
+        self.approval = None;
+    }
+
+    /// Check the local transaction hash against successful execution at this tip.
+    /// Opening requires no review. All other receipts require a retained review
+    /// of the same session at an earlier position on this prefix.
+    ///
+    /// # Errors
+    /// Rejects mismatched review, stale execution, unsuccessful or unrelated
+    /// transactions and unexpected row transitions. Only success clears the review.
+    pub fn receipt(
+        &mut self,
+        observation: &[u8],
+        session_id: Hash,
+        expected: HashOf<TransactionEntrypoint>,
+        opening: bool,
+    ) -> Result<StockSourceV1> {
+        ensure!(
+            opening == self.approval.is_none(),
+            "unexpected Stock approval state"
+        );
+        let current = self.authenticate(observation, session_id)?;
+        if let Some(prior) = self.approval.as_deref() {
+            current.check_receipt(prior, expected)?;
+        } else {
+            current.check_open(self.opening_floor, expected)?;
+        }
+        self.opening_floor = current.tip.height;
+        self.clear_review();
+        Ok(current)
     }
 }
 
 impl StockSourceV1 {
+    fn check_open(&self, floor: u64, expected: HashOf<TransactionEntrypoint>) -> Result<()> {
+        ensure!(floor < self.tip.height, "stale opening");
+        let committed = self.committed(expected)?;
+        self.verified().verify_open(expected, &committed)?;
+        Ok(())
+    }
+
+    fn check_receipt(&self, prior: &Self, expected: HashOf<TransactionEntrypoint>) -> Result<()> {
+        ensure!(
+            prior.tip.height < self.tip.height
+                && prior.session.network_id == self.session.network_id
+                && prior.session.session_id == self.session.session_id,
+            "stale or unrelated Stock execution"
+        );
+        let committed = self.committed(expected)?;
+        let source = prior.verified();
+        let result = self.verified();
+        if matches!(
+            source.session.phase,
+            super::GamePhaseV1::Lobby | super::GamePhaseV1::Playing
+        ) {
+            result.verify_entry(&source, expected, &committed)?;
+        } else if source.settlement.is_some() {
+            result.verify_settlement(&source, expected, &committed)?;
+        } else {
+            result.verify_claim(&source, expected, &committed)?;
+        }
+        Ok(())
+    }
+
     // Only used immediately after authentication, with no caller mutation.
     fn verified(&self) -> VerifiedStockReadV1<'_> {
         VerifiedStockReadV1 {
@@ -257,6 +589,24 @@ impl StockSourceV1 {
 }
 
 impl StockFinalityPolicyV1 {
+    /// Check an opening transaction and its authenticated lobby at execution.
+    /// Opening creates a new row and has no prior debit or session witness.
+    ///
+    /// # Errors
+    /// Rejects an unsuccessful, unrelated or differently funded opening.
+    pub fn verify_open_receipt(
+        policy: &[u8],
+        execution: &[u8],
+        network: NetworkId,
+        session_id: Hash,
+        previous: Option<StockPositionV1>,
+        expected: HashOf<TransactionEntrypoint>,
+    ) -> Result<StockSourceV1> {
+        let current = Self::read(policy, execution, network, session_id, previous)?;
+        current.check_open(previous.map_or(0, |p| p.height), expected)?;
+        Ok(current)
+    }
+
     /// Check the signed transaction's successful execution and resulting game row.
     /// Supply the exact evidence retained at approval, the pinned position of
     /// that approval, and evidence ending at the transaction's execution height.
@@ -277,14 +627,7 @@ impl StockFinalityPolicyV1 {
         let prior = Self::read(policy, approved, network, session_id, Some(position))?;
         ensure!(prior.tip == position, "Stock approval position changed");
         let current = Self::read(policy, execution, network, session_id, Some(position))?;
-        let committed = current.committed(expected)?;
-        let source = prior.verified();
-        let result = current.verified();
-        if source.settlement.is_some() {
-            result.verify_settlement(&source, expected, &committed)?;
-        } else {
-            result.verify_claim(&source, expected, &committed)?;
-        }
+        current.check_receipt(&prior, expected)?;
         Ok(current)
     }
 }

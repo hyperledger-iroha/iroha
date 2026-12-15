@@ -34,14 +34,14 @@ def replace_in_item(mir, header, old, new):
     return mir[:start] + body.replace(old, new) + mir[end:]
 
 
-JUSTIFY = "::justify_defect(_1: &Proposal"
-HEADER = "::header_defect(_1: &Proposal"
+JUSTIFY = "::justify_defect(_1: &message::Proposal"
+HEADER = "::header_defect(_1: &message::Proposal"
 HEADER_FILTER = "::header_defect::{closure#2}(_1:"
 ACCEPT_FILTER = "::accept_proposal::{closure#1}(_1:"
 ACCEPT_FIELD = "::accept_proposal::{closure#2}(_1:"
 CERTIFIED = "::certified_results(_1: &Core, _2: Hash32)"
-ON_PROPOSAL = "::on_proposal(_1: &mut Core, _2: &PublicKey, _3: Proposal"
-CHECK_JUSTIFY = "::check_justify(_1: &mut Core, _2: &Proposal)"
+ON_PROPOSAL = "::on_proposal(_1: &mut Core, _2: &types::PublicKey, _3: message::Proposal"
+CHECK_JUSTIFY = "::check_justify(_1: &mut Core, _2: &message::Proposal)"
 ENABLED = "::check_header::{closure#0}(_1:"
 
 
@@ -84,8 +84,8 @@ def test_disabled_tc_rule_reaches_lean(gate, reducer_mir):
     ("::check_justify::{closure#0}(_1:", "switchInt(move _3) -> [0: bb3, otherwise: bb2];",
      "switchInt(move _3) -> [0: bb2, otherwise: bb2];"),
     # Accept whatever justify_defect returned.
-    (ON_PROPOSAL, "switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb64];",
-     "switchInt(move _39) -> [1: bb17, 0: bb17, otherwise: bb64];"),
+    (ON_PROPOSAL, "switchInt(move _39) -> [1: bb16, 0: bb17, otherwise: bb70];",
+     "switchInt(move _39) -> [1: bb17, 0: bb17, otherwise: bb70];"),
     # check_justify runs the TC handler whatever the defect.
     (CHECK_JUSTIFY, "switchInt(move _5) -> [0: bb6, otherwise: bb3];", "switchInt(move _5) -> [0: bb3, otherwise: bb3];"),
     # A missing justification is accepted above view zero.

@@ -12,6 +12,8 @@ pub use admission::PrivateSettlementAdmissionError;
 pub mod finality_custody;
 mod leg_fanout;
 mod operation;
+mod priced;
+pub use priced::PrivateSwapHttpError;
 mod verified;
 mod verified_abort;
 mod verified_outcome;
@@ -972,11 +974,29 @@ fn private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes: u64) -> Result
         .min(iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1))
 }
 
-// One validator for the final manifest over the exact retained all-leg snapshot.
+// Only an immutable request can carry forward its structural checks. Direct
+// uploads accept untrusted materials and must validate them before use.
+#[derive(Clone, Copy)]
+enum AvailabilityMaterials<'a> {
+    Direct(&'a [PrivateSettlementProvisionalLegMaterialV1]),
+    Prepared(&'a operation::PrivateSettlementRequest),
+}
+
+impl<'a> AvailabilityMaterials<'a> {
+    fn legs(self) -> &'a [PrivateSettlementProvisionalLegMaterialV1] {
+        match self {
+            Self::Direct(materials) => materials,
+            Self::Prepared(request) => request.materials(),
+        }
+    }
+}
+
+// Check the whole supplied certificate snapshot, even on a resumed round.
 fn private_settlement_manifest_with_availability_v1(
-    materials: &[PrivateSettlementProvisionalLegMaterialV1],
+    source: AvailabilityMaterials<'_>,
     certificates: &[PrivateSettlementSidecarAvailabilityV1],
 ) -> Result<AtomicPrivateSettlementV1> {
+    let materials = source.legs();
     let first = materials
         .first()
         .ok_or_else(|| eyre!("private-settlement provisional leg set is empty"))?;
@@ -987,9 +1007,11 @@ fn private_settlement_manifest_with_availability_v1(
     }
     let mut manifest = first.manifest.clone();
     for (index, (material, certificate)) in materials.iter().zip(certificates).enumerate() {
-        material
-            .validate()
-            .map_err(|_| eyre!("private-settlement provisional leg is invalid"))?;
+        if let AvailabilityMaterials::Direct(_) = source {
+            material
+                .validate()
+                .map_err(|_| eyre!("private-settlement provisional leg is invalid"))?;
+        }
         if material.manifest != first.manifest
             || usize::from(material.statement.leg_ordinal) != index
             || certificate.body != material.availability_body
@@ -3527,7 +3549,12 @@ impl Client {
     ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
         let selection = legs.iter().map(|leg| (*leg, None)).collect::<Vec<_>>();
         let (answers, result) = self
-            .promote_leg_members_v1(materials, certificates, committee_endpoints, &selection)
+            .promote_leg_members_v1(
+                AvailabilityMaterials::Direct(materials),
+                certificates,
+                committee_endpoints,
+                &selection,
+            )
             .into_parts();
         result?;
         Ok(answers
@@ -3553,14 +3580,14 @@ impl Client {
     /// still checked over the whole bundle before any request.
     fn promote_leg_members_v1(
         &self,
-        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        source: AvailabilityMaterials<'_>,
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
         selection: &[(usize, Option<PrivateSettlementMemberUploadsV1>)],
     ) -> PrivateSettlementPromotionV1 {
         let answers = PrivateSettlementPromotionAnswersV1::new(selection.len());
         let result = self.promote_recorded_legs_v1(
-            materials,
+            source,
             certificates,
             committee_endpoints,
             selection,
@@ -3576,14 +3603,15 @@ impl Client {
     // as its upload returns.
     fn promote_recorded_legs_v1(
         &self,
-        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        source: AvailabilityMaterials<'_>,
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
         selection: &[(usize, Option<PrivateSettlementMemberUploadsV1>)],
         answers: &PrivateSettlementPromotionAnswersV1,
     ) -> Result<()> {
         let final_manifest =
-            private_settlement_manifest_with_availability_v1(materials, certificates)?;
+            private_settlement_manifest_with_availability_v1(source, certificates)?;
+        let materials = source.legs();
         validate_private_settlement_sponsor_context_v1(
             &final_manifest,
             &self.network_id,

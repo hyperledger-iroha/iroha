@@ -1,4 +1,4 @@
-//! Decodes the golden camera captures in `fixtures/petal/petal_captures_v5.json`.
+//! Decodes the golden camera captures in `fixtures/petal/petal_captures_v6.json`.
 //!
 //! Every conforming decoder must read the lanes named in `must_decode`, the
 //! turn lanes named in `must_turn` and the kana lanes named in `must_kana`, must
@@ -21,8 +21,9 @@ use iroha_petal::image::Luma;
 use iroha_petal::kana::{KanaLane, kana_packet, read_kana};
 use iroha_petal::lanes::{Lane, decode_lane, encode_lane};
 use iroha_petal::layout::SECTORS;
+use iroha_petal::render::{RenderOptions, render};
 use iroha_petal::session::{ScanLimits, ScanSession, ScanStats};
-use iroha_petal::stream::{AssemblerLimits, LaneHeader, StreamAssembler};
+use iroha_petal::stream::{AssemblerLimits, LaneHeader, StreamAssembler, StreamEncoder};
 use iroha_petal::turns::{read_turns, turn_packet};
 use norito::json::{self, Value};
 
@@ -72,7 +73,7 @@ fn luma_at(entry: &Value, key: &str) -> Luma {
 
 fn load() -> Value {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.push("../../fixtures/petal/petal_captures_v5.json");
+    path.push("../../fixtures/petal/petal_captures_v6.json");
     json::from_str(&std::fs::read_to_string(path).expect("fixture file")).expect("fixture json")
 }
 
@@ -232,6 +233,40 @@ fn read_kana_lanes(
         "{name}: kana lanes read"
     );
     names
+}
+
+#[test]
+fn clean_capture_matches_the_rendered_card_including_the_bands() {
+    let doc = load();
+    let capture = doc["captures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| text(entry, "name") == "clean-512")
+        .expect("clean reference card");
+    let kind = u8::try_from(doc["payload_kind"].as_u64().unwrap()).unwrap();
+    let frame = u16::try_from(capture["frame"].as_u64().unwrap()).unwrap();
+    let encoder = StreamEncoder::new(&hex_field(&doc, "payload_hex"), kind).unwrap();
+    let expected = luma_of(capture);
+    let rendered = render(
+        &encoder.cells(frame),
+        &RenderOptions {
+            size: 512,
+            supersample: 3,
+            ..RenderOptions::default()
+        },
+    )
+    .to_luma();
+    assert_eq!(
+        (rendered.width, rendered.height),
+        (expected.width, expected.height)
+    );
+    let mismatch = rendered
+        .data
+        .iter()
+        .zip(&expected.data)
+        .position(|(a, b)| a != b);
+    assert_eq!(mismatch, None, "first differing luma sample");
 }
 
 #[test]

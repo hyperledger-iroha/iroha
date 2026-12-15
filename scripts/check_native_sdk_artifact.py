@@ -138,10 +138,12 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
 )
 KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_finalityBounds",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_prepare",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_preparePq",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_creditStatus",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_epoch",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_activationSettlement",
@@ -153,6 +155,7 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_execute",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_output",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPayment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPqPayment",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_discard",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",

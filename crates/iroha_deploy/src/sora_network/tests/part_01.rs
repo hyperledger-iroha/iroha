@@ -1299,7 +1299,7 @@ fn localnet_genesis_for_opts_and_client(
         client_account_id,
     )
     .expect("append private-dataspace genesis bootstrap");
-    validate_localnet_crypto_policy(genesis)
+    validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)
         .expect("validate the explicitly authored localnet policy")
 }
 include!("../private_profile_bootstrap_tests.rs");
@@ -1857,7 +1857,7 @@ fn generated_peers_use_dedicated_deterministic_transport_and_streaming_identitie
     }
 }
 #[test]
-fn localnet_requires_explicit_bls_membership_without_rewriting_policy() {
+fn localnet_requires_explicit_validator_membership_without_rewriting_policy() {
     let (public_key, _) =
         generate_genesis_key_pair(Some(b"explicit-localnet-policy"), GENESIS_SEED).unwrap();
     let source = |members| {
@@ -1873,19 +1873,21 @@ fn localnet_requires_explicit_bls_membership_without_rewriting_policy() {
         .build_raw()
         .expect("explicit source")
     };
-    let absent = source(vec![iroha_crypto::Algorithm::Ed25519]);
-    assert!(validate_localnet_crypto_policy(absent).is_err());
-    let present = source(vec![iroha_crypto::Algorithm::BlsNormal]);
-    let validated = validate_localnet_crypto_policy(present.clone()).unwrap();
-    assert_eq!(
-        validated.crypto_admission_policy(),
-        present.crypto_admission_policy()
-    );
-    assert!(
-        !validated
-            .crypto_admission_policy()
-            .allows(iroha_crypto::Algorithm::Ed25519)
-    );
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        let absent = source(vec![Algorithm::Ed25519]);
+        assert!(validate_localnet_crypto_policy(absent, algorithm).is_err());
+        let present = source(vec![algorithm]);
+        let validated = validate_localnet_crypto_policy(present.clone(), algorithm).unwrap();
+        assert_eq!(
+            validated.crypto_admission_policy(),
+            present.crypto_admission_policy()
+        );
+        assert!(
+            !validated
+                .crypto_admission_policy()
+                .allows(Algorithm::Ed25519)
+        );
+    }
 }
 
 #[test]
@@ -2203,9 +2205,11 @@ fn generated_configs_use_strict_sumeragi_schema() {
     assert_eq!(
         keys.get("allowed_algorithms")
             .and_then(toml::Value::as_array)
-            .and_then(|algorithms| algorithms.first())
-            .and_then(toml::Value::as_str),
-        Some("bls_normal")
+            .expect("committed key policy")
+            .iter()
+            .map(|value| value.as_str().unwrap().parse::<Algorithm>().unwrap())
+            .collect::<Vec<_>>(),
+        iroha_data_model::parameter::system::SumeragiParameters::default().key_allowed_algorithms
     );
     for retired in [
         "consensus_mode",

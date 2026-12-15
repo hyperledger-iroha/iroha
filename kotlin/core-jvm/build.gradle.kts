@@ -246,3 +246,12 @@ tasks.register<JavaExec>("confidentialRedemptionExample") {
         .orElse(rootProject.projectDir.parentFile.resolve("target/debug").absolutePath)
     systemProperty("java.library.path", nativeDirectory.get())
 }
+
+// Explicit local replay of public proof artifacts. No fixture is bundled with the SDK.
+tasks.register<JavaExec>("replaySpartanPqExchange") {
+    description = "Verify the signed_spartan_exchange export supplied through --args."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("org.hyperledger.iroha.sdk.offline.SpartanPqExchangeReplay")
+}

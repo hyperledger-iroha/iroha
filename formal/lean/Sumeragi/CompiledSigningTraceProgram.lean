@@ -41,7 +41,7 @@ inductive Family where
   deriving DecidableEq, Repr
 
 /-- Every function reached from `Core::handle` (cut at `enter_height`) that writes or
-mutably borrows the signer state, with its family. 373 functions are reached. -/
+mutably borrows the signer state, with its family. 374 functions are reached. -/
 def frameWriters : List (String × Family) := [
     ("advance_to", .advance),
     ("on_qc", .learn),
@@ -58,7 +58,7 @@ def heightCuts : List String := ["commit_height", "on_block_applied"]
 /-- The reviewed trait-object callees reached from `Core::handle`. None receives a
 `Core` reference. -/
 def dynamicCallees : List (String × String) := [
-    ("on_echo", "<dyn Crypto as Crypto>::verify"),
+    ("on_echo", "<dyn crypto::Crypto as crypto::Crypto>::verify"),
     ("record_vote", "<dyn Signer as Signer>::sign_prepare"),
     ("send_proposal::{closure#7}", "<dyn Signer as Signer>::sign_proposal"),
     ("sign", "<dyn Signer as Signer>::sign")]

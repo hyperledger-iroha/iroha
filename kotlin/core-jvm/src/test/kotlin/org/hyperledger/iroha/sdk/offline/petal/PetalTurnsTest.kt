@@ -20,7 +20,7 @@ class PetalTurnsTest {
         assertEquals((1L shl 31) + 16 + 12, PetalTestSupport.u32(PetalTurns.turnFirstId(1, 3)))
         assertEquals((1L shl 31) + 16L * 65_535 + 15, PetalTestSupport.u32(PetalTurns.turnFirstId(65_535, 3) + 3))
         // the base schedule stays far below the turn ids however long a stream runs
-        assertTrue(PetalStream.firstAtomId(65_535).toLong() + 21 < PetalTestSupport.u32(PetalTurns.TURN_ID_BASE))
+        assertTrue(PetalStream.firstAtomId(65_535).toLong() + 20 < PetalTestSupport.u32(PetalTurns.TURN_ID_BASE))
         assertFailsWith<IllegalArgumentException> { PetalTurns.turnFirstId(65_536, 0) }
         assertFailsWith<IllegalArgumentException> { PetalTurns.turnFirstId(0, 4) }
     }
@@ -244,9 +244,9 @@ class PetalTurnsTest {
     fun turnedRendersAndDrawListsMatchTheReference() {
         // CRC-32C of the Rust reference `render` output (the whole card) of the turn tests' frames
         val expected = listOf(
-            stream.cells(6) to 0x913B_4A27.toInt(),
-            stream.cells(9) to 0x4AE3_1996,
-            PetalFrameCells.of(stream.cells(3).dots(), stream.cells(3).petals()) to 0xB234_98B5.toInt(),
+            stream.cells(6) to 0x1294_BBAC,
+            stream.cells(9) to 0x2141_7A77,
+            PetalFrameCells.of(stream.cells(3).dots(), stream.cells(3).petals()) to 0x86A1_5DF2.toInt(),
         )
         for ((cells, crc) in expected) assertEquals(crc, PetalCrc32c.compute(rendered(cells).data()))
         // a draw list turns its petals as the renderer does, and shares them between frames

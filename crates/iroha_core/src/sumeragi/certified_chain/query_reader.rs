@@ -88,7 +88,7 @@ pub(super) fn authority_retention_bytes(
     epoch_clone_bytes(epoch)
         .ok()
         .and_then(|epoch_bytes| {
-            core_keys_bytes(epoch.committee.len()).and_then(|keys| epoch_bytes.checked_add(keys))
+            core_keys_bytes(epoch).and_then(|keys| epoch_bytes.checked_add(keys))
         })
         .and_then(|bytes| bytes.checked_add(crypto))
         .ok_or_else(|| iroha_allocation::AllocationRefusal::DemandOverflow.into())
@@ -101,16 +101,21 @@ pub(super) fn authority_retention_bytes(
 /// include spare `PoP` capacity. The post-validation gate checks actual material
 /// capacities before escape; this bound grants no protocol or allocation authority.
 pub fn native_finality_authority_bytes() -> Option<usize> {
-    use iroha_crypto::bls::consensus;
     use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
     let committee = vector_capacity_series(MAX_VALIDATORS)?
         .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
-    let member = consensus::PUBLIC_KEY_LEN
+    let member = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
         .checked_add(std::mem::size_of::<u8>())?
-        .checked_add(vector_capacity_series(consensus::SIGNATURE_LEN)?)?;
+        .checked_add(vector_capacity_series(
+            iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
+        )?)?;
     committee
         .checked_add(MAX_VALIDATORS.checked_mul(member)?)?
-        .checked_add(core_keys_bytes(MAX_VALIDATORS)?)?
+        .checked_add(
+            core_key_controls(MAX_VALIDATORS)?.checked_add(
+                MAX_VALIDATORS.checked_mul(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)?,
+            )?,
+        )?
         .checked_add(crate::sumeragi::crypto::maximum_query_committee_allocation_bytes()?)?
         .checked_add(norito::core::owned_arc_allocation_bytes::<VerifiedAuthority>().ok()?)
 }
@@ -193,7 +198,7 @@ pub(super) fn admit_height_config(
     epoch: &ValidatorEpochContextV1,
     height: u64,
 ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
-    let bytes = core_keys_bytes(epoch.committee.len())
+    let bytes = core_keys_bytes(epoch)
         .and_then(|bytes| {
             bytes.checked_add(std::mem::size_of::<iroha_sumeragi::types::EpochConfig>())
         })
@@ -203,10 +208,16 @@ pub(super) fn admit_height_config(
 
 // Result-collect does not promise an exact-size Vec allocation. Cover the
 // complete geometric capacity series, including the minimum nonzero capacity.
-fn core_keys_bytes(count: usize) -> Option<usize> {
+fn core_key_controls(count: usize) -> Option<usize> {
     vector_capacity_series(count)?
-        .checked_mul(std::mem::size_of::<iroha_sumeragi::types::PublicKey>())?
-        .checked_add(count.checked_mul(iroha_crypto::bls::consensus::PUBLIC_KEY_LEN)?)
+        .checked_mul(std::mem::size_of::<iroha_sumeragi::types::PublicKey>())
+}
+
+fn core_keys_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
+    epoch.committee.iter().try_fold(
+        core_key_controls(epoch.committee.len())?,
+        |bytes, member| bytes.checked_add(member.validator.public_key().input_payload_len()),
+    )
 }
 
 fn vector_capacity_series(count: usize) -> Option<usize> {
@@ -463,7 +474,7 @@ impl VerifiedAuthority {
                     }
                 })?;
         // The canonical committee owns one Vec of core keys and each key's bytes.
-        let bytes = core_keys_bytes(material.committee.len())
+        let bytes = core_keys_bytes(&material)
             .ok_or_else(|| read_decode_error(height, norito::Error::LengthMismatch))?;
         norito::core::reserve_decode_allocation(bytes)
             .map_err(|error| read_decode_error(height, error))?;

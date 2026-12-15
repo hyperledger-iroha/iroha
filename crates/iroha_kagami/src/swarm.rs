@@ -2728,6 +2728,13 @@ fn load_prepared_bundle(
         &expected_hash_path,
         manifest,
     )?;
+    ensure!(
+        validated
+            .validator_pops()
+            .keys()
+            .all(|key| key.try_algorithm().ok() == Some(iroha_crypto::Algorithm::BlsNormal)),
+        "Docker Compose requires bls_normal validators. Use the native launch scripts for an ML-DSA localnet"
+    );
     let signed_metadata = signed_genesis_consensus_metadata(validated.block())?;
     let signed_fees = iroha_genesis::signed_genesis_root_fee_policy(validated.block())?;
     let config_paths = prepared_peer_config_paths(config_dir, count)?;
@@ -3613,6 +3620,13 @@ mod tests {
         }
     }
     fn generate_prepared_bundle(root: &Path) -> PathBuf {
+        generate_prepared_with_validators(root, iroha_crypto::Algorithm::BlsNormal)
+    }
+
+    fn generate_prepared_with_validators(
+        root: &Path,
+        algorithm: iroha_crypto::Algorithm,
+    ) -> PathBuf {
         let bundle = root.join("prepared-bundle");
         let options = LocalnetOptions {
             perf_profile: None,
@@ -3627,10 +3641,20 @@ mod tests {
             extra_accounts: 0,
             assets: Vec::new(),
             block_cadence_ms: None,
-            consensus_mode: SumeragiConsensusMode::Npos,
+            consensus_mode: if algorithm == iroha_crypto::Algorithm::MlDsa {
+                SumeragiConsensusMode::Permissioned
+            } else {
+                SumeragiConsensusMode::Npos
+            },
         };
-        iroha_deploy::localnet::generate_localnet(&options, &mut BufWriter::new(Vec::new()))
-            .expect("generate authoritative prepared localnet bundle");
+        iroha_deploy::localnet::generate_localnet_with_validators(
+            &options,
+            &mut BufWriter::new(Vec::new()),
+            None,
+            None,
+            algorithm,
+        )
+        .expect("generate authoritative prepared localnet bundle");
         bundle
     }
     fn load_test_prepared_bundle(
@@ -3642,6 +3666,21 @@ mod tests {
             iroha_genesis::RawGenesisTransaction::from_path(config_dir.join("genesis.json"))?;
         load_prepared_bundle(config_dir, projection_root, count, &manifest)
     }
+    #[test]
+    fn ml_dsa_bundle_requires_native_launch_before_any_compose_projection() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = generate_prepared_with_validators(root.path(), iroha_crypto::Algorithm::MlDsa);
+        let projection = root.path().join("projection");
+        let error = load_test_prepared_bundle(&bundle, &projection, NonZeroU16::new(4).unwrap())
+            .err()
+            .expect("a native-only validator suite must be refused");
+        assert!(
+            error.to_string().contains("native launch scripts"),
+            "{error:#}"
+        );
+        assert!(!projection.exists());
+    }
+
     #[test]
     fn generated_validator_bundle_preserves_private_config_custody() {
         let temp_dir = tempfile::tempdir().unwrap();

@@ -137,7 +137,7 @@ fn link_local_frame_is_smaller_than_the_relayable_admission_charge() {
         "admission charges the relayable frame exactly"
     );
     assert!(
-        link_len + RELAY_ORIGIN_SIGNATURE_BYTES <= charged,
+        link_len + origin_key.algorithm().signature_payload_len() <= charged,
         "a link-local frame omits the origin signature but stays within its charge"
     );
 }

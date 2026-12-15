@@ -2,7 +2,7 @@
 //! camera watching it (frame blending and rolling-shutter tearing included).
 //!
 //! `cargo run --release -p iroha_petal --example stream_sim -- [trials] [payload bytes] [display fps] [cameras]
-//! [--camera-fps N] [--exposure-ms N] [--readout-ms N] [--any-rotation] [--hide-bands] [--threads N]`
+//! [--camera-fps N] [--exposure-ms N] [--readout-ms N] [--any-rotation] [--hide-bands] [--hide-rings] [--first-frame N] [--threads N]`
 //!
 //! `cameras` is a comma-separated list of camera names (default: all). `--camera-fps` models a
 //! decoder that keeps up with only that many camera frames a second (default 30), `--readout-ms`
@@ -72,6 +72,8 @@ fn main() {
     let mut threads = None;
     let mut upright = true;
     let mut hide_bands = false;
+    let mut hide_rings = false;
+    let mut first_frame = 0;
     let mut decoder: Option<DecoderCost> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -82,6 +84,17 @@ fn main() {
             }
             "--hide-bands" => {
                 hide_bands = true;
+                continue;
+            }
+            "--hide-rings" => {
+                hide_rings = true;
+                continue;
+            }
+            "--first-frame" => {
+                first_frame = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("--first-frame needs a 16-bit counter");
                 continue;
             }
             "--phone" => {
@@ -152,6 +165,7 @@ fn main() {
         },
         if hide_bands { ", bands hidden" } else { "" }
     );
+    println!("first frame {first_frame}, rings hidden: {hide_rings}");
     if let Some(cost) = decoder {
         println!(
             "decoder costs (ms): full search {}, tracked {}, turn lanes {}, a band {}, merge {}; newest frame when free",
@@ -190,6 +204,8 @@ fn main() {
                             readout_s: readout_ms.map_or(typical.readout_s, |ms| ms / 1000.0),
                             upright,
                             hide_bands,
+                            hide_rings,
+                            first_frame,
                             decoder,
                             ..typical
                         };
