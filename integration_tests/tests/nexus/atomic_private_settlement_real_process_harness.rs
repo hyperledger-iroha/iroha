@@ -10239,38 +10239,6 @@ fn collect_signed_rs16_finality_using(
     ))
 }
 
-/// A bounded prefix of the current process log; appends cannot alter retained evidence.
-#[cfg(unix)]
-fn transport_log_prefix(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::MetadataExt as _;
-    let before = fs::symlink_metadata(path)?;
-    ensure!(
-        before.is_file() && !before.file_type().is_symlink() && before.len() <= 64 * 1024 * 1024,
-        "invalid transport log source"
-    );
-    let mut file = File::open(path)?;
-    let opened = file.metadata()?;
-    ensure!(
-        before.dev() == opened.dev() && before.ino() == opened.ino(),
-        "transport log source replaced"
-    );
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(before.len())
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == before.len() && file.metadata()?.len() >= before.len(),
-        "transport log truncated"
-    );
-    // A logger may be appending one unrelated line after the observed application.
-    if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-        bytes.truncate(end + 1);
-    } else {
-        bytes.clear();
-    }
-    Ok(bytes)
-}
-
 #[cfg(unix)]
 fn verify_signed_rs16_transport(
     network: &Network,
@@ -10345,8 +10313,24 @@ fn verify_signed_rs16_transport(
         .strip_prefix(network.env_dir())?
         .to_str()
         .ok_or_else(|| eyre!("transport source path is not UTF-8"))?;
-    let bytes = transport_log_prefix(path)?;
-    let verified = transport_evidence::verify(&bytes, &expected)?;
+    // The node publishes State before logging the application. Its stdout
+    // drainer also writes each newline separately. Keep any wait on the clock.
+    let cutoff = Instant::now() + Duration::from_secs(5);
+    let mut waits = 0;
+    let (bytes, verified) = transport_evidence::verify_live(path, &expected, || {
+        if Instant::now() >= cutoff {
+            return false;
+        }
+        waits += 1;
+        std::thread::sleep(Duration::from_millis(50));
+        Instant::now() < cutoff
+    })?;
+    if waits > 0 {
+        eprintln!(
+            "RS16 transport flush peer={} height={} waits={waits}",
+            snapshot.index, header.height
+        );
+    }
     let value = norito::json!({
         "peer_index": (snapshot.index), "peer": (peer_id), "pid": (pid),
         "run_id": (run_id), "stdout_path": (stdout_path), "log_artifact": (log_artifact),

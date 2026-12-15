@@ -396,6 +396,12 @@ book registrations from setup. Each `BCK26_DLMM_MEMBER_V1` time uses the same
 start. Orders finalized at one height share the check of that height. No
 shared-book contention or atomicity across orders is implied.
 
+The live finality check allows up to five seconds per peer for an incomplete
+stdout prefix to acquire the application line. This time stays inside the
+measurement. The same process, run, file identity and every byte already read
+must match. Conflicting or duplicate applications fail immediately. The offline
+verifier still rejects an incomplete prefix.
+
 TODO: qualify retention, recovery and pressure on a multi-host deployment before
 claiming operational readiness.
 
