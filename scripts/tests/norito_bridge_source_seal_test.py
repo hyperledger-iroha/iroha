@@ -697,9 +697,9 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
                     self.assertTrue(self.public_role_original(source))
 
     def test_public_required_roles_are_exact_without_suffix_widening(self) -> None:
-        self.assertEqual(len(self.public_role_inputs()), 108)
+        self.assertEqual(len(self.public_role_inputs()), 111)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS), 9)
-        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 49)
+        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 52)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_NONOPERATIONAL_FIXTURE_PINS), 6)
         for relative in self.public_role_inputs():
             self.assertEqual(seal._public_source_relative(relative).as_posix(), relative)
