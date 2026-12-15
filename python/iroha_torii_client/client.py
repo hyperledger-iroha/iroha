@@ -54,6 +54,7 @@ from ._canonical_values import (
 )
 from ._authority_witness import normalize_authority_witness_json
 from ._public_key_multihash import decode_canonical_public_key_multihash
+from ._strict_json_response import decode_exact_json_bytes
 from .attachment_client import authenticated_attachment_request
 from .canonical_request_v1 import (
     CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
@@ -1547,6 +1548,65 @@ def _require_optional_u64(value: Any, context: str) -> Optional[int]:
         return None
     return _require_u64(value, context)
 
+
+_ACCOUNT_QR_SQUARE = re.compile(r"M([1-9][0-9]?),([1-9][0-9]?)h1v1h-1z")
+
+
+def _validate_account_qr_svg(svg: str, version: int) -> None:
+    """Check the renderer's single path and quiet zone, without decoding the symbol."""
+    width = 17 + 4 * version
+    total = width + 8
+    start = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" '
+        f'viewBox="0 0 {total} {total}" shape-rendering="crispEdges">'
+        '<rect width="100%" height="100%" fill="#FFFFFF"/><path d="'
+    )
+    end = '" fill="#000000"/></svg>'
+    if not svg.startswith(start) or not svg.endswith(end) or len(svg) <= len(start) + len(end):
+        raise ValueError("invalid explorer account QR SVG")
+    pos = len(start)
+    previous = -1
+    while pos < len(svg) - len(end):
+        square = _ACCOUNT_QR_SQUARE.match(svg, pos)
+        if square is None:
+            raise ValueError("invalid explorer account QR path")
+        x, y = int(square[1]) - 4, int(square[2]) - 4
+        index = y * width + x
+        if not (0 <= x < width and 0 <= y < width and previous < index):
+            raise ValueError("invalid explorer account QR module layout")
+        previous = index
+        pos = square.end()
+
+
+def _validate_explorer_account_qr(payload: Any) -> Mapping[str, Any]:
+    """Validate the account metadata and exact SVG layout for both Python clients."""
+    fields = {
+        "canonical_id": str, "literal": str, "network_prefix": int,
+        "error_correction": str, "modules": int, "qr_version": int, "svg": str,
+    }
+    if not isinstance(payload, Mapping) or payload.keys() != fields.keys():
+        raise TypeError("explorer account QR requires exactly the seven response fields")
+    if any(type(payload[key]) is not kind for key, kind in fields.items()):
+        raise TypeError("invalid explorer account QR field type")
+    literal = payload["literal"]
+    prefix = payload["network_prefix"]
+    if literal != payload["canonical_id"] or len(literal) > 72 or not 0 <= prefix <= 65535:
+        raise ValueError("invalid explorer account QR identity")
+    _account_id_codec.decode_canonical_i105_account_id(literal, expected_discriminant=prefix)
+
+    # Level M capacities after UTF-8 ECI 26 and a single byte segment.
+    # Every 50-byte I105 commitment fits versions 5 through 10.
+    capacities = (83, 105, 121, 151, 179, 212)
+    size = len(literal.encode("utf-8"))
+    version = next((i for i, capacity in enumerate(capacities, 5) if size <= capacity), None)
+    if (
+        payload["error_correction"] != "M"
+        or payload["modules"] != 192
+        or payload["qr_version"] != version
+    ):
+        raise ValueError("invalid explorer account QR parameters")
+    _validate_account_qr_svg(payload["svg"], payload["qr_version"])
+    return payload
 
 
 @dataclass(frozen=True)
@@ -3899,9 +3959,9 @@ class ToriiClient(
         *,
         canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
     ) -> ExplorerAccountQr:
-        """Fetch optionally account-signed QR metadata for an Explorer account."""
+        """Fetch the QR for an exact I105 literal, optionally signing the HTTP request."""
 
-        canonical = self._normalize_canonical_account_id(account_id, "account_id")
+        canonical = self._require_exact_i105_account_id(account_id, "account_id")
         path = f"/v1/explorer/accounts/{quote(canonical, safe='')}/qr"
         if canonical_auth is None:
             response = self._request(
@@ -3918,11 +3978,7 @@ class ToriiClient(
                 context="explorer account QR",
             )
         self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account QR endpoint returned no payload")
-        mapping = self._ensure_mapping(payload, "explorer account QR response")
-        return self._parse_explorer_account_qr(mapping, context="explorer account QR response")
+        return ExplorerAccountQr(**self._explorer_account_qr_response(response, canonical))
 
     # ------------------------------------------------------------------
     # Configuration & time surfaces
@@ -8706,46 +8762,18 @@ class ToriiClient(
         return instructions
 
     @staticmethod
-    def _parse_explorer_account_qr(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> ExplorerAccountQr:
-        record = ToriiClient._ensure_mapping(value, context)
-        canonical = ToriiClient._require_non_empty_string(
-            record.get("canonical_id", record.get("canonicalId")),
-            f"{context}.canonical_id",
+    def _explorer_account_qr_response(
+        response: requests.Response,
+        requested: str,
+    ) -> Mapping[str, Any]:
+        # Even a fully dark version 10 symbol has only 57² unit squares.
+        payload = decode_exact_json_bytes(
+            response.content, "explorer account QR response", maximum_bytes=64 * 1024
         )
-        literal = ToriiClient._require_non_empty_string(
-            record.get("literal"),
-            f"{context}.literal",
-        )
-        network_prefix = ToriiClient._coerce_int(
-            record.get("network_prefix", record.get("networkPrefix")),
-            f"{context}.network_prefix",
-        )
-        error_correction = ToriiClient._require_non_empty_string(
-            record.get("error_correction", record.get("errorCorrection")),
-            f"{context}.error_correction",
-        )
-        modules = ToriiClient._coerce_int(record.get("modules"), f"{context}.modules")
-        qr_version = ToriiClient._coerce_int(
-            record.get("qr_version", record.get("qrVersion")),
-            f"{context}.qr_version",
-        )
-        svg = ToriiClient._require_non_empty_string(
-            record.get("svg"),
-            f"{context}.svg",
-        )
-        return ExplorerAccountQr(
-            canonical_id=canonical,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
-        )
+        record = _validate_explorer_account_qr(payload)
+        if record["literal"] != requested:
+            raise ValueError("explorer account QR does not match the requested account")
+        return record
 
     def _parse_status_payload(
         self,

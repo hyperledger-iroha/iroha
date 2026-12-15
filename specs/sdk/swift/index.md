@@ -669,16 +669,15 @@ aliases are explicit, separate records. Account addresses validate public key le
 algorithms (ed25519 requires 32 bytes; secp256k1 requires 33 bytes when enabled), and reject empty
 keys.
 
-Show i105 as the copy/share target and QR payload. This keeps Swift parity with the Android/JS
-samples and prevents IME corruption of half-width kana.
+Share the complete I105 address and preserve its UTF-8 bytes, including half-width
+kana. Resolve aliases separately. For payment requests with additional fields,
+see the [payment QR format](../../payment_qr.md).
 
 To embed the share-ready SVG exposed by ADDR-6b, call
 `ToriiClient.getExplorerAccountQr(accountId:)` and reuse the inline payload:
 
 ```swift
-let qr = try await torii.getExplorerAccountQr(
-    accountId: formats.i105,
-)
+let qr = try await torii.getExplorerAccountQr(accountId: formats.i105)
 print("SVG payload", qr.svg)
 ```
 

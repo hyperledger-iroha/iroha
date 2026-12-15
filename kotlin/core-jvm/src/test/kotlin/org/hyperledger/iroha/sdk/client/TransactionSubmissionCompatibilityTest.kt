@@ -426,7 +426,7 @@ class TransactionSubmissionCompatibilityTest {
         return SignedTransaction(
             codec.encodeTransaction(payload),
             ByteArray(64) { (seed + 1).toByte() },
-            TestEd25519Keys.witness(seed + 2),
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }

@@ -241,13 +241,14 @@ mod arm {
                 }
             }
             // Publish the columns before packing when they are on the
-            // caller's critical path. A lone helper expands 14 + 4 + 14
-            // streams, leaving 24 streams and all hashing on the caller.
+            // caller's critical path. A lone helper expands 14 + 6 + 14
+            // streams, leaving 22 streams and all hashing on the caller.
             if helper {
                 match self.response.get()?.helpers {
                     1 => {
                         self.publish_columns(0, rho);
                         self.publish_columns(1, rho);
+                        self.publish_columns(2, rho);
                     }
                     3 => self.publish_columns(pair - 1, rho),
                     _ => {}
@@ -350,19 +351,36 @@ mod arm {
         ) -> Result<([u8; 64], bool), Error> {
             let rho = self.key.first_chunk().ok_or_else(Error::new)?;
             let mut entries = [[0; N]; 8];
-            let mu = matrix_pair::short_mu_with_head_87(hash, context, message, rho, &mut entries);
             let mut pack = self.packer().ok_or_else(Error::new)?;
+            let mu = if single {
+                // Complete the independent middle rows before checking
+                // which columns of row one the helper has published.
+                let mut middle = [[[0; N]; 7]; 2];
+                let mu = matrix_pair::short_mu_with_rows_87(
+                    hash,
+                    context,
+                    message,
+                    rho,
+                    &mut entries,
+                    Some(&mut middle),
+                );
+                for (i, row) in middle.iter().enumerate() {
+                    pack(
+                        4 + i,
+                        row.each_ref(),
+                        &mut rows[(4 + i) * ROW..(5 + i) * ROW],
+                    );
+                }
+                mu
+            } else {
+                matrix_pair::short_mu_with_head_87(hash, context, message, rho, &mut entries)
+            };
             let (first, last) = entries.split_first_chunk_mut::<7>().expect("eight entries");
             pack(0, first.each_ref(), &mut rows[..ROW]);
-            // With one helper the caller owns columns 4–5 of row 1.
-            // Use the time before we need the other columns to complete
-            // rows 4–5. If the helper is still on its first pair, doing
-            // the last pair now also avoids waiting on its critical path.
+            // A delayed primary pair is a signal to start the last two
+            // rows locally while the helper catches up.
             let mut last_local = false;
             if single {
-                first[4..6].copy_from_slice(&matrix_pair::row_one_columns_87(rho, 2));
-                rows[4 * ROW..6 * ROW]
-                    .copy_from_slice(&self.project(2, false).ok_or_else(Error::new)?);
                 if self.pairs[1].result.get().is_none() {
                     rows[6 * ROW..]
                         .copy_from_slice(&self.project(3, false).ok_or_else(Error::new)?);
@@ -371,12 +389,7 @@ mod arm {
             }
             // Reuse row 0's storage for any columns the helpers have
             // not yet published. With two helpers start at columns 4–5.
-            let pending = if single { 2 } else { 3 };
-            for (i, cols) in first.as_chunks_mut::<2>().0[..pending]
-                .iter_mut()
-                .enumerate()
-                .rev()
-            {
+            for (i, cols) in first.as_chunks_mut::<2>().0.iter_mut().enumerate().rev() {
                 if self.columns[i].get().is_none() {
                     *cols = matrix_pair::row_one_columns_87(rho, i);
                 }
@@ -544,7 +557,7 @@ mod arm {
             .decode_response(signature, &mut response.z, false)
             .inspect_err(|_| job.next.store(CLOSED, Relaxed))?;
         // If a helper has started, it will participate in the primary
-        // schedule and the caller will not need a head start on row 7.
+        // schedule and the caller will not need a head start on row 6.
         let early =
             (job.next.load(Relaxed) == 0).then(|| job.key.first_chunk().expect("fixed public key"));
         let (hash, sampled) = matrix_pair::start_key_hash(key, commitment, VERIFIER.tau, early);
@@ -796,7 +809,7 @@ mod arm {
                             assert!(job.tail[ticket].get().is_some());
                         } else if helpers == 1 {
                             assert!(job.columns[1].get().is_some());
-                            assert!(job.columns[2].get().is_none());
+                            assert!(job.columns[2].get().is_some());
                             assert!(job.pairs[3].result.get().is_some());
                         }
                     }
@@ -808,6 +821,7 @@ mod arm {
                     // pair. The ordinary gather must supply that suffix.
                     let job = Arc::get_mut(&mut scratch.0[0]).unwrap();
                     job.pairs[3].result.take();
+                    job.columns[2].take();
                     let (hash, _) = matrix_pair::start_key_hash(pk, commitment, VERIFIER.tau, None);
                     assert_eq!(job.commitment(hash, context, msg).unwrap(), expected);
                 }

@@ -2647,6 +2647,10 @@ fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
         ("/v1/games/capabilities", "GameCapabilitiesV1"),
         ("/v1/games/sessions", "GameSessionListResponseV1"),
         ("/v1/games/sessions/{session_id}", "GameSessionRecordV1"),
+        (
+            "/v1/games/sessions/{session_id}/proof",
+            "GameSessionProofV1",
+        ),
         ("/v1/nft-offers/capabilities", "NftOfferCapabilitiesV1"),
         ("/v1/nft-offers", "NftOfferListResponseV1"),
         ("/v1/nft-offers/{offer_id}", "NftSaleRecordV1"),

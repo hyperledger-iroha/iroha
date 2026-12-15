@@ -937,6 +937,10 @@ mod block {
         /// Both checkpoints open at their first edit. A transaction that never
         /// edits this storage saves no root and advances no generation, so applying
         /// or dropping it only updates the block's metadata.
+        // A World opens hundreds of differently typed children into a single
+        // journal. Let the caller initialize their deferred guards in place
+        // instead of returning each pair via a separate temporary.
+        #[inline(always)]
         pub fn try_transaction(
             &mut self,
         ) -> Result<Transaction<'_, K, V>, concread::bptree::PlanningError> {
@@ -980,6 +984,7 @@ mod block {
             Ok(journal)
         }
         /// Create transaction for the block.
+        #[inline(always)]
         pub fn transaction(&mut self) -> Transaction<'_, K, V> {
             // TODO: propagate generation exhaustion through State admission.
             self.try_transaction()
@@ -1172,7 +1177,7 @@ mod block {
             parent
         }
     }
-    impl<K: Key, V: Value, M: StorageMode<K, V>> Transaction<'_, K, V, M> {
+    impl<'block, K: Key, V: Value, M: StorageMode<K, V>> Transaction<'block, K, V, M> {
         pub(super) fn assert_operable(&self) {
             assert!(
                 !self.failed,
@@ -1181,7 +1186,7 @@ mod block {
             assert!(!self.changes.parent_failed(), "parent block is unusable");
         }
 
-        pub(super) fn current(&self) -> &BptreeMapCheckpoint<'_, K, V, M> {
+        pub(super) fn current(&self) -> &BptreeMapCheckpoint<'block, K, V, M> {
             self.assert_operable();
             self.blocks.as_ref().expect("live transaction current root")
         }
@@ -2158,6 +2163,33 @@ mod quantity_write_observation_tests {
             observation.is_err(),
             "original MV failure owner remains armed"
         );
+    }
+
+    #[test]
+    fn sibling_checkpoints_keep_separate_preimages_and_application_counts() {
+        let a = Storage::from_iter([(1_u64, 10_u64)]);
+        let b = Storage::from_iter([(2_u64, String::from("initial"))]);
+        let (mut left, mut right) = (a.block(), b.block());
+        for i in 1..=4 {
+            let mut debit = left.try_transaction().unwrap();
+            let mut credit = right.transaction();
+            assert_eq!(debit.get_before_transaction(&1), Some(&(10 + i - 1)));
+            assert_eq!(debit.get_before_block(&1), Some(&10));
+            debit.insert(1, 10 + i);
+            if i % 2 == 0 {
+                credit.insert(2, String::from("discarded"));
+                drop(credit);
+            } else {
+                assert_eq!(credit.get(&2).unwrap(), "initial");
+                credit.apply();
+            }
+            debit.apply();
+        }
+        assert_eq!(left.write_observation(), (false, 4));
+        assert!(left.is_dirty());
+        assert_eq!(right.write_observation(), (false, 2));
+        assert_eq!(left.get(&1), Some(&14));
+        assert_eq!(right.get(&2).unwrap(), "initial");
     }
 
     #[test]

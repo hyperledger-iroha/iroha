@@ -5298,7 +5298,7 @@ class HttpClientTransportTest {
         return SignedTransaction(
             encoded,
             signature,
-            TestEd25519Keys.witness(seed + 2),
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }

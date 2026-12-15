@@ -1,5 +1,9 @@
 # One-shot ML-DSA-87 with limited helpers on Apple M2 Ultra
 
+This comparison used the three-state kernel. See the
+[five-state measurements](mldsa-five-87-m2-ultra.md) for the subsequent
+kernel and fresh-key results.
+
 **Verification still exceeded 30 µs under heavy contention.** At default
 priority, ordinary verification had the highest share below 30 µs (88.70%)
 over 32,768 keys. Four helpers gave the lowest median (23.959 µs).

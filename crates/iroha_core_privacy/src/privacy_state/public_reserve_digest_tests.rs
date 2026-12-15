@@ -37,6 +37,31 @@ fn public_reserve_key_streaming_preserves_exact_framed_asset_id_digest() {
 }
 
 #[test]
+fn public_reserve_digest_reuse_binds_scope_and_matches_stream_after_eviction() {
+    use iroha_model_base::topology::DataSpaceId;
+
+    let original = reserve_lookup_fixture_asset_id(&orchard_persisted_fixture().state());
+    let scoped = |space| {
+        AssetId::with_scope(
+            original.definition().clone(),
+            original.account().clone(),
+            AssetBalanceScope::Dataspace(DataSpaceId::new(space)),
+        )
+    };
+    let left = scoped(31);
+    let right = scoped(32);
+    for asset in [&original, &left, &original, &right, &left, &original] {
+        let mut expected = blake3::Hasher::new();
+        expected.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
+        norito::core::write_canonical_to_writer(asset, &mut expected).unwrap();
+        assert_eq!(
+            PrivacyCommitmentKeyV1::public_reserve_asset_digest(asset).unwrap(),
+            *expected.finalize().as_bytes()
+        );
+    }
+}
+
+#[test]
 fn public_reserve_key_ignores_ambient_norito_layout_flags() {
     let state = orchard_persisted_fixture().state();
     let asset_id = AssetId::with_scope(

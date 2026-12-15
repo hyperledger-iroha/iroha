@@ -11,8 +11,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.observe
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import java.time.Duration
 import org.hyperledger.iroha.samples.wallet.databinding.ActivityMainBinding
 
@@ -333,7 +331,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun generateQrBitmap(content: String, size: Int = 512): Bitmap? {
         return try {
-            val bitMatrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+            val bitMatrix = accountQrMatrix(content, size)
             val pixels = IntArray(size * size)
             for (y in 0 until size) {
                 for (x in 0 until size) {

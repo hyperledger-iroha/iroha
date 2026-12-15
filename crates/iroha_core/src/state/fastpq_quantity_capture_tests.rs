@@ -738,6 +738,110 @@ fn assert_exact_applied_measurement(archive: &QuantityCandidateArchive) {
 }
 
 #[test]
+fn quantity_tape_context_sizes_match_both_routes_and_execution_kinds() {
+    use iroha_data_model::fastpq::{
+        FastpqSourceExecutionKindV1, FastpqSourceLaneV1, FastpqSourceRouteV1,
+    };
+    use iroha_model_base::topology::LaneId;
+    with_signed_quantity_block(|block, _, _, call| {
+        let tape = &block.fastpq_quantity_candidate.entries[&call];
+        for height in [1, u64::MAX] {
+            let hash = Hash::new(height.to_le_bytes());
+            for route in [
+                FastpqSourceRouteV1::Unrouted,
+                FastpqSourceRouteV1::Lane(FastpqSourceLaneV1 {
+                    lane_id: LaneId::new(if height == 1 { 0 } else { u32::MAX }),
+                    lane_incarnation: hash,
+                }),
+            ] {
+                for kind in [
+                    FastpqSourceExecutionKindV1::ExecutionCall,
+                    FastpqSourceExecutionKindV1::ProtocolPurpose,
+                ] {
+                    let mut context = tape.context;
+                    context.source.height = height;
+                    context.entry.entry_hash = hash;
+                    context.entry.route = route;
+                    context.entry.execution_kind = kind;
+                    context.entry.dataspace_id = DataSpaceId::new(height);
+                    let mut wire = FastpqExecutionEffectsV1 {
+                        context,
+                        effects: Vec::new(),
+                    };
+                    assert_eq!(
+                        QuantityTapeLength::new(context, None).unwrap().bytes(),
+                        Some(norito::encode_canonical(&wire).unwrap().len())
+                    );
+                    let mut measured = QuantityTapeLength::new(context, None).unwrap();
+                    for effect in &tape.effects {
+                        measured = measured
+                            .append(norito::encode_canonical(effect).unwrap().len())
+                            .unwrap();
+                    }
+                    wire.effects.clone_from(&tape.effects);
+                    assert_eq!(
+                        measured.bytes(),
+                        Some(norito::encode_canonical(&wire).unwrap().len())
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn quantity_tape_lengths_reuse_only_unmetered_prefixes_across_varint_boundaries() {
+    with_signed_quantity_block(|block, _, _, call| {
+        let entry = &block.fastpq_quantity_candidate.entries[&call];
+        let mut wire = FastpqExecutionEffectsV1 {
+            context: entry.context,
+            effects: Vec::new(),
+        };
+        // Canonical counts are independent of the enclosing layout.
+        let _ambient = norito::core::DecodeFlagsGuard::enter(0);
+        let mut previous = None;
+        for end in [1_u32, 2, 3, 32, 64, 128, 129] {
+            let mut size = QuantityTapeLength::new(wire.context, previous).unwrap();
+            for ordinal in u32::try_from(wire.effects.len()).unwrap()..end {
+                let mut effect = entry.effects[0].clone();
+                effect.ordinal = ordinal;
+                let framed = norito::encode_canonical(&effect).unwrap().len();
+                size = size.append(framed).unwrap();
+                wire.effects.push(effect);
+            }
+            let expected = norito::encode_canonical(&wire).unwrap().len();
+            assert_eq!(size.bytes(), Some(expected));
+            previous = Some(u64::try_from(expected).unwrap());
+        }
+        assert!(previous.unwrap() > 16_384);
+        assert!(QuantityTapeLength::new(wire.context, Some(0)).is_none());
+        assert!(
+            QuantityTapeLength::new(wire.context, None)
+                .unwrap()
+                .append(0)
+                .is_none()
+        );
+        assert!(QuantityTapeLength::span(usize::MAX).is_none());
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+        });
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        norito::core::with_bounded_encode_work(limits, || {
+            assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+            Ok(())
+        })
+        .unwrap();
+        let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+        assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+    });
+}
+
+#[test]
 fn distinct_signed_entries_retain_exact_independent_counters() {
     let (state, alice, _) = fixture();
     let bodies: [Vec<InstructionBox>; 2] = [
@@ -1417,12 +1521,13 @@ fn genuine_signed_quantity_effect_capture_bytes() -> Vec<u8> {
     let [seal] = census.entries() else {
         panic!("one complete executed entry")
     };
-    assert_eq!(seal.context, entry.context);
-    assert_eq!(seal.effect_count, 4);
+    assert_eq!(seal.commitment.context(), &entry.context);
+    assert_eq!(seal.commitment.count(), 4);
+    let effects_digest = seal.commitment.digest().unwrap();
     let inputs = census.statement_context(0).unwrap();
     assert_eq!(inputs, original_inputs);
     assert_eq!(
-        seal.effects_digest,
+        effects_digest,
         iroha_data_model::fastpq::execution_effects_digest_v1(entry.wire()).unwrap()
     );
     // The genuine transfer projection retains both occurrences. It must not
@@ -1453,7 +1558,7 @@ fn genuine_signed_quantity_effect_capture_bytes() -> Vec<u8> {
     assert_eq!(leaf.source, entry.context.source);
     assert_eq!(leaf.entry_hash, call);
     assert_eq!(leaf.effect_count, 4);
-    assert_eq!(leaf.effects_digest, <[u8; 32]>::from(seal.effects_digest));
+    assert_eq!(leaf.effects_digest, <[u8; 32]>::from(effects_digest));
     assert_eq!(leaf.slot, inputs.slot);
     assert_eq!(leaf.perm_root, inputs.perm_root);
     assert_eq!(leaf.tx_set_hash, inputs.tx_set_hash);
@@ -2683,10 +2788,12 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
         };
         assert_eq!(census.entries().len(), 3);
         for (index, row) in census.entries().iter().enumerate() {
-            assert_eq!(row.context.source.network_id, block.network_id);
-            assert_eq!(row.context.source.height, source.header().height().get());
+            let context = *row.commitment.context();
+            let effects_digest = row.commitment.digest().unwrap();
+            assert_eq!(context.source.network_id, block.network_id);
+            assert_eq!(context.source.height, source.header().height().get());
             assert_eq!(
-                row.context.entry.entry_hash,
+                context.entry.entry_hash,
                 Hash::from(
                     source
                         .network_entrypoint_at(index)
@@ -2695,37 +2802,41 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
                 )
             );
             let empty = FastpqExecutionEffectsV1 {
-                context: row.context,
+                context,
                 effects: Vec::new(),
             };
             let wire = block
                 .fastpq_quantity_candidate
                 .entries
-                .get(&row.context.entry.entry_hash)
+                .get(&context.entry.entry_hash)
                 .map_or(&empty, QuantityArchivedEntry::wire);
+            assert_eq!(
+                iroha_data_model::fastpq::FastpqExecutionEffectCommitmentV1::try_from(wire)
+                    .unwrap(),
+                row.commitment
+            );
             let native = norito::encode_canonical(wire).unwrap();
             assert_ne!(
-                row.effects_digest,
+                effects_digest,
                 Hash::new_from_chunks(&[b"fastpq:execution-effects:v1:source|", &native]),
                 "the retired whole-frame digest is not an alias for the ordered commitment"
             );
+            let journal = &block.fastpq_quantity_candidate.commitments;
+            let (original, present) = journal.original(context).unwrap();
+            assert_eq!(present, journal.get(&context.entry.entry_hash).is_some());
             assert_eq!(
-                row.effects_digest,
-                block
-                    .fastpq_quantity_candidate
-                    .commitments
-                    .original(row.context)
-                    .unwrap()
-                    .digest()
-                    .unwrap()
+                row.verify_journal(&block.fastpq_quantity_candidate)
+                    .unwrap(),
+                present
             );
+            assert_eq!(effects_digest, original.digest().unwrap());
             assert_eq!(
-                row.effects_digest,
+                effects_digest,
                 iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
             );
-            assert_ne!(row.effects_digest, Hash::new(&native));
+            assert_ne!(effects_digest, Hash::new(&native));
             assert_eq!(row.frame_bytes, u64::try_from(native.len()).unwrap());
-            assert_eq!(row.effect_count, u32::from(index == 0));
+            assert_eq!(row.commitment.count(), u32::from(index == 0));
         }
         assert_eq!(
             block.world.assets.get(alice).unwrap().as_ref(),
@@ -2739,6 +2850,36 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
         assert_eq!(
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
+        );
+    });
+}
+
+#[test]
+fn original_quantity_census_rejects_a_changed_chain_with_the_same_context_and_count() {
+    use iroha_data_model::fastpq::{FastpqExecutionEffectCommitmentV1, FastpqExecutionEffectRefV1};
+    with_sealed_quantity_source_census(|block, _, _, _| {
+        let archive = &block.fastpq_quantity_candidate;
+        let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+            panic!("original census retained");
+        };
+        let mut row = census.entries()[0];
+        row.verify_journal(archive).unwrap();
+        let context = *row.commitment.context();
+        let wire = archive.entries[&context.entry.entry_hash].wire();
+        let [effect] = wire.effects.as_slice() else {
+            panic!("one executed transfer")
+        };
+        let mut altered = FastpqExecutionEffectRefV1::from(effect);
+        altered.authorization_context = effect.authority_digest;
+        assert_ne!(altered.authorization_context, effect.authorization_context);
+        let mut replacement = FastpqExecutionEffectCommitmentV1::new(context);
+        replacement.append(altered).unwrap();
+        assert_eq!(row.commitment.context(), replacement.context());
+        assert_eq!(row.commitment.count(), replacement.count());
+        row.commitment = replacement;
+        assert_eq!(
+            row.verify_journal(archive),
+            Err(QuantityCaptureIssue::InvalidFacts)
         );
     });
 }
@@ -2810,6 +2951,11 @@ fn original_quantity_census_reserves_exact_fixed_backing_and_returns_credit_on_r
 {
     use super::source_census::{QuantitySourceCensus, QuantitySourceEntrySeal};
     with_sealed_quantity_source_census(|block, _, _, _| {
+        // Keep the exact allocation for context, ordinal count, byte count and hash.
+        assert_eq!(
+            std::alloc::Layout::new::<QuantitySourceEntrySeal>(),
+            std::alloc::Layout::new::<(FastpqExecutionEffectContextV1, u32, u64, Hash)>(),
+        );
         let entry_bytes = std::alloc::Layout::array::<QuantitySourceEntrySeal>(3)
             .unwrap()
             .size();
@@ -3199,15 +3345,16 @@ fn signed_account_removal_captures_original_supply_first_burn_and_exact_source_c
         };
         assert_eq!(census.entries().len(), 1);
         let row = &census.entries()[0];
-        assert_eq!(row.context.entry.entry_hash, call);
-        assert_eq!(row.effect_count, 1);
+        let effects_digest = row.commitment.digest().unwrap();
+        assert_eq!(row.commitment.context().entry.entry_hash, call);
+        assert_eq!(row.commitment.count(), 1);
         let wire = block.fastpq_quantity_candidate.entries[&call].wire();
         let bytes = norito::encode_canonical(wire).unwrap();
         assert_eq!(
-            row.effects_digest,
+            effects_digest,
             iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
         );
-        assert_ne!(row.effects_digest, Hash::new(&bytes));
+        assert_ne!(effects_digest, Hash::new(&bytes));
         assert_eq!(row.frame_bytes, u64::try_from(bytes.len()).unwrap());
         // Domain/definition lifecycle and other owner coverage are still incomplete.
         assert_eq!(
@@ -3615,15 +3762,14 @@ fn signed_definition_and_domain_retirement_capture_exact_original_enumeration_an
         };
         let wire = block.fastpq_quantity_candidate.entries[&call].wire();
         let bytes = norito::encode_canonical(wire).unwrap();
+        let commitment = census.entries()[0].commitment;
+        let effects_digest = commitment.digest().unwrap();
+        assert_eq!(commitment.count() as usize, wire.effects.len());
         assert_eq!(
-            census.entries()[0].effect_count as usize,
-            wire.effects.len()
-        );
-        assert_eq!(
-            census.entries()[0].effects_digest,
+            effects_digest,
             iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
         );
-        assert_ne!(census.entries()[0].effects_digest, Hash::new(bytes));
+        assert_ne!(effects_digest, Hash::new(bytes));
         assert_eq!(
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
@@ -4944,11 +5090,12 @@ fn mandatory_journal_uses_native_typed_effects_independently_of_optional_archive
             );
             transaction.apply();
             block.observe_quantity_block_journals();
-            let journal = block
+            let (journal, present) = block
                 .fastpq_quantity_candidate
                 .commitments
                 .original(original.context)
                 .unwrap();
+            assert!(present);
             assert_eq!(journal.count(), 2);
             assert_eq!(journal.digest().unwrap(), expected);
             assert_eq!(

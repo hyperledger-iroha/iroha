@@ -46,7 +46,9 @@ func explorerTransferBoxFixture(sourceAssetId: String, destination: String, quan
     var scope = CompactNoritoWriter()
     if parts.count == 3 {
         scope.writeUInt32LE(1)
-        scope.writeField(CompactNorito.encodeUInt64(UInt64(parts[2].dropFirst("dataspace:".count))!))
+        var id = CompactNoritoWriter()
+        id.writeField(CompactNorito.encodeUInt64(UInt64(parts[2].dropFirst("dataspace:".count))!))
+        scope.writeField(id.data)
     } else {
         scope.writeUInt32LE(0)
     }
@@ -135,6 +137,22 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
         XCTAssertEqual(asset.destinationAccountId, authority)
         XCTAssertEqual(asset.assetDefinitionId,
             AssetDefinitionAddress.encode(uuidBytes: Data(hexString: "94f8e55a767d4cbc84fdc0d946bd787a")!))
+    }
+
+    func testScopedTransferProjectsTheOriginalAssetAndAccounts() throws {
+        let owner = try explorerAccountFixture(seed: 1)
+        let recipient = try explorerAccountFixture(seed: 2)
+        let definition = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi"
+        let fixture = try explorerTransferBoxFixture(
+            sourceAssetId: "\(definition)#\(owner)#dataspace:42", destination: recipient, amount: "100"
+        )
+        let box = try JSONDecoder().decode([String: String].self, from: Data(fixture.utf8))
+        let item = try decodeItem(box: box, authority: owner)
+        guard case let .asset(asset)? = item.transferDetails() else { return XCTFail("Missing scoped transfer") }
+        XCTAssertEqual(asset.assetDefinitionId, definition)
+        XCTAssertEqual(asset.senderAccountId, owner)
+        XCTAssertEqual(asset.destinationAccountId, recipient)
+        XCTAssertEqual(asset.amount, "100")
     }
 
     func testRetiredAndUnknownBoxFieldsAreRejected() throws {

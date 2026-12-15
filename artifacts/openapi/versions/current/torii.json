@@ -14385,7 +14385,7 @@
             ]
           },
           "input_key": {
-            "description": "Ed25519 gameplay key with no wallet-spending authority.",
+            "description": "Profile-specific gameplay key with no wallet-spending authority.",
             "minLength": 2,
             "type": "string"
           }
@@ -14726,6 +14726,150 @@
           "network_id",
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "GameSessionProofV1": {
+        "additionalProperties": false,
+        "properties": {
+          "block_hash": {
+            "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$",
+            "type": "string"
+          },
+          "height": {
+            "minimum": 2,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "position": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "items": {
+                        "maximum": 255,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 32,
+                      "minItems": 32,
+                      "type": "array"
+                    },
+                    "table": {
+                      "const": "world.game_sessions",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "table",
+                    "key"
+                  ],
+                  "type": "object"
+                },
+                "value": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "witness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "steps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bit": {
+                            "maximum": 4294967295,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "sibling": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "digest": {
+                                "pattern": "^[0-9A-Fa-f]{64}$",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "count",
+                              "digest"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "bit",
+                          "sibling"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "terminal": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "key": {
+                              "pattern": "^[0-9A-Fa-f]{64}$",
+                              "type": "string"
+                            },
+                            "value": {
+                              "pattern": "^[0-9A-Fa-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "value"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "terminal",
+                    "steps"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "position",
+                "value",
+                "witness"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "schema_hash": {
+            "pattern": "^[0-9A-Fa-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "height",
+          "block_hash",
+          "schema_hash",
+          "rows"
         ],
         "type": "object"
       },
@@ -15131,7 +15275,7 @@
         "properties": {
           "signature": {
             "$ref": "#/components/schemas/CanonicalSignature",
-            "description": "Canonical Ed25519 signature over the exact domain-separated body."
+            "description": "Canonical profile-specific signature over the exact domain-separated body."
           },
           "slot": {
             "description": "Permanent participant slot assigned at admission.",
@@ -47858,6 +48002,16 @@
             "$ref": "#/components/schemas/GameCheckpointV1",
             "description": "Cumulative certified checkpoint; the native genesis checkpoint needs no signatures."
           },
+          "replay": {
+            "description": "Canonical input prefix signed with a Stock checkpoint. Empty for genesis and other profiles.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "signatures": {
             "description": "Every original participant signature in increasing slot order.",
             "items": {
@@ -47868,6 +48022,7 @@
         },
         "required": [
           "checkpoint",
+          "replay",
           "signatures"
         ],
         "type": "object"
@@ -83471,6 +83626,121 @@
           "authentication": "torii_default",
           "schemaVersion": 1,
           "stableRouteId": "game.sessions.get"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/games/sessions/{session_id}/proof": {
+      "get": {
+        "description": "Returns one original game record and its lookup witness. No account signature, table selector, height or query input is accepted. Match the exact session key and verify the witness against an independently authenticated execution and pinned schema before use. A chain without the keyed State commitment cannot serve this proof.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:0[xX])?[0-9a-fA-F]{63}[13579bBdDfF]$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GameSessionProofV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 33554432,
+                  "type": "string",
+                  "x-iroha-norito-frame": "iroha_data_model::sumeragi_finality::KeyedStateRowsV1"
+                }
+              }
+            },
+            "description": "One original game session and witness under the certified Global keyed State root.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The exact native record is absent; the response body is empty.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "description": "The requested response media type is unsupported.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No original current keyed execution is available.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Prove one exact game session at the current keyed Global execution.",
+        "tags": [
+          "Applications"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "game.sessions.proof"
         },
         "x-iroha-tool-effect": "read"
       }

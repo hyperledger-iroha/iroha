@@ -916,26 +916,13 @@ private enum SwiftNexusTransferPayloadEncoder {
                                 accountChainDiscriminant: accountChainDiscriminant)
         )
         writer.writeField(encodeAssetDefinitionAddress(definitionBytes))
-        writer.writeField(encodeAssetBalanceScope(dataspaceId: parsed.dataspaceId))
+        writer.writeField(CompactNorito.encodeAssetBalanceScope(parsed.dataspaceId))
         return writer.data
     }
 
     private static func encodeAssetDefinitionAddress(_ bytes: Data) -> Data {
         var writer = CompactNoritoWriter()
         writer.writeByteFields(bytes)
-        return writer.data
-    }
-
-    private static func encodeAssetBalanceScope(dataspaceId: UInt64?) -> Data {
-        var writer = CompactNoritoWriter()
-        guard let dataspaceId else {
-            writer.writeUInt32LE(0)
-            return writer.data
-        }
-        writer.writeUInt32LE(1)
-        var dataspaceWriter = CompactNoritoWriter()
-        dataspaceWriter.writeUInt64LE(dataspaceId)
-        writer.writeField(dataspaceWriter.data)
         return writer.data
     }
 

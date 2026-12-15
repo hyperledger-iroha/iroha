@@ -463,7 +463,7 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Asset owner, real definition identity and exact dataspace scope.
+    /// Asset owner, real definition identity and exact data space scope.
     public struct AssetID: Sendable {
         private let record: Record
         public let account: Data
@@ -474,19 +474,11 @@ public enum ValidatorStakingNoritoV1 {
             let record = try Record(noritoPayload, fields: 3)
             self.record = record
             account = record.field(0)
-            definition = try Record.fixedByteArray(record.field(1), count: 16)
-            let scope = try record.variant(2)
-            switch scope.tag {
-            case 0:
-                guard record.field(2).count == 4 else {
-                    throw CanonicalNoritoDecodingError.invalidField("global asset scope must be a unit variant")
-                }
-                scopeDataspace = nil
-            case 1:
-                scopeDataspace = try Record.decodeU64(scope.value)
-            default:
-                throw CanonicalNoritoDecodingError.invalidField("unknown asset balance scope")
+            guard AccountIdCodec.isCanonical(account) else {
+                throw CanonicalNoritoDecodingError.invalidField("asset account is not canonical")
             }
+            definition = try Record.fixedByteArray(record.field(1), count: 16)
+            scopeDataspace = try CompactNorito.decodeAssetBalanceScope(record.field(2))
         }
 
         public var noritoPayload: Data { record.encode() }

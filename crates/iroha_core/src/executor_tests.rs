@@ -1117,6 +1117,37 @@ fn borrowed_execution_fee_meter_remains_bound_to_original_signed_fee_intent() {
 }
 
 #[test]
+fn direct_origin_checks_reject_unrelated_instructions_without_serializing() {
+    use iroha_data_model::isi::sorafs::{
+        AppendSorafsStreamTokenReputationJournalEntry, MutateSorafsFinalPromotionAuthority,
+    };
+
+    let original = InstructionBox::from(Log::new(Level::INFO, "original".into()));
+    let replacement = InstructionBox::from(Log::new(Level::INFO, "replacement".into()));
+    let items = core::slice::from_ref(&original);
+    let allocations = crate::test_allocations::allocations_during(|| {
+        assert!(
+            super::Executor::direct_instruction_of_type::<
+                AppendSorafsStreamTokenReputationJournalEntry,
+            >(items, &original,)
+            .is_none()
+        );
+        assert!(
+            super::Executor::direct_instruction_of_type::<MutateSorafsFinalPromotionAuthority>(
+                items, &original,
+            )
+            .is_none()
+        );
+    });
+    assert_eq!(allocations, 0);
+    assert!(super::Executor::direct_instruction_of_type::<Log>(items, &original).is_some());
+    assert!(super::Executor::direct_instruction_of_type::<Log>(items, &replacement).is_none());
+    assert!(super::Executor::direct_instruction_of_type::<Log>(&[], &original).is_none());
+    let pair = [original, replacement];
+    assert!(super::Executor::direct_instruction_of_type::<Log>(&pair, &pair[0]).is_none());
+}
+
+#[test]
 fn borrowed_execute_transaction_keeps_genuine_accepted_carrier_and_completes_work() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
@@ -1216,7 +1247,12 @@ fn borrowed_transaction_body_keeps_original_signed_native_and_batch_sources() {
         tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
         let source_probe = signed_source_observation::Probe::new(&signed);
         super::Executor::Initial
-            .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+            .execute_transaction_body(
+                &mut tx,
+                &ALICE_ID,
+                &crate::executor::ExecutionFeeInput::new(&signed),
+                &mut IvmCache::new(),
+            )
             .expect("actual borrowed authored execution");
         source_probe.assert_observed_once();
         assert_eq!(tx.last_tx_gas_used, expected_gas);
@@ -1303,7 +1339,12 @@ fn borrowed_transaction_body_keeps_original_attachment_and_unsupported_verdict()
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     let error = super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect_err("unfinished native consuming route remains refused");
     source_probe.assert_observed_once();
     assert!(matches!(error, ValidationFail::NotPermitted(message) if message == expected));
@@ -1372,7 +1413,12 @@ fn borrowed_transaction_proof_rejects_without_authoritative_relation() {
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     let error = super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect_err("advisory carrier cannot bypass the absent authoritative relation");
     source_probe.assert_observed_once();
     assert!(matches!(error, ValidationFail::NotPermitted(message) if message == expected));
@@ -1436,7 +1482,12 @@ fn borrowed_raw_ivm_keeps_original_bytecode_and_completed_work() {
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect("actual generic VM run from borrowed bytecode");
     source_probe.assert_observed_once();
     assert!(tx.last_tx_gas_used > 0);
@@ -7637,8 +7688,11 @@ fn stateful_fee_admission_does_not_exempt_non_genesis_with_missing_limit() {
     let mut state_transaction = block.transaction();
     install_fee_fixture_network_currency(&mut state_transaction, &fee_asset);
     assert!(!is_initial_genesis_context(&state_transaction));
-    let error = validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect_err("non-genesis must validate its signed Nexus fee limit");
+    let error = validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect_err("non-genesis must validate its signed Nexus fee limit");
     assert!(matches!(
         error,
         ValidationFail::NotPermitted(reason)
@@ -7690,8 +7744,11 @@ fn stateful_fee_admission_rejects_understated_authority_limit_before_effects() {
     ));
     let mut state_transaction = block.transaction();
     configure_pipeline_fee_snapshot(&mut state_transaction, &tech_account, &gas_asset, 2);
-    let error = validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect_err("an understated signed limit must fail stateful admission");
+    let error = validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect_err("an understated signed limit must fail stateful admission");
     assert!(matches!(
         error,
         ValidationFail::NotPermitted(reason)
@@ -8279,8 +8336,11 @@ fn overlay_fee_uses_pre_effect_gas_policy_snapshot() {
         block.transaction_for_fastpq_testing(Hash::from(transaction.hash_as_entrypoint()));
     configure_pipeline_fee_snapshot(&mut state_transaction, &initial_tech, &gas_asset, 1);
     state_transaction.current_tx_hash = Some(transaction.hash());
-    validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect("pre-effect policy accepts its exact signed limit");
+    validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect("pre-effect policy accepts its exact signed limit");
     let (gas_used, instruction_count) =
         applied_overlay_base_gas(&transaction, &overlay, &state_transaction.zk.gas)
             .expect("meter the owned overlay before applying its effects");

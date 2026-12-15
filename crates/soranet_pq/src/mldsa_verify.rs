@@ -759,6 +759,20 @@ pub fn verify_mldsa65_detached(
     verify65_ctx(signature, message, &[], public_key)
 }
 
+#[cfg(all(
+    test,
+    feature = "rayon",
+    feature = "simd",
+    target_arch = "aarch64",
+    target_os = "macos",
+    target_endian = "little",
+    target_feature = "neon",
+    target_pointer_width = "64",
+    not(target_abi = "softfloat")
+))]
+#[path = "mldsa_fractional.rs"]
+mod fractional;
+
 #[cfg(test)]
 mod tests {
     use super::*;

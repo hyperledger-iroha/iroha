@@ -665,15 +665,21 @@ fn validated_policy_registry(
         .map_err(|error| error.map_rejection(|error| admission_rejection(&error)))
 }
 
+/// Only the fixed identifier is shared. Admission, payment and evidence readers
+/// must each inspect the current overlay and charge their own registry decode.
+pub(crate) static POLICY_REGISTRY_ID: std::sync::LazyLock<
+    iroha_data_model::parameter::CustomParameterId,
+> = std::sync::LazyLock::new(ValidationFeePolicyRegistryV1::parameter_id);
+
 fn validated_policy_registry_in_world<W: WorldReadOnly + ?Sized>(
     world: &W,
 ) -> Result<Option<ValidationFeePolicyRegistryV1>, ExecutionAttemptError<ValidationFeeAdmissionError>>
 {
-    let parameter_id = ValidationFeePolicyRegistryV1::parameter_id();
-    let Some(custom) = world.parameters().custom().get(&parameter_id) else {
+    let parameter_id = &*POLICY_REGISTRY_ID;
+    let Some(custom) = world.parameters().custom().get(parameter_id) else {
         return Ok(None);
     };
-    if custom.id() != &parameter_id {
+    if custom.id() != parameter_id {
         return Err(ValidationFeeAdmissionError::MalformedPolicyRegistryParameter.into());
     }
     let registry: ValidationFeePolicyRegistryV1 = norito::core::classify_decode_attempt(|| {

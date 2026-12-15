@@ -445,7 +445,7 @@ class TransactionDenseFixtureParityTest {
 
     @Test
     fun `dense signed transactions round-trip multisig signatures with raw keys`() {
-        val payloadBytes = payloadBytes(dense.single { it.name == "transfer_asset" })
+        val payload = denseAdapter.decodeTransaction(payloadBytes(dense.single { it.name == "transfer_asset" }))
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
         val witness = AuthorityWitness.multisig(
@@ -453,6 +453,7 @@ class TransactionDenseFixtureParityTest {
             1,
             listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, memberPublicKey, 1)),
         )
+        val payloadBytes = denseAdapter.encodeTransaction(payload.copy(authority = witness.account().toI105Default()))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
             .setSignature(memberSignature)

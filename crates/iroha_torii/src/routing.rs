@@ -58027,8 +58027,7 @@ pub async fn handle_v1_explorer_account_qr(
         .account(&account_id)
         .map_err(|_| explorer_not_found())?;
     record_account_literal_selection(&telemetry, ENDPOINT_EXPLORER_ACCOUNT_QR);
-    let dto =
-        crate::explorer::ExplorerAccountQrDto::build(&account_id).map_err(explorer_qr_error)?;
+    let dto = crate::explorer::account_qr(&account_id).map_err(explorer_qr_error)?;
     Ok(JsonBody(dto).into_response())
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]

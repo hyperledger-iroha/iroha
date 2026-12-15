@@ -13,6 +13,6 @@ export CFLAGS="${CFLAGS:+$CFLAGS }-fno-lto"
 # variable. Keep every native C/C++ object on the same floor in the warm lane.
 export CFLAGS_aarch64_apple_ios="${CFLAGS_aarch64_apple_ios:+$CFLAGS_aarch64_apple_ios }-miphoneos-version-min=18.0"
 export CXXFLAGS_aarch64_apple_ios="${CXXFLAGS_aarch64_apple_ios:+$CXXFLAGS_aarch64_apple_ios }-miphoneos-version-min=18.0"
-exec cargo iroha-fast -- build --offline \
+exec "$iroha_root/scripts/cargo_fast.sh" -- build --locked --offline \
   --manifest-path "$fixture_root/Cargo.toml" \
   --target aarch64-apple-ios --release --target-dir "$fixture_root/target"

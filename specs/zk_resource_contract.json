@@ -28710,6 +28710,19 @@
           ]
         },
         {
+          "reason": "Local scheduling of missing individual Ed25519 equations. These thresholds choose whether to group work by public key and how many original slots a worker visits at once. Both walks check every missing equation and leave admission, batch boundaries and refusal order unchanged.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block.rs",
+              "sites": {
+                "missing < 32": 1,
+                "missing / pool.current_num_threads() < 16": 1,
+                "missing.div_ceil(pool.current_num_threads()).min(256)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation, keyed State and Parliament bootstrap effective heights, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
           "files": [
             {

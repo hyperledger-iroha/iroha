@@ -1367,7 +1367,19 @@ impl Numeric {
     /// telemetry and approximate presentation metrics. Consensus and ledger
     /// code must retain the exact decimal representation.
     #[must_use]
+    #[allow(clippy::float_arithmetic)]
     pub fn to_f64_lossy(&self) -> f64 {
+        // Both 32-bit operands convert exactly. One division rounds the exact
+        // decimal ratio once, just like parsing it. Nonzero results are normal
+        // (at least 1e-9 in magnitude), and canonical zero stays positive.
+        if let Some(mantissa) = self
+            .mantissa
+            .try_to_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            && let Some(denominator) = 10_u32.checked_pow(self.scale)
+        {
+            return f64::from(mantissa) / f64::from(denominator);
+        }
         self.to_string()
             .parse()
             .expect("every bounded canonical Numeric value is representable as a finite f64")

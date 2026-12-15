@@ -1,4 +1,6 @@
 //! Public bounded discovery of application-independent deterministic game sessions.
+pub(crate) mod proof;
+
 use crate::{Error, SharedAppState};
 use axum::{
     http::StatusCode,

@@ -10987,7 +10987,8 @@ export class ToriiClient {
     return ToriiClient._requireNonEmptyString(assetDefinitionId, "assetDefinitionId");
   }
 
-  static _validateFeeQuoteForDraft(
+  /** Validate a detached quote against the locally selected draft, including the debit source. */
+  static validateFeeQuoteForDraft(
     payloadOrDraft,
     quote,
     context = "fee quote response",
@@ -15323,13 +15324,6 @@ function requireExactAssetHoldingId(value, context) {
   const canonical = normalizeAssetHoldingId(literal, context);
   if (canonical !== literal) {
     rejectType(`${context} must be an exact canonical asset holding id`);
-  }
-  const parts = literal.split("#");
-  if (parts.length === 3) {
-    const match = /^dataspace:(0|[1-9][0-9]*)$/u.exec(parts[2]);
-    if (match === null) {
-      rejectType(`${context} must use a canonical dataspace scope`);
-    }
   }
   return literal;
 }

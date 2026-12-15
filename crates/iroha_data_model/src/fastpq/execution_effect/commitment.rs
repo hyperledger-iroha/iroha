@@ -286,6 +286,20 @@ pub struct FastpqExecutionEffectCommitmentV1 {
     count: u32,
     chain: Hash,
 }
+/// Rebuild the complete ordered commitment from the original tape. No
+/// authority or coverage is inferred from a successful reconstruction.
+impl TryFrom<&FastpqExecutionEffectsV1> for FastpqExecutionEffectCommitmentV1 {
+    type Error = norito::Error;
+
+    fn try_from(effects: &FastpqExecutionEffectsV1) -> Result<Self, Self::Error> {
+        let mut journal = Self::new(effects.context);
+        for effect in &effects.effects {
+            journal.append(FastpqExecutionEffectRefV1::from(effect))?;
+        }
+        Ok(journal)
+    }
+}
+
 impl FastpqExecutionEffectCommitmentV1 {
     /// Start an empty journal for the exact independently selected source context.
     #[must_use]

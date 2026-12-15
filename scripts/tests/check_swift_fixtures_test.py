@@ -20,6 +20,8 @@ MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
+from norito_fixture_test_support import signed_transaction  # noqa: E402
+
 OTHER_CANONICAL_NETWORK_ID = (
     "hash:1111111111111111111111111111111111111111111111111111111111111111#4667"
 )
@@ -36,17 +38,6 @@ def write(root: Path, relative: str, contents: str | bytes) -> None:
 
 def dump(root: Path, relative: str, value: object) -> None:
     write(root, relative, json.dumps(value, indent=2, sort_keys=True) + "\n")
-
-
-def signed_envelope(name: str, payload: bytes) -> bytes:
-    signature = name.encode("utf-8")
-    return (
-        MODULE.compact_length(len(signature))
-        + signature
-        + MODULE.compact_length(len(payload))
-        + payload
-        + b"\x01\x00\x07witness"
-    )
 
 
 def crc64_xz(data: bytes) -> int:
@@ -107,7 +98,7 @@ def payload_body(name: str, *, shared: bool) -> dict:
 
 
 def manifest_entry(name: str, body: dict, payload: bytes, *, shared: bool = False) -> dict:
-    signed_bare = signed_envelope(name, payload)
+    signed_bare = signed_transaction(payload, name.encode("utf-8"))
     payload_bytes = (
         canonical_frame(payload, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
         if shared
@@ -127,9 +118,9 @@ def manifest_entry(name: str, body: dict, payload: bytes, *, shared: bool = Fals
         "network_id": body["network_id"],
         "nonce": body["nonce"],
         "payload_base64": base64.b64encode(payload_bytes).decode("ascii"),
-        "payload_hash": MODULE.iroha_hash(payload_bytes),
+        "payload_hash": MODULE.iroha_hash_hex(payload_bytes),
         "signed_base64": base64.b64encode(signed_bytes).decode("ascii"),
-        "signed_hash": MODULE.signed_transaction_entrypoint_hash(signed_bare),
+        "signed_hash": MODULE.signed_transaction_entrypoint_hash_hex(signed_bare),
         "signed_len": len(signed_bytes),
         "time_to_live_ms": body["time_to_live_ms"],
     }

@@ -510,7 +510,7 @@ impl StateBlock<'_> {
                 .unwrap_or(QuantityCaptureIssue::InvalidFacts)),
         };
         let wire = assembly.finish(pool)?;
-        let hash = iroha_crypto::HashOf::new(wire.get());
+        let hash = captured_witness_hash(wire.get());
         let retained = CapturedExecWitness {
             wire,
             hash,
@@ -526,6 +526,20 @@ impl StateBlock<'_> {
             .map_err(ExecutionAttemptError::Rejected)?;
         Ok(retained)
     }
+}
+
+/// Hash the same bare V1 payload as `HashOf::new`. The original owned graph
+/// cannot change between length measurement and emission. This lets wide
+/// transcript vectors reuse the immutable stream's bounded field scratch.
+fn captured_witness_hash(wire: &ExecWitness) -> iroha_crypto::HashOf<ExecWitness> {
+    struct Original<'a>(&'a ExecWitness);
+    impl norito::core::SerializePayload for Original<'_> {
+        fn serialize(&self, encoder: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+            encoder.write_immutable_payload(self.0)
+        }
+    }
+    let digest = iroha_crypto::HashOf::new(&Original(wire));
+    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(digest))
 }
 
 /// Opaque complete-archive admission over original immutable charged owners.

@@ -325,23 +325,30 @@ individual verification and whole checks within a batch.
 
 For one ML-DSA-87 signature with at most 69 message and context bytes
 combined, the 66-byte prefix and message fit in a single padded block.
-On Apple silicon the first triple advances the first public-key block,
-the challenge and column 5 of row 7. The verifier saves the entire third
-sponge, including its capacity. Four pairs of matrix streams advance
-alongside the remaining 19 key blocks and one message block. These fill
-row 0 and column 6 of row 1. The next 42 entries run in triples,
-completing rows 1–6 and saving column 6 of row 7.
+On Apple silicon the five-state kernel interleaves two vector rounds
+with each scalar round. The first pair finishes after 12 scalar rounds.
+The second pair then takes its place. All five states complete 24 rounds.
+Six groups of four scalar rounds share a 4 KiB frame whose alignment
+lets the low 11 address bits identify the halfway point and the end.
 
-Call columns 0–5 of row 7 A–F. F has already advanced once. The seven
-available commitment blocks advance with EF twice, AB three times and
-CD twice. ABF then need two more squeezes each and CDE need three each.
-This leaves only the last data block and the padding block to absorb
-sequentially. Extra rejection squeezes advance only the matrix streams.
+The first call advances the first public-key block, the challenge and
+columns 4–6 of row 6. Keep those three full matrix states for later.
+The remaining 19 key blocks and the message block advance alongside
+16 matrix entries, covering rows 0–1 and the last two columns of row 2.
+Six groups of five entries finish rows 2–5 and start row 6. Eleven
+polynomial slots suffice because each row is packed as soon as it is ready.
+
+Label the columns of row 7 A–G. Four calls complete the three saved
+states while advancing D and E. The seven available commitment blocks
+then share calls with DEAB, CFAB, CFAG twice, CFBG twice and ABGG.
+The last call ignores one copy of G. Rejection refills preserve the
+coefficient order in each stream. Only the final data block and the
+padding block of the commitment remain to be hashed sequentially.
 
 For 70–1,973 combined bytes, the first and last rows each reserve four
 entries for the transcript. Their remaining three entries form one
 triple per row. Rows 1–3 share a triple for their seventh columns, as
-do rows 4–6. Both schedules keep one complete row and at most two
+do rows 4–6. This schedule keeps one complete row and at most two
 future entries. Longer inputs use triples on intermediate rows once
 the key and message no longer need partners.
 
@@ -390,9 +397,9 @@ per saved call. In two-state units the pair therefore takes
 the longest-chain and the two-lane work bounds under these assumptions.
 For 32-byte messages that gives 99, 174 or 311 calls for two signatures in
 ML-DSA-44, -65 or -87. `MlDsaSuite::verification_pair_savings` compares
-this estimate with two optimized individual checks. Two triples count as
-three pairs in this model. The model counts work, and elapsed time also
-depends on instruction throughput and worker availability. Rejection
+this estimate with two optimized individual checks. This model counts
+useful permutations in pairs and excludes duplicate lanes. Elapsed time
+also depends on instruction throughput and worker availability. Rejection
 sampling continues as needed in each lane.
 
 For recurring signers, prepare each public key once and reuse it across
@@ -484,16 +491,16 @@ use ordinary verification.
 Helpers take row pairs in order of arrival, starting with rows 2–3,
 then 4–5, 6–7 and finally 0–1. The caller counts these arrivals when the
 transforms are ready and publishes the buffer without copying its 8 KiB
-of coefficients. On Apple silicon each pair uses two triples per row
-and pairs the final columns. Other Arm SHA3 CPUs pair all seven columns
-across rows.
+of coefficients. On Apple silicon each row starts with a group of five
+columns. The last two columns are paired across rows. Other Arm SHA3
+CPUs pair all seven columns across rows.
 
 | Helpers admitted | Caller | Helpers |
 |---:|---|---|
 | 4 | Hash the public key and message | One row pair each |
 | 3 | Assemble rows 0–1 | Each adds two columns of row 1 to its pair |
 | 2 | Assemble rows 0–1, including the remaining two columns | Each adds two columns of row 1 and one of rows 6–7 |
-| 1 | Assemble rows 0–1 and compute rows 4–5 | Compute rows 2–3, four columns of row 1 and rows 6–7 |
+| 1 | Assemble rows 0–1 and compute rows 4–5 | Compute rows 2–3, six columns of row 1 and rows 6–7 |
 | 0 | Start the ordinary schedule | Late arrivals can supply rows 6–7 and then 4–5 |
 
 With no initial arrivals, the caller checks for a complete suffix before
@@ -503,10 +510,10 @@ caller closes those claims before row 4 and never waits for a suffix.
 It uses only complete packed pairs and absorbs all nine commitment
 blocks locally if it takes a suffix. Some matrix work can overlap.
 
-With one to three helpers, the Apple silicon caller squeezes row 0 and
-column 6 of row 1 alongside the 20 hash blocks remaining through `mu`.
-With one helper, the caller computes columns 4–5 of row 1 and all of
-rows 4–5 before it needs the helper’s columns. If rows 2–3 are still
+With two or three helpers, the Apple silicon caller squeezes row 0
+and column 6 of row 1 alongside the 20 hash blocks remaining through
+`mu`. With one helper those blocks also advance four columns in each
+of rows 4–5. Each of those rows ends with a triple. If rows 2–3 are still
 missing, the caller computes rows 6–7 while the helper catches up.
 The caller recomputes missing columns when assembling row 1.
 After six rows, `mu` and the packed rows supply 832 bytes. If the last rows are pending,
@@ -523,8 +530,9 @@ No verification depends on an earlier key or result. Helpers briefly
 poll between calls, sleep when idle and join on drop. This trades CPU
 time for latency and can be slower under contention.
 Ordinary `verify_mldsa` never starts helpers.
-The [helper-limit measurements](benches/results/mldsa-limited-87-m2-ultra.md)
-include short fresh-key calls under load. The
+The [five-state measurements](benches/results/mldsa-five-87-m2-ultra.md)
+compare both kernels and fresh-key calls under load with zero, one,
+two and four helpers. The
 [earlier four-helper comparison](benches/results/mldsa-fresh-87-m2-ultra.md)
 also measures pool setup separately.
 
@@ -578,6 +586,12 @@ Run `cargo bench --locked -p iroha_crypto --bench mldsa_cpu` to compare
 the helper with whole-signature and row-parallel individual checks and
 the default batch API. See the [matched CPU measurements](benches/results/mldsa-cpu-streams-m2-ultra.md)
 and the [earlier row projection trial](benches/results/mldsa-cpu-rows-m2-ultra.md).
+
+The [extra-signature experiment](benches/results/mldsa-cpu-fractional-m2-ultra.md)
+tests three to five different keys on two to four CPU workers. Each worker
+checks a whole key and part of the last key's matrix. Splitting by rows or
+columns increased elapsed time on the measured host. Both variants remain
+test-only.
 
 On Apple silicon macOS, `iroha_crypto/mldsa-metal` (included in the daemon's
 `accel-metal` feature) enables a separate schedule for large short-message
@@ -786,9 +800,9 @@ commitment blocks are ready. If `S` blocks remain, the last `S` calls
 must be sequential. The two-state lower bound is therefore
 `max(T, S + ceil((U − S) / 2))`.
 
-To compare schedules, count two triple calls as three paired calls.
-An odd triple contributes one pair and one single. Apply the conversion
-separately to each independent verification.
+For the two-state model, convert useful work before the last `S` calls
+to pairs, with a single for an odd remainder. Discard duplicate lanes
+and perform the conversion separately for each verification.
 The challenge shares a call with the first key block. In the general
 schedule, before the final row, each expansion either uses
 every partner or leaves at most one key or message block pending.
@@ -813,13 +827,16 @@ down to an even number gives 40. At 1,974 combined bytes there are
 42 blocks, so the verifier switches to the general schedule.
 
 On Apple silicon macOS with SHA3, ML-DSA-87 with 0–69 combined bytes
-uses 103 triples and two singles for the ordinary one-shot check.
+uses 62 five-state calls and two singles for an ordinary one-shot check.
 The 56 matrix entries account for 280 permutations. The public key,
 challenge, message and commitment add 20, 1, 1 and 9, giving 311.
 With whole-row packing, at most seven complete commitment blocks are
 ready before the final row. The eighth depends on that row and the
-padding block depends on the eighth. At width three the minimum is
-`ceil((311 − 2) / 3) + 2 = 105` calls, attained by this schedule.
+padding block depends on the eighth. At width five the schedule attains
+`ceil((311 − 2) / 5) + 2 = 64` calls, executing 312 permutations including
+the duplicate. At width three the corresponding minimum is 105 calls.
+These bounds count kernel invocations under the squeeze and packing
+assumptions above. Elapsed time depends on the cost of each invocation.
 At 70 bytes the schedule uses 80 triples, 35 pairs and two singles,
 or 117 calls.
 Both schedules take 157 calls in the two-state model.

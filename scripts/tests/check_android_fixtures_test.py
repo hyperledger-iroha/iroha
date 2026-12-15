@@ -19,20 +19,14 @@ assert SPEC and SPEC.loader  # pragma: no cover - defensive
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
+from norito_fixture_test_support import field, signed_transaction  # noqa: E402
+
 TEST_NETWORK_ID = (
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
 )
 TEST_OTHER_NETWORK_ID = (
     "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94"
 )
-
-
-def _field(value: bytes) -> bytes:
-    return MODULE.compact_length(len(value)) + value
-
-
-def _signed_transaction(payload: bytes, signature: bytes) -> bytes:
-    return _field(signature) + _field(payload) + _field(b"\x00") + _field(b"witness")
 
 
 def _crc64_xz(data: bytes) -> int:
@@ -70,8 +64,8 @@ def _transaction_payload(
     suffix: bytes = b"", network_id: str = TEST_NETWORK_ID
 ) -> bytes:
     identity = bytes.fromhex(network_id[5:69])
-    domain = (0).to_bytes(4, "little") + _field(identity)
-    return _field(domain) + suffix
+    domain = (0).to_bytes(4, "little") + field(identity)
+    return field(domain) + suffix
 
 
 def _write_payloads(path: Path, entries: list[dict]) -> Path:
@@ -83,16 +77,16 @@ def _write_payloads(path: Path, entries: list[dict]) -> Path:
         if isinstance(payload_base64, str) and isinstance(name, str):
             payload_bare = base64.b64decode(payload_base64, validate=True)
             payload_bytes = _payload_frame(payload_bare)
-            signed_bare = _signed_transaction(
+            signed_bare = signed_transaction(
                 payload_bare, f"{name}-signed".encode()
             )
             signed_bytes = _signed_frame(signed_bare)
             entry["payload_base64"] = base64.b64encode(payload_bytes).decode()
-            entry.setdefault("payload_hash", MODULE.iroha_hash(payload_bytes))
+            entry.setdefault("payload_hash", MODULE.iroha_hash_hex(payload_bytes))
             entry.setdefault("signed_base64", base64.b64encode(signed_bytes).decode())
             entry.setdefault(
                 "signed_hash",
-                MODULE.signed_transaction_entrypoint_hash(signed_bare),
+                MODULE.signed_transaction_entrypoint_hash_hex(signed_bare),
             )
         entry.setdefault(
             "payload",
@@ -306,7 +300,7 @@ def _fixture_entry(
     time_to_live_ms: int,
     nonce: Optional[int],
 ) -> dict:
-    signed_bare = _signed_transaction(payload, signed)
+    signed_bare = signed_transaction(payload, signed)
     payload_frame = _payload_frame(payload)
     signed_frame = _signed_frame(signed_bare)
     payload_b64 = base64.b64encode(payload_frame).decode()
@@ -315,10 +309,10 @@ def _fixture_entry(
         "name": name,
         "encoded_file": encoded_file,
         "payload_base64": payload_b64,
-        "payload_hash": MODULE.iroha_hash(payload_frame),  # type: ignore[attr-defined]
+        "payload_hash": MODULE.iroha_hash_hex(payload_frame),  # type: ignore[attr-defined]
         "encoded_len": len(payload_frame),
         "signed_base64": signed_b64,
-        "signed_hash": MODULE.signed_transaction_entrypoint_hash(signed_bare),  # type: ignore[attr-defined]
+        "signed_hash": MODULE.signed_transaction_entrypoint_hash_hex(signed_bare),  # type: ignore[attr-defined]
         "signed_len": len(signed_frame),
         "creation_time_ms": creation_time_ms,
         "network_id": network_id,
@@ -458,11 +452,11 @@ def test_transaction_payload_network_id_requires_exact_network_domain() -> None:
             "fixture",
         )
 
-    genesis = _field((1).to_bytes(4, "little"))
+    genesis = field((1).to_bytes(4, "little"))
     with pytest.raises(ValueError, match="genesis-only"):
         MODULE.transaction_payload_network_id(genesis, "fixture")
 
-    malformed = _field((0).to_bytes(4, "little") + _field(b"short"))
+    malformed = field((0).to_bytes(4, "little") + field(b"short"))
     with pytest.raises(ValueError, match="malformed transaction network_id"):
         MODULE.transaction_payload_network_id(malformed, "fixture")
 
@@ -978,20 +972,20 @@ def test_summary_includes_artifact_metadata(tmp_path: Path) -> None:
 
 def test_signed_hash_uses_compact_external_entrypoint_domain() -> None:
     payload = b"x" * 128
-    signed = _signed_transaction(payload, b"first-signature")
-    differently_signed = _signed_transaction(payload, b"second-signature")
+    signed = signed_transaction(payload, b"first-signature")
+    differently_signed = signed_transaction(payload, b"second-signature")
     expected_prefix = b"\x00\x00\x00\x00\x80\x01"
-    assert MODULE.compact_length(len(payload)) == b"\x80\x01"  # type: ignore[attr-defined]
-    assert MODULE.signed_transaction_entrypoint_hash(signed) == MODULE.iroha_hash(  # type: ignore[attr-defined]
+    assert field(payload)[:2] == b"\x80\x01"  # type: ignore[attr-defined]
+    assert MODULE.signed_transaction_entrypoint_hash_hex(signed) == MODULE.iroha_hash_hex(  # type: ignore[attr-defined]
         expected_prefix + payload
     )
     assert (
-        MODULE.signed_transaction_entrypoint_hash(signed)
-        == MODULE.signed_transaction_entrypoint_hash(differently_signed)
+        MODULE.signed_transaction_entrypoint_hash_hex(signed)
+        == MODULE.signed_transaction_entrypoint_hash_hex(differently_signed)
     )
-    assert MODULE.signed_transaction_entrypoint_hash(signed) != MODULE.iroha_hash(signed)  # type: ignore[attr-defined]
+    assert MODULE.signed_transaction_entrypoint_hash_hex(signed) != MODULE.iroha_hash_hex(signed)  # type: ignore[attr-defined]
     with pytest.raises(ValueError, match="trailing or legacy"):
-        MODULE.signed_transaction_entrypoint_hash(signed + _field(b"\x00"))
+        MODULE.signed_transaction_entrypoint_hash_hex(signed + field(b"\x00"))
 
 
 def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> None:
@@ -1010,11 +1004,11 @@ def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> No
     )
     alternate_payload = _transaction_payload(b"different-same-network-payload")
     assert alternate_payload != declared_payload
-    alternate_signed = _signed_transaction(alternate_payload, b"replacement-signature")
+    alternate_signed = signed_transaction(alternate_payload, b"replacement-signature")
     payload_document[0]["signed_base64"] = base64.b64encode(
         _signed_frame(alternate_signed)
     ).decode()
-    payload_document[0]["signed_hash"] = MODULE.signed_transaction_entrypoint_hash(
+    payload_document[0]["signed_hash"] = MODULE.signed_transaction_entrypoint_hash_hex(
         alternate_signed
     )
     payloads_path.write_text(json.dumps(payload_document), encoding="utf-8")
@@ -1036,7 +1030,7 @@ def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> No
     manifest_entry["signed_base64"] = base64.b64encode(
         _signed_frame(alternate_signed)
     ).decode()
-    manifest_entry["signed_hash"] = MODULE.signed_transaction_entrypoint_hash(
+    manifest_entry["signed_hash"] = MODULE.signed_transaction_entrypoint_hash_hex(
         alternate_signed
     )
     manifest_entry["signed_len"] = len(

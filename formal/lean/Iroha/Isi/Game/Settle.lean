@@ -15,7 +15,7 @@ def certificateMatches (s : Session) (p : Proof) (o : Outcome) : Bool :=
 
 /-- `validate_statement`. -/
 def statementGuards (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Guards :=
-  [ (s.admission.valid ctx.crypto.sizes, .policy),
+  [ (ctx.crypto.admitted s, .policy),
     (s.rosterHash == ctx.crypto.rosterHash s.network s.id s.admission, .policy),
     (p.version == 1 && p.profile == s.profile && p.statement.network == s.network &&
       p.statement.session == s.id && p.statement.roster == s.rosterHash &&
@@ -26,11 +26,16 @@ def statementGuards (ctx : Ctx A) (s : Session) (p : Proof) (o : Outcome) : Guar
       decide (o.winners.Pairwise (· < ·)), .verification),
     (certificateMatches s p o, .verification) ]
 
+/-- Stock is checked against the complete selected session, including the signed prefix. -/
+def verifiedHistory (c : Crypto) (s : Session) (p : Proof) (o : Outcome) : Bool :=
+  if s.profile = c.stockProfile then s.pending.isNone && c.verifyStockReplay p s o
+  else c.verifyHistory p s.manifest o (historyOf s)
+
 def settleGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (p : Proof) (o : Outcome) :
     Guards :=
   [(s.phase == .proof || s.phase == .commit || s.phase == .reveal, .policy)] ++
   statementGuards ctx s p o ++
-  [(ctx.crypto.verifyHistory p s.manifest o (historyOf s), .verification)] ++
+  [(verifiedHistory ctx.crypto s p o, .verification), (ctx.mayRelay s, .policy)] ++
   itemAwardGuards ctx l f.nft s o.winners
 
 def settleRecipients (s : Session) (o : Outcome) : List Nat :=
@@ -105,7 +110,7 @@ theorem settle_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w
       p.statement.session = s.id ∧ p.statement.network = s.network ∧
       p.statement.dispute = s.disputeRoot ∧ p.statement.roster = s.rosterHash ∧
       p.statement.outcome = ctx.crypto.outcomeHash s.network o ∧
-      ctx.crypto.verifyHistory p s.manifest o (historyOf s) = true := by
+      verifiedHistory ctx.crypto s p o = true := by
   obtain ⟨s, t, m, hs, hg, _⟩ := settle_ok.1 h
   simp only [settleGuards, statementGuards, List.cons_append, List.nil_append, passed_cons,
     Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq] at hg
@@ -114,9 +119,34 @@ theorem settle_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w
     hst.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.1.1.2, hst.1.1.1.1.1.2, hst.1.1.1.1.1.1.1.2,
     hst.1.1.1.1.2, hv⟩
 
+/-- A Stock relayer requires no roster slot. Its account must be ML-DSA-65 and the full
+selected session must satisfy the replay relation, with no pending frontier. -/
+theorem settle_stock {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome} {w w' : World (State A)}
+    (h : (settle ctx id p o).run w = .ok ((), w')) {s : Session}
+    (hs : w.fam.sessions id = some s) (hp : s.profile = ctx.crypto.stockProfile) :
+    ctx.crypto.stockWallet ctx.relayer = true ∧ s.pending = none ∧
+      ctx.crypto.verifyStockReplay p s o = true := by
+  obtain ⟨t, _, _, ht, hg, _⟩ := settle_ok.1 h
+  have he := Option.some.inj (ht.symm.trans hs)
+  subst t
+  simp only [settleGuards, statementGuards, List.cons_append, List.nil_append, passed_cons] at hg
+  obtain ⟨_, _, _, _, _, hv, hr, _⟩ := hg
+  simp [Ctx.mayRelay, Crypto.authority, hp] at hr
+  exact ⟨hr.2, by simpa [verifiedHistory, hp] using hv⟩
+
 isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleGameSessionV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn check_authority",
+    "crates/iroha_data_model/src/game.rs::pub fn validate_for_manifest",
+    "crates/iroha_data_model/src/game.rs::fn validate_for_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn gameplay_algorithm",
+    "crates/iroha_data_model/src/game.rs::pub fn game_custody_account_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn game_dispute_root_v1",
+    "crates/iroha_data_model/src/game.rs::pub fn game_winner_amounts_v1",
+    "crates/iroha_data_model/src/game/stock.rs::pub fn stock_source_commitment_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn payout(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn winner_amounts",
     "crates/iroha_core/src/smartcontracts/isi/game_items.rs::pub(super) fn prepare_item_payouts",
@@ -124,14 +154,14 @@ isi "iroha.instruction.v1::game::SettleGameSessionV1" where
   model := settle
   characterization := [settle_ok]
   effects := [settle_within]
-  authority := [settle_authority]
+  authority := [settle_authority, settle_stock]
   conservation := [settle_conserves]
 
 /-! ## Lobby expiry -/
 
 def expireGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) : Guards :=
   [(s.phase == .lobby && decide (s.deadline < ctx.height) &&
-    decide (s.players.length < s.manifest.minPlayers), .policy)] ++
+    decide (s.players.length < s.manifest.minPlayers), .policy), (ctx.mayRelay s, .policy)] ++
   itemAwardGuards ctx l f.nft s []
 
 def cancelledSession (ctx : Ctx A) (t : Session) : Session :=
@@ -178,13 +208,13 @@ def expire (ctx : Ctx A) (id : Nat) : Prog (State A) Unit := do
   checkAll (expireGuards ctx w.fam w.ledger s)
   let t ← refund ctx s
   modifyFam fun f => withReleases f s []
-  require ((cancelledSession ctx t).admission.valid ctx.crypto.sizes) .policy
+  require (ctx.crypto.admitted (cancelledSession ctx t)) .policy
   save ctx (cancelledSession ctx t)
 
 theorem expire_ok {ctx : Ctx A} {id : Nat} {w w' : World (State A)} {u : Unit} :
     (expire ctx id).run w = .ok (u, w') ↔
       ∃ s t m, w.fam.sessions id = some s ∧ Passed (expireGuards ctx w.fam w.ledger s) ∧
-        Refunded ctx s w t m ∧ (cancelledSession ctx t).admission.valid ctx.crypto.sizes = true ∧
+        Refunded ctx s w t m ∧ ctx.crypto.admitted (cancelledSession ctx t) = true ∧
         Savable ctx (withReleases m.fam s []) (cancelledSession ctx t) ∧
         w' = { m with
           fam := stored (withReleases m.fam s []) (sealed ctx (cancelledSession ctx t)) } := by
@@ -233,7 +263,7 @@ theorem expire_unstartable {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
 theorem expire_permissionless (ctx : Ctx A) (id : Nat) (w m : World (State A)) {s t : Session}
     (hs : w.fam.sessions id = some s) (hg : Passed (expireGuards ctx w.fam w.ledger s))
     (hr : Refunded ctx s w t m)
-    (ha : (cancelledSession ctx t).admission.valid ctx.crypto.sizes = true)
+    (ha : ctx.crypto.admitted (cancelledSession ctx t) = true)
     (hv : Savable ctx (withReleases m.fam s []) (cancelledSession ctx t)) :
     ∃ w', (expire ctx id).run w = .ok ((), w') :=
   ⟨_, expire_ok.2 ⟨s, t, m, hs, hg, hr, ha, hv, rfl⟩⟩

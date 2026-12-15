@@ -30,6 +30,7 @@ from norito_fixture_frame import (
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
     iroha_hash_hex,
+    read_norito_field,
     signed_transaction_entrypoint_hash_hex,
     signed_transaction_payload,
 )
@@ -237,43 +238,6 @@ def _decode_canonical_base64(value: str, context: str) -> bytes:
     return decoded
 
 
-def _compact_length(value: int) -> bytes:
-    output = bytearray()
-    remaining = value
-    while True:
-        byte = remaining & 0x7F
-        remaining >>= 7
-        if remaining:
-            byte |= 0x80
-        output.append(byte)
-        if not remaining:
-            return bytes(output)
-
-
-def _decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
-    start = offset
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if byte & 0x80 == 0:
-            if data[start:offset] != _compact_length(value):
-                raise ValueError("non-canonical compact field length")
-            return value, offset
-        shift += 7
-    raise ValueError("truncated or overflowing compact field length")
-
-
-def _read_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    length, payload_offset = _decode_compact_length(data, offset)
-    end = payload_offset + length
-    if end > len(data):
-        raise ValueError(f"truncated {context}")
-    return data[payload_offset:end], end
-
-
 def _read_exact_fields(
     data: bytes, names: Sequence[str], context: str
 ) -> Mapping[str, bytes]:
@@ -284,7 +248,7 @@ def _read_exact_fields(
     for name in names:
         if offset == len(data):
             raise ValueError(f"{context} is missing required field {name}")
-        value, offset = _read_field(data, offset, f"{context}.{name}")
+        value, offset = read_norito_field(data, offset, f"{context}.{name}")
         fields[name] = value
     if offset != len(data):
         raise ValueError(f"{context} has trailing or legacy fields")
@@ -298,7 +262,7 @@ def _read_option(data: bytes, context: str, expected_size: Optional[int]) -> Opt
         return None
     if not data or data[0] != 1:
         raise ValueError(f"{context} has an invalid Option tag")
-    value, offset = _read_field(data, 1, f"{context}.value")
+    value, offset = read_norito_field(data, 1, f"{context}.value")
     if offset != len(data):
         raise ValueError(f"{context} has trailing Option bytes")
     if expected_size is not None and len(value) != expected_size:
@@ -312,7 +276,7 @@ def _validate_fee_payment(data: bytes, context: str) -> None:
     if len(data) < 4:
         raise ValueError(f"{context} has a truncated payer tag")
     payer = int.from_bytes(data[:4], "little")
-    payment, offset = _read_field(data, 4, f"{context}.value")
+    payment, offset = read_norito_field(data, 4, f"{context}.value")
     if offset != len(data):
         raise ValueError(f"{context} has trailing payer bytes")
     if payer == 0:
@@ -367,7 +331,7 @@ def _transaction_payload_network_id(data: bytes, context: str) -> bytes:
         raise ValueError(f"{context} uses the genesis-only transaction domain")
     if tag != 0:
         raise ValueError(f"{context} has an unknown transaction domain tag {tag}")
-    network_id, offset = _read_field(domain, 4, f"{context}.domain.network_id")
+    network_id, offset = read_norito_field(domain, 4, f"{context}.domain.network_id")
     if offset != len(domain) or len(network_id) != 32:
         raise ValueError(f"{context} has a malformed transaction network_id")
     return network_id

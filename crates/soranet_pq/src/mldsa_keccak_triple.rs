@@ -74,7 +74,7 @@ fn read_vector_tail<const HIGH: bool>(lanes: &Lanes, skip: usize, out: &mut [i32
 
 #[inline]
 #[target_feature(enable = "sha3")]
-fn read_vector<const HIGH: bool>(lanes: &Lanes, out: &mut [i32]) -> usize {
+pub(super) fn read_vector<const HIGH: bool>(lanes: &Lanes, out: &mut [i32]) -> usize {
     if let Some(prefix) = out.first_chunk_mut::<56>() {
         return read_frame_lanes::<HIGH, _>(lanes, prefix);
     }
@@ -257,60 +257,6 @@ pub(in super::super) fn last_three(
             filled[2] += read_rate(&frame.third, &mut c[filled[2]..]);
         }
     }
-}
-
-/// The first key block, challenge and row 7 column 5 all depend only
-/// on the input. Keep the entire last state, including its capacity.
-#[target_feature(enable = "sha3")]
-pub(in super::super) fn open_87(prefix: &State1600, states: &mut [State1600; 2]) -> State1600 {
-    let mut frame = Frame::new(prefix);
-    frame.third[4] |= 0x705;
-    frame.pair = super::load(states);
-    permute(&mut frame);
-    super::store(states, frame.pair);
-    frame.third
-}
-
-/// Row 7 column 6 came from the preceding group. Of its remaining
-/// entries A..F, F already has one rate. Advance EF twice, AB three
-/// times and CD twice alongside the seven ready commitment blocks.
-/// This leaves exactly two rates of ABF and three of CDE. Refills
-/// advance only the matrix streams, never the commitment.
-#[target_feature(enable = "sha3")]
-pub(in super::super) fn sample_with_commitment(
-    prefix: &State1600,
-    hash: &mut State1600,
-    ready: &[super::Block; 7],
-    out: &mut [[i32; N]; 6],
-    first_f: &State1600,
-) {
-    let mut frame = Frame::new(hash);
-    let [a, b, c, d, e, f] = out;
-    let mut blocks = ready.iter();
-    let mut next = |state: &mut State1600| {
-        super::super::absorb(state, blocks.next().expect("seven ready commitment blocks"));
-        false
-    };
-    let mut initial = [*prefix, *first_f];
-    initial[0][4] |= 0x704;
-    frame.pair = super::load(&initial);
-    let nf = read_rate(first_f, f);
-    let [ne, nf] = frame.absorb_pair::<2>(e, f, [0, nf], &mut next);
-    let mut tails = [[0; 25]; 2];
-    super::store(&mut tails, frame.pair);
-
-    frame.start_pair(prefix, [0x700, 0x701]);
-    let [na, nb] = frame.absorb_pair::<3>(a, b, [0; 2], &mut next);
-    let state = frame.third;
-    frame.third = tails[1];
-    frame.finish([a, b, f], [na, nb, nf]);
-    frame.third = state;
-
-    frame.start_pair(prefix, [0x702, 0x703]);
-    let [nc, nd] = frame.absorb_pair::<2>(c, d, [0; 2], &mut next);
-    *hash = frame.third;
-    frame.third = tails[0];
-    frame.finish([c, d, e], [nc, nd, ne]);
 }
 
 /// Consume one or two triples, advancing each stream independently
@@ -759,65 +705,6 @@ mod tests {
         assert_eq!(hash, expected);
         assert_eq!(left, matrix_entry(&rho, 0, 6).coeffs);
         assert_eq!(right, matrix_entry(&rho, 1, 6).coeffs);
-    }
-
-    #[test]
-    fn opening_and_last_row_preserve_all_states_across_refills() {
-        use super::super::super::super::matrix_entry;
-        use super::super::super::{absorb, has_sha3, matrix_prefix};
-        if !has_sha3() {
-            return;
-        }
-        let rho = core::array::from_fn(|i| (13 * i + 9) as u8);
-        let prefix = matrix_prefix(&rho);
-        let mut first = prefix;
-        first[4] |= 0x705;
-        let mut states = [[13; 25], [29; 25]];
-        let mut reference = states;
-        keccak::Keccak::new().with_f1600(|f| {
-            f(&mut first);
-            reference.iter_mut().for_each(f);
-        });
-        // SAFETY: the feature check establishes SHA3 support.
-        #[allow(unsafe_code)]
-        let saved = unsafe { open_87(&prefix, &mut states) };
-        assert_eq!(states, reference);
-        assert_eq!(saved, first);
-        let blocks = core::array::from_fn(|j| core::array::from_fn(|i| (j * 97 + i) as u8));
-        // The synthetic first rate rejects every candidate, forcing at
-        // least one extra squeeze of F after its two partners finish.
-        for start in [saved, [u64::MAX; 25]] {
-            let mut hash = [37; 25];
-            let mut expected = hash;
-            let mut last = [0; N];
-            let mut state = start;
-            let mut n = read_tail(&state, 0, &mut last);
-            keccak::Keccak::new().with_f1600(|f| {
-                for block in &blocks {
-                    absorb(&mut expected, block);
-                    f(&mut expected);
-                }
-                while n < N {
-                    f(&mut state);
-                    n += read_tail(&state, 0, &mut last[n..]);
-                }
-            });
-            let mut out = [[-1; N]; 6];
-            // SAFETY: the feature check above covers both runs.
-            #[allow(unsafe_code)]
-            unsafe {
-                sample_with_commitment(&prefix, &mut hash, &blocks, &mut out, &start)
-            };
-            assert_eq!(hash, expected);
-            assert_eq!(out[5], last);
-            for (i, entry) in out
-                .iter()
-                .enumerate()
-                .take(if start == saved { 6 } else { 5 })
-            {
-                assert_eq!(*entry, matrix_entry(&rho, 7, i).coeffs);
-            }
-        }
     }
 
     #[test]

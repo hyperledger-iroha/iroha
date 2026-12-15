@@ -191,7 +191,9 @@ fn supported_pairs_source() -> String {
             .selection
     };
     // The candidate's keyed and scoped root must retain the combined services and bundle.
-    let (scoped, _) = catalog::parliament_runtime_enactment::tests::candidate_scoped(catalog);
+    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::candidate_scoped(catalog);
+    assert_eq!(scoped.services_profile, combined.services_profile);
+    assert_eq!(scoped.bindings, combined.bindings);
     let parliament = catalog::additions::PARLIAMENT_ANONYMOUS.module;
     let spartan = catalog::additions::KAGEMUSHA_SPARTAN.module;
     let post_lifecycle = activate(parliament, &catalog.lifecycle);

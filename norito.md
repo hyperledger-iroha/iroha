@@ -421,19 +421,47 @@ destination:
   count on return.
   When a subtree exceeds the table, its recorded ancestors still include
   every descendant. A measured field of up to 2 KiB fills one shared stack
-  slice and reaches the digest writer in one write. Its nested prefixes are
-  filled from the bytes each child emits into that slice. Every retained
-  child length and the complete field length must match. Larger fields stream
-  through their measured bounds and resume measuring when their recorded
-  lengths run out. Each checksum and hash pass owns its
-  measurements and scratch. Enclosing decode, count and work limits retain
-  the ordinary traversals.
+  slice and reaches the digest writer in one write. A recorded child starts
+  after its exact prefix, so a wide compact length needs no payload shift.
+  The encoder checks the actual byte count of each recorded child against
+  its own length, even when changes to siblings would cancel out. The complete
+  field must also match its measurement. Larger fields stream
+  through their measured bounds. Once the table fills, an unrecorded
+  descendant can still use the shared slice. Its emitted byte count supplies
+  the length prefix, and both prefix and payload must fit the enclosing
+  measurement. On overflow the writer measures that child again before
+  emitting any part of it. Each pass owns its scratch space.
+  For one immutable signed block projection, `core::RepeatedImmutablePayload`
+  can carry up to 16 lengths from the checksum pass into the output pass.
+  The table covers outer fields and nested fields larger than the scratch
+  buffer. The second pass still checks the emitted lengths. Small children
+  can supply their own prefixes from their scratch bytes. Layout changes
+  discard the table. Exhaustion resumes ordinary measurement. Enclosing
+  decode, count and work limits retain the ordinary traversals.
+- Field framing borrows the thread's layout, budget and compact length
+  marker together. Nested encoders save and restore the marker separately
+  from layout and payload scopes.
 - For repeatable immutable sources, `codec::encode_adaptive_into_scratch`
   frames a single bare V1 value directly into caller-owned storage. Only a
   complete encoding exposes a length. Exhaustion, including a wider prefix
   that no longer fits, discards the entire attempt. Active decode, count or
   work scopes decline before visiting the source. Callers use ordinary
   encoding on a miss, so the scratch size sets no wire limit.
+  Without a length table, immutable scratch can frame an embedded value
+  around the payload emitted in one pass. During length replay the streaming
+  path keeps the embedded fields out of the enclosing table.
+- `core::try_canonical_frame_into_scratch` reserves the V1 header and
+  alignment padding before the same bare encoding. On success it fills the
+  header with the schema identity, actual compact-length usage, payload
+  length and CRC64, and zeroes the padding. The same repeatability and
+  accounting constraints apply. Only the returned prefix of the destination
+  is a complete canonical frame.
+- `core::unmetered_encode_root` also checks that no enclosing value has
+  consumed any of the nesting limit. Code reusing a complete constant frame
+  or its length must establish the layout and fixed shape independently.
+  `core::copy_encoded_bytes` uses the same exact, fallible allocation as
+  bounded encoding and charges the enclosing allocation budget. It does
+  not check the contents.
 - Other streaming destinations (a writer or a checksum) must emit the length
   first. It measures the child with a counting pass, then constrains the write
   to that length and fails with a length mismatch if a stateful serializer
@@ -455,6 +483,11 @@ caller-supplied lengths and optional length hints remain untrusted. Byte writers
 checksum writers, canonical comparisons, and separately constructed nested
 buffers always receive actual bytes. Count overflow remains an error even if a
 custom serializer ignores an individual failed write.
+For a length-prefixed child the counter records the starting offset, visits the
+child, then adds the prefix width for the observed difference. A fixed array can
+advance an unbounded counter by its width. Exact scopes and active work or count
+limits still see each write through the ordinary accounting path. Typed and
+untyped Iroha hashes both write their original 32 marked bytes directly.
 
 `core::SequencePayloadLength` retains exact generic element-sequence lengths
 incrementally. Each append counts its supplied element once under a validated,
@@ -476,9 +509,9 @@ the checksum of the expected bytes it must match), then compares the payload
 within its counted length. Other streaming output still computes and checks
 length, checksum, and finalized flags across two passes. The prefix runs in the
 enclosing layout context and receives the frame's destination; it is
-higher-ranked over that destination's lifetime, so it can swap in only a
-`'static` destination, and a swapped destination fails the frame with
-`NonCanonicalEncoding`. `ConstVec` retains individually framed byte elements; `SmallVec`
+higher-ranked over that destination's lifetime. A prefix must append to the
+supplied destination. An incompatible destination or invalid frame extent
+fails with `NonCanonicalEncoding`. `ConstVec` retains individually framed byte elements; `SmallVec`
 retains fixed-width element length prefixes.
 
 Buffered frame encoders compute the payload CRC64 once over the finished bytes;
@@ -490,6 +523,11 @@ count allowance and compact-length marker of the per-element path. Their
 decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
+The signature decoder admits the sequence once and inspects every one-byte
+prefix under the declared layout. For an exact run, one stateless field
+ceiling check covers the entire run and the last prefix records the furthest
+access. A malformed run or insufficient ceiling takes the ordered element walk,
+preserving its first failure and any bytes already written.
 
 `Metadata` projects borrowed entry views into the same element-sequence writer
 as `ConstVec`, preserving its sequence-of-tuples layout without collecting entries.
@@ -501,6 +539,13 @@ Varint encodings must fit in `u64` and use the shortest (canonical) encoding;
 overflow or overlong encodings are rejected.
 
 ## Binary Sequence Span Planning
+
+For an internally planned binary sequence, count admission returns both the
+element count and the width of its prefix from the same slice. The planner
+checks minimum extent before reserving spans and walks the remaining fields
+from that offset. An independently supplied count is checked against the
+declared count first. A zero charge still checks its layer limit and needs
+only a read of the cumulative counter.
 
 Norito implementations may plan binary sequence payload spans before semantic
 decode. The planner is an internal optimization and does not change the wire
@@ -559,6 +604,11 @@ from their declared span. The decoder applies the same per-field ceiling,
 nesting-level check, exact-width requirement and access record as the general
 field decoder, in the same order, without installing a nested payload context.
 A differential test holds the two decoders to identical results and errors.
+A general nonempty canonical field framed inside an active parent propagates
+its observed range when leaving the nested context. If that range covers the
+field exactly, the parent needs no second access record. Partial consumption,
+prefix boundaries and independently supplied slices still reconcile the
+decoded value with the original bytes as before.
 
 Derive-generated serializers and length diagnostics also enforce
 `MAX_VALUE_NESTING_DEPTH`. Recursive in-memory values therefore return a
@@ -641,6 +691,10 @@ high-compression callers can select a larger but still finite expansion budget.
 Nested scopes compose by selecting the stricter member in every dimension. The
 budget specifies a per-sequence element count, a per-field/blob byte length,
 cumulative element and allocation-byte totals, and a maximum nesting depth.
+A sequence within the tightest active per-sequence ceiling meets every
+stateless count limit. A larger count takes the ordered walk to identify
+the original refusal. Cumulative element charges still precede metadata
+allocation charges, each in protocol order over the same active layers.
 Norito validates declared bodies against the bytes remaining before allocating
 temporary storage and returns typed resource-limit errors on violation.
 Resource-limit and allocation errors are terminal. The V1 decoder never retries
@@ -830,6 +884,11 @@ validity, runs the shared header/field kernels, then compares the complete fille
 payload against the original frame through the existing streaming canonical
 writer. It preserves original codec/resource causes separately from local
 prepared-destination failures; neither is retried through an owning decoder.
+
+Prepared record and value decoders can reuse the verified CRC64 only after
+the serializer matches every byte of the original borrowed payload at the
+same address and length. The comparison still regenerates the header and
+padding. Bounded work and count traversals retain their original checks.
 
 `validate_canonical_header` exposes the identical header-policy check before a
 caller admits immutable raw source storage. Success checks header syntax,
@@ -1061,9 +1120,11 @@ tag/content bytes.
 
 The primitive signed BigInt slice decoder validates the borrowed canonical
 two's-complement payload before constructing native digits. It charges the
-inherited decode allocation scope once for the exact native backing, then uses
-one fallible allocation. Zero needs no backing; negative values use fixed
-bounded scratch instead of an additional byte vector. Signed-byte minimality,
+inherited decode allocation scope once for the native magnitude. Zero needs
+no backing. A single native digit fits inline and retains its full decode
+charge. Larger magnitudes use one fallible allocation. Prepared quantities
+retain their separately admitted backing. Negative values use fixed bounded
+scratch instead of an additional byte vector. Signed-byte minimality,
 domain limits, advertised field layout and canonical wire bytes are unchanged.
 The archived BigInt adapter forwards the original typed decoder error so local
 allocation refusals retain their captured origin through enclosing records.

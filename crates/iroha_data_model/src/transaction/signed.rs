@@ -651,27 +651,13 @@ fn read_aos_field<'a>(
     *offset = field_end;
     Ok(field)
 }
-fn decode_slice_field<T>(field: &[u8], flags: u8) -> Result<T, norito::core::Error>
+/// Decode a whole field under the enclosing record's selected layout.
+fn decode_slice_field<T>(field: &[u8]) -> Result<T, norito::core::Error>
 where
     T: for<'de> norito::core::NoritoDeserialize<'de> + for<'de> norito::core::DecodeFromSlice<'de>,
 {
-    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-    let (value, used) = norito::core::decode_field_canonical_from_slice::<T>(field)?;
-    if used != field.len() {
-        return Err(norito::core::Error::LengthMismatch);
-    }
-    Ok(value)
-}
-fn decode_canonical_field<T>(field: &[u8], flags: u8) -> Result<T, norito::core::Error>
-where
-    T: for<'de> norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
-{
-    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-    let (value, used) = norito::core::decode_field_canonical::<T>(field)?;
-    if used != field.len() {
-        return Err(norito::core::Error::LengthMismatch);
-    }
-    Ok(value)
+    // The slice kernel rejects a decoder that consumes less or more than this field.
+    norito::core::decode_field_canonical_from_slice::<T>(field).map(|(value, _)| value)
 }
 /// Decode one complete field with its type's payload decoder under the active layout.
 fn decode_codec_field<T>(field: &[u8]) -> Result<T, norito::core::Error>
@@ -708,33 +694,26 @@ impl<'a> norito::core::DecodeFromSlice<'a> for model::TransactionPayload {
         let flags = norito::core::effective_decode_flags()
             .unwrap_or_else(norito::core::default_encode_flags);
         let mut offset = 0usize;
-        let domain = decode_canonical_field::<TransactionDomain>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let authority =
-            decode_slice_field::<AccountId>(read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let creation_time_ms =
-            decode_slice_field::<u64>(read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let instructions =
-            decode_slice_field::<Executable>(read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let time_to_live_ms = decode_slice_field::<Option<NonZeroU64>>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let nonce = decode_slice_field::<Option<NonZeroU32>>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let fee_payment = decode_canonical_field::<FeePaymentIntent>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let metadata =
-            decode_canonical_field::<Metadata>(read_aos_field(bytes, &mut offset, flags)?, flags)?;
+        // Every field uses the same declared layout. Keep the charged prefix
+        // reads in wire order and restore the caller before attachment binding.
+        let layout = norito::core::DecodeFlagsGuard::enter(flags);
+        let mut next = || read_aos_field(bytes, &mut offset, flags);
+        let domain = decode_codec_field::<TransactionDomain>(next()?)?;
+        let authority = decode_slice_field::<AccountId>(next()?)?;
+        let creation_time_ms = decode_slice_field::<u64>(next()?)?;
+        let instructions = {
+            // Registered instruction decoders must not change later field layouts.
+            let _restore = norito::core::DecodeFlagsGuard::enter(flags);
+            decode_slice_field::<Executable>(next()?)?
+        };
+        let time_to_live_ms = decode_slice_field::<Option<NonZeroU64>>(next()?)?;
+        let nonce = decode_slice_field::<Option<NonZeroU32>>(next()?)?;
+        let fee_payment = decode_codec_field::<FeePaymentIntent>(next()?)?;
+        let metadata = decode_codec_field::<Metadata>(next()?)?;
         let attachments = decode_slice_field::<
             Option<crate::transaction::signed_attachments::SignedAttachmentsV1>,
-        >(read_aos_field(bytes, &mut offset, flags)?, flags)?;
+        >(next()?)?;
+        drop(layout);
         if offset != bytes.len() {
             return Err(norito::core::Error::LengthMismatch);
         }
@@ -764,22 +743,14 @@ impl<'a> norito::core::DecodeFromSlice<'a> for model::SignedTransaction {
         let flags = norito::core::effective_decode_flags()
             .unwrap_or_else(norito::core::default_encode_flags);
         let mut offset = 0usize;
-        let signature =
-            decode_codec_field::<TransactionSignature>(read_aos_field(bytes, &mut offset, flags)?)?;
-        let payload = decode_slice_field::<TransactionPayload>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let multisig_signatures = decode_slice_field::<Option<MultisigSignatures>>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
+        let mut next = || read_aos_field(bytes, &mut offset, flags);
+        let signature = decode_codec_field::<TransactionSignature>(next()?)?;
+        let _layout = norito::core::DecodeFlagsGuard::enter(flags);
+        let payload = decode_slice_field::<TransactionPayload>(next()?)?;
+        let multisig_signatures = decode_slice_field::<Option<MultisigSignatures>>(next()?)?;
         // The witness decoder checks the framing and the `Algorithm` wire tag
         // and validates no key (section 5.2); admission checks its structure.
-        let authority_witness = decode_slice_field::<AuthorityWitness>(
-            read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
+        let authority_witness = decode_slice_field::<AuthorityWitness>(next()?)?;
         if offset != bytes.len() {
             return Err(norito::core::Error::LengthMismatch);
         }
@@ -2114,7 +2085,25 @@ impl SignedTransaction {
     fn compute_entrypoint_hash(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
         #[cfg(any(test, feature = "identity-probe"))]
         identity_probe::note_computation(self);
-        let entry_hash = HashOf::try_new(&ExternalEntrypointRef(self.payload()))?;
+        let external = ExternalEntrypointRef(self.payload());
+        // Stage only a closed, immutable transfer. Hash the original tag,
+        // compact length and payload together. The scratch size is not an
+        // acceptance limit, and bounded scopes always run the measured path.
+        if let Executable::Instructions(instructions) = self.instructions()
+            && let [instruction] = instructions.as_ref()
+            && (instruction.as_any().is::<crate::isi::TransferBox>()
+                || instruction
+                    .as_any()
+                    .is::<crate::asset::instructions::TransferAsset>())
+        {
+            let mut scratch = [0; 2048];
+            if let Ok(Some(len)) =
+                norito::codec::encode_adaptive_into_scratch(&external, &mut scratch)
+            {
+                return Ok(HashOf::from_untyped_unchecked(Hash::new(&scratch[..len])));
+            }
+        }
+        let entry_hash = HashOf::try_new(&external)?;
         Ok(HashOf::from_untyped_unchecked(Hash::from(entry_hash)))
     }
     /// The length of the transaction's canonical frame

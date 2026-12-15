@@ -1,7 +1,7 @@
 # Fresh-key ML-DSA-87 on Apple M2 Ultra
 
 This earlier comparison used a fixed opening pair and four helpers. See the
-[current helper-limit measurements](mldsa-limited-87-m2-ultra.md) for the
+[three-state helper-limit measurements](mldsa-limited-87-m2-ultra.md) for the
 105-call schedule and results under heavier contention.
 
 **The adaptive verifier improved the fraction of short calls below 30 µs.

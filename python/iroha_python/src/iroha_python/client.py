@@ -85,6 +85,7 @@ from iroha_torii_client.client import (
     VpnSession,
     VpnSessionCreateRequest,
     _read_bounded_response_body,
+    _validate_explorer_account_qr,
     build_canonical_request_headers,
     canonical_network_request_signature_message,
     canonical_query_string,
@@ -210,6 +211,7 @@ from .address import (
     normalize_i105_discriminant,
 )
 from .address import (
+    is_asset_balance_scope as _is_asset_balance_scope,
     require_canonical_asset_definition_id as _require_canonical_asset_definition_id,
 )
 from .connect import (
@@ -272,6 +274,7 @@ from .torii_client_governance_ballots import (
     bind_governance_ballot_network_id,
     create_torii_client_governance_ballot_mixin,
 )
+from .torii_client_identifiers import ToriiClientIdentifiersMixin
 from .torii_client_iso20022 import (
     OperatorSigningContext,
     ToriiClientIsoOperatorContextMixin,
@@ -4409,51 +4412,7 @@ class ExplorerAccountQrSnapshot:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "ExplorerAccountQrSnapshot":
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr payload must be an object")
-
-        def _require_string(key: str, label: str) -> str:
-            raw = payload.get(key)
-            if not isinstance(raw, str) or not raw.strip():
-                raise TypeError(f"{label} must be a non-empty string")
-            return raw.strip()
-
-        def _require_positive_int(key: str, label: str) -> int:
-            value = _coerce_int(payload.get(key), label, allow_zero=False)
-            if value is None:
-                raise TypeError(f"{label} must be provided")
-            return value
-
-        canonical_id = _require_string(
-            "canonical_id",
-            "explorer_account_qr.canonical_id",
-        )
-        literal = _require_string("literal", "explorer_account_qr.literal")
-        error_correction = _require_string(
-            "error_correction",
-            "explorer_account_qr.error_correction",
-        )
-        svg = _require_string("svg", "explorer_account_qr.svg")
-
-        network_prefix = _require_positive_int(
-            "network_prefix",
-            "explorer_account_qr.network_prefix",
-        )
-        modules = _require_positive_int("modules", "explorer_account_qr.modules")
-        qr_version = _require_positive_int(
-            "qr_version",
-            "explorer_account_qr.qr_version",
-        )
-
-        return cls(
-            canonical_id=canonical_id,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
-        )
+        return cls(**_validate_explorer_account_qr(payload))
 
 
 @dataclass(frozen=True)
@@ -11852,6 +11811,7 @@ class _StakingPreparationHTTPError(requests.HTTPError):
 
 
 class ToriiClient(
+    ToriiClientIdentifiersMixin,
     _ToriiClientSpaceDirectoryMixin,
     ToriiClientIsoOperatorContextMixin,
     _ToriiClientRuntimeAuthMixin,
@@ -13023,19 +12983,14 @@ class ToriiClient(
         self,
         account_id: str,
     ) -> Mapping[str, Any]:
-        """Fetch explorer QR metadata via `GET /v1/explorer/accounts/{account_id}/qr`."""
+        """Fetch Explorer QR metadata for an exact I105 on the configured chain."""
 
-        canonical_account_id = self._normalize_canonical_account_id(account_id, "account_id")
+        canonical_account_id = self._exact_account_identity_pin(account_id, "account_id")
         response = self._get_explorer_response(
             f"/v1/explorer/accounts/{quote(canonical_account_id, safe='')}/qr"
         )
         self._expect_status(response, (200,))
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account qr endpoint returned no payload")
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr response must be a JSON object")
-        return payload
+        return self._explorer_account_qr_response(response, canonical_account_id)
 
     def get_explorer_account_qr_typed(
         self,
@@ -13043,8 +12998,7 @@ class ToriiClient(
     ) -> ExplorerAccountQrSnapshot:
         """Typed QR wrapper for :meth:`get_explorer_account_qr`."""
 
-        payload = self.get_explorer_account_qr(account_id)
-        return ExplorerAccountQrSnapshot.from_payload(payload)
+        return ExplorerAccountQrSnapshot(**self.get_explorer_account_qr(account_id))
 
     def get_explorer_rwa_detail(self, rwa_id: str) -> Mapping[str, Any]:
         """Fetch a single explorer RWA detail via `GET /v1/explorer/rwas/{rwa_id}`."""
@@ -16231,20 +16185,17 @@ class ToriiClient(
         *,
         scope: Optional[str] = None,
     ) -> str:
-        """Build a canonical asset balance bucket literal."""
+        """Build a global balance ID or use an exact `dataspace:<u64>` scope."""
 
-        definition = _require_non_empty_string(
-            asset_definition_id,
-            "compose_asset_id.asset_definition_id",
+        definition = _require_canonical_asset_definition_id(
+            asset_definition_id, "compose_asset_id.asset_definition_id"
         )
-        account = _require_non_empty_string(account_id, "compose_asset_id.account_id")
-        literal = f"{definition}#{account}"
-        if scope:
-            scope_text = _require_non_empty_string(scope, "compose_asset_id.scope")
-            if scope_text.isdigit():
-                scope_text = f"dataspace:{scope_text}"
-            literal = f"{literal}#{scope_text}"
-        return literal
+        account = _normalize_exact_any_i105_account_id(account_id, "compose_asset_id.account_id")
+        if scope is None:
+            return f"{definition}#{account}"
+        if not _is_asset_balance_scope(scope):
+            raise ValueError("compose_asset_id.scope must use canonical dataspace:<u64> syntax")
+        return f"{definition}#{account}#{scope}"
 
     @staticmethod
     def _envelope_hash_hex(envelope: "SignedTransactionEnvelope") -> str:

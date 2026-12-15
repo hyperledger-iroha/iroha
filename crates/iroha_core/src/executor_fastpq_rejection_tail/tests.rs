@@ -41,7 +41,8 @@ fn exact(usage: crate::fastpq::FastpqSourceTranscriptUsage) -> FastpqSourceLimit
 
 #[test]
 fn empty_rejection_tail_has_no_transfer_or_statement_usage() {
-    let usage = measure_tail(iroha_crypto::Hash::new(b"empty tail"), &[], generous()).unwrap();
+    let hash = iroha_crypto::Hash::new(b"empty tail");
+    let usage = measure_tail(hash, &[], generous()).unwrap();
     assert_eq!(
         (
             usage.transcripts,
@@ -54,6 +55,13 @@ fn empty_rejection_tail_has_no_transfer_or_statement_usage() {
         (usage.max_statement_bytes, usage.total_statement_bytes),
         (0, 0)
     );
+    let mut ceiling = exact(usage);
+    measure_tail(hash, &[], ceiling).expect("one entry with zero transfer capacity");
+    ceiling.max_executed_entries = 0;
+    assert!(matches!(
+        measure_tail(hash, &[], ceiling),
+        Err(TailError::Intrinsic)
+    ));
 }
 
 #[test]
@@ -137,9 +145,13 @@ fn bootstrap_covers_combined_ballot_penalty_and_gas_tail_at_widest_quantities() 
     let ceiling = iroha_data_model::parameter::FastpqSourcePolicyV1::bootstrap().intrinsic;
     let asset = asset();
     let hash = iroha_crypto::Hash::new(b"bootstrap combined rejection tail");
-    for (from, to, expected_input) in [
-        (ALICE_ID.clone(), BOB_ID.clone(), 1_782),
-        (mldsa_tail_account(1, 17), mldsa_tail_account(1, 23), 17_150),
+    // Each transcript carries the fixed-size account IDs, even when their
+    // controllers have large keys or several members. Size the actual frames.
+    let quantity = widest_quantity().unwrap();
+    for (from, to) in [
+        (ALICE_ID.clone(), BOB_ID.clone()),
+        (mldsa_tail_account(1, 17), mldsa_tail_account(1, 23)),
+        (mldsa_tail_account(16, 17), mldsa_tail_account(16, 23)),
     ] {
         // These two occurrences stand for the retained penalty and PipelineGas
         // shapes, which the preflight deliberately measures with maximum quantities.
@@ -157,36 +169,47 @@ fn bootstrap_covers_combined_ballot_penalty_and_gas_tail_at_widest_quantities() 
         ];
         let usage = measure_tail(hash, &tails, ceiling).unwrap();
         assert_eq!((usage.transcripts, usage.deltas), (2, 2));
-        assert_eq!(usage.input_transcript_bytes, expected_input);
+        let bytes = tails
+            .iter()
+            .map(|tail| {
+                norito::encode_canonical(&TransferTranscript {
+                    batch_hash: hash,
+                    authority_digest: hash,
+                    poseidon_preimage_digest: Some(hash),
+                    deltas: vec![TransferDeltaTranscript {
+                        from_account: tail.from.clone(),
+                        to_account: tail.to.clone(),
+                        asset_definition: tail.asset.clone(),
+                        amount: quantity.clone(),
+                        from_balance_before: quantity.clone(),
+                        from_balance_after: quantity.clone(),
+                        to_balance_before: quantity.clone(),
+                        to_balance_after: quantity.clone(),
+                        from_smt_witness: TransferSmtWitness::default(),
+                        to_smt_witness: TransferSmtWitness::default(),
+                    }],
+                })
+                .unwrap()
+                .len()
+            })
+            .sum::<usize>();
+        assert_eq!(bytes, 1_698);
+        assert_eq!(usage.input_transcript_bytes, bytes);
         assert_eq!(usage.max_statement_bytes, usage.total_statement_bytes);
         assert!(exact(usage).fits_within(ceiling));
         let one = measure_tail(hash, &tails[..1], ceiling).unwrap();
         assert_eq!(usage.input_transcript_bytes, 2 * one.input_transcript_bytes);
         assert!(usage.total_statement_bytes < 2 * one.total_statement_bytes);
+
+        let mut limit = exact(usage);
+        assert_eq!(measure_tail(hash, &tails, limit).unwrap(), usage);
+        limit.max_input_transcript_bytes -= 1;
+        measure_tail(hash, &tails[..1], limit).unwrap();
+        assert!(matches!(
+            measure_tail(hash, &tails, limit),
+            Err(TailError::Intrinsic)
+        ));
     }
-    // Bootstrap covers one full 16-member pair, not two such pairs. Preserve
-    // finite exact admission instead of treating the member count as authority.
-    let from = mldsa_tail_account(16, 17);
-    let to = mldsa_tail_account(16, 23);
-    let tails = [
-        TransferIdentities {
-            from: &from,
-            to: &to,
-            asset: &asset,
-        },
-        TransferIdentities {
-            from: &to,
-            to: &from,
-            asset: &asset,
-        },
-    ];
-    measure_tail(hash, &tails[..1], ceiling).unwrap();
-    let wider = measure_tail(hash, &tails, generous()).unwrap();
-    assert_eq!(wider.input_transcript_bytes, 252_514);
-    assert!(matches!(
-        measure_tail(hash, &tails, ceiling),
-        Err(TailError::Intrinsic)
-    ));
 }
 
 #[test]

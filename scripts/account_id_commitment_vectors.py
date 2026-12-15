@@ -303,7 +303,8 @@ def _drop_leading_zeros(digits: Sequence[int]):
 
 def qr_version_m(byte_len: int) -> int:
     for version, capacity in enumerate(QR_M_BYTES, 1):
-        if byte_len <= capacity:
+        # ECI 26 adds twelve bits, consuming four spare bits and one byte.
+        if byte_len < capacity:
             return version
     raise VectorError(f"{byte_len} bytes exceed QR version 40 at level M")
 

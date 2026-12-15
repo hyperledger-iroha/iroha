@@ -33,7 +33,7 @@ use std::{
     io::{BufRead as _, BufReader, Write as _},
     num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -537,6 +537,25 @@ struct PhaseSample {
     by_name: Vec<(String, f64, usize)>,
 }
 
+impl PhaseSample {
+    /// Preserve every measured group so a busy State thread cannot displace a worker
+    /// from the pool total computed from the JSON record.
+    fn thread_groups_json(&self) -> Value {
+        Value::Array(
+            self.by_name
+                .iter()
+                .map(|(name, cpu, count)| {
+                    Value::Array(vec![
+                        Value::from(name.as_str()),
+                        Value::from(*cpu),
+                        Value::from(*count),
+                    ])
+                })
+                .collect(),
+        )
+    }
+}
+
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
@@ -610,32 +629,34 @@ struct Sampler {
     progress: Receiver<String>,
 }
 
-/// How long `stop_sampler` waits for `sample` to acknowledge one interrupt before repeating it.
-const SAMPLER_ACKNOWLEDGEMENT_WAIT: Duration = Duration::from_millis(200);
+/// How long to wait for sampling to finish before repeating an early interrupt.
+const SAMPLER_COMPLETION_WAIT: Duration = Duration::from_millis(200);
 
 /// Whether a line printed by `sample` says it has stopped sampling and is writing its report.
-fn sampler_acknowledged(line: &str) -> bool {
-    line.contains("[Interrupted]") || line.trim_start().starts_with("Sampling completed")
+fn sampling_completed(line: &str) -> bool {
+    line.trim_start().starts_with("Sampling completed")
 }
 
 fn start_sampler(dir: &std::path::Path, name: &str, interval_ms: u64) -> Option<Sampler> {
     std::fs::create_dir_all(dir).expect("sample directory");
     let path = dir.join(format!("{name}.sample.txt"));
-    let mut child = Command::new("/usr/bin/sample")
+    // With -file, sample can report attachment and completion on stderr.
+    // Drain both streams in order or the first read can wait for the full hour.
+    let (progress_reader, progress_writer) = std::io::pipe().ok()?;
+    let child = Command::new("/usr/bin/sample")
         .arg(std::process::id().to_string())
         .arg("3600")
         .arg(interval_ms.to_string())
         .arg("-mayDie")
         .arg("-file")
         .arg(&path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(progress_writer.try_clone().ok()?)
+        .stderr(progress_writer)
         .spawn()
         .ok()?;
     // `sample` prints "Sampling process ..." once it is attached.
     let mut line = String::new();
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::new(stdout);
+    let mut reader = BufReader::new(progress_reader);
     let _ = reader.read_line(&mut line);
     let (lines, progress) = mpsc::channel();
     std::thread::spawn(move || {
@@ -654,20 +675,17 @@ fn start_sampler(dir: &std::path::Path, name: &str, interval_ms: u64) -> Option<
 
 /// Stop `sample` and wait until it has written its report.
 ///
-/// `sample` prints that it is sampling before it installs its interrupt handler, so an interrupt
-/// sent at the end of a phase that finishes before `sample` is ready (a few milliseconds when the
-/// host is quiet, more than a second under heavy load) is lost, and the sampler would then run for
-/// its full hour while this process waits. The interrupt is repeated until `sample` says it
-/// stopped sampling (or exits); a repeat is never sent once it acknowledged, because a second
-/// interrupt while it writes the report could cut the report short.
+/// During startup `sample` can print `[Interrupted]` and still collect for the full hour.
+/// Repeat the stop request until sampling completes or the progress stream closes.
+/// Once symbol processing starts, wait for the complete report without interrupting it.
 fn stop_sampler(mut sampler: Sampler) -> PathBuf {
     'interrupt: loop {
         clocks::interrupt(sampler.child.id());
-        let deadline = Instant::now() + SAMPLER_ACKNOWLEDGEMENT_WAIT;
+        let deadline = Instant::now() + SAMPLER_COMPLETION_WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match sampler.progress.recv_timeout(left) {
-                Ok(line) if sampler_acknowledged(&line) => break 'interrupt,
+                Ok(line) if sampling_completed(&line) => break 'interrupt,
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => continue 'interrupt,
                 Err(RecvTimeoutError::Disconnected) => break 'interrupt,
@@ -1422,19 +1440,7 @@ impl Bench {
             p.insert("max_thread".into(), Value::from(sample.max_thread.as_str()));
             p.insert("major_faults".into(), Value::from(sample.major_faults));
             p.insert("minor_faults".into(), Value::from(sample.minor_faults));
-            let threads: Vec<Value> = sample
-                .by_name
-                .iter()
-                .take(8)
-                .map(|(name, cpu, count)| {
-                    Value::Array(vec![
-                        Value::from(name.as_str()),
-                        Value::from(*cpu),
-                        Value::from(*count),
-                    ])
-                })
-                .collect();
-            p.insert("threads".into(), Value::Array(threads));
+            p.insert("threads".into(), sample.thread_groups_json());
             phases.insert((*name).into(), Value::Object(p));
         }
         object.insert("phases".into(), Value::Object(phases));
@@ -1789,6 +1795,30 @@ mod tests {
     }
 
     #[test]
+    fn phase_json_keeps_every_worker_alongside_state() {
+        let mut phase = PhaseSample::default();
+        assert_eq!(phase.thread_groups_json(), Value::Array(Vec::new()));
+        phase.by_name.push(("sumeragi-state-exec".into(), 10.0, 1));
+        for i in 0..8 {
+            phase
+                .by_name
+                .push((format!("pipeline-worker-{i}"), f64::from(8 - i), 1));
+        }
+        let Value::Array(groups) = phase.thread_groups_json() else {
+            panic!("expected a thread array");
+        };
+        assert_eq!(groups.len(), 9);
+        assert_eq!(
+            groups[8],
+            Value::Array(vec![
+                Value::from("pipeline-worker-7"),
+                Value::from(1.0),
+                Value::from(1_usize),
+            ])
+        );
+    }
+
+    #[test]
     fn phase_subtracts_clocks_and_groups_threads_by_name() {
         let start = Instant::now();
         let thread = |id, name: &str, cpu_ns| ThreadCpu {
@@ -1893,29 +1923,29 @@ mod tests {
         }
         let dir =
             std::env::temp_dir().join(format!("transfer-bench-sample-race-{}", std::process::id()));
+        let started = Instant::now();
         if let Some(sampler) = start_sampler(&dir, "race", 2) {
-            // No pause: the interrupt arrives while `sample` may still be installing its handler.
-            let started = Instant::now();
+            // The first stop request can arrive before the sampler is ready.
             let path = stop_sampler(sampler);
             assert!(path.exists(), "sample report {path:?}");
             assert!(
                 started.elapsed() < Duration::from_secs(120),
-                "the sampler ran on after the phase ended"
+                "the sampler stalled during attachment or ran on after the phase ended"
             );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn sampler_acknowledgement_lines_are_recognised() {
-        assert!(sampler_acknowledged(" [Interrupted]\n"));
-        assert!(sampler_acknowledged(
+    fn sampler_interrupt_during_startup_does_not_imply_completion() {
+        assert!(!sampling_completed(" [Interrupted]\n"));
+        assert!(sampling_completed(
             "Sampling completed, processing symbols...\n"
         ));
-        assert!(!sampler_acknowledged(
+        assert!(!sampling_completed(
             "Sampling process 1 for 3600 seconds with 2 milliseconds of run time between samples\n"
         ));
-        assert!(!sampler_acknowledged(
+        assert!(!sampling_completed(
             "Sample analysis of process 1 written to file /tmp/x.txt\n"
         ));
     }

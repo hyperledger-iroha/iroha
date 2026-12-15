@@ -39,7 +39,7 @@ def invitationOk (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : 
   match s.manifest.access, a.invitation with
   | .anyone, none => true
   | .invite k, some g =>
-    ctx.crypto.signed k g (ctx.crypto.invitationHash s.network s.id who a.key a.data)
+    ctx.crypto.signed s.profile k g (ctx.crypto.invitationHash s.network s.id who a.key a.data)
   | _, _ => false
 
 /-- The projection with every resource returned at the largest height. -/
@@ -58,7 +58,7 @@ def joinGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (who : Acc
     (decide (ctx.height ≤ s.deadline), .policy),
     (decide (s.players.length < s.manifest.maxPlayers), .policy),
     (decide (a.data.length ≤ s.manifest.maxData), .policy),
-    (a.key.ed25519, .policy),
+    (a.key.suite == ctx.crypto.suite s.profile && ctx.crypto.authority s.profile who, .policy),
     (!s.players.any (fun p => p.account == who || p.key == a.key), .policy),
     (l.account who, .notFound),
     (invitationOk ctx s who a, .verification),
@@ -66,7 +66,7 @@ def joinGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (who : Acc
       .policy) ] ++
   reserveGuards ctx l f.nft who s.id .gameResource (a.clauses.map fun c => (c.nft, c.metadata)) ++
   [ (decide (s.players.length ≤ 255), .arithmetic),
-    ((joined ctx s who a).admission.valid ctx.crypto.sizes, .policy),
+    (ctx.crypto.admitted (joined ctx s who a), .policy),
     (geometry ctx.crypto.sizes (joined ctx s who a), .policy),
     (geometry ctx.crypto.sizes (returnedProjection (joined ctx s who a)), .policy),
     (representable (s.liability + s.stake), .arithmetic) ]

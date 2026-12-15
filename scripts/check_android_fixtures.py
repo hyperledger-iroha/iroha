@@ -19,10 +19,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from norito_fixture_frame import (
-    signed_transaction_payload,
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
+    iroha_hash_hex,
+    read_norito_field,
+    signed_transaction_entrypoint_hash_hex,
+    signed_transaction_payload,
 )
 
 DEFAULT_RESOURCES_DIR = Path("java/iroha_android/src/test/resources")
@@ -430,53 +433,6 @@ def decode_base64(value: str, context: str) -> bytes:
     return decoded
 
 
-def iroha_hash(data: bytes) -> str:
-    digest = bytearray(hashlib.blake2b(data, digest_size=32).digest())
-    digest[-1] |= 1
-    return digest.hex()
-
-
-def compact_length(value: int) -> bytes:
-    if value < 0:
-        raise ValueError("compact length must be non-negative")
-    output = bytearray()
-    remaining = value
-    while True:
-        byte = remaining & 0x7F
-        remaining >>= 7
-        if remaining:
-            byte |= 0x80
-        output.append(byte)
-        if not remaining:
-            return bytes(output)
-
-
-def decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
-    """Decode one canonical unsigned LEB128 field length."""
-    start = offset
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if byte & 0x80 == 0:
-            if data[start:offset] != compact_length(value):
-                raise ValueError("non-canonical compact field length")
-            return value, offset
-        shift += 7
-    raise ValueError("truncated or overflowing compact field length")
-
-
-def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    """Read one length-delimited field from an adaptive-Norito struct."""
-    length, payload_offset = decode_compact_length(data, offset)
-    end = payload_offset + length
-    if end > len(data):
-        raise ValueError(f"truncated {context}")
-    return data[payload_offset:end], end
-
-
 def transaction_payload_network_id(data: bytes, context: str) -> bytes:
     """Read the exact ``TransactionDomain::Network`` identity from a payload."""
     domain, _ = read_norito_field(data, 0, f"{context}.domain")
@@ -501,12 +457,6 @@ def require_transaction_network_id(
     expected = bytes.fromhex(network_id[5:69])
     if transaction_payload_network_id(payload, context) != expected:
         raise ValueError(f"{context} network_id does not match its descriptor")
-
-
-def signed_transaction_entrypoint_hash(data: bytes) -> str:
-    payload = signed_transaction_payload(data)
-    entrypoint = b"\x00\x00\x00\x00" + compact_length(len(payload)) + payload
-    return iroha_hash(entrypoint)
 
 
 def normalize_authority(value: str) -> str:
@@ -598,7 +548,7 @@ def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
             raise ValueError(f"fixture entry {name} in {path} missing signed_base64 string")
         if not isinstance(signed_hash, str):
             raise ValueError(f"fixture entry {name} in {path} missing signed_hash string")
-        if payload_hash != iroha_hash(payload_bytes):
+        if payload_hash != iroha_hash_hex(payload_bytes):
             raise ValueError(f"fixture entry {name} in {path} payload_hash mismatch")
         signed_bytes = decode_base64(signed_base64, f"{name} signed payload")
         signed_bare = decode_canonical_norito_frame(
@@ -606,7 +556,7 @@ def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
             f"{name} signed payload",
             expected_schema=SIGNED_TRANSACTION_SCHEMA,
         )
-        if signed_hash != signed_transaction_entrypoint_hash(signed_bare):
+        if signed_hash != signed_transaction_entrypoint_hash_hex(signed_bare):
             raise ValueError(f"fixture entry {name} in {path} signed_hash mismatch")
         embedded_payload = signed_transaction_payload(signed_bare)
         if embedded_payload != payload_bare:
@@ -847,7 +797,7 @@ def compare(
             seen_signed_bytes.add(signed_identity)
 
         expected_payload_bytes = payload_identity
-        expected_payload_hash = iroha_hash(expected_payload_bytes)
+        expected_payload_hash = iroha_hash_hex(expected_payload_bytes)
         if expected_payload_hash != payload_hash:
             errors.append(
                 f"manifest payload_hash mismatch for {name}: manifest={payload_hash} computed={expected_payload_hash}"
@@ -906,7 +856,7 @@ def compare(
                 errors.append(
                     f"fixture length mismatch for {encoded_file}: manifest={encoded_len} actual={len(actual_bytes)}"
                 )
-            actual_hash = iroha_hash(actual_bytes)
+            actual_hash = iroha_hash_hex(actual_bytes)
             if actual_hash != payload_hash:
                 errors.append(
                     f"fixture hash mismatch for {encoded_file}: manifest={payload_hash} actual={actual_hash}"
@@ -918,7 +868,7 @@ def compare(
                 f"signed transaction length mismatch for {name}: manifest={signed_len} actual={len(signed_bytes)}"
             )
         if signed_bare:
-            signed_digest = signed_transaction_entrypoint_hash(signed_bare)
+            signed_digest = signed_transaction_entrypoint_hash_hex(signed_bare)
             if signed_digest != signed_hash:
                 errors.append(
                     f"signed transaction hash mismatch for {name}: manifest={signed_hash} actual={signed_digest}"

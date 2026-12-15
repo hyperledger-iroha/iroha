@@ -345,6 +345,10 @@ const _: () = {
     );
 };
 
+// Ordinary one-leg and supply frames fit on the stack. This bounds scratch
+// only. Larger bindings still stream under the same checked frame quota.
+const FRAME_SCRATCH_BYTES: usize = 1024;
+
 /// Charge the full canonical frame and its delimiter before emitting either.
 /// A failed write discards the incomplete hash; no output-sized allocation exists.
 pub(super) fn write_delimited_frame<T: norito::NoritoSerialize>(
@@ -357,6 +361,17 @@ pub(super) fn write_delimited_frame<T: norito::NoritoSerialize>(
         let length = reserve_frame(value, remaining)?;
         writer.write_all(&length.to_le_bytes())?;
         return norito::core::write_canonical_to_writer(value, writer)
+            .map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+
+    // All inputs are immutable projections. A scratch miss or encoding error
+    // leaves both quota and output untouched for the streaming path below.
+    let mut scratch = [0; FRAME_SCRATCH_BYTES];
+    if let Ok(Some(size)) = norito::core::try_canonical_frame_into_scratch(value, &mut scratch) {
+        let length = charge_frame(size, remaining)?;
+        writer.write_all(&length.to_le_bytes())?;
+        return writer
+            .write_all(&scratch[..size])
             .map_err(|_| io::ErrorKind::InvalidData.into());
     }
 
@@ -417,6 +432,11 @@ pub(super) fn fx_context(value: &FxFrame<'_>) -> Option<Hash> {
 // Supply and FX originally hash a single frame without its accounted delimiter.
 fn frame_context_stream<T: norito::NoritoSerialize>(value: &T, limit: u64) -> Option<Hash> {
     let mut remaining = limit;
+    let mut scratch = [0; FRAME_SCRATCH_BYTES];
+    if let Ok(Some(size)) = norito::core::try_canonical_frame_into_scratch(value, &mut scratch) {
+        charge_frame(size, &mut remaining).ok()?;
+        return Some(Hash::new(&scratch[..size]));
+    }
     reserve_frame(value, &mut remaining).ok()?;
     Hash::new_from_writer(|writer| {
         norito::core::write_canonical_to_writer(value, writer)
@@ -929,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn delimited_frame_uses_two_canonical_passes_and_keeps_scoped_measurement() {
+    fn small_delimited_frame_uses_one_canonical_pass_and_keeps_scoped_measurement() {
         use norito::core::{WireLayout, WireLayoutGuard, with_decode_limits_scope};
         use std::cell::Cell;
 
@@ -958,11 +978,36 @@ mod tests {
             assert_eq!(norito::core::effective_layout(), WireLayout::Dense);
             value.0.get()
         };
-        assert_eq!(run(), 2);
+        assert_eq!(run(), 1);
         assert_eq!(
             with_decode_limits_scope(norito::canonical_decode_limits(4096), run),
             3
         );
+    }
+
+    #[test]
+    fn scratch_and_stream_charge_identical_delimiters_and_hash_the_complete_frame() {
+        for size in [0, 64, FRAME_SCRATCH_BYTES, FRAME_SCRATCH_BYTES * 4] {
+            let data = vec![0xa5; size];
+            let value = TranscriptFrame("typed-purpose", "bound", &data);
+            let frame = norito::encode_canonical(&value).unwrap();
+            let length = u64::try_from(frame.len()).unwrap();
+            let mut remaining = length + 7;
+            let mut bytes = Vec::new();
+            assert!(write_delimited_frame(&value, &mut remaining, &mut bytes).is_err());
+            assert!(bytes.is_empty());
+            assert_eq!(remaining, length + 7);
+            remaining += 1;
+            write_delimited_frame(&value, &mut remaining, &mut bytes).unwrap();
+            assert_eq!(remaining, 0);
+            assert_eq!(&bytes[..8], &length.to_le_bytes());
+            assert_eq!(&bytes[8..], frame);
+            assert_eq!(frame_context_stream(&value, length + 7), None);
+            assert_eq!(
+                frame_context_stream(&value, length + 8),
+                Some(Hash::new(&frame))
+            );
+        }
     }
 
     #[test]

@@ -245,3 +245,24 @@ fn scalar_fields_do_not_enter_or_leak_a_nesting_level() {
     );
     assert_eq!(DECODE_NESTING_DEPTH.with(Cell::get), baseline);
 }
+
+#[test]
+fn general_fields_propagate_their_observed_span_even_on_partial_decode() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let (absent, offset, observed) = decode_member::<Option<u32>>(&[0], flags);
+        assert_eq!(absent.unwrap(), None);
+        assert_eq!(observed, Some(offset));
+        let (complete, end, observed) = decode_member::<General<u32>>(&42_u32.to_le_bytes(), flags);
+        assert_eq!(complete.unwrap().0, 42);
+        assert_eq!(observed, Some(end));
+        let (invalid, unchanged, observed) =
+            decode_member::<General<u32>>(&[42, 0, 0, 0, 7], flags);
+        assert!(matches!(invalid, Err(Error::LengthMismatch)));
+        assert_eq!(unchanged, 1);
+        assert_eq!(observed, Some(end));
+        let (trailing, unchanged, observed) = decode_member::<Option<u32>>(&[0, 7], flags);
+        assert!(matches!(trailing, Err(Error::LengthMismatch)));
+        assert_eq!(unchanged, 1);
+        assert_eq!(observed, Some(offset));
+    }
+}

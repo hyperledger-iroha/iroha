@@ -6892,8 +6892,41 @@ impl PrivacyCommitmentKeyV1 {
     ///
     /// Rejects failed canonical asset-identifier encoding.
     fn public_reserve_asset_digest(reserve_asset_id: &AssetId) -> Result<[u8; 32], String> {
+        // Source, destination and fee legs often revisit the same asset. Only
+        // the pure canonical digest is reusable. The owner, collision and
+        // uniqueness checks still read each live overlay.
+        std::thread_local! {
+            static RECENT: std::cell::RefCell<[Option<(AssetId, [u8; 32])>; 2]> =
+                const { std::cell::RefCell::new([None, None]) };
+        }
+        let unmetered = norito::core::unmetered_encode_root();
+        if unmetered
+            && let Some(digest) = RECENT.with(|entries| {
+                entries
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .find_map(|(id, digest)| (id == reserve_asset_id).then_some(*digest))
+            })
+        {
+            return Ok(digest);
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
+        let mut frame = [0; 256];
+        if unmetered
+            && let Ok(Some(len)) =
+                norito::core::try_canonical_frame_into_scratch(reserve_asset_id, &mut frame)
+        {
+            hasher.update(&frame[..len]);
+            let digest = *hasher.finalize().as_bytes();
+            RECENT.with(|recent| {
+                let mut entries = recent.borrow_mut();
+                entries[1] = entries[0].take();
+                entries[0] = Some((reserve_asset_id.clone(), digest));
+            });
+            return Ok(digest);
+        }
         norito::core::write_canonical_to_writer(reserve_asset_id, &mut hasher)
             .map_err(|error| format!("cannot encode exact public-reserve asset ID: {error}"))?;
         Ok(*hasher.finalize().as_bytes())

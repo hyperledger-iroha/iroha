@@ -3106,6 +3106,22 @@ fn evaluate_fee_sponsor_capacity(
     }
     Ok(capacities)
 }
+/// Compare unrounded fee quantities at a common decimal scale. Failure to
+/// align a wide mantissa only selects the full-width quantity comparison.
+fn fee_exceeds_signed_limit(amount: &Quantity, maximum: &Quantity) -> bool {
+    if amount.scale() == maximum.scale() {
+        return amount.mantissa() > maximum.mantissa();
+    }
+    let scale = amount.scale().max(maximum.scale());
+    match (
+        compact_fee_units(amount, 1, scale),
+        compact_fee_units(maximum, 1, scale),
+    ) {
+        (Some(actual), Some(limit)) => actual > limit,
+        _ => amount > maximum,
+    }
+}
+
 fn validate_signed_charge_limits(
     intent: &FeePaymentIntent,
     charges: &[FeeChargeBound],
@@ -3133,7 +3149,7 @@ fn validate_signed_charge_limits(
                 ),
             ));
         }
-        if limit.max_amount < charge.max_bound {
+        if fee_exceeds_signed_limit(&charge.max_bound, &limit.max_amount) {
             return Err(NexusFeeAdmissionError::sponsor(
                 FeeRejectionCode::SignedLimitExceeded,
                 format!(
@@ -4672,6 +4688,30 @@ pub(crate) fn validate_prepared_contract_lifecycle_call(
     })?;
     code::validate_contract_lifecycle_call(world, contract_address, code_hash, descriptor.kind)
 }
+/// Exact units in a chosen scale, shared by fee calculation and limit checks.
+fn compact_fee_units(rate: &Quantity, count: u64, scale: u32) -> Option<u128> {
+    let product = rate
+        .mantissa()
+        .try_to_u128()?
+        .checked_mul(u128::from(count))?;
+    let multiplier = 10_u128.checked_pow(scale.checked_sub(rate.scale())?)?;
+    product.checked_mul(multiplier)
+}
+
+/// Compute the fee as a dot product at the largest input scale. Quantities
+/// are canonical and nonnegative. When all aligned terms and their sum fit
+/// u128, each product and partial sum also fits the signed 512-bit decimal
+/// domain, even before normalization. A miss repeats the full calculation
+/// in its original order, preserving any intermediate domain rejection.
+fn compact_nexus_fee_amount(terms: [(&Quantity, u64); 4]) -> Option<Quantity> {
+    let scale = terms.iter().map(|(rate, _)| rate.scale()).max()?;
+    let mut total = 0_u128;
+    for (rate, count) in terms {
+        total = total.checked_add(compact_fee_units(rate, count, scale)?)?;
+    }
+    Quantity::from_canonical_numeric(Numeric::try_new(total, scale).ok()?).ok()
+}
+
 pub(crate) fn compute_nexus_fee_amount(
     cfg: &iroha_data_model::block::consensus::RootFeePolicy,
     tx_bytes_len: usize,
@@ -4684,12 +4724,17 @@ pub(crate) fn compute_nexus_fee_amount(
     let instr_u64 = u64::try_from(instruction_count).map_err(|_| {
         ValidationFail::InternalError("instruction count too large for fee accounting".to_owned())
     })?;
-    let mut fee = cfg.base_fee.clone();
-    for (unit, count) in [
+    let terms = [
+        (&cfg.base_fee, 1),
         (&cfg.per_byte_fee, tx_bytes_u64),
         (&cfg.per_instruction_fee, instr_u64),
         (&cfg.per_gas_unit_fee, gas_used),
-    ] {
+    ];
+    if let Some(fee) = compact_nexus_fee_amount(terms) {
+        return Ok(fee);
+    }
+    let mut fee = cfg.base_fee.clone();
+    for (unit, count) in terms.into_iter().skip(1) {
         let delta = unit.try_mul_decimal(&Numeric::from(count)).map_err(|_| {
             ValidationFail::NotPermitted("fee amount exceeds supported numeric bounds".to_owned())
         })?;
@@ -4699,11 +4744,78 @@ pub(crate) fn compute_nexus_fee_amount(
     }
     Ok(fee)
 }
+/// One borrowed execution source, from stateful admission to the direct-body receipt.
+/// Only a successful canonical byte count can be retained. The signed owner stays
+/// borrowed for the entire lifetime of the count. No quote, policy or gas decision
+/// crosses an admission boundary, and a retry always starts with a fresh input.
+pub(crate) struct ExecutionFeeInput<'a> {
+    transaction: &'a SignedTransaction,
+    bytes: std::cell::Cell<Option<(&'static str, usize)>>,
+}
+
+impl<'a> ExecutionFeeInput<'a> {
+    /// Start a cold measurement without inspecting instructions before envelope admission.
+    pub(crate) fn new(transaction: &'a SignedTransaction) -> Self {
+        Self {
+            transaction,
+            bytes: std::cell::Cell::new(None),
+        }
+    }
+
+    /// The original signed source of every read, including the receipt owner checks.
+    pub(crate) fn transaction(&self) -> &'a SignedTransaction {
+        self.transaction
+    }
+
+    /// Only concrete transfers have a closed, immutable instruction representation
+    /// here. Preserve every serialization visit inside an active resource scope.
+    pub(crate) fn metered_bytes(&self) -> Result<usize, norito::Error> {
+        if !norito::core::unmetered_encode_root() {
+            return fee_metered_bytes(self.transaction);
+        }
+        let Executable::Instructions(instructions) = self.transaction.instructions() else {
+            return fee_metered_bytes(self.transaction);
+        };
+        let [instruction] = instructions.as_ref() else {
+            return fee_metered_bytes(self.transaction);
+        };
+        use iroha_data_model::{
+            asset::instructions::TransferAsset,
+            isi::{TransferBox, wire_id_of},
+        };
+        let binding: fn() -> Option<&'static str> = if instruction.as_any().is::<TransferBox>() {
+            wire_id_of::<TransferBox>
+        } else if instruction.as_any().is::<TransferAsset>() {
+            wire_id_of::<TransferAsset>
+        } else {
+            return fee_metered_bytes(self.transaction);
+        };
+        // The registry supplies the only part of this concrete instruction's
+        // envelope outside the immutable borrow. A removed or remapped ID
+        // requires a fresh measurement, including its original refusal.
+        let Some(id) = binding() else {
+            return fee_metered_bytes(self.transaction);
+        };
+        if let Some((recorded, bytes)) = self.bytes.get()
+            && recorded == id
+        {
+            return Ok(bytes);
+        }
+        let bytes = fee_metered_bytes(self.transaction)?;
+        if binding() == Some(id) {
+            self.bytes.set(Some((id, bytes)));
+        }
+        Ok(bytes)
+    }
+}
+
 /// The transaction a Nexus fee quote measures.
 #[derive(Clone, Copy)]
 pub(crate) enum FeeQuoteSubject<'a> {
     /// A signed transaction, billed per byte by [`fee_metered_bytes`].
     Signed(&'a SignedTransaction),
+    /// A signed execution source with an optional transfer byte count.
+    Execution(&'a ExecutionFeeInput<'a>),
     /// An unsigned draft payload, quoted before it is signed, with the authority witness its
     /// signer will attach (`specs/account_id_commitment.md` section 5.8).
     Draft {
@@ -4718,6 +4830,7 @@ impl<'a> FeeQuoteSubject<'a> {
     pub(crate) fn payload(self) -> &'a TransactionPayload {
         match self {
             Self::Signed(transaction) => transaction.payload(),
+            Self::Execution(input) => input.transaction.payload(),
             Self::Draft { payload, .. } => payload,
         }
     }
@@ -4727,6 +4840,7 @@ impl<'a> FeeQuoteSubject<'a> {
     /// bare witness, the carried one or the one a draft's signer will attach.
     pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
         match self {
+            Self::Execution(input) => input.metered_bytes(),
             Self::Signed(transaction) => fee_metered_bytes(transaction),
             Self::Draft { payload, witness } => fee_metered_draft_bytes(payload, witness),
         }
@@ -4836,16 +4950,6 @@ fn fee_bound_for_admission_payload(
         }
     };
     Ok((tx_bytes_len, instruction_count, gas_used))
-}
-fn fee_bound_for_admission(
-    world: &impl WorldReadOnly,
-    transaction: &SignedTransaction,
-    zk_gas: &ConfidentialGas,
-) -> Result<
-    (usize, usize, u64),
-    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
-> {
-    generic_carrier::fee_bound(world, FeeQuoteSubject::Signed(transaction), zk_gas)
 }
 fn pipeline_gas_component_enabled(fees: &RootFeePolicy, pipeline: &Pipeline) -> bool {
     !pipeline.gas.accepted_assets.is_empty() && fees.per_gas_unit_fee.is_zero()
@@ -5493,8 +5597,9 @@ pub(crate) fn quote_external_nexus_fee_admission(
 /// sponsor rules, budgets, or payer balance checks.
 pub(crate) fn validate_transaction_fee_admission(
     state_transaction: &mut StateTransaction<'_, '_>,
-    transaction: &SignedTransaction,
+    input: &ExecutionFeeInput<'_>,
 ) -> Result<(), ValidationFail> {
+    let transaction = input.transaction;
     if is_initial_genesis_context(state_transaction) {
         return Ok(());
     }
@@ -5513,7 +5618,7 @@ pub(crate) fn validate_transaction_fee_admission(
             .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
         &state_transaction.pipeline,
         &state_transaction.zk.gas,
-        FeeQuoteSubject::Signed(transaction),
+        FeeQuoteSubject::Execution(input),
         state_transaction.block_unix_timestamp_ms(),
         state_transaction.block_height(),
         state_transaction.current_dataspace_id,
@@ -5624,9 +5729,9 @@ fn charge_fees_for_applied_overlay(
         .iter()
         .find(|limit| limit.kind == FeeChargeKind::PipelineGas)
         .map(|limit| limit.asset_definition_id.canonical_address());
-    let pipeline_gas_bound = fee_bound_for_admission(
+    let pipeline_gas_bound = generic_carrier::fee_bound(
         &state_transaction.world,
-        transaction,
+        FeeQuoteSubject::Signed(transaction),
         &state_transaction.zk.gas,
     )
     .map_err(|attempt| {
@@ -6135,7 +6240,7 @@ impl Executor {
         // conversion quote or lane-relay receipt can stand in for a balance effect.
         Ok(())
     }
-    #[allow(clippy::too_many_lines)]
+    /// Rejection settlement and non-instruction paths remeasure their own signed source.
     fn charge_nexus_fees(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
@@ -6145,6 +6250,28 @@ impl Executor {
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<(), ValidationFail> {
+        Self::charge_nexus_fee_input(
+            state_transaction,
+            authority,
+            &ExecutionFeeInput::new(transaction),
+            sponsor,
+            tx_bytes_len,
+            instruction_count,
+            gas_used,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn charge_nexus_fee_input(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        input: &ExecutionFeeInput<'_>,
+        sponsor: Option<&FeeSponsorProgramId>,
+        tx_bytes_len: usize,
+        instruction_count: usize,
+        gas_used: u64,
+    ) -> Result<(), ValidationFail> {
+        let transaction = input.transaction;
         // The open meter's transaction-level controller record gas (section 7.1); a
         // rejection settlement has taken the meter and passes that gas in `gas_used`.
         let gas_used =
@@ -6210,7 +6337,7 @@ impl Executor {
         .map_err(nexus_fee_admission_error_to_validation_fail)?;
         let receipt = state_transaction.prepare_actual_nexus_fee_receipt(
             authority,
-            transaction,
+            input,
             sponsor,
             &asset_def,
             &fee,
@@ -6219,7 +6346,7 @@ impl Executor {
             instruction_count,
             gas_used,
         )?;
-        let (payer, payer_id, program_revision) = if let Some(program_id) = sponsor {
+        let (payer, payer_id, program_revision, asset_label) = if let Some(program_id) = sponsor {
             let program_revision = transaction
                 .fee_payment_intent()
                 .sponsor_program()
@@ -6245,9 +6372,16 @@ impl Executor {
                     .clone(),
                 program_id.to_string(),
                 Some(program_revision),
+                asset_def.to_string(),
             )
         } else {
-            (authority.clone(), authority.to_string(), None)
+            let (payer_id, asset_label) = match (private_scope, transaction.network_id()) {
+                (None, Some(network)) if norito::core::unmetered_encode_root() => {
+                    root_fees::public_event_labels(network, authority, &asset_def)
+                }
+                _ => (authority.to_string(), asset_def.to_string()),
+            };
+            (authority.clone(), payer_id, None, asset_label)
         };
         let payer_kind_label = match payer_kind {
             NexusFeePayer::Payer => "payer",
@@ -6255,10 +6389,9 @@ impl Executor {
         };
         let payer_asset = AssetId::with_scope(
             asset_def,
-            payer.clone(),
+            payer,
             private_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace),
         );
-        let asset_label = payer_asset.definition().to_string();
         let previous_tx_dataspace_id = state_transaction.current_dataspace_id;
         let previous_world_dataspace_id = state_transaction.world.current_dataspace_id;
         state_transaction.current_dataspace_id =
@@ -6522,6 +6655,26 @@ impl Executor {
     fn is_single_ed25519_authority(authority: &AccountId) -> bool {
         authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
     }
+    /// Match a sole signed instruction of the requested type. InstructionBox
+    /// equality encodes both values, so exclude unrelated types first outside
+    /// codec scopes. Always check the full signed value on a type match.
+    fn direct_instruction_of_type<'a, T: 'static>(
+        items: &[InstructionBox],
+        instruction: &'a InstructionBox,
+    ) -> Option<&'a T> {
+        if items.len() != 1 {
+            return None;
+        }
+        let typed = instruction.as_any().downcast_ref::<T>();
+        if typed.is_none() && norito::core::unmetered_encode_root() {
+            return None;
+        }
+        if items.first() != Some(instruction) {
+            return None;
+        }
+        typed
+    }
+
     /// Bind only the sole exact external stream-token reputation append, including all signed fields.
     pub(crate) fn direct_stream_token_reputation_payload(
         state_transaction: &StateTransaction<'_, '_>,
@@ -6534,11 +6687,11 @@ impl Executor {
             return None;
         };
         if !direct_body
-            || items.len() != 1
-            || items.first() != Some(instruction)
-            || !instruction
-                .as_any()
-                .is::<AppendSorafsStreamTokenReputationJournalEntry>()
+            || Self::direct_instruction_of_type::<AppendSorafsStreamTokenReputationJournalEntry>(
+                items,
+                instruction,
+            )
+            .is_none()
             || transaction.network_id() != Some(state_transaction.network_id())
             // The authority class, never the unsigned bundle (`specs/account_id_commitment.md`
             // section 5.2): step W2b admits a bundle only on a multisig authority, which this
@@ -6619,13 +6772,10 @@ impl Executor {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return Ok(None);
         };
-        if instructions.len() != 1 || instructions.first() != Some(instruction) {
-            return Ok(None);
-        }
-        let Some(native) = instruction
-            .as_any()
-            .downcast_ref::<MutateSorafsFinalPromotionAuthority>()
-        else {
+        let Some(native) = Self::direct_instruction_of_type::<MutateSorafsFinalPromotionAuthority>(
+            instructions,
+            instruction,
+        ) else {
             return Ok(None);
         };
         if !matches!(
@@ -6675,7 +6825,7 @@ impl Executor {
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        transaction: &SignedTransaction,
+        input: &ExecutionFeeInput<'_>,
         instructions: &[InstructionBox],
         InstructionFeeContext {
             tx_bytes_len,
@@ -6686,6 +6836,7 @@ impl Executor {
         }: InstructionFeeContext,
         mut attachment_custody: Option<&mut attachment_custody::AttachmentCustody<'_>>,
     ) -> Result<(), ValidationFail> {
+        let transaction = input.transaction;
         state_transaction.current_direct_privacy_instruction_index = None;
         state_transaction.clear_direct_parliament_candidate_testing();
         state_transaction.child_runtime_admin_entrypoint = None;
@@ -6882,10 +7033,10 @@ impl Executor {
             )?;
         }
         if !skip_nexus_fee {
-            Self::charge_nexus_fees(
+            Self::charge_nexus_fee_input(
                 state_transaction,
                 authority,
-                transaction,
+                input,
                 fee_sponsor.as_ref(),
                 tx_bytes_len,
                 instruction_count,
@@ -7576,13 +7727,28 @@ impl Executor {
         transaction: &SignedTransaction,
         ivm_cache: &mut IvmCache,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+        self.execute_transaction_with_fee_input(
+            state_transaction,
+            authority,
+            &ExecutionFeeInput::new(transaction),
+            ivm_cache,
+        )
+    }
+
+    /// Execute the same borrowed source that underwent stateful fee admission.
+    pub(crate) fn execute_transaction_with_fee_input(
+        &self,
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        input: &ExecutionFeeInput<'_>,
+        ivm_cache: &mut IvmCache,
+    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
         state_transaction.bind_kagemusha_load_entrypoint_v1(None);
         state_transaction.bind_privacy_transaction_intent_v1(None);
         state_transaction
             .ensure_execution_ready()
             .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
-        let result =
-            self.execute_transaction_body(state_transaction, authority, transaction, ivm_cache);
+        let result = self.execute_transaction_body(state_transaction, authority, input, ivm_cache);
         state_transaction.clear_sccp_forgery_source();
         // The self-claim marker belongs to the signed body only, never to later callbacks.
         state_transaction.sccp_exempt_self_claim = None;
@@ -7608,9 +7774,10 @@ impl Executor {
         &self,
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        transaction: &SignedTransaction,
+        input: &ExecutionFeeInput<'_>,
         ivm_cache: &mut IvmCache,
     ) -> Result<(), ValidationFail> {
+        let transaction = input.transaction;
         #[cfg(test)]
         signed_source_observation::record(transaction);
         // The first instruction-dependent step (`specs/live_runtime_upgrades.md` §5.2): every
@@ -7684,7 +7851,8 @@ impl Executor {
             transaction.hash()
         };
         state_transaction.current_tx_hash = Some(tx_hash);
-        let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
+        let fee_subject = FeeQuoteSubject::Execution(input);
+        let tx_bytes_len = fee_subject.metered_bytes().map_err(|err| {
             if generic_carrier {
                 return state_transaction.attempt_error_to_validation_fail(
                     crate::execution_attempt::norito_decode_attempt_error(err, |err| {
@@ -7726,7 +7894,7 @@ impl Executor {
                         .map_err(|reason| ValidationFail::InternalError(reason.into()))?,
                     &state_transaction.pipeline,
                     &state_transaction.zk.gas,
-                    FeeQuoteSubject::Signed(transaction),
+                    fee_subject,
                     state_transaction.block_unix_timestamp_ms(),
                     state_transaction.block_height(),
                     state_transaction.current_dataspace_id,
@@ -7787,9 +7955,9 @@ impl Executor {
         let quarantine_cap = quarantine_gas_cap(state_transaction, transaction);
         let gas_limit_md =
             transaction_gas_limit(transaction).map(|limit| cap_gas_limit(limit, quarantine_cap));
-        let pipeline_gas_bound = fee_bound_for_admission(
+        let pipeline_gas_bound = generic_carrier::fee_bound(
             &state_transaction.world,
-            transaction,
+            fee_subject,
             &state_transaction.zk.gas,
         )
         .map_err(|attempt| {
@@ -7956,7 +8124,7 @@ impl Executor {
                     self.execute_metered_instructions(
                         state_transaction,
                         authority,
-                        transaction,
+                        input,
                         instructions,
                         fee_context,
                         attachment_custody.as_mut(),

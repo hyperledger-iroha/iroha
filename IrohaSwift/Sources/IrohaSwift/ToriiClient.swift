@@ -3876,7 +3876,8 @@ extension ToriiClient {
     }
 }
 
-/// Share-ready QR payload returned by `/v1/explorer/accounts/{account_id}/qr`.
+/// Account QR metadata returned by `/v1/explorer/accounts/{account_id}/qr`.
+/// The SVG layout is checked here. Confirm the encoded address independently before sharing.
 public struct ToriiExplorerAccountQr: Decodable, Sendable {
     public let canonicalId: String
     public let literal: String
@@ -3886,7 +3887,7 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
     public let qrVersion: UInt8
     public let svg: String
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case canonicalId = "canonical_id"
         case literal
         case networkPrefix = "network_prefix"
@@ -3894,6 +3895,71 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
         case modules
         case qrVersion = "qr_version"
         case svg
+    }
+
+    public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(
+            from: decoder, required: Set(CodingKeys.allCases.map(\.rawValue)),
+            debugName: "explorer account QR response"
+        )
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalId = try values.decode(String.self, forKey: .canonicalId)
+        literal = try values.decode(String.self, forKey: .literal)
+        networkPrefix = UInt16(try decodeExactJSONUInt64(
+            values, forKey: .networkPrefix, userInfo: decoder.userInfo, field: "network_prefix",
+            maximum: UInt64(UInt16.max)
+        ))
+        errorCorrection = try values.decode(String.self, forKey: .errorCorrection)
+        modules = UInt32(try decodeExactJSONUInt64(
+            values, forKey: .modules, userInfo: decoder.userInfo, field: "modules", maximum: 192
+        ))
+        qrVersion = UInt8(try decodeExactJSONUInt64(
+            values, forKey: .qrVersion, userInfo: decoder.userInfo, field: "qr_version", maximum: 10
+        ))
+        svg = try values.decode(String.self, forKey: .svg)
+
+        // Level M byte capacities after the UTF-8 ECI segment. Every canonical
+        // I105 literal fits versions 5 through 10, including numeric sentinels.
+        let capacities = [83, 105, 121, 151, 179, 212]
+        let length = literal.utf8.count
+        guard canonicalId.utf8.elementsEqual(literal.utf8),
+              (try? exactCanonicalToriiAccountAddress(literal).chainDiscriminant) == networkPrefix,
+              errorCorrection == "M", modules == 192,
+              let index = capacities.firstIndex(where: { length <= $0 }),
+              Int(qrVersion) == index + 5,
+              Self.matchesSVG(svg, version: Int(qrVersion)) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "Invalid explorer account QR identity or parameters"
+            ))
+        }
+    }
+
+    private static func matchesSVG(_ svg: String, version: Int) -> Bool {
+        let width = 17 + 4 * version
+        let total = width + 8
+        let start = #"<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" "# +
+            #"viewBox="0 0 \#(total) \#(total)" shape-rendering="crispEdges">"# +
+            ##"<rect width="100%" height="100%" fill="#FFFFFF"/><path d=""##
+        let end = ##"" fill="#000000"/></svg>"##
+        let bytes = svg.utf8
+        guard bytes.starts(with: start.utf8),
+              bytes.suffix(end.utf8.count).elementsEqual(end.utf8) else { return false }
+        var path = bytes.dropFirst(start.utf8.count).dropLast(end.utf8.count)
+        guard !path.isEmpty else { return false }
+
+        // Walk Torii's grid in rendering order, skipping white modules. Each
+        // black square may occur once and the four-module border stays empty.
+        let interior = 4..<(4 + width)
+        for y in interior {
+            for x in interior {
+                let square = "M\(x),\(y)h1v1h-1z".utf8
+                if path.starts(with: square) {
+                    path = path.dropFirst(square.count)
+                    if path.isEmpty { return true }
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -14013,14 +14079,14 @@ fileprivate func normalizeDetachedAssetTransferDefinition(
     return normalized
 }
 
-fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> String {
+fileprivate func detachedAssetTransferDataSpaceId(_ value: String) throws -> UInt64? {
     guard !value.isEmpty, value.utf8.count <= 30 else {
         throw ToriiClientError.invalidPayload(
             "asset_balance_scope must be exactly global or dataspace:<u64>."
         )
     }
     if value == "global" {
-        return value
+        return nil
     }
     let prefix = "dataspace:"
     guard value.hasPrefix(prefix) else {
@@ -14038,7 +14104,7 @@ fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> 
             "asset_balance_scope must contain a canonical decimal u64 dataspace id."
         )
     }
-    return value
+    return parsed
 }
 
 fileprivate func normalizeDetachedAssetTransferAmount(_ value: String) throws -> String {
@@ -14250,7 +14316,7 @@ public struct ToriiAssetTransferRequest: Codable, Sendable, Equatable {
     ) throws -> Self {
         let authority = try normalizeDetachedAssetTransferAccount(authority, field: "authority")
         let assetDefinitionId = try normalizeDetachedAssetTransferDefinition(assetDefinitionId)
-        let assetBalanceScope = try normalizeDetachedAssetTransferScope(assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(assetBalanceScope)
         let amount = try normalizeDetachedAssetTransferAmount(amount)
         let destination = try normalizeDetachedAssetTransferAccount(destination, field: "destination")
         let memo = try normalizeDetachedAssetTransferMemo(memo)
@@ -14400,9 +14466,9 @@ public struct ToriiAssetTransferIntent: Decodable, Sendable, Equatable {
         assetDefinitionId = try normalizeDetachedAssetTransferDefinition(
             container.decode(String.self, forKey: .assetDefinitionId)
         )
-        assetBalanceScope = try normalizeDetachedAssetTransferScope(
-            container.decode(String.self, forKey: .assetBalanceScope)
-        )
+        let scope = try container.decode(String.self, forKey: .assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(scope)
+        assetBalanceScope = scope
         amount = try normalizeDetachedAssetTransferAmount(
             container.decode(String.self, forKey: .amount)
         )
@@ -14958,20 +15024,8 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
         source.writeField(encodedDefinition.data)
-        var scope = CompactNoritoWriter()
-        if request.assetBalanceScope == "global" {
-            scope.writeUInt32LE(0)
-        } else {
-            let literal = String(request.assetBalanceScope.dropFirst("dataspace:".count))
-            guard let dataspace = UInt64(literal) else {
-                throw ToriiClientError.invalidPayload("asset balance scope is not canonical.")
-            }
-            scope.writeUInt32LE(1)
-            var dataspacePayload = CompactNoritoWriter()
-            dataspacePayload.writeUInt64LE(dataspace)
-            scope.writeField(dataspacePayload.data)
-        }
-        source.writeField(scope.data)
+        let dataspaceId = try detachedAssetTransferDataSpaceId(request.assetBalanceScope)
+        source.writeField(CompactNorito.encodeAssetBalanceScope(dataspaceId))
         return source.data
     }
 
@@ -20027,12 +20081,16 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     public func getExplorerAccountQr(accountId: String) async throws -> ToriiExplorerAccountQr {
-        let encodedAccountId = try encodeAccountIdPath(accountId)
+        let canonical = try canonicalAccountIdLiteral(accountId, field: "accountId")
         let request = try makeDataspaceVisibleRequest(
-            path: "/v1/explorer/accounts/\(encodedAccountId)/qr"
+            path: "/v1/explorer/accounts/\(encodePathComponent(canonical))/qr"
         )
         let data = try await data(for: request)
-        return try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        let qr = try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        guard qr.canonicalId.utf8.elementsEqual(canonical.utf8) else {
+            throw ToriiClientError.invalidPayload("QR response does not match the requested account.")
+        }
+        return qr
     }
 
     public func getExplorerRwaDetail(rwaId: String) async throws -> ToriiExplorerRwaRecord {

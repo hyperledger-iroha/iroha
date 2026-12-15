@@ -31,6 +31,7 @@ export {
 } from "./address.js";
 export { normalizeIdentifierInput } from "./normalizers.js";
 export { NetworkId } from "./networkId.js";
+export { encodePaymentQrV1, decodePaymentQrV1 } from "./paymentQr.js";
 export {
   TAIRA_TESTNET_PROFILE,
   createTairaLocalSigningContext,
@@ -701,3 +702,5 @@ export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTrans
 export { deriveMultisigProposalId } from "./multisigOccurrence.js";
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacyX509Transaction.js";
+
+export { NativePaymentSession, NativePaymentOperation, NativePaymentReceiptVerifier, NativePaymentVerificationError, NativePaymentReturnVerificationError, VerifiedPaymentReceipt, VerifiedPaymentReturn, PaymentInbox } from "./nativePayment.js";

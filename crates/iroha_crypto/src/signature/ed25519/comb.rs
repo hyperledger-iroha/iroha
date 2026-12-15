@@ -46,7 +46,7 @@ fn comb_digits(scalar: &Scalar) -> [u16; 16] {
 /// C_j = [2^(16j)]P. Split the 16 columns into independent signed tables.
 /// A digit selects D(d) = sum_j (2*d_j - 1) C_j. Since D(!d) = -D(d),
 /// store only entries with the high bit clear, followed by C_15 once.
-fn build_table(base: EdwardsPoint, widths: &[usize]) -> Box<[EdwardsPoint]> {
+fn build_table(base: EdwardsPoint, widths: &[usize]) -> Option<Box<[EdwardsPoint]>> {
     let mut columns = [base; 16];
     for i in 1..16 {
         let mut column = columns[i - 1];
@@ -56,7 +56,8 @@ fn build_table(base: EdwardsPoint, widths: &[usize]) -> Box<[EdwardsPoint]> {
         columns[i] = column + column;
     }
     let size: usize = widths.iter().map(|width| 1 << (width - 1)).sum();
-    let mut points = Vec::with_capacity(size + 1);
+    let mut points = Vec::new();
+    points.try_reserve_exact(size + 1).ok()?;
     let mut rest = &columns[..];
     for &width in widths {
         let (group, next) = rest.split_at(width);
@@ -76,7 +77,7 @@ fn build_table(base: EdwardsPoint, widths: &[usize]) -> Box<[EdwardsPoint]> {
     }
     debug_assert!(rest.is_empty());
     points.push(columns[15]);
-    points.into_boxed_slice()
+    Some(points.into_boxed_slice())
 }
 
 #[inline]
@@ -90,20 +91,26 @@ fn add_digit(acc: EdwardsPoint, table: &[EdwardsPoint], digit: u16) -> EdwardsPo
     }
 }
 
-struct Comb(Box<[EdwardsPoint]>);
+pub(super) struct Comb {
+    key: Box<[EdwardsPoint]>,
+    base: &'static [EdwardsPoint],
+}
 
 impl Comb {
-    fn new(base: EdwardsPoint) -> Self {
-        Self(build_table(base, &[5, 5, 6]))
-    }
-
-    fn double_scalar(&self, h: &Scalar, s: &Scalar) -> EdwardsPoint {
+    pub(super) fn try_new(base: EdwardsPoint) -> Option<Self> {
         // Three smaller tables cost only 16+16+32 entries per public key.
         // The two wider tables for B are shared across all keys and threads.
-        static BASE: LazyLock<Box<[EdwardsPoint]>> =
+        static BASE: LazyLock<Option<Box<[EdwardsPoint]>>> =
             LazyLock::new(|| build_table(ED25519_BASEPOINT_POINT, &[8, 8]));
-        let base = &*BASE;
-        let key = &self.0;
+        Some(Self {
+            base: BASE.as_deref()?,
+            key: build_table(base, &[5, 5, 6])?,
+        })
+    }
+
+    pub(super) fn double_scalar(&self, h: &Scalar, s: &Scalar) -> EdwardsPoint {
+        let base = self.base;
+        let key = &self.key;
         let h = comb_digits(h);
         let s = comb_digits(s);
         // Signed rows sum to [q - 2^256]P. Starting at C_15 restores
@@ -186,7 +193,7 @@ pub(super) fn matches(
             if entry.successes < WARMUP {
                 entry.successes += 1;
                 if entry.successes == WARMUP {
-                    entry.hot = Some(Comb::new(-point));
+                    entry.hot = Comb::try_new(-point);
                 }
             }
         } else {
@@ -214,7 +221,7 @@ mod tests {
     #[test]
     fn signed_combs_match_dalek_at_scalar_boundaries_and_randomly() {
         let point = ED25519_BASEPOINT_POINT * Scalar::from(12345_u64);
-        let comb = Comb::new(-point);
+        let comb = Comb::try_new(-point).unwrap();
         let mut scalars = vec![Scalar::ZERO, Scalar::ONE, -Scalar::ONE, Scalar::from(2u8)];
         for bit in 0..253 {
             let mut bytes = [0; 32];

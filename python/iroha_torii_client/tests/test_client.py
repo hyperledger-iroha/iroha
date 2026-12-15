@@ -4370,65 +4370,55 @@ def test_get_time_status_parses_histogram_payload() -> None:
     assert call["headers"]["Accept"] == "application/json"
 
 
-def test_get_explorer_account_qr_parses_payload_and_params() -> None:
+@pytest.fixture
+def explorer_qr_payload() -> Dict[str, Any]:
+    path = PACKAGE_ROOT.parent / "fixtures/account/id_commitment_qr_vectors.json"
+    vectors = json.loads(path.read_text(encoding="utf-8"))
+    sample = vectors["svg_sample"]
+    symbol = next(
+        s for s in vectors["symbols"]
+        if s["case_id"] == sample["case_id"] and s["sentinel"] == sample["sentinel"]
+    )
+    return {
+        "canonical_id": symbol["literal"],
+        "literal": symbol["literal"],
+        "network_prefix": 753,
+        "error_correction": "M",
+        "modules": 192,
+        "qr_version": symbol["version"],
+        "svg": sample["svg"],
+    }
+
+
+def test_get_explorer_account_qr_parses_payload_and_params(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": CANONICAL_OWNER,
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
+    session.queue(StubResponse(payload=explorer_qr_payload))
     client = ToriiClient("http://node.test", session=session)
+    account_id = explorer_qr_payload["canonical_id"]
 
-    qr = client.get_explorer_account_qr(CANONICAL_OWNER)
+    qr = client.get_explorer_account_qr(account_id)
 
-    assert qr == ExplorerAccountQr(
-        canonical_id=CANONICAL_OWNER,
-        literal=CANONICAL_OWNER,
-        network_prefix=26,
-        error_correction="quartile",
-        modules=33,
-        qr_version=5,
-        svg="<svg></svg>",
-    )
+    assert qr == ExplorerAccountQr(**explorer_qr_payload)
     call = session.calls[0]
     assert call["method"] == "GET"
-    assert call["url"].endswith(f"/v1/explorer/accounts/{quote(CANONICAL_OWNER, safe='')}/qr")
+    assert call["url"].endswith(f"/v1/explorer/accounts/{quote(account_id, safe='')}/qr")
     assert call["params"] == {}
     assert call["headers"]["Accept"] == "application/json"
     assert all(not name.lower().startswith("x-iroha-") for name in call["headers"])
 
 
-def test_get_explorer_account_qr_optionally_signs_exact_final_path() -> None:
+def test_get_explorer_account_qr_optionally_signs_exact_final_path(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": CANONICAL_OWNER,
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
+    session.queue(StubResponse(payload=explorer_qr_payload))
+    account_id = explorer_qr_payload["canonical_id"]
     captured: List[bytes] = []
     auth = _governance_auth(captured)
     client = ToriiClient("https://node.test", session=session)
 
-    qr = client.get_explorer_account_qr(CANONICAL_OWNER, canonical_auth=auth)
+    qr = client.get_explorer_account_qr(account_id, canonical_auth=auth)
 
-    exact_path = f"/v1/explorer/accounts/{quote(CANONICAL_OWNER, safe='')}/qr"
-    assert qr.canonical_id == CANONICAL_OWNER
+    exact_path = f"/v1/explorer/accounts/{quote(account_id, safe='')}/qr"
+    assert qr.canonical_id == account_id
     assert captured == [
         canonical_network_request_signature_message(
             auth.network_id,
@@ -4446,63 +4436,69 @@ def test_get_explorer_account_qr_optionally_signs_exact_final_path() -> None:
     assert "X-Iroha-Signature" in call["headers"]
 
 
-def test_get_explorer_account_qr_accepts_account_alias_path_literal() -> None:
+def test_get_explorer_account_qr_requires_i105_before_http() -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": "operator@banka.universal",
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
     client = ToriiClient("http://node.test", session=session)
-
-    qr = client.get_explorer_account_qr("operator@banka.universal")
-
-    assert qr.literal == "operator@banka.universal"
-    call = session.calls[0]
-    assert call["method"] == "GET"
-    assert call["url"].endswith("/v1/explorer/accounts/operator%40banka.universal/qr")
-    assert call["params"] == {}
+    for invalid in ("operator@banka.universal", "operator@universal", " " + CANONICAL_OWNER):
+        with pytest.raises(ValueError):
+            client.get_explorer_account_qr(invalid)
+    assert session.calls == []
 
 
-def test_get_explorer_account_qr_normalizes_payload_variants() -> None:
+def test_get_explorer_account_qr_binds_request_and_rejects_duplicate_keys(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonicalId": "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
-                "literal": "sorabobacct",
-                "networkPrefix": 27,
-                "errorCorrection": "medium",
-                "modules": 41,
-                "qrVersion": 7,
-                "svg": "<svg/>",
-            }
-        )
-    )
     client = ToriiClient("http://node.test", session=session)
+    session.queue(StubResponse(payload=explorer_qr_payload))
+    with pytest.raises(ValueError, match="requested account"):
+        client.get_explorer_account_qr(CANONICAL_OWNER)
+    duplicate = b'{"modules":192,' + json.dumps(explorer_qr_payload).encode()[1:]
+    session.queue(StubResponse(raw=duplicate))
+    with pytest.raises(ValueError, match="duplicate"):
+        client.get_explorer_account_qr(explorer_qr_payload["canonical_id"])
 
-    qr = client.get_explorer_account_qr("soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
 
-    assert qr == ExplorerAccountQr(
-        canonical_id="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
-        literal="sorabobacct",
-        network_prefix=27,
-        error_correction="medium",
-        modules=41,
-        qr_version=7,
-        svg="<svg/>",
-    )
-    call = session.calls[0]
-    assert call["params"] == {}
-    assert call["headers"]["Accept"] == "application/json"
+def test_get_explorer_account_qr_refuses_alternate_shapes(explorer_qr_payload) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    account_id = explorer_qr_payload["canonical_id"]
+    camel_case = dict(explorer_qr_payload)
+    camel_case["canonicalId"] = camel_case.pop("canonical_id")
+    for payload in (
+        camel_case,
+        {**explorer_qr_payload, "extra": True},
+        {**explorer_qr_payload, "literal": "operator@banka.universal"},
+        {**explorer_qr_payload, "network_prefix": 0},
+        {**explorer_qr_payload, "network_prefix": "753"},
+        {**explorer_qr_payload, "error_correction": "medium"},
+        {**explorer_qr_payload, "modules": 192.0},
+        {**explorer_qr_payload, "qr_version": "7"},
+        {**explorer_qr_payload, "qr_version": 8},
+        {**explorer_qr_payload, "svg": "<svg-malformed></svg>"},
+    ):
+        session.queue(StubResponse(payload=payload))
+        with pytest.raises((TypeError, ValueError)):
+            client.get_explorer_account_qr(account_id)
+
+
+def test_get_explorer_account_qr_rejects_invalid_svg_layout(explorer_qr_payload) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    svg = explorer_qr_payload["svg"]
+    total = 25 + 4 * explorer_qr_payload["qr_version"]
+    first = "M4,4h1v1h-1z"
+    for changed in (
+        svg.replace(f'viewBox="0 0 {total} {total}"', 'viewBox="0 0 99 99"'),
+        svg.replace('height="192"', 'height="193"'),
+        svg.replace("#FFFFFF", "#FF0000"),
+        re.sub(r'<path d="[^"]+"', '<path d=""', svg),
+        svg.replace("</svg>", "<rect/></svg>"),
+        svg.replace(first, "M3,4h1v1h-1z", 1),
+        svg.replace(first, first + first, 1),
+        svg.replace(first, "M6,4h1v1h-1z", 1),
+    ):
+        session.queue(StubResponse(payload={**explorer_qr_payload, "svg": changed}))
+        with pytest.raises(ValueError, match="QR"):
+            client.get_explorer_account_qr(explorer_qr_payload["canonical_id"])
 
 
 def test_get_node_capabilities_parses_snapshot() -> None:

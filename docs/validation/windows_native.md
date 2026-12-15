@@ -7,6 +7,15 @@ native Python 3.12. Enable real file and directory symlinks on the runner
 before checkout and use Git with `core.autocrlf=false`, `core.symlinks=true`
 and `core.longpaths=true`. The longest tracked names can exceed 259 characters
 once the runner's checkout directory is included.
+If Windows reports error 1314, enable
+[Developer Mode](https://learn.microsoft.com/en-us/windows/advanced-settings/developer-mode)
+or use a runner with the Create symbolic links right. Rerun the preflight
+as the account that will run the tests. The preflight creates file and
+directory symlinks, verifies their targets and checks that the Swift bridge
+link matches the stage-zero Git entry and its target blob. It needs no
+generated Swift output. A WSL share can expose a different reparse tag
+even when creating links on NTFS works.
+
 A text file containing the Swift bridge target cannot establish native link
 identity. The native proof census also rejects removal of that tracked link.
 Both source readers check the exact native target spelling before hashing
@@ -15,8 +24,8 @@ The Python SDK's separate portable manifest also authenticates materialized
 Git blobs against the clean index.
 
 The [platform workflow](../../.github/workflows/platform_native.yml) checks
-link creation, the tracked link, filesystem and process owners, SDK workflow
-storage, instruction execution and delivery. Manual dispatch additionally
+link creation, the tracked link, filesystem and process owners, SDK workflows
+and private keys, instruction execution and delivery. Manual dispatch additionally
 runs the consumer groups on `windows_consumer_runner`. The default label is
 `windows-latest`. Select an existing larger Windows runner for resource-heavy
 builds as needed. To run the same groups from PowerShell at the repository
@@ -26,17 +35,19 @@ root, omit `--group` for all groups or repeat it for a subset.
 $env:RUSTUP_TOOLCHAIN = "1.99.1-x86_64-pc-windows-msvc"
 $env:CARGO_INCREMENTAL = "0"
 $env:CARGO_BUILD_JOBS = "2"
+python scripts/windows_native_consumers.py --check-host
+if ($LASTEXITCODE -ne 0) { throw "Native Windows preflight failed" }
 python scripts/windows_native_consumers.py --group core --group services
 ```
 
 | Group | Runtime coverage |
 | --- | --- |
-| `core` | Kura recovery, FASTPQ, archives, streaming snapshots, shard journals, Sumeragi artifact reads, geometry, pipeline, membership, private settlement and ISO storage |
+| `core` | Kura recovery, FASTPQ, reputation and provider archives, streaming snapshots, shard journals, Sumeragi artifact reads, geometry publication and retry, pipeline, membership, private settlement and ISO storage |
 | `cli` | Transaction, billing and Taikai output, key and token custody, release inputs, deployment, host command availability, Inrou and Soracloud bundle replacement |
 | `network` | TestNetwork release selection, retained programs, port leases, process lifetime and peer shutdown |
-| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials, signing and stdin shutdown, full telemetry library with event and developer output |
-| `sccp` | Wallet journals, keys and private RPC headers |
-| `sdk` | JavaScript host private-file tests in the Rust library |
+| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials, signing, receipt inventory and locking, stdin shutdown, full telemetry library with event and developer output |
+| `sccp` | Wallet journals, discovery hint corruption and link rejection, keys and private RPC headers |
+| `sdk` | Rust SDK private keys and full workflow suite, including file-backed resume and runner leases, plus JavaScript host private-file tests |
 | `sorafs` | CAR, manifest builder, fetch, moderation, optional QUIC bridge, CLI, Node and pin workflows |
 
 The [runner](../../scripts/windows_native_consumers.py) retains Cargo output in
@@ -62,18 +73,21 @@ write grants on the input, its release root and the intervening directories.
 ## December 2026 component checks
 
 On Windows 11 build 26300 with MSVC Rust 1.99.1 and NTFS fixtures, the
-filesystem library passed 304 tests including the eight cross-parent journal
-cases and eight strict public-input cases. Two symlink tests failed with
-Windows error 1314. The release library passed 51 tests and failed four
-symlink fixtures with 1314. The release CLI passed 39 tests and the process
-bridge passed seven. Each ignored one child entry point. All 22 documentation
+filesystem library passed 307 tests including the eight cross-parent journal
+cases, eight strict public-input cases and ten directory mutation cases.
+The release library passed all 55 tests, including four real symlink checks.
+The release CLI passed 39 tests and the process bridge passed eight.
+The three CLI child entries and one bridge child entry
+ran through their parents and earned no separate passes. Both owners reject
+missing and unknown child modes. A separate bootstrap child checks all five
+build environment settings without a fixture mode variable. All 22 documentation
 tests and strict all-target, all-feature Clippy for the filesystem, release,
 bridge and source-delivery owners passed. The configuration library passed
-71 tests and failed one symlink fixture with 1314. All 30 journal tests passed.
+all 72 tests. All 30 journal tests passed.
 
-Using the final fixture DLL and provenance emitter, the seven Windows Python
-release suites passed 119 checks in three runs. Two fixtures failed with
-error 1314. The entry and descendant checks allow separate waits for the Git
+Using a local fixture DLL and provenance emitter, the seven Windows Python
+release suites passed all 121 checks, including both symlink fixtures.
+The entry and descendant checks allow separate waits for the Git
 source census and the child handshake. The descendant must become ready within
 20 seconds of entry. These artifacts were built locally for testing.
 
@@ -98,17 +112,23 @@ DIF window matched independent modular arithmetic over 282,800 vector blocks
 and 2,200 scalar pairs. The full-prefix transform matched the scalar result
 over 1,355,630 vector blocks and 955,694 scalar pairs with one and eight
 workers. Scalar fallback passed in both builds. Both mandatory AVX2 checks
-refused the feature-off build with exit 101. The full IVM and five-case
-privacy crate checks remain separate requirements.
+refused the feature-off build with exit 101.
 
-The standalone native source-identity tests passed 32 cases, including
+The actual MSVC IVM library passed seven ordinary SHA-256 tests and the
+separately invoked SHA-NI test, which recorded 462 completed blocks.
+The grouped IVM target passed all three gas policy tests.
+The MSVC `iroha_core_privacy` library passed all five required AVX2 DIF
+tests with package optimization level 3. All six registered batch shapes
+matched the scalar reference. The feature-off build passed three fallback
+tests and correctly refused all five AVX2-only tests with exit 101.
+See the [Intel execution record](intel_avx2.md).
+
+The standalone native source-identity tests passed 35 cases, including
 junction rejection, exact native spelling and the missing Swift link
-regression. Three symlink cases failed with 1314. The Linux Cargo suite
-passed all 36 cases, including the independently framed Swift link digest.
-The Windows account also failed both native Python symlink probes and Git for
-Windows could not check out the actual Swift link. Native executables read
-the working tree over the WSL share. Win32 cannot read the WSL representation
-of the tracked link. These checks cannot establish release source identity.
+regression. The Linux suite passed all 36 cases. The ancestor test builds a
+relative target with native separators and checks its resolved identity
+before testing the scanner. A literal slash in the Windows target previously
+caused error 123 before the scanner could check the parent.
 
 The CAR library passed all 421 tests, including 38 native directory and
 Taikai checks and the 513 MiB streaming case. The manual workflow requests
@@ -124,17 +144,40 @@ the reader's budget before publication. The moderation runner rejects a
 network path when it retains and hashes its own executable. These diagnostics
 used byte-checked copies of the MSVC test executables on NTFS.
 
-The Windows Node library reported 1,576 passes, two failures and three
-intentional ignores. All 1,581 names matched the test inventory. An independent
-run of the 12 required controls from a byte-identical NTFS copy confirmed
-six two-slot storage passes, three checkpoint-cache passes, one cross-process
-writer pass and both failures. Windows refused file symlink creation with
-error 1314 in `windows_open_retains_the_reparse_entry_instead_of_its_target`
-and `rooted_file_open_rejects_reparse_point`. The full gate remains rejected.
-One ignored case is the child probe for the writer test. The other two
-passed separately with the same test executable and checksum-verified
-Windows Kubo 0.42.0, covering IPNS and signed-head publication, restart and
-tamper detection. Executable hashes matched before and after the runs.
+Two complete Windows Node library runs each passed 1,581 tests with no
+failures and three intentional ignores. The MSVC Cargo build and a separate
+`rustc --test` build with 24 verified Cargo dependencies reported the same
+1,584 test names. All 163 Rust source files matched the working tree.
+The writer test invoked the ignored child probe. Both other ignored tests
+passed separately on each executable using checksum-verified Windows Kubo
+0.42.0 for IPNS and signed-head publication, restart and tamper detection.
+
+The Windows Node library can reopen a checkpoint while another process
+creates or removes an unrelated directory under the same parent. NTFS
+updates the parent's last-write and change times during those operations.
+Comparing those timestamps while walking to the storage root caused
+intermittent `WouldBlock` errors. Each intermediate handle now retains
+its volume and file identity, directory attributes and creation time
+across inspection. Reparse points remain forbidden. The selected root
+and its contents retain the full metadata and access checks.
+
+The regression reproduced the original error on all three runs. Both the
+sibling-change and indirect-parent tests passed three times after the fix.
+All 19 required cases passed on the Cargo-built executable during 26,207
+cycles of creating and removing an unrelated sibling and changing the
+parent timestamp. This includes both file symlink tests and loading
+checkpointed history from the real publisher.
+
+Three provider-ingest tests used a 20 ms lease and relied on Windows
+scheduling the renewal every 5 ms. A scheduling delay could expire the
+claim before a 250 ms soft timeout. The tests now measure leases, renewal
+and storage delays on the same paused Tokio clock. They verify that the
+same claim remains live past the soft deadline, that shutdown drains the
+write and that missing a full lease still causes expiry. All four checks
+passed 40 consecutive runs. Production lease and timeout policies are
+unchanged. On Linux, all 86 provider-ingest tests passed. The complete
+Node library passed 1,624 tests with the same three intentional ignores.
+Both real Kubo checks passed separately on the same Linux executable.
 
 The Node CLI passed 22 tests on Windows and 23 on Linux. On both hosts, 17
 pin workflows passed, including the preseed session, ingest and export, and
@@ -179,7 +222,44 @@ Joining dot components to a verbatim path normalized them away before the
 reader saw them. The corrected probe preserves the exact path spelling and
 passed all five checks. The parent-directory symlink test runs separately.
 
-An isolated Windows CLI journal build passed all ten refresh tests. The
+The finalized reputation and provider archives check local drive spelling
+before creation. The retained directory owner opens the drive prefix and
+root separator together and revalidates every ancestor. The tests cover
+both ordinary and verbatim NTFS paths.
+
+On Windows a mutable geometry journal excludes other writers. Publication
+checks the identity, private DACL and bytes of a reader while the original
+writer is still open. It releases the writer before releasing the claim.
+State keeps the reader and excludes writes and deletion during its final
+check. A pending write keeps the original writer across retries. Storage
+fixtures snapshot the exact observed length of each file so they can check
+the empty, locked Kura file without issuing a read past its end.
+
+When Kura and tiered State share a parent directory, Kura holds it open
+against deletion. The tiered backend requests attribute access for that
+parent so it can synchronize metadata after changing a child. The parent
+handle refuses rename and removal of the parent itself. Lane moves still
+require a separately retained original with delete access. During preparation,
+the planner rejects a lane move that would displace a configured storage
+root, including a directory still awaiting creation below that lane. This
+keeps both the forward operation and rollback bound to the original roots.
+
+The integrated MSVC Core run selected 1,230 tests from 16,600. It passed
+1,229, including all 113 Kura lane geometry tests, 12 tiered geometry tests
+and eight State completion tests. All 96 finalized provider tests, 68
+finalized reputation tests and 15 native archive filesystem tests passed.
+The archive fixtures use private files so malformed records reach the
+decoder. Both file and parent-directory symlink rejection checks passed.
+The tiered manifest size benchmark remained ignored.
+A fresh MSVC build passed all 113 Kura lane geometry tests after tightening
+the interrupted journal replacement test. The test now requires the original
+I/O error and the exact journal path. A rollback failure cannot satisfy it.
+
+The integrated Windows CLI library passed 316 of 317 selected cases,
+including Taikai output and deployment authority symlink rejection.
+One crash helper was ignored and ran through its parent.
+The selection includes private state-root admission, service discovery
+reconstruction from the original archive and all ten refresh tests. The
 crash recovery parent invoked the ignored child at the selected durable
 steps. The relative-path test requires the child to confirm it reopened the
 original journal and verified the retained bytes. A successful process exit
@@ -195,10 +275,38 @@ The three Windows process checks passed, including observation of a real
 child with exit code 259. Each suite excludes its helper from the pass count
 and requires the parent test to exercise it. Direct attempts to run either
 helper without its parent fixture failed as required.
-The full Torii and TestNetwork test targets remain separate requirements.
-The consumer runner passed 40 tests on each host. It rejects a filtered CAR
-run even when all 38 required Windows cases are present. A native Git checkout
-of the 15 longest tracked paths under a deep NTFS directory reproduced
+The integrated Torii library passed all 155 selected tests. The attachment
+tests create private storage using the SoraFS access policy before checking
+exact removal with retained handles and refusal of nonempty directories.
+The ISO replacement test moves the open child out of its parent before
+renaming the parent on Windows. Both sync calls complete before Torii
+rejects the replacement. The Makoto reader fixture creates a private seed
+with exclusive creation. Its local test verifies private readback and
+refusal to overwrite. The external Makoto peer test remains separate.
+
+The integrated TestNetwork library passed 79 of 82 selected cases. Three
+ignored helper entries ran through their parents. The selection covers release
+admission, port leases, process lifetime and native peer shutdown.
+The integrated daemon library passed 49 tests including signer symlink
+rejection. Two child probes were ignored. The four portable
+Inrou device-resolution tests passed using NTFS junctions and the bounded log
+drain test passed. Only the fixture path names change on Windows because
+NTFS reserves the colon for streams. The device attributes retain the Linux
+`major:minor` syntax. These tests do not run a Linux cgroup on Windows.
+
+Across Core, the CLI, Torii, TestNetwork and the daemon, 1,828 of 1,835
+selected tests passed. Seven were intentionally ignored. All five cases
+previously blocked by error 1314 passed under the ordinary test account
+with Windows Developer Mode enabled. The same MSVC test executables ran
+before and after the setting changed. All selected names matched their
+inventories and each NTFS copy retained the original SHA-256 digest.
+
+The consumer runner passed all 62 tests on Windows. Linux passed 60 and
+skipped the NTFS junction and long-path tests. The preflight rejects a
+redirected Swift directory and checks the exact Git object ID without
+inheriting an alternate index. The runner rejects a filtered CAR run even
+when all 38 required Windows cases are present. A native Git checkout of
+the 15 longest tracked paths under a deep NTFS directory reproduced
 `Filename too long`. With `core.longpaths=true`, all 15 matched the source bytes.
 
 Ten native release-file checks passed, including competing writers,
@@ -209,17 +317,45 @@ the private image before publishing output. Git Bash and Windows Python 3.12.10
 packaged an MSVC executable fixture twice. Both runs captured the expected
 help, advert and bundle output. The archives, manifests and checksums
 matched byte for byte, including binary and header contents and tar metadata.
-The SoraFS candidate packager passed 30 checks on Windows using native PE
-fixtures. Two symlink fixtures failed with error 1314. All 27 applicable
+The SoraFS candidate packager passed all 32 checks on Windows using native PE
+fixtures, including both symlink cases. All 27 applicable
 Linux controls passed. These tests exercise unsigned staging and replay.
 Shipping binaries and a signed aggregate manifest remain required.
 
 The native source-delivery helper passed eight tests. The five delivery suites
-using that executable and Windows CPython 3.12.10 passed 83 tests with six
-symlink-creation failures. The new NTFS junction and pre-import tree checks
-passed. The separate manifest, source keeper and Windows runner suites
-passed 119 tests, failed 12 symlink fixtures with 1314 and skipped 22
-platform-specific cases.
+using that executable and Windows CPython 3.12.10 passed 89 tests, including
+the NTFS junction and pre-import tree checks. The manifest and source keeper
+suites passed 115 tests and skipped 22 platform-specific cases. On NTFS,
+opening a newly populated directory for the first time can deliver a pending
+last-write notification. For a known path list the keeper retains those
+directories before arming the watches. It revalidates the same handles and
+keeps both watches active through hashing. A transient change followed by
+restoration of the original names and timestamps still invalidates the run.
+
+The native Rust SDK library passed all 62 workflow tests on both Windows
+and Linux, including 12 storage tests and 14 engine tests. Two fixture
+generators remained ignored. Both Windows private-key tests passed, including
+rejection of a second name for the key file. Linux passed four private-key
+tests. The Windows run checked all 66 selected names against the MSVC test
+binary's inventory.
+
+The complete Windows SCCP RPC library passed 148 tests, including all 18
+endpoint checks. The wallet passed 88 tests including discovery hint
+symlink rejection. A relative-path child and a fixture generator were
+ignored. All 90 names matched the test inventory.
+Corrupt hints restarted discovery. A valid hint with a second hard link was
+refused until that link was removed. Linux passed 147 RPC and 87 wallet tests,
+including the real symlink check, with the same two wallet ignores.
+
+Isolated daemon builds passed five credential tests on Windows and six on
+Linux, plus nine portable journal tests and six inventory tests on each host.
+The Windows loader rejected a second hard link, inherited access and an
+open writer. The signer checks exercise inherited access and competing
+writers independently of the mandatory symlink case. The pinned receipt
+parent invokes a separate ignored child, verifies exclusion while the receipt is pinned and
+reopens the journal after release. A missing journal now fails the child
+probe. An inherited child path cannot bypass the parent. The service group
+requires the same tests in the daemon library.
 
 All seven JavaScript private-file tests passed in the native `iroha_js_host`
 library and an isolated MSVC build. They cover both drive spellings,
@@ -258,6 +394,29 @@ integer width check. All 378 staged inputs retained their original hashes.
 The optional-read integration control passed independently. These checks
 do not exercise a live Torii server or the authenticated five-platform
 native NuGet stage.
+
+Native Git checked out all 34,996 entries of `0915a415a8` on NTFS, including
+the Swift link. Python used extended local paths to read files that ordinary
+Windows paths reported missing at 261 characters. Read-only Git scans set
+`core.longpaths=true` independently of checkout and refuse incomplete listings.
+A regression test puts an untracked sibling next to a deep tracked file
+and requires rejection even when the repository setting is off. Tests also
+exercise a deep merge marker and exclusive creation of a source path list.
+Windows retained all entries through a read of the longest path (326
+characters) and checked its contents against the Git blob. Windows and Linux
+produced identical clean source and lockfile digests. The separate PLONK
+census agreed across all 31,272 paths on both the clean base and a fresh
+NTFS checkout with the Windows repairs. Both the native CLI and the Git
+Bash preflight verified the tracked link. The release check rejected
+uncommitted changes as required.
+
+The reviewed `TRUSTED_RELEASE_SURFACE_SHA256` matched neither that base
+commit nor the working tree. Of the 14,476 current release inputs,
+1,663 paths already differed between the seal update in `8740fd9330` and
+the base commit `0915a415a8`. Those changes need review before the seal
+can be refreshed. The Windows volume had less than 12 GiB
+free at preflight, below the 50 GiB required for the release build.
+
 Local logs are untracked under `dist/windows-1211/`.
 
 ## Earlier diagnostic snapshots

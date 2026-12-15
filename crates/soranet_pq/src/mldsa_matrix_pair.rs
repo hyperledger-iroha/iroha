@@ -751,12 +751,12 @@ pub(in super::super) struct KeyHash<'a> {
         target_pointer_width = "64",
         not(target_abi = "softfloat")
     ))]
-    first_f: Option<State1600>,
+    early_columns: Option<[State1600; 3]>,
 }
 
 /// The first public-key block and SampleInBall are independent. The latter
 /// fits in a single padded block and can squeeze again on its own if needed.
-/// Supply rho for a short ML-DSA-87 call to start the last row as well.
+/// Supply rho for a short ML-DSA-87 call to start three columns of row six as well.
 pub(in super::super) fn start_key_hash<'a>(
     key: &'a [u8],
     challenge: &[u8],
@@ -780,13 +780,13 @@ pub(in super::super) fn start_key_hash<'a>(
         let prefix = matrix_prefix(rho);
         // SAFETY: the runtime check establishes SHA3 support.
         #[allow(unsafe_code)]
-        let first_f = unsafe { keccak_neon::triple::open_87(&prefix, &mut states) };
+        let early_columns = unsafe { keccak_neon::five::open(&prefix, &mut states) };
         let [state, sampled] = states;
         return (
             KeyHash {
                 state,
                 rest,
-                first_f: Some(first_f),
+                early_columns: Some(early_columns),
             },
             challenge_from_state(sampled, tau),
         );
@@ -803,7 +803,7 @@ pub(in super::super) fn start_key_hash<'a>(
                 target_pointer_width = "64",
                 not(target_abi = "softfloat")
             ))]
-            first_f: None,
+            early_columns: None,
         },
         poly,
     )
@@ -985,10 +985,8 @@ fn short_rows_small<const K: usize, const L: usize>(
 ))]
 const FIRST_87: [[u64; 2]; 4] = [[0, 1], [2, 3], [4, 5], [6, 0x106]];
 
-/// For single-block messages, absorb 20 key and message blocks and
-/// seven commitment blocks as the third lane alongside matrix pairs.
+/// The short schedule gives four matrix streams to each hash block.
 /// Longer messages leave 48 entries for independent triples.
-/// Only one seven-entry row and two future column entries are live.
 /// Return the number of commitment bytes already absorbed.
 #[cfg(all(
     target_os = "macos",
@@ -1002,15 +1000,32 @@ fn short_rows_87<const L: usize>(
     prefix: &State1600,
     hash: &mut State1600,
     mu: &mut HashBlocks<'_>,
-    first_f: Option<&State1600>,
+    early_columns: Option<&[State1600; 3]>,
     transcript: &mut [u8],
-    mut take_suffix: impl FnMut(&mut [u8]) -> bool,
+    take_suffix: impl FnMut(&mut [u8]) -> bool,
     mut pack_row: impl FnMut(usize, &[[i32; N]; L], &mut [u8]),
 ) -> usize {
     debug_assert_eq!(L, 7);
     let row_bytes = N / 2;
     assert!(has_sha3());
-    let mut scratch = [[0; N]; 9];
+    let mut scratch = [[0; N]; 11];
+    if let Some(early_columns) = early_columns {
+        // SAFETY: the runtime check above establishes SHA3 support.
+        #[allow(unsafe_code)]
+        return unsafe {
+            keccak_neon::five::rows::<L>(
+                prefix,
+                hash,
+                mu,
+                early_columns,
+                &mut scratch,
+                transcript,
+                take_suffix,
+                pack_row,
+            )
+        };
+    }
+    let scratch = scratch.first_chunk_mut::<9>().unwrap();
     let mut absorbed = 0;
     let sample = |nonces: &[u64], out: &mut [[i32; N]]| {
         // SAFETY: the check above establishes SHA3 support.
@@ -1019,66 +1034,6 @@ fn short_rows_87<const L: usize>(
             keccak_neon::triple::sample(prefix, nonces, out)
         }
     };
-    if let Some(first_f) = first_f {
-        debug_assert_eq!(mu.len(), 4 * MIN_SQUEEZES);
-        // At the minimum squeeze counts there are 311 permutations.
-        // Including the opening triple, 103 triples cover the 309
-        // permutations preceding the final data and padding blocks.
-        // The first eight entries include row one's last column.
-        // SAFETY: the check above establishes SHA3 support.
-        #[allow(unsafe_code)]
-        unsafe {
-            keccak_neon::triple::sample_with_message(prefix, hash, mu, &FIRST_87, &mut scratch[..8])
-        }
-        pack_row(
-            0,
-            scratch.first_chunk::<L>().expect("first row"),
-            &mut transcript[64..64 + row_bytes],
-        );
-        sample(
-            &[0x100, 0x101, 0x102, 0x103, 0x104, 0x105],
-            &mut scratch[1..7],
-        );
-        pack_row(
-            1,
-            scratch[1..].first_chunk::<L>().expect("second row"),
-            &mut transcript[64 + row_bytes..64 + 2 * row_bytes],
-        );
-        // The last group spans rows five through seven, so the last
-        // column of row seven is already in scratch[8] after row six.
-        for row in 2..7 {
-            let at = 64 + row * row_bytes;
-            // A late helper works backwards in whole pairs. The sponge
-            // still holds mu, so a ready suffix leaves all blocks to absorb.
-            if matches!(row, 4 | 6) && take_suffix(&mut transcript[at..64 + 8 * row_bytes]) {
-                return 0;
-            }
-            pack_row(
-                row,
-                grouped_row::<L>(prefix, 2..8, row, &mut scratch),
-                &mut transcript[at..at + row_bytes],
-            );
-        }
-        let at = 64 + 7 * row_bytes;
-        let ready = transcript[..at].as_chunks::<KEY_RATE>().0;
-        // SAFETY: the check above establishes SHA3 support.
-        #[allow(unsafe_code)]
-        unsafe {
-            keccak_neon::triple::sample_with_commitment(
-                prefix,
-                hash,
-                ready.first_chunk().expect("seven commitment blocks"),
-                scratch[2..].first_chunk_mut().expect("six entries"),
-                first_f,
-            );
-        }
-        pack_row(
-            7,
-            scratch[2..].first_chunk::<L>().expect("last row"),
-            &mut transcript[at..at + row_bytes],
-        );
-        return 7 * KEY_RATE;
-    }
     for row in 0..8 {
         let at = 64 + row * row_bytes;
         let nonce = |col: usize| ((row << 8) | col) as u64;
@@ -1097,7 +1052,7 @@ fn short_rows_87<const L: usize>(
             sample(&[nonce(4), nonce(5), nonce(6)], &mut scratch[4..7]);
             &scratch[..7]
         } else {
-            &grouped_row::<L>(prefix, 1..7, row, &mut scratch)[..]
+            &grouped_row::<L>(prefix, 1..7, row, scratch)[..]
         };
         pack_row(
             row,
@@ -1137,7 +1092,7 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
 
 /// The remaining padded SHAKE256 blocks after a short one-shot equation.
 /// Keep the entire sponge, including the capacity. On the two-lane path
-/// the last matrix row leaves 3, 2 or 3 blocks. The three-lane schedules
+/// the last matrix row leaves 3, 2 or 3 blocks. The wider schedules
 /// never leave more. A new schedule can absorb any longer prefix here.
 #[cfg(feature = "rayon")]
 pub(in crate::mldsa) struct CommitmentTail<'a> {
@@ -1221,7 +1176,7 @@ fn with_commitment<const K: usize, const L: usize, T>(
     let mut mu = message_blocks(context, message, &mut head, &mut last);
     mu.key = full;
     mu.key_last = Some(&key_padding);
-    // With 20 pending blocks, the three-state schedule overlaps the
+    // With 20 pending blocks, the five-state schedule overlaps the
     // entire key and message remainder plus seven commitment blocks.
     // Otherwise ML-DSA-87 can reserve four entries at each end of the matrix
     // for the dependent transcript. The first four take 20 blocks.
@@ -1245,7 +1200,7 @@ fn with_commitment<const K: usize, const L: usize, T>(
                 &prefix,
                 &mut hash,
                 &mut mu,
-                key.first_f.as_ref(),
+                key.early_columns.as_ref(),
                 transcript,
                 take_suffix,
                 pack_row,
@@ -1319,9 +1274,9 @@ pub(in super::super) fn finish_commitment(mut hash: State1600, input: &[u8]) -> 
     digest(&hash)
 }
 
-/// Expand both rows before consulting the response. The first six
-/// columns of each row form two triples. Column 6 pairs across rows.
-/// Without the three-state kernel, pair every column across rows.
+/// Expand both rows before consulting the response. On Apple silicon,
+/// expand the first five columns of each row together, then pair columns
+/// 5 and 6 across rows. Elsewhere pair all seven columns across rows.
 pub(in crate::mldsa) fn expand_pair_87(rho: &[u8; 32], pair: usize, rows: &mut [[[i32; N]; 7]; 2]) {
     debug_assert!(pair < 4);
     let prefix = matrix_prefix(rho);
@@ -1335,15 +1290,17 @@ pub(in crate::mldsa) fn expand_pair_87(rho: &[u8; 32], pair: usize, rows: &mut [
     ))]
     let columns = if has_sha3() {
         for (lane, row) in rows.iter_mut().enumerate() {
-            let nonces: [u64; 6] =
-                core::array::from_fn(|col| (((2 * pair + lane) << 8) | col) as u64);
             // SAFETY: the runtime check establishes SHA3 support.
             #[allow(unsafe_code)]
             unsafe {
-                keccak_neon::triple::sample(&prefix, &nonces, &mut row[..6]);
+                keccak_neon::five::columns(
+                    &prefix,
+                    2 * pair + lane,
+                    row.first_chunk_mut().unwrap(),
+                );
             }
         }
-        6..7
+        5..7
     } else {
         columns
     };
@@ -1367,6 +1324,19 @@ pub(in crate::mldsa) fn short_mu_with_head_87(
     rho: &[u8; 32],
     entries: &mut [[i32; N]; 8],
 ) -> [u8; 64] {
+    short_mu_with_rows_87(key, context, message, rho, entries, None)
+}
+
+/// A single helper can leave rows 4 and 5 to the caller. In that case
+/// hash the message alongside 16 entries and finish six more in triples.
+pub(in crate::mldsa) fn short_mu_with_rows_87(
+    key: KeyHash<'_>,
+    context: &[u8],
+    message: &[u8],
+    rho: &[u8; 32],
+    entries: &mut [[i32; N]; 8],
+    extra: Option<&mut [[[i32; N]; 7]; 2]>,
+) -> [u8; 64] {
     let prefix = matrix_prefix(rho);
     let mut hash = key.state;
     let (full, tail) = key.rest.as_chunks::<KEY_RATE>();
@@ -1388,11 +1358,18 @@ pub(in crate::mldsa) fn short_mu_with_head_87(
         // SAFETY: the runtime check establishes SHA3 support.
         #[allow(unsafe_code)]
         unsafe {
-            keccak_neon::triple::sample_with_message(
-                &prefix, &mut hash, &mut mu, &FIRST_87, entries,
-            );
+            if let Some(middle) = extra {
+                keccak_neon::five::head(&prefix, &mut hash, &mut mu, entries, middle);
+            } else {
+                keccak_neon::triple::sample_with_message(
+                    &prefix, &mut hash, &mut mu, &FIRST_87, entries,
+                );
+            }
         }
         return digest(&hash);
+    }
+    if let Some(middle) = extra {
+        expand_pair_87(rho, 2, middle);
     }
     // The first four streams each take five partners from the hash chain.
     // The remaining four streams pair with each other.
@@ -1423,7 +1400,7 @@ pub(in crate::mldsa) fn row_one_columns_87(rho: &[u8; 32], i: usize) -> [[i32; N
 }
 
 /// Expand exactly one row, without sampling an entry from a neighboring row.
-/// Seven streams fit one triple and two pairs, or three pairs and one single.
+/// Seven streams fit a group of five and a pair, or three pairs and one single.
 pub(in crate::mldsa) fn expand_row_87(rho: &[u8; 32], row: usize, out: &mut [[i32; N]; 7]) {
     debug_assert!(row < 8);
     let prefix = matrix_prefix(rho);
@@ -1436,13 +1413,12 @@ pub(in crate::mldsa) fn expand_row_87(rho: &[u8; 32], row: usize, out: &mut [[i3
         not(target_abi = "softfloat")
     ))]
     let first = if has_sha3() {
-        let nonces = [0, 1, 2].map(|col| ((row << 8) | col) as u64);
         // SAFETY: the runtime check establishes SHA3 support.
         #[allow(unsafe_code)]
         unsafe {
-            keccak_neon::triple::sample(&prefix, &nonces, &mut out[..3]);
+            keccak_neon::five::columns(&prefix, row, out.first_chunk_mut().unwrap());
         }
-        3
+        5
     } else {
         first
     };
@@ -1478,8 +1454,22 @@ pub(in crate::mldsa) fn short_mu(key: KeyHash<'_>, context: &[u8], message: &[u8
     digest(&hash)
 }
 
-/// Expand a complete group of row pairs. Odd-width matrices carry the
-/// last column across adjacent rows, so each group begins at an even row.
+#[cfg(all(
+    test,
+    feature = "rayon",
+    feature = "simd",
+    target_arch = "aarch64",
+    target_os = "macos",
+    target_endian = "little",
+    target_feature = "neon",
+    target_pointer_width = "64",
+    not(target_abi = "softfloat")
+))]
+#[path = "mldsa_fractional_matrix.rs"]
+pub(in crate::mldsa) mod fractional;
+
+/// Expand a contiguous group of rows. Odd-width matrices carry the
+/// last column across adjacent rows, so their groups contain whole pairs.
 /// The leading group also hashes the remaining public key and message.
 #[cfg(feature = "rayon")]
 pub(in crate::mldsa) fn row_block<const K: usize, const L: usize>(
@@ -1489,7 +1479,7 @@ pub(in crate::mldsa) fn row_block<const K: usize, const L: usize>(
     mut pack: impl FnMut(usize, &[[i32; N]; L]),
 ) -> [u8; 64] {
     const { assert!(matches!((K, L), (4, 4) | (6, 5) | (8, 7))) }
-    debug_assert!(range.start.is_multiple_of(2) && range.end.is_multiple_of(2));
+    debug_assert!(K == L || (range.start.is_multiple_of(2) && range.end.is_multiple_of(2)));
     let mut hash = [0; 25];
     let mut pending = HashBlocks::default();
     let padding;
@@ -1529,14 +1519,16 @@ pub(in crate::mldsa) fn row_block<const K: usize, const L: usize>(
 mod tests {
     use super::*;
 
+    // Pairs, singles, triples, groups of five and unused positions.
+    type Widths = (usize, usize, usize, usize, usize);
     thread_local! {
         // Count actual calls by width before comparing the scheduling bound.
-        static CALLS: core::cell::Cell<(usize, usize, usize)> = const { core::cell::Cell::new((0, 0, 0)) };
+        static CALLS: core::cell::Cell<Widths> = const { core::cell::Cell::new((0, 0, 0, 0, 0)) };
     }
 
     pub(super) fn record_calls(pairs: usize, singles: usize) {
-        let (p, s, t) = CALLS.get();
-        CALLS.set((p + pairs, s + singles, t));
+        let (p, s, t, f, spare) = CALLS.get();
+        CALLS.set((p + pairs, s + singles, t, f, spare));
     }
 
     #[cfg(all(
@@ -1547,16 +1539,42 @@ mod tests {
         not(target_abi = "softfloat")
     ))]
     pub(super) fn record_triple() {
-        let (p, s, t) = CALLS.get();
-        CALLS.set((p, s, t + 1));
+        let (p, s, t, f, spare) = CALLS.get();
+        CALLS.set((p, s, t + 1, f, spare));
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_endian = "little",
+        target_feature = "neon",
+        target_pointer_width = "64",
+        not(target_abi = "softfloat")
+    ))]
+    pub(super) fn record_five() {
+        let (p, s, t, f, spare) = CALLS.get();
+        CALLS.set((p, s, t, f + 1, spare));
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_endian = "little",
+        target_feature = "neon",
+        target_pointer_width = "64",
+        not(target_abi = "softfloat")
+    ))]
+    pub(super) fn record_spare() {
+        let (p, s, t, f, spare) = CALLS.get();
+        CALLS.set((p, s, t, f, spare + 1));
     }
 
     // On these fixtures all matrix streams finish in five squeezes.
     // Regroup the work into pairs for the two-lane bound.
     fn two_lane_units() -> (usize, usize) {
-        let (p, s, t) = CALLS.get();
-        // An odd triple leaves one single in the two-lane model.
-        (p + 3 * t / 2, s + t % 2)
+        let (p, s, t, f, spare) = CALLS.get();
+        // Keep the serial suffix separate. Only useful parallel
+        // permutations count when comparing different widths.
+        let useful = 3 * t + 5 * f - spare;
+        (p + useful / 2, s + useful % 2)
     }
 
     #[test]
@@ -1631,7 +1649,7 @@ mod tests {
             let rho = key.first_chunk().unwrap();
             let mut matrix =
                 core::array::from_fn::<_, K, _>(|_| super::super::PolyVec::<L>::default());
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             let tr = prepare_matrix(rho, &key, &mut matrix);
             let (pairs, singles) = two_lane_units();
             if has_sha3() {
@@ -1689,12 +1707,12 @@ mod tests {
             });
             let count = tails[0].count;
             assert!((2..=3).contains(&count));
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             assert_eq!(CommitmentTail::finish(tails.each_ref()), expected);
-            assert_eq!(CALLS.get(), (count, 0, 0));
-            CALLS.set((0, 0, 0));
+            assert_eq!(CALLS.get(), (count, 0, 0, 0, 0));
+            CALLS.set(Widths::default());
             assert_eq!(CommitmentTail::finish([&tails[1]]), [expected[1]]);
-            assert_eq!(CALLS.get(), (0, count, 0));
+            assert_eq!(CALLS.get(), (0, count, 0, 0, 0));
         }
         check::<4, 4>(192, 39);
         check::<6, 5>(128, 49);
@@ -1725,7 +1743,7 @@ mod tests {
                 let message = vec![0x3c; len];
                 let sig =
                     sign_mldsa_deterministic(suite, keys.secret_key(), context, &message).unwrap();
-                CALLS.set((0, 0, 0));
+                CALLS.set(Widths::default());
                 verify_mldsa(suite, keys.public_key(), context, &message, sig.as_bytes()).unwrap();
                 let (paired, single) = two_lane_units();
                 let chain = key_blocks + (66 + context.len() + len) / KEY_RATE + 1 + commitment;
@@ -1733,12 +1751,13 @@ mod tests {
                 // one challenge squeeze. Count actual calls of each width.
                 let useful = matrix + 1 + chain;
                 assert_eq!(2 * paired + single, useful, "{suite:?}, {len}");
-                let (pairs, singles, triples) = CALLS.get();
-                assert_eq!(2 * pairs + singles + 3 * triples, useful);
-                if suite == MlDsa87 && triples != 0 && context.len() + len < 70 {
-                    let minimum = suffix + (useful - suffix).div_ceil(3);
-                    assert_eq!(minimum, 105);
-                    assert_eq!(pairs + singles + triples, minimum);
+                let (pairs, singles, triples, fives, spare) = CALLS.get();
+                let executed = 2 * pairs + singles + 3 * triples + 5 * fives;
+                assert_eq!(executed - spare, useful);
+                if suite == MlDsa87 && fives != 0 && context.len() + len < 70 {
+                    let minimum = suffix + (useful - suffix).div_ceil(5);
+                    assert_eq!((useful, executed, minimum), (311, 312, 64));
+                    assert_eq!(pairs + singles + triples + fives, minimum);
                 }
                 let bound = chain.max(suffix + (useful - suffix).div_ceil(2));
                 assert_eq!(paired + single, bound, "{suite:?}, {len}");
@@ -1757,13 +1776,13 @@ mod tests {
                 ))]
                 if len < 70 {
                     let expected = match suite {
-                        MlDsa44 => (3, 3, 30),
-                        MlDsa65 => (5, 2, 54),
-                        MlDsa87 => (0, 2, 103),
+                        MlDsa44 => (3, 3, 30, 0, 0),
+                        MlDsa65 => (5, 2, 54, 0, 0),
+                        MlDsa87 => (0, 2, 0, 62, 1),
                     };
                     assert_eq!(CALLS.get(), expected);
                 } else if suite == MlDsa87 {
-                    assert_eq!(CALLS.get(), (35, 2, 80));
+                    assert_eq!(CALLS.get(), (35, 2, 80, 0, 0));
                 }
                 if suite == MlDsa87 {
                     assert_eq!(counts, if len < 70 { (154, 3) } else { (155, 2) });
@@ -1849,17 +1868,17 @@ mod tests {
                         .unwrap()
                 });
                 let signatures = signed.each_ref().map(|s| s.as_bytes());
-                // Convert each verification separately. An odd triple
-                // leaves a lane that a different call cannot fill.
+                // Convert each verification separately. An odd number of
+                // useful permutations leaves one lane idle in this model.
                 let (mut paired, mut single) = (0, 0);
                 for i in 0..2 {
-                    CALLS.set((0, 0, 0));
+                    CALLS.set(Widths::default());
                     verify_mldsa(suite, keys[i], &[], messages[i], signatures[i]).unwrap();
                     let (p, s) = two_lane_units();
                     paired += p;
                     single += s;
                 }
-                CALLS.set((0, 0, 0));
+                CALLS.set(Widths::default());
                 verify_mldsa_pair(suite, keys, messages, signatures).unwrap();
                 #[cfg(all(
                     target_os = "macos",
@@ -1896,7 +1915,7 @@ mod tests {
                     paired + single - p - s,
                     suite.verification_pair_savings(lengths)
                 );
-                CALLS.set((0, 0, 0));
+                CALLS.set(Widths::default());
                 crate::MlDsaPreparedVerifyingKey::verify_pair(
                     prepared.each_ref(),
                     messages,
@@ -1922,7 +1941,7 @@ mod tests {
                         // Neither malformed response may trigger an unbounded
                         // message hash. Only keys, challenges, heads, and up to
                         // one matrix's worth of excess blocks have run.
-                        CALLS.set((0, 0, 0));
+                        CALLS.set(Widths::default());
                         assert!(verify_mldsa_pair(suite, keys, messages, pair).is_err());
                         let initial = 2 + key + 1;
                         assert_eq!(two_lane_units(), (initial + i * matrix, 0));
@@ -1966,7 +1985,7 @@ mod tests {
             [49152, 65536],
         ] {
             let messages = [vec![0x32; a], vec![0x94; b]];
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             let actual = MessagePair::new(
                 KeyHashes::Encoded(keys),
                 messages.each_ref().map(Vec::as_slice),
@@ -1983,7 +2002,7 @@ mod tests {
                 shake256_into(&mut tr, &[key]);
                 tr
             });
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             let prepared = MessagePair::new(
                 KeyHashes::Prepared(digests.each_ref()),
                 messages.each_ref().map(Vec::as_slice),
@@ -2268,11 +2287,10 @@ mod tests {
         check::<8, 7>();
     }
 
-    // Count calls as (pairs, singles, triples). Without SHA3 each lane of
-    // a paired call goes through its own portable permutation.
-    fn assert_cooperative_calls(paired: (usize, usize, usize), tripled: (usize, usize, usize)) {
+    // Without SHA3 each lane uses its own portable permutation.
+    fn assert_cooperative_calls(paired: (usize, usize, usize), wide: Widths) {
         let expected = if !has_sha3() {
-            (0, 2 * paired.0 + paired.1, 0)
+            (0, 2 * paired.0 + paired.1, 0, 0, 0)
         } else if cfg!(all(
             target_os = "macos",
             target_endian = "little",
@@ -2280,11 +2298,62 @@ mod tests {
             target_pointer_width = "64",
             not(target_abi = "softfloat")
         )) {
-            tripled
+            wide
         } else {
-            paired
+            (paired.0, paired.1, paired.2, 0, 0)
         };
         assert_eq!(CALLS.get(), expected);
+    }
+
+    #[test]
+    fn short_rows_preserve_each_column_and_packed_row_boundary() {
+        use super::super::super::backend::shake256_into;
+        if !has_sha3() {
+            return;
+        }
+        let mut key = [0xa9; 2592];
+        for (index, (ctx, msg)) in [(0, 0), (0, 32), (5, 64), (69, 0), (0, 70)]
+            .into_iter()
+            .enumerate()
+        {
+            key[0] = index as u8;
+            let rho = key.first_chunk().unwrap();
+            let context = &[0x7e; 69][..ctx];
+            let message = &[0x91; 70][..msg];
+            let (key_hash, _) =
+                start_key_hash(&key, &[37; 64], 60, (ctx + msg < 70).then_some(rho));
+            let mut packed = [0; 8 * 128];
+            let mut count = 0;
+            let got = commitment::<8, 7>(
+                rho,
+                key_hash,
+                128,
+                context,
+                message,
+                |_| false,
+                |i, row, out| {
+                    assert_eq!(count, i);
+                    count += 1;
+                    for (col, entry) in row.iter().enumerate() {
+                        assert_eq!(
+                            *entry,
+                            super::super::matrix_entry(rho, i, col).coeffs,
+                            "row {i} column {col}"
+                        );
+                    }
+                    out.fill(i as u8 + 1);
+                    packed[128 * i..128 * (i + 1)].copy_from_slice(out);
+                },
+            );
+            assert_eq!(count, 8);
+            let mut tr = [0; 64];
+            let mut mu = [0; 64];
+            let mut expected = [0; 64];
+            shake256_into(&mut tr, &[&key]);
+            shake256_into(&mut mu, &[&tr, &[0, ctx as u8], context, message]);
+            shake256_into(&mut expected, &[&mu, &packed]);
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
@@ -2293,9 +2362,9 @@ mod tests {
         for seed in [0, 1, 37, 255] {
             let rho = [seed; 32];
             for pair in 0..4 {
-                CALLS.set((0, 0, 0));
+                CALLS.set(Widths::default());
                 expand_pair_87(&rho, pair, &mut rows);
-                assert_cooperative_calls((35, 0, 0), (5, 0, 20));
+                assert_cooperative_calls((35, 0, 0), (10, 0, 0, 10, 0));
                 for (lane, row) in rows.iter().enumerate() {
                     for (column, actual) in row.iter().enumerate() {
                         let expected = super::super::matrix_entry(&rho, 2 * pair + lane, column);
@@ -2323,19 +2392,33 @@ mod tests {
             assert_eq!(short_mu(start(), context, message), expected);
             let hash = start();
             let mut entries = [[-1; N]; 8];
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             let actual = short_mu_with_head_87(hash, context, message, rho, &mut entries);
-            assert_cooperative_calls((30, 0, 0), (0, 0, 20));
+            assert_cooperative_calls((30, 0, 0), (0, 0, 20, 0, 0));
             assert_eq!(actual, expected);
             for (column, entry) in entries[..7].iter().enumerate() {
                 assert_eq!(*entry, super::super::matrix_entry(rho, 0, column).coeffs);
             }
             assert_eq!(entries[7], super::super::matrix_entry(rho, 1, 6).coeffs);
+            let mut middle = [[[0; N]; 7]; 2];
+            let mut head = [[0; N]; 8];
+            let hash = start();
+            CALLS.set(Widths::default());
+            let mu =
+                short_mu_with_rows_87(hash, context, message, rho, &mut head, Some(&mut middle));
+            assert_cooperative_calls((65, 0, 0), (0, 0, 10, 20, 0));
+            assert_eq!(mu, expected);
+            assert_eq!(head, entries);
+            for (i, row) in middle.iter().enumerate() {
+                for (col, entry) in row.iter().enumerate() {
+                    assert_eq!(*entry, super::super::matrix_entry(rho, 4 + i, col).coeffs);
+                }
+            }
         }
         for i in 0..3 {
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             let pair = row_one_columns_87(rho, i);
-            assert_cooperative_calls((5, 0, 0), (5, 0, 0));
+            assert_cooperative_calls((5, 0, 0), (5, 0, 0, 0, 0));
             for (lane, entry) in pair.iter().enumerate() {
                 assert_eq!(
                     *entry,
@@ -2350,9 +2433,9 @@ mod tests {
         let rho = core::array::from_fn(|i| (11 * i + 3) as u8);
         for row in 0..8 {
             let mut entries = [[-1; N]; 7];
-            CALLS.set((0, 0, 0));
+            CALLS.set(Widths::default());
             expand_row_87(&rho, row, &mut entries);
-            assert_cooperative_calls((15, 5, 0), (10, 0, 5));
+            assert_cooperative_calls((15, 5, 0), (5, 0, 0, 5, 0));
             for (column, entry) in entries.iter().enumerate() {
                 let expected = super::super::matrix_entry(&rho, row, column);
                 assert_eq!(*entry, expected.coeffs, "entry ({row}, {column})");
@@ -2368,11 +2451,11 @@ mod tests {
             super::super::super::backend::shake256_into(&mut expected, &[&input[..len]]);
             for blocks in 0..=len / KEY_RATE {
                 let (prefix, suffix) = input[..len].split_at(blocks * KEY_RATE);
-                CALLS.set((0, 0, 0));
+                CALLS.set(Widths::default());
                 let hash = start_commitment(prefix);
-                assert_eq!(CALLS.get(), (0, blocks, 0));
+                assert_eq!(CALLS.get(), (0, blocks, 0, 0, 0));
                 assert_eq!(finish_commitment(hash, suffix), expected);
-                assert_eq!(CALLS.get(), (0, len / KEY_RATE + 1, 0));
+                assert_eq!(CALLS.get(), (0, len / KEY_RATE + 1, 0, 0, 0));
             }
         }
     }

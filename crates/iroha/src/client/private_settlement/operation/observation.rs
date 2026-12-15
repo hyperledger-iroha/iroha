@@ -16,13 +16,18 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+enum FailureOrigin {
+    Driver,
+    CarrierRead(TransactionIdentityV1),
+}
+
 pub(super) struct SettlementLedger {
     account: AccountClient,
     request: PrivateSettlementRequest,
     state: Arc<Mutex<Option<PublicContext>>>,
     verifier: Arc<Mutex<SumeragiFinalityVerifier>>,
     reads: AtomicUsize,
-    error: Mutex<Option<PrivateSettlementError>>,
+    error: Mutex<Option<(FailureOrigin, PrivateSettlementError)>>,
     worker: Arc<tokio::sync::Semaphore>,
     storage: Arc<dyn WorkflowStorage>,
     finality: BoundPrivateSettlementFinality,
@@ -64,14 +69,14 @@ impl SettlementLedger {
     pub fn take_error(
         &self,
     ) -> std::result::Result<Option<PrivateSettlementError>, PrivateSettlementError> {
-        Ok(lock(&self.error)?.take())
+        Ok(lock(&self.error)?.take().map(|(_, error)| error))
     }
     pub fn remember_error(&self, error: PrivateSettlementError) -> StepFailure {
         let report = failure(&error);
         if let Ok(mut slot) = lock(&self.error)
             && slot.is_none()
         {
-            *slot = Some(error);
+            *slot = Some((FailureOrigin::Driver, error));
         }
         report
     }
@@ -289,6 +294,13 @@ impl SettlementLedger {
         };
         let (block, evidence) = (entry.block, entry.evidence);
         if !evidence.result().is_ok() {
+            // Only authenticated rejection resolves this carrier's failed read.
+            // Keep driver failures and reads of any other signed identity.
+            let mut slot = lock(&self.error)?;
+            if matches!(&*slot, Some((FailureOrigin::CarrierRead(failed), _)) if failed == identity)
+            {
+                *slot = None;
+            }
             return Ok(CommittedOutcome::Rejected {
                 detail: "independently authenticated original execution rejected this carrier"
                     .into(),
@@ -376,7 +388,7 @@ impl WorkflowLedger for SettlementLedger {
                     if let Ok(mut slot) = lock(&self.error)
                         && slot.is_none()
                     {
-                        *slot = Some(error);
+                        *slot = Some((FailureOrigin::CarrierRead(*identity), error));
                     }
                     CommittedOutcome::ReadFailed { detail }
                 }

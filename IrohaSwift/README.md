@@ -1657,6 +1657,33 @@ rendering and the Norito form (the `Vec<u8>` of the 50 bytes,
 `noritoAccountIdPayload(layout:)`) are pure Swift. Account addresses are domainless and accept
 no domain label or selector; alias labels and routing context are managed separately.
 
+### Payment requests in numeric QR codes
+
+Use a plain I105 QR for sharing an address. For a payment request, give the
+renderer the exact ASCII digits returned by `PaymentQRV1` and select numeric
+mode at level M, starting at version 10 with a four-module quiet zone.
+Preserve all zeroes when scanning. Supply both network values from the
+wallet's trusted configuration. See the [payment QR format](../specs/payment_qr.md).
+
+```swift
+let digits = try PaymentQRV1.encode(
+    networkId: networkId, chainDiscriminant: chainDiscriminant,
+    accountId: recipientI105, amount: "12.5",
+    assetDefinitionId: assetDefinitionId, description: "Coffee"
+)
+let request = try PaymentQRV1.decode(
+    scannedDigits, expectedNetworkId: networkId, chainDiscriminant: chainDiscriminant
+)
+```
+
+Supply at least one of the three payment fields. An amount requires a canonical
+Base58 asset definition ID and exact positive Quantity text (`"12.5"` is valid,
+`"12.50"` is refused). The description takes 1–128 UTF-8 bytes. The decoder
+checks the genesis hash and renders the 50-byte recipient with the configured
+I105 sentinel. A checksum detects accidental damage. Treat all scanned fields as
+untrusted and confirm the recipient, asset and amount before signing separately.
+Decoding never signs or submits a transaction.
+
 ### Pipeline submission defaults
 
 `IrohaSDK` posts signed payloads to `/v1/pipeline/transactions` and polls
@@ -1782,6 +1809,12 @@ if #available(iOS 15, macOS 12, *) {
 
 ### Caller-managed transaction archive
 
+A single-key signed transaction carries the signature, payload, empty
+multisig option and [authority witness](../specs/account_id_commitment.md#52-transactions).
+The witness encodes the algorithm and key of the payload authority. Detached
+review rejects a missing or different witness. The signing prehash and
+external transaction ID remain bound to the payload.
+
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
 but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
 HTTP attempt: redirects, transport failures, and 429/5xx responses are surfaced immediately.
@@ -1799,6 +1832,47 @@ try archive.enqueue(envelope)
 `FilePendingTransactionQueue` stores base64-encoded `SignedTransactionEnvelope` blobs, so
 operators can archive or inspect them later. Archiving does not authorize automatic replay;
 the application owns reconciliation and any later explicit submission.
+
+### Native payment workflow
+
+`NativePaymentSession` uses the authenticated ABI-34 bridge. Supply
+independently pinned signed genesis, a runtime software signing key and a separate
+32-byte finality key. Keep that finality key outside configuration and journals.
+Recovery requires the same key, journal and checkpoint directories, intent and
+fee terms. Swift does not guarantee erasure of managed secret copies.
+
+```swift
+let session = try NativePaymentSession(
+    configuration: configuration, signedGenesis: genesis, pins: trustedPins,
+    softwareKey: signingKey, finalityKey: checkpointKey, workQueue: paymentQueue)
+defer { try? session.close() }
+let payment = try session.payment(intent: intent, fees: fees)
+defer { try? payment.close() }
+let outcome = try await payment.submit(options: NativePaymentRunOptions())
+defer { try? outcome.close() }
+if let receipt = try outcome.receipt() {
+    defer { try? receipt.close() }
+    let credit = try inbox.credit(receipt, customer: customer, destinationAsset: destination)
+}
+```
+
+Pass the complete SettleAtomic intent and fee policy as `NoritoJSON`. Use a
+background queue for blocking native waits. Cancellation signals observation
+and awaits accepted work. `resume` keeps the existing transaction identity and
+`recover` only observes it. Only `submit` with `retryRejectedStep` can authorize
+a replacement after authenticated rejection. Each submit can sign at most
+one new transaction. The payment retains up to eight transaction identities
+including the original. The allocation budget covers
+bridge input snapshots and retained output bytes. The in-memory verifier window
+is independent of the three encrypted checkpoints for each payment.
+
+`NativePaymentReceiver` verifies consecutive proofs and execution evidence
+against independent pins and expected terms. `NativePaymentInbox` accepts only
+an opaque verified receipt for credit. Deliver `pendingNotification` before
+calling `acknowledge`. For a full return, pass the original receipt, an unsigned
+decimal expiry and explicit fees to `session.fullReturn`. Obtain the verified
+link through `outcome.linkedReturn()` or `NativePaymentVerifiedReturn.verify`.
+The original settlement remains successful.
 
 ### Native privacy bridge
 

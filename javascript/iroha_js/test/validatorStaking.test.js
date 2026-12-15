@@ -6,6 +6,9 @@ import { encodeValidatorStakingValueV1 as encode, decodeValidatorStakingValueV1 
 import { AccountAddress } from "../src/address.js";
 import { computeHashLiteralCrc } from "../src/hashLiteralCrc.js";
 import { NetworkId } from "../src/networkId.js";
+import { createNoritoStakingCodecs } from "../src/noritoStakingCodecs.js";
+import { BufferReader, decodeStructFields, encodeEnumTagValue, encodeStructValue,
+  u64ToLittleEndianBuffer, withNoritoCompactLengths } from "../src/noritoValueCodecs.js";
 
 // RFC 8032 section 7.1 test 1 (section 10 vector V1's key).
 const RFC8032_ED25519_KEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -21,6 +24,32 @@ const names = {
 };
 const plan = (name = "monetary_plan") => decode("MonetaryPlan", rows.get(name));
 const claim = () => decode("RewardClaimPlan", rows.get("fee_reward_claim_plan"));
+
+test("staking balance scope wraps the Rust DataSpaceId record exactly once", () => {
+  const codec = createNoritoStakingCodecs({
+    encodeEnumTagValue, encodeStructValue, decodeStructFields,
+    encodeU64Value: u64ToLittleEndianBuffer,
+    decodeU64Value(bytes, context) {
+      const reader = new BufferReader(bytes, context);
+      const id = reader.readU64LE("id");
+      reader.assertEof();
+      return id;
+    },
+  });
+  withNoritoCompactLengths(() => {
+    // Rust asset_balance_scope_dataspace_encoding_shape.
+    const bytes = Buffer.from("0100000009082a00000000000000", "hex");
+    const scope = { kind: "dataspace", value: 42n };
+    assert.deepEqual(codec.encode("AssetScope", scope), bytes);
+    assert.deepEqual(codec.decode("AssetScope", bytes), scope);
+    for (const body of [
+      "082a00000000000000", "08072a000000000000", "0a092a0000000000000000",
+      "0a082a0000000000000000",
+    ]) {
+      assert.throws(() => codec.decode("AssetScope", Buffer.from("01000000" + body, "hex")));
+    }
+  });
+});
 
 test("staking canonical Rust fixtures retain all monetary bindings and generation separation", () => {
   assert.equal(Object.keys(names).length, 7);
@@ -120,7 +149,11 @@ test("staking scoped and multisig assets preserve canonical account controllers 
   assert.equal(decode("MonetaryPlan", encode("MonetaryPlan", exact)).source_asset.account, multisig);
   const scope = { kind: "dataspace", value: 18446744073709551615n };
   const scoped = { ...value, source_asset: { ...value.source_asset, scope }, destination_asset: { ...value.destination_asset, scope } };
-  assert.equal(decode("MonetaryPlan", encode("MonetaryPlan", scoped)).source_asset.scope.value, scope.value);
+  const wire = encode("MonetaryPlan", scoped);
+  const scopeBytes = Buffer.from("010000000908ffffffffffffffff", "hex");
+  assert.ok(wire.indexOf(scopeBytes) >= 0);
+  assert.ok(wire.lastIndexOf(scopeBytes) > wire.indexOf(scopeBytes));
+  assert.equal(decode("MonetaryPlan", wire).source_asset.scope.value, scope.value);
   assert.throws(() => encode("MonetaryPlan", { ...scoped, destination_asset: value.destination_asset }), /invalid staking/);
 
 });

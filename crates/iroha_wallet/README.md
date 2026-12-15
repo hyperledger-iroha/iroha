@@ -130,3 +130,28 @@ The parent atomically provisions a required custody anchor with its original sel
 commits the selected authorization and exact child hash before effects, so loss of the latest
 original or its wallet/marker cannot reset the attempt chain. Local custody is not external rollback
 protection.
+
+
+## Stock session authentication
+
+`WalletStore::create_stock` generates a dedicated single-key ML-DSA-65
+spending account. Gameplay keys are separate. The
+[Stock protocol guide](../../docs/source/stock_replay.md) explains how the
+native wallet verifies every Global successor with native and ML-DSA-65
+quorums, the selected State commitment and the exact session row under
+separate ML-DSA witness keys. The caller provisions the genesis, validator
+assignments and witness epoch independently. `StockFinalityPolicyV1::read`
+authenticates a bounded mirror frame against the prior wallet position.
+Persist the new position and retain approval evidence for
+`StockFinalityPolicyV1::verify_receipt` at execution.
+
+Use `StockTrustV1::prepare` to replay the authenticated source. A validator
+can publish a bounded witness from its local state. The wallet collects
+independent responses with `StockWitnessCollectorV1`. Use
+`WalletStore::approve_stock` to reconstruct one authority-paid transaction
+from locally selected terms and require explicit consent. It returns a
+signed transaction without dispatching it. Check its execution with
+`verify_settlement` or `verify_claim` at the committed height. A settled
+race may still have unpaid claims.
+
+Live funding and post-quantum consensus remain unqualified.

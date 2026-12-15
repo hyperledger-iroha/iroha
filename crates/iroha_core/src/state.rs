@@ -15777,7 +15777,7 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     pub(crate) const fn is_trigger_execution_active(&self) -> bool {
         self.active_trigger_execution_depth != 0
     }
-    /// Hash of the executing block header, computed once when this transaction opened.
+    /// Hash of the executing block header, captured when this transaction opened.
     ///
     /// Equal to `self._curr_block.hash()`; recomputed only if the header was replaced.
     #[must_use]
@@ -19239,6 +19239,19 @@ mod custom_parameter_tests {
         assert_eq!(gas_limit_from_parameters(&params), 2_500_000_u64);
     }
     #[test]
+    fn gas_limit_reloads_the_selected_parameter_snapshot() {
+        let original = params_with_gas_limit(Some(Json::new(17_u64)));
+        let replacement = params_with_gas_limit(Some(Json::new(91_u64)));
+        assert_eq!(gas_limit_from_parameters(&original), 17);
+        assert_eq!(
+            gas_limit_from_parameters(&params_with_gas_limit(None)),
+            DEFAULT_GAS_LIMIT_PER_BLOCK
+        );
+        assert_eq!(gas_limit_from_parameters(&replacement), 91);
+        assert_eq!(gas_limit_from_parameters(&original), 17);
+    }
+
+    #[test]
     fn zero_value_falls_back_to_default() {
         let params = params_with_gas_limit(Some(Json::new(0_u64)));
         assert_eq!(
@@ -21621,7 +21634,7 @@ impl World {
                 return Err("native game roster is impossible for its manifest and phase".into());
             }
             let admission = GameAdmissionBodyV1::from_session(session);
-            admission.validate()?;
+            admission.validate_for_manifest(&session.manifest)?;
             if session.phase != GamePhaseV1::Lobby
                 && session.roster_hash != game_roster_hash_v1(&session.network_id, id, &admission)
             {
@@ -21629,6 +21642,7 @@ impl World {
                     "native game admission commitment differs from its immutable records".into(),
                 );
             }
+            crate::smartcontracts::isi::game::validate_restored_game_history(session)?;
             crate::smartcontracts::isi::game::items::validate_restored_items(self, session)?;
             crate::smartcontracts::isi::game::resources::validate_restored_resources(
                 self, session,
@@ -23182,16 +23196,24 @@ macro_rules! world_ro_accessors {
         );
     };
 }
+/// Borrow the current overlay row for balance, home and quantity checks.
+/// Display aliases live in a separate index and cannot affect these decisions.
+fn stored_asset_definition<'world>(
+    world: &'world (impl WorldReadOnly + ?Sized),
+    id: &AssetDefinitionId,
+) -> Result<&'world AssetDefinition, FindError> {
+    world
+        .asset_definitions()
+        .get(id)
+        .ok_or_else(|| FindError::AssetDefinition(id.clone()))
+}
+
 /// Read the stored numeric specification and supply together under the same World borrow.
-/// The public definition view additionally resolves the independently managed display alias.
 pub(crate) fn asset_quantity_fields<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<(NumericSpec, &'world Quantity), FindError> {
-    let definition = world
-        .asset_definitions()
-        .get(id)
-        .ok_or_else(|| FindError::AssetDefinition(id.clone()))?;
+    let definition = stored_asset_definition(world, id)?;
     Ok((definition.spec(), definition.total_quantity()))
 }
 
@@ -23972,11 +23994,7 @@ pub trait WorldReadOnly {
     /// # Errors
     /// - Asset definition entry not found
     fn asset_definition(&self, asset_id: &AssetDefinitionId) -> Result<AssetDefinition, FindError> {
-        let mut definition = self
-            .asset_definitions()
-            .get(asset_id)
-            .ok_or_else(|| FindError::AssetDefinition(asset_id.clone()))
-            .cloned()?;
+        let mut definition = stored_asset_definition(self, asset_id)?.clone();
         definition.alias = self
             .asset_definition_alias_bindings()
             .get(asset_id)
@@ -27350,8 +27368,8 @@ impl WorldTransaction<'_, '_> {
         &self,
         definition_id: &AssetDefinitionId,
     ) -> Result<AssetBalanceScope, Error> {
-        let definition = self.asset_definition(definition_id).map_err(Error::from)?;
-        if let Some(home) = self.confined_asset_home(&definition)? {
+        let definition = stored_asset_definition(self, definition_id).map_err(Error::from)?;
+        if let Some(home) = self.confined_asset_home(definition)? {
             self.ensure_confined_asset_route(home)?;
             return Ok(AssetBalanceScope::Dataspace(home));
         }
@@ -27420,14 +27438,12 @@ impl WorldTransaction<'_, '_> {
         id: &AssetId,
         dataspace_hint: Option<DataSpaceId>,
     ) -> Result<AssetBalanceScope, Error> {
-        let definition = self
-            .asset_definition(id.definition())
-            .map_err(Error::from)?;
+        let definition = stored_asset_definition(self, id.definition()).map_err(Error::from)?;
         let requested_dataspace = match id.scope() {
             AssetBalanceScope::Dataspace(dataspace) => Some(*dataspace),
             AssetBalanceScope::Global => None,
         };
-        if let Some(home) = self.confined_asset_home(&definition)? {
+        if let Some(home) = self.confined_asset_home(definition)? {
             if requested_dataspace.is_some_and(|requested| requested != home)
                 || dataspace_hint.is_some_and(|hint| hint != home)
             {
@@ -38132,15 +38148,21 @@ pub(crate) fn sumeragi_npos_parameters_from_parameters(
 /// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors.
 pub(crate) fn gas_limit_from_parameters(params: &Parameters) -> u64 {
     use core::str::FromStr;
-    let name = match iroha_model_base::name::Name::from_str("ivm_gas_limit_per_block") {
-        Ok(name) => name,
+    // The literal and its NFC profile are fixed. The selected value can change
+    // between parameter snapshots, including across a replacement block.
+    static ID: LazyLock<Result<CustomParameterId, iroha_model_base::error::ParseError>> =
+        LazyLock::new(|| {
+            iroha_model_base::name::Name::from_str("ivm_gas_limit_per_block")
+                .map(CustomParameterId::new)
+        });
+    let id = match &*ID {
+        Ok(id) => id,
         Err(error) => {
             warn!(?error, "Failed to parse hardcoded gas limit parameter name");
             return DEFAULT_GAS_LIMIT_PER_BLOCK;
         }
     };
-    let id = CustomParameterId::new(name);
-    let Some(custom) = params.custom().get(&id) else {
+    let Some(custom) = params.custom().get(id) else {
         return DEFAULT_GAS_LIMIT_PER_BLOCK;
     };
     match custom.payload().try_into_any_norito::<u64>() {
@@ -41302,7 +41324,10 @@ impl<'state> StateBlock<'state> {
             public_lane_staking_status_overlay:
                 crate::status::begin_public_lane_staking_status_overlay(),
             _curr_block: fields._curr_block,
-            curr_block_hash_cache: (fields._curr_block, fields._curr_block.hash()),
+            curr_block_hash_cache: (
+                fields._curr_block,
+                transaction_header_hash(&fields._curr_block),
+            ),
             governance_due_applied: fields.governance_due_applied,
             #[cfg(feature = "zk-preverify")]
             zk_dedup: &mut fields.zk_dedup,
@@ -42014,6 +42039,31 @@ impl<'state> StateBlock<'state> {
         TimeEvent { interval }
     }
 }
+
+/// Hash the complete proposal header once across sibling transactions.
+/// An execution thread retains just one immutable header and digest. A
+/// replacement or reorg must match every header field to reuse this result.
+fn transaction_header_hash(header: &BlockHeader) -> HashOf<BlockHeader> {
+    // Metering, depth and local codec refusals belong to the current attempt.
+    if !norito::core::unmetered_encode_root() {
+        return header.hash();
+    }
+    std::thread_local! {
+        static LAST: std::cell::RefCell<Option<(BlockHeader, HashOf<BlockHeader>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|recent| {
+        if let Some((previous, hash)) = recent.borrow().as_ref()
+            && previous == header
+        {
+            return *hash;
+        }
+        let hash = header.hash();
+        recent.replace(Some((*header, hash)));
+        hash
+    })
+}
+
 #[cfg(feature = "zk-preverify")]
 impl StateTransaction<'_, '_> {
     /// Pre-verify a proof under a simple budget using the per-block dedup cache.

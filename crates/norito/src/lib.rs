@@ -247,7 +247,7 @@ pub mod codec {
         value: &T,
         scratch: &mut [u8],
     ) -> Result<Option<usize>, Error> {
-        core::Encoder::try_scratch(value, scratch)
+        Ok(core::Encoder::try_scratch(value, scratch)?.map(|(len, _)| len))
     }
     /// Verify that a value emits exactly the supplied fixed V1 bare payload.
     ///

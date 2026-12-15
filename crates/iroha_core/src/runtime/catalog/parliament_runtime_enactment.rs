@@ -281,39 +281,58 @@ pub(crate) mod tests {
         (applied.selection, published)
     }
 
-    /// Apply the candidate's keyed transitions and scoped-read permission in order.
-    /// This fixture does not use a deployment-specific authorization.
+    /// Replay the candidate's keyed and scoped transitions with its published definitions.
+    /// A compiled catalog cannot authorize a deployed selection.
     pub(crate) fn candidate_scoped(
         catalog: &ReleaseCatalog,
     ) -> (
         RootSelectionV1,
+        RootSelectionV1,
         BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     ) {
-        use crate::runtime::{keyed_state::next_change_set, state_scope_permission};
-        let (mut selection, mut published) = taira_like(catalog);
-        for height in [3, 4] {
-            let applied = next_change_set(network(), &selection, &published, height, [1; 32])
-                .unwrap()
-                .apply(&selection, &published)
-                .unwrap();
+        use crate::runtime::{keyed_state, state_scope_permission};
+        let (mut keyed, mut published) = taira_like(catalog);
+        for height in [101, 102] {
+            let applied =
+                keyed_state::next_change_set(network(), &keyed, &published, height, [1; 32])
+                    .unwrap()
+                    .apply(&keyed, &published)
+                    .unwrap();
             published.extend(applied.published);
-            selection = applied.selection;
+            keyed = applied.selection;
         }
-        assert_eq!(
-            selection.id().unwrap().to_string(),
-            crate::runtime::catalog::tests::CANDIDATE_KEYED,
-        );
+        keyed.check_closure(&published).unwrap();
+        assert!(keyed_state::selected(&keyed));
+        assert!(!state_scope_permission::selected(&keyed));
         let scoped =
-            state_scope_permission::activation(&selection, &published, network(), 5, [1; 32])
+            state_scope_permission::activation(&keyed, &published, network(), 103, [1; 32])
                 .unwrap()
-                .apply(&selection, &published)
+                .apply(&keyed, &published)
                 .unwrap();
         published.extend(scoped.published);
-        assert_eq!(
-            scoped.selection.id().unwrap().to_string(),
-            crate::runtime::catalog::tests::CANDIDATE_SCOPED
-        );
-        (scoped.selection, published)
+        scoped.selection.check_closure(&published).unwrap();
+        assert!(catalog.unsupported(&scoped.selection).is_none());
+        let mut expected = keyed.clone();
+        expected
+            .active
+            .push(iroha_data_model::runtime::taira_read_scope::SCOPED_PERMISSION);
+        expected.active.sort_unstable();
+        assert_eq!(scoped.selection, expected);
+        (keyed, scoped.selection, published)
+    }
+
+    #[test]
+    fn candidate_selections_are_distinct_from_the_certified_taira_pair() {
+        use crate::runtime::catalog::tests::{CANDIDATE_KEYED, CANDIDATE_SCOPED};
+        use iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR};
+
+        let (keyed, scoped, _) = candidate_scoped(release_catalog().unwrap());
+        let keyed_id = keyed.id().unwrap();
+        let scoped_id = scoped.id().unwrap();
+        assert_eq!(keyed_id.to_string(), CANDIDATE_KEYED);
+        assert_eq!(scoped_id.to_string(), CANDIDATE_SCOPED);
+        assert_ne!(keyed_id, KEYED_PREDECESSOR);
+        assert_ne!(scoped_id, SCOPED_SUCCESSOR);
     }
 
     fn timed_ovn_interfaces(selection: &RootSelectionV1) -> Vec<DefinitionId> {
@@ -589,7 +608,7 @@ pub(crate) mod tests {
     #[test]
     fn parliament_registration_preserves_the_candidate_foundation_and_scoped_owners() {
         let catalog = release_catalog().expect("release catalog");
-        let (scoped, _) = candidate_scoped(catalog);
+        let (_, scoped, _) = candidate_scoped(catalog);
         // Baseline selection and implementation from runtime_baseline_catalog.json.
         // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
@@ -625,7 +644,7 @@ pub(crate) mod tests {
     #[test]
     fn the_candidate_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
         let catalog = release_catalog().expect("release catalog");
-        let (previous, published) = candidate_scoped(catalog);
+        let (_, previous, published) = candidate_scoped(catalog);
         assert!(crate::runtime::keyed_state::selected(&previous));
         let (successor, definitions) = activate_family(catalog, &previous, &published, 300);
         assert!(crate::runtime::keyed_state::selected(&successor));
@@ -651,7 +670,7 @@ pub(crate) mod tests {
     #[test]
     fn node_draft_uses_definitions_published_but_inactive_at_the_scoped_cut() {
         let catalog = release_catalog().unwrap();
-        let (previous, published) = candidate_scoped(catalog);
+        let (_, previous, published) = candidate_scoped(catalog);
         let mut world = World::new();
         world.runtime_selection = mv::cell::Cell::new(previous);
         for (id, definition) in published {

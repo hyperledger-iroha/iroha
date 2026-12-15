@@ -709,10 +709,11 @@ impl StateBlock<'_> {
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
-        amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
+        mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
         self.reserve_ordinary_execution_outputs(block)?;
-        let execution = self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs);
+        let execution =
+            self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs.as_deref_mut());
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         execution?;
@@ -735,7 +736,10 @@ impl StateBlock<'_> {
                 return Err(ExecutionOutputSealError::RejectedGenesis(rejection));
             }
         }
-        let attachment = self.attach_execution_outputs(block, finalize)?;
+        // The unmerged native execution owner still holds the original funded wire.
+        // Output attachment checks it against the entire live proposal before borrowing.
+        let proposal_wire = amx_legs.and_then(|bank| bank.proposal_wire());
+        let attachment = self.attach_execution_outputs(block, finalize, proposal_wire)?;
         // The seal was just minted from this very attachment, under the same immutable
         // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
         let bound = self.bound_seal(&attachment);
@@ -761,7 +765,8 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.attach_execution_outputs(block, finalize).map(drop)
+        self.attach_execution_outputs(block, finalize, None)
+            .map(drop)
     }
 
     /// Consume completed execution and bind its final metadata to the borrowed block.
@@ -775,6 +780,7 @@ impl StateBlock<'_> {
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
+        proposal_wire: Option<&[u8]>,
     ) -> Result<MeasuredOutputAttachment<'block>, ExecutionOutputSealError<E>> {
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
@@ -938,6 +944,7 @@ impl StateBlock<'_> {
                     policy,
                     transitions,
                     &limits,
+                    proposal_wire,
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(ledgers) = retained.lifecycle_custody {

@@ -39,11 +39,11 @@ Unchanged:
 - The I105 text codec (sentinel, base-105 alphabet, Bech32m `snx` checksum) is
   unchanged; it now encodes the 50 ID bytes.
 
-Why: an ML-DSA-65 account ID is 1,957 bytes and 2,341 I105 characters today,
-ML-DSA-87 is 2,597 bytes, and a 2-of-3 ML-DSA-65 multisig is 5,878 bytes. Every
-reference to an account (balances, permissions, asset IDs, events, instruction
-arguments, storage keys) repeats those bytes, and no ML-DSA account literal fits
-in any QR code. ML-DSA-65 is the default signing algorithm of every SDK.
+The commitment keeps account references small regardless of controller size.
+The ML-DSA-65 preimage in vector V3 is 1,957 bytes. Its account ID is 50 bytes,
+and its complete `sora` address occupies 119 UTF-8 bytes in a version 7-M QR.
+The ML-DSA-87 and 2-of-3 ML-DSA-65 preimages in V4 and V6 occupy 2,597 and
+5,878 bytes respectively. Their IDs also occupy 50 bytes.
 
 ## 2. ID layout
 
@@ -2865,9 +2865,12 @@ symbols).
 
 ## 8. Display and QR
 
-- **I105 is the QR payload.** A QR code encodes the I105 literal as UTF-8 in
-  byte mode. At the explorer's error-correction level M
-  (`ACCOUNT_QR_ERROR_CORRECTION` in `crates/iroha_torii/src/explorer.rs`):
+- **Account sharing.** The explorer emits UTF-8 ECI assignment 26 followed
+  by one byte segment containing the exact I105 literal. For an unsigned
+  payment request with additional fields, see [payment QR](payment_qr.md).
+  Account symbol sizes at the explorer's error-correction level M
+  are selected by `ExplorerAccountQrSnapshot::render` in
+  `crates/iroha_torii_shared/src/qr.rs`.
 
   | Class | UTF-8 bytes (range, typical) | QR version at M (range, typical) |
   | --- | --- | --- |
@@ -2876,11 +2879,17 @@ symbols).
   | Protocol | 68–202, about 128 | 5–10, about 8 |
 
   Ranges run from a two-character sentinel (`n1` to `n9`) with ASCII symbols
-  to a six-character sentinel (`n10000` to `n65535`) with three-byte symbols;
-  "typical" is the
+  to a six-character sentinel (`n10000` to `n65535`) with three-byte symbols.
+  "Typical" is the
   `sora` sentinel with the alphabet's average of 1.9 bytes per symbol. Every
   class, including ML-DSA, typically needs version 8. The QR payload size
   is independent of key size and member count.
+- **Explorer response.** The QR route requires an exact I105 account ID.
+  Resolve aliases separately. The seven response fields are `canonical_id`
+  and `literal` (both equal the requested ID), `network_prefix` (the u16
+  discriminant, including zero for `dev`), `error_correction` (`M`), `modules`
+  (192 display pixels), `qr_version` and `svg`. The symbol has
+  `17 + 4 × qr_version` modules per side plus a four-module quiet zone.
 - **Display:** wallets show the I105 literal with a resolved alias when one
   exists. The alias may change; the I105 literal is the stable identity.
 - **Input:** Torii and SDKs accept canonical I105 IDs only, as today. Inputs
@@ -3661,7 +3670,9 @@ its literal, which `pytests/scripts/account_qr_roundtrip_test.py` recomputes
 under every sentinel with this section's generator. The same program
 checks a running node: `--torii URL --account LITERAL` fetches
 `GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
-version and the level with the response.
+version and the level with the response. On macOS,
+`swift scripts/swift/check_account_qr.swift` reads the 50 symbols at 192, 384
+and 576 pixels with Core Image and Vision and checks the exact UTF-8 bytes.
 
 The re-keying function `R` of section 9.3.2 has its own vectors.
 `scripts/account_rekey_vectors.py` writes `fixtures/account/rekey_vectors.json`

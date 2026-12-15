@@ -61,21 +61,22 @@ impl QuantityCommitmentJournal {
     }
 
     /// Verify original typed coverage before projecting any optional tape source seal.
+    /// Report physical presence separately: an explicit zero-count row participates
+    /// in the journal inventory, while an implicit empty commitment does not.
     pub(super) fn original(
         &self,
         context: FastpqExecutionEffectContextV1,
-    ) -> Result<FastpqExecutionEffectCommitmentV1, QuantityCaptureIssue> {
+    ) -> Result<(FastpqExecutionEffectCommitmentV1, bool), QuantityCaptureIssue> {
         if self.invalid || self.unsupported.is_some() {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        let commitment = self
-            .get(&context.entry.entry_hash)
-            .copied()
-            .unwrap_or_else(|| FastpqExecutionEffectCommitmentV1::new(context));
+        let Some(commitment) = self.get(&context.entry.entry_hash) else {
+            return Ok((FastpqExecutionEffectCommitmentV1::new(context), false));
+        };
         if commitment.context() != &context {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        Ok(commitment)
+        Ok((*commitment, true))
     }
 
     pub(super) fn entry_count(&self) -> usize {
@@ -97,21 +98,24 @@ impl QuantityCommitmentJournal {
         if let Some(issue) = pending.unsupported {
             self.unsupported(issue);
         }
+        let mut required = self.entries.len();
         for (hash, entry) in pending.entries.iter() {
             if entry.baseline.as_ref() != self.get(hash) {
                 self.invalid = true;
                 return;
             }
+            // This key is new iff its just-verified parent baseline was absent.
+            let Some(next) = required.checked_add(usize::from(entry.baseline.is_none())) else {
+                self.invalid = true;
+                return;
+            };
+            required = next;
         }
         if pending.entries.is_empty() {
             return;
         }
         let backing = pending.parent_backing.take();
-        if self
-            .entries
-            .merged_len(&pending.entries)
-            .is_none_or(|count| count > self.entries.capacity_after(backing.as_ref()))
-        {
+        if required > self.entries.capacity_after(backing.as_ref()) {
             self.invalid = true;
             return;
         }
@@ -165,8 +169,9 @@ impl PreparedQuantityJournal {
         let parent = &state.block_fastpq_quantity_candidate.commitments;
         let pending = &state.pending_fastpq_quantity_candidate.commitments;
         let baseline = parent.get(&hash).copied();
-        let before = pending.get(&hash).copied().or(baseline);
-        if let Some(row) = pending.entries.get(&hash)
+        let current = pending.entries.get(&hash);
+        let before = current.map(|row| row.commitment).or(baseline);
+        if let Some(row) = current
             && row.baseline != baseline
         {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
@@ -190,7 +195,7 @@ impl PreparedQuantityJournal {
         let pending_capacity = pending
             .entries
             .len()
-            .checked_add(usize::from(pending.get(&hash).is_none()))
+            .checked_add(usize::from(current.is_none()))
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
         let parent_capacity = parent
             .entries
@@ -244,7 +249,7 @@ impl PreparedQuantityJournal {
         let pending = &mut state.pending_fastpq_quantity_candidate.commitments;
         if self.pending_len != pending.entries.len()
             || self.row.baseline.as_ref() != parent.get(&self.hash)
-            || self.before.as_ref() != pending.get(&self.hash).or_else(|| parent.get(&self.hash))
+            || self.before.as_ref() != pending.get(&self.hash).or(self.row.baseline.as_ref())
         {
             return Err(QuantityCaptureIssue::InterruptedScope);
         }
@@ -286,6 +291,57 @@ mod tests {
                 dataspace_id: DataSpaceId::UNIVERSAL,
             },
         })
+    }
+
+    #[test]
+    fn journal_counts_explicit_empty_rows_and_replacements_once() {
+        let pool = AllocationBudget::new(8 * size_of::<(Hash, Entry)>());
+        let mut parent = QuantityCommitmentJournal::default();
+        parent
+            .entries
+            .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+        let first = Hash::new([1]);
+        let next = Hash::new([2]);
+        let empty = original(first);
+        assert_eq!(parent.original(*empty.context()).unwrap(), (empty, false));
+        parent.entries.insert_reserved(
+            first,
+            Entry {
+                commitment: empty,
+                baseline: None,
+            },
+        );
+        assert_eq!(parent.original(*empty.context()).unwrap(), (empty, true));
+
+        // One replacement and one addition fit exactly in the two admitted rows.
+        let mut child = QuantityCommitmentJournal::default();
+        child
+            .entries
+            .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+        for (key, baseline) in [(first, Some(empty)), (next, None)] {
+            child.entries.insert_reserved(
+                key,
+                Entry {
+                    commitment: original(key),
+                    baseline,
+                },
+            );
+        }
+        parent.apply(child);
+        assert!(!parent.is_invalid());
+        assert_eq!(parent.entry_count(), 2);
+        for hash in [first, next] {
+            assert_eq!(
+                parent.original(*original(hash).context()).unwrap(),
+                (original(hash), true)
+            );
+        }
+        let mut changed = *empty.context();
+        changed.source.height += 1;
+        assert_eq!(
+            parent.original(changed),
+            Err(QuantityCaptureIssue::InvalidFacts)
+        );
     }
 
     #[test]

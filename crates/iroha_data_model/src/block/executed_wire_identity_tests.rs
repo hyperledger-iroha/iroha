@@ -300,6 +300,7 @@ fn measured_output_installation_returns_the_installed_identity_and_original_refu
             output_test_support::simple_time(block, 0),
         ]
     };
+    let proposal_wire = output_test_support::proposal(2).encode_wire().unwrap();
     let install = |block: &mut SignedBlock, limits: &output_budget::ExecutionOutputLimits| {
         let outputs = rows(block);
         block.set_execution_outputs_measured(
@@ -310,6 +311,7 @@ fn measured_output_installation_returns_the_installed_identity_and_original_refu
             crate::nexus::AxtPolicySnapshot::default(),
             BTreeSet::default(),
             limits,
+            Some(&proposal_wire),
         )
     };
     let reference = executed_fixture();
@@ -373,4 +375,101 @@ fn measured_output_installation_returns_the_installed_identity_and_original_refu
     .unwrap();
     assert_eq!(result, Ok(None));
     assert_eq!(metered.executed_block_wire_identity().unwrap(), identity);
+}
+
+#[test]
+fn repeated_stream_binds_large_external_and_result_fields_before_and_after_mutation() {
+    let mut block = output_test_support::proposal(100);
+    let rows = (0..100)
+        .map(|i| output_test_support::network(i, Ok(Vec::new())))
+        .collect();
+    output_test_support::install(&mut block, rows, 100).unwrap();
+    let first = assert_exact_identity(&block);
+    block.result.as_mut().unwrap().committed_fragment_count += 1;
+    let second = assert_exact_identity(&block);
+    assert_eq!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+}
+
+#[test]
+fn proposal_hint_is_borrowed_only_after_a_complete_unmetered_match() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let proposal = output_test_support::proposal(2);
+    let wire = proposal.encode_wire().unwrap();
+    let verified = proposal.compared_proposal_payload(&wire).unwrap();
+    let expected = proposal.payload.encode();
+    assert_eq!(verified.0, expected.as_slice());
+    assert!(wire.as_ptr_range().contains(&verified.0.as_ptr()));
+
+    let mut changed = proposal.clone();
+    changed.signatures = BlockSignatures::default();
+    assert_eq!(changed.hash(), proposal.hash());
+    assert!(changed.compared_proposal_payload(&wire).is_none());
+    let mut changed = proposal.clone();
+    changed.payload.external_entrypoints.swap(0, 1);
+    assert_eq!(changed.hash(), proposal.hash());
+    assert!(changed.compared_proposal_payload(&wire).is_none());
+    let mut lanes = proposal.clone();
+    let mut context = BlockExecutionContextBundle::new(Vec::new());
+    context.lane_merge = Some(crate::sumeragi_lanes::SumeragiLaneMergeSection {
+        merges: Vec::new(),
+        time_floor_ms: 0,
+        merged_count: 0,
+    });
+    lanes.payload.execution_context = Some(context);
+    assert!(
+        lanes
+            .compared_proposal_payload(&lanes.encode_wire().unwrap())
+            .is_none()
+    );
+    let mut corrupt = wire.clone();
+    corrupt[0] ^= 1;
+    assert!(proposal.compared_proposal_payload(&corrupt).is_none());
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    assert!(proposal.compared_proposal_payload(&trailing).is_none());
+    assert!(
+        proposal
+            .compared_proposal_payload(&wire[..wire.len() - 1])
+            .is_none()
+    );
+    with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            assert!(proposal.compared_proposal_payload(&wire).is_none());
+            Ok::<(), norito::Error>(())
+        },
+    )
+    .unwrap();
+    norito::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
+        assert!(proposal.compared_proposal_payload(&wire).is_none());
+    });
+
+    // A miss is never a proposal rejection or an alternative source of bytes.
+    let mut unsigned = proposal.clone();
+    unsigned.signatures = BlockSignatures::default();
+    let stale = unsigned.encode_wire().unwrap();
+    let mut live = proposal;
+    let installed = live
+        .set_execution_outputs_measured(
+            vec![
+                output_test_support::network(0, Ok(Vec::new())),
+                output_test_support::network(1, Ok(Vec::new())),
+            ],
+            2,
+            BTreeMap::default(),
+            vec![],
+            crate::nexus::AxtPolicySnapshot::default(),
+            BTreeSet::default(),
+            &output_test_support::limits(),
+            Some(&stale),
+        )
+        .unwrap();
+    assert_eq!(installed, Some(assert_exact_identity(&live)));
+    assert!(live.compared_proposal_payload(&wire).is_none());
 }

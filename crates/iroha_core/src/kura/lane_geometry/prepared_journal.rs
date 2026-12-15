@@ -280,6 +280,20 @@ impl PreparedGeometryJournalTransition {
         writer.persist(kura, phase, &self.encoded)
     }
 
+    /// Transfer the completed catalog's exact file to its final read-only owner.
+    #[cfg(windows)]
+    pub(super) fn retain_published_reader(&mut self, kura: &Kura) -> Result<()> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| {
+                kura.geometry_error(
+                    ErrorKind::InvalidData,
+                    "published geometry lost its original journal writer",
+                )
+            })?
+            .retain_published_reader(kura)
+    }
+
     /// Recheck completed original phase custody without encoding or writing again.
     pub(super) fn reauthenticate_completed(
         &self,

@@ -143,6 +143,38 @@ pub(crate) fn definition_within<const N: usize>(definition: &AssetDefinitionId) 
     Some(digest)
 }
 
+/// Check the current overlay, including uncommitted writes and deletions.
+/// StatePath orders its borrowed strings lexicographically, so a single
+/// lower bound proves the entire prefix absent.
+pub(super) fn has_prefix(
+    state: &impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
+    prefix: &str,
+) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+
+    !state.is_empty()
+        && state
+            .range::<str>((Included(prefix), Unbounded))
+            .next()
+            .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
+}
+
+/// Look up a digest-keyed row in the current overlay. Every key produced by
+/// `key` must begin with `prefix`.
+/// A hit still requires the exact canonical key, including for malformed rows.
+pub(crate) fn lookup<'a>(
+    state: &'a impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
+    prefix: &str,
+    key: impl FnOnce() -> StatePath,
+) -> Option<(StatePath, &'a [u8])> {
+    if !has_prefix(state, prefix) {
+        return None;
+    }
+    let key = key();
+    debug_assert!(key.as_ref().starts_with(prefix));
+    state.get(&key).map(|bytes| (key, bytes.as_slice()))
+}
+
 /// `compute(definition)` for the retail DAY activation marker path of `definition`.
 ///
 /// `compute` must be the pure path constructor; its result is reused for the same
@@ -169,6 +201,35 @@ pub(crate) fn retail_activation_path(
 mod tests {
     use super::*;
     use iroha_crypto::KeyPair;
+
+    #[test]
+    fn lookup_requires_the_exact_row_and_observes_live_overlay_changes() {
+        let storage = mv::storage::Storage::<StatePath, Vec<u8>>::new();
+        let mut block = storage.block();
+        let prefix = "wallet/";
+        let path = |key: &str| key.parse::<StatePath>().unwrap();
+        let target = || path("wallet/b");
+        let absent = || panic!("did not need an account digest");
+        assert_eq!(lookup(&block, prefix, absent), None);
+        for other in ["wallet", "wallet.", "wallet0/x", "z"] {
+            block.insert(path(other), vec![1]);
+        }
+        assert_eq!(lookup(&block, prefix, absent), None);
+        let mut tx = block.transaction();
+        tx.insert(path(prefix), vec![2]);
+        tx.insert(path("wallet/c"), vec![3]);
+        assert_eq!(lookup(&tx, prefix, target), None);
+        tx.insert(target(), vec![4]);
+        assert_eq!(lookup(&tx, prefix, target), Some((target(), &[4][..])));
+        drop(tx);
+        assert_eq!(lookup(&block, prefix, absent), None);
+        let mut tx = block.transaction();
+        tx.insert(target(), vec![]);
+        tx.apply();
+        assert_eq!(lookup(&block, prefix, target), Some((target(), &[][..])));
+        block.remove(target());
+        assert_eq!(lookup(&block, prefix, absent), None);
+    }
 
     fn keys(count: usize) -> Vec<KeyPair> {
         (0..count)

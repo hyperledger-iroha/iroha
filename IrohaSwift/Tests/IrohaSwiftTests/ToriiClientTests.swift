@@ -7767,87 +7767,144 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(session.proofSummary?.proofs.first?.origin, stubSummary.proofs.first?.origin)
     }
 
+    private func explorerAccountQrSample() throws -> [String: Any] {
+        let url = repositoryRootURL().appendingPathComponent("fixtures/account/id_commitment_qr_vectors.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let sample = try XCTUnwrap(fixture["svg_sample"] as? [String: String])
+        let symbols = try XCTUnwrap(fixture["symbols"] as? [[String: Any]])
+        let symbol = try XCTUnwrap(symbols.first {
+            $0["case_id"] as? String == sample["case_id"] && $0["sentinel"] as? String == sample["sentinel"]
+        })
+        let literal = try XCTUnwrap(symbol["literal"] as? String)
+        return [
+            "canonical_id": literal, "literal": literal, "network_prefix": 753,
+            "error_correction": "M", "modules": 192,
+            "qr_version": try XCTUnwrap(symbol["version"] as? Int), "svg": try XCTUnwrap(sample["svg"])
+        ]
+    }
+
     @available(iOS 15.0, macOS 12.0, *)
     func testGetExplorerAccountQrDecodesResponse() async throws {
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"i105example",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
+        let sample = try explorerAccountQrSample()
+        let account = try XCTUnwrap(sample["canonical_id"] as? String)
+        let body = try JSONSerialization.data(withJSONObject: sample)
+        let other = try AccountIdVectors.load().positive("V1").i105Sora
+        func respond(to requested: String, with data: Data) {
+            StubURLProtocol.handler = { request in
+                XCTAssertEqual(request.url?.path, "/v1/explorer/accounts/\(requested)/qr")
+                XCTAssertNil(request.url?.query)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                               headerFields: ["Content-Type": "application/json"])!
+                return (response, data)
             }
-            """.data(using: .utf8)!
-            return (response, body)
         }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-        XCTAssertEqual(qr.canonicalId, "i105example")
-        XCTAssertEqual(qr.literal, "i105example")
-        XCTAssertEqual(qr.networkPrefix, 0)
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        respond(to: account, with: body)
+        let qr = try await client.getExplorerAccountQr(accountId: account)
+        XCTAssertEqual(qr.canonicalId, account)
+        XCTAssertEqual(qr.literal, account)
+        XCTAssertEqual(qr.networkPrefix, 753)
+        XCTAssertEqual(qr.errorCorrection, "M")
         XCTAssertEqual(qr.modules, 192)
-        XCTAssertEqual(qr.qrVersion, 5)
-        XCTAssertTrue(qr.svg.contains("<svg"))
+        XCTAssertEqual(qr.qrVersion, 7)
+        XCTAssertEqual(qr.svg, sample["svg"] as? String)
+
+        respond(to: other, with: body)
+        do {
+            _ = try await client.getExplorerAccountQr(accountId: other)
+            XCTFail("Accepted a QR for a different canonical account")
+        } catch ToriiClientError.invalidPayload {}
+
+        let json = String(decoding: body, as: UTF8.self)
+        for token in ["192.0", "192e0", #"192,"modules":192"#] {
+            let invalid = json.replacingOccurrences(of: #""modules":192"#, with: #""modules":"# + token)
+            respond(to: account, with: Data(invalid.utf8))
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: account)
+                XCTFail("Accepted invalid or duplicate modules field")
+            } catch ToriiClientError.decoding {}
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrAcceptsAccountAliasPathLiteral() async throws {
-        let alias = "operator@banka.universal"
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/operator@banka.universal/qr")
-            let response = HTTPURLResponse(url: request.url!,
-                                           statusCode: 200,
-                                           httpVersion: nil,
-                                           headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"operator@banka.universal",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
+    func testGetExplorerAccountQrRejectsAliasesBeforeHTTP() async throws {
+        StubURLProtocol.handler = { _ in
+            XCTFail("An alias must be resolved separately before requesting an account QR")
+            throw URLError(.badURL)
         }
-
-        let qr = try await makeClient().getExplorerAccountQr(accountId: alias)
-        XCTAssertEqual(qr.literal, alias)
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        for account in ["operator@banka.universal", "operator@universal", "soraexample"] {
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: account)
+                XCTFail("Accepted \(account)")
+            } catch ToriiClientError.invalidPayload {}
+        }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrDecodesAlternativeLiteral() async throws {
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"soraexample",
-                "network_prefix":1206,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":6,
-                "svg":"<svg class=\\"qr\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
+    func testExplorerAccountQrChecksIdentityAndRenderingMetadata() throws {
+        func decode(_ record: [String: Any]) throws -> ToriiExplorerAccountQr {
+            let data = try JSONSerialization.data(withJSONObject: record)
+            return try JSONDecoder().decode(ToriiExplorerAccountQr.self, from: data)
         }
+        let sample = try explorerAccountQrSample()
+        let account = try XCTUnwrap(sample["literal"] as? String)
+        let id = try AccountIdBytes.fromI105(account, expectedDiscriminant: 753)
+        for prefix: UInt16 in [0, 369, 65535] {
+            let literal = id.toI105(chainDiscriminant: prefix)
+            var record = sample
+            record["canonical_id"] = literal
+            record["literal"] = literal
+            record["network_prefix"] = prefix
+            XCTAssertEqual(try decode(record).networkPrefix, prefix)
+        }
+        for key in sample.keys {
+            var missing = sample
+            missing.removeValue(forKey: key)
+            XCTAssertThrowsError(try decode(missing), key)
+        }
+        let invalid: [[String: Any]] = [
+            ["extra": 1], ["literal": "operator@universal"], ["canonical_id": "soraexample"],
+            ["literal": "operator@universal", "canonical_id": "operator@universal"],
+            ["network_prefix": 0], ["network_prefix": 65536], ["network_prefix": "753"],
+            ["error_correction": "L"], ["modules": 191], ["qr_version": 0], ["qr_version": 8],
+            ["svg": "<svgfake></svg>"], ["svg": "<svg>"]
+        ]
+        for changes in invalid {
+            XCTAssertThrowsError(try decode(sample.merging(changes) { _, new in new }), "\(changes)")
+        }
+    }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-        XCTAssertEqual(qr.literal, "soraexample")
-        XCTAssertEqual(qr.qrVersion, 6)
+    func testExplorerAccountQrRequiresToriiSVGLayout() throws {
+        var sample = try explorerAccountQrSample()
+        let svg = try XCTUnwrap(sample["svg"] as? String)
+        let pathStart = try XCTUnwrap(svg.range(of: #"<path d=""#)).upperBound
+        let pathEnd = try XCTUnwrap(svg.range(of: #"" fill="#, range: pathStart..<svg.endIndex)).lowerBound
+        let path = pathStart..<pathEnd
+        XCTAssertTrue(svg.contains(#"viewBox="0 0 53 53""#))
+
+        func decode(_ image: String) throws -> ToriiExplorerAccountQr {
+            sample["svg"] = image
+            let data = try JSONSerialization.data(withJSONObject: sample)
+            return try JSONDecoder().decode(ToriiExplorerAccountQr.self, from: data)
+        }
+        XCTAssertEqual(try decode(svg).svg, svg)
+        let first = "M4,4h1v1h-1z"
+        let last = "M48,48h1v1h-1z"
+        for malformed in [
+            svg.replacingOccurrences(of: "0 0 53 53", with: "0 0 57 57"),
+            svg.replacingOccurrences(of: #"width="192""#, with: #"width="53""#),
+            svg.replacingOccurrences(of: "#FFFFFF", with: "#000000"),
+            svg.replacingOccurrences(of: "</svg>", with: "<rect/></svg>"),
+            svg.replacingCharacters(in: path, with: ""),
+            svg.replacingCharacters(in: path, with: first + first),
+            svg.replacingCharacters(in: path, with: last + first),
+            svg.replacingCharacters(in: path, with: "M3,4h1v1h-1z"),
+            svg.replacingCharacters(in: path, with: "M4,49h1v1h-1z"),
+            svg.replacingCharacters(in: path, with: "M4,4h2v1h-1z")
+        ] {
+            XCTAssertThrowsError(try decode(malformed))
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)

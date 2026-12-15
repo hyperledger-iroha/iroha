@@ -1,0 +1,62 @@
+# Stock replay formal review
+
+**The focused Lean check passed for 14 game instructions and 77 catalog
+obligations.** The review used Lean 4.30.0 at commit
+`d024af099ca4bf2c86f649261ebf59565dc8c622`. It covered 49 Rust source
+items, including 14 new references. The full repository catalog was outside
+this check. Stock stake qualification remains disabled.
+
+The following 22 [previously pinned Rust items](../../formal/lean/anchors.json)
+changed during the Stock implementation. Each instruction name stands for its
+`impl Execute for` item.
+
+| Source | Instruction implementations | Functions |
+| --- | --- | --- |
+| [game.rs](../../crates/iroha_core/src/smartcontracts/isi/game.rs) | `OpenGameSessionV1`, `JoinGameSessionV1`, `StartGameSessionV1`, `CommitGameCheckpointV1`, `ChallengeGameSessionV1`, `CommitGameInputsV1`, `RevealGameInputsV1`, `AdvanceGameDeadlineV1`, `SettleGameSessionV1`, `ExpireGameSessionV1`, `ClaimGamePayoutV1` | `validate_checkpoint`, `validate_frontier`, `validate_invitation`, `validate_statement`, `verify_joint`, `winner_amounts` |
+| [game_items.rs](../../crates/iroha_core/src/smartcontracts/isi/game_items.rs) | `StakeGameItemV1` | `prepare_item_reservation`, `validate_item_admission`, `prepare_item_payouts` |
+| [game_resources.rs](../../crates/iroha_core/src/smartcontracts/isi/game_resources.rs) | | `prepare_admission` |
+
+## What the check covers
+
+* [Types](../../formal/lean/Iroha/Isi/Game/Types.lean) and
+  [State](../../formal/lean/Iroha/Isi/Game/State.lean) select the signature
+  suite by profile. The model requires Stock signatures to have 3,309 bytes
+  and a matching ML-DSA-65 gameplay key. It separates spending authority from
+  gameplay authority, checks invitations and excludes equipment and NFT wagers.
+* [Play](../../formal/lean/Iroha/Isi/Game/Play.lean) requires every original
+  participant to approve the checkpoint. `commitCheckpoint_stock` requires a
+  bounded, nonempty replay, an accepted prefix and no outstanding frontier.
+  The [witnesses](../../formal/lean/Iroha/Isi/Witness/GamePlay.lean) include
+  a six-tick Stock prefix relayed by a nonparticipant. A 64-byte signature or
+  ineligible relayer fails even when the abstract signature verifier returns true.
+* [Settle](../../formal/lean/Iroha/Isi/Game/Settle.lean) proves in
+  `settle_stock` that the relay account satisfies the Stock account predicate,
+  no frontier remains and the replay predicate accepts the full selected session.
+  [Reachability](../../formal/lean/Iroha/Isi/Game/Reachable.lean) and
+  [closed-session](../../formal/lean/Iroha/Isi/Game/Closed.lean) proofs cover
+  accounting and immutability under the model's asset-kernel assumptions.
+
+## Limits and reproduction
+
+The [wire commitments](../../crates/iroha_data_model/src/game/stock.rs),
+account binding, signatures, [race execution](../../crates/iroha_core_privacy/src/execution_proofs/stock.rs)
+and the [shared custody and award functions](../../crates/iroha_data_model/src/game.rs)
+are linked to Lean by reviewed Rust source digests. Lean treats the cryptographic
+checks and Stock execution relation as abstract functions. The model does not
+establish the correctness of the Rust implementation, the simulated physics,
+terminal-tick selection, snapshot recovery, network finality or post-quantum
+security of a deployed chain.
+
+From `formal/lean`, run the following with the [pinned toolchain](../../formal/lean/lean-toolchain).
+
+```sh
+lake build Iroha.Isi.Game.JoinGap Iroha.Isi.Witness.GamePlay
+```
+
+The focused report used [Report.lean](../../formal/lean/tools/Report.lean) with
+its top-level `import Iroha` replaced in a temporary copy by imports of the two
+targets above. Only game entries in the [report](../../formal/lean/report.json)
+and their anchors were regenerated. The [catalog checker](../../scripts/formal/isi_catalog.py)
+checked coverage, allowed axioms, success witnesses and noncircular
+characterizations for the game registrations. For a full catalog check run
+`python3.12 scripts/formal/isi_catalog.py --check` from the repository root.

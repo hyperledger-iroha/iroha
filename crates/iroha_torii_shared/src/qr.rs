@@ -1,21 +1,29 @@
 //! In-tree QR Code encoder used by Torii and CLI visual offline flows.
 //!
-//! The implementation supports normal QR Code symbols in byte mode for
-//! versions 1 through 40 and all four standard error-correction levels.  It is
-//! intentionally narrow: Iroha only needs deterministic byte payload rendering,
-//! so Kanji/alphanumeric segmentation and Micro QR are left out.
+//! A symbol carries one binary, UTF-8 or numeric segment. Account addresses
+//! declare UTF-8 explicitly. Payment requests use numeric mode throughout.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
 )]
+use iroha_data_model::account::commitment::AccountIdBytes;
+use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::{
     error::Error,
     fmt::{self, Write as _},
 };
+
+pub mod payment;
+
 const MIN_VERSION: u8 = 1;
 const MAX_VERSION: u8 = 40;
+// ECI assignment 26 is UTF-8. Account addresses include half-width kana, so
+// readers must not have to guess between Shift JIS and UTF-8.
+const UTF8_ECI: u32 = (0b0111 << 8) | 26;
+const UTF8_ECI_BITS: usize = 12;
 const MODE_BYTE: u32 = 0b0100;
+const MODE_NUMERIC: u32 = 0b0001;
 const QUIET_ZONE_MODULES: u32 = 4;
 const PAD_CODEWORDS: [u8; 2] = [0xEC, 0x11];
 const ECC_CODEWORDS_PER_BLOCK: [[u8; 41]; 4] = [
@@ -130,7 +138,9 @@ impl EcLevel {
 /// Error returned when a QR Code cannot be generated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QrError {
-    /// The input does not fit in a version-40 byte-mode QR Code.
+    /// Numeric mode requires one or more ASCII decimal digits.
+    InvalidDigits,
+    /// The input does not fit in a version-40 QR Code in the requested mode.
     DataTooLong {
         /// Number of input bytes.
         bytes: usize,
@@ -144,6 +154,7 @@ pub enum QrError {
 impl fmt::Display for QrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidDigits => f.write_str("numeric QR requires ASCII digits"),
             Self::DataTooLong { bytes } => {
                 write!(f, "payload of {bytes} bytes does not fit in a QR Code")
             }
@@ -152,6 +163,47 @@ impl fmt::Display for QrError {
     }
 }
 impl Error for QrError {}
+/// The exact response of `GET /v1/explorer/accounts/{account_id}/qr`.
+#[derive(Clone, Debug, Eq, PartialEq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
+pub struct ExplorerAccountQrSnapshot {
+    /// Canonical I105 recipient.
+    pub canonical_id: String,
+    /// The complete text encoded in the symbol.
+    pub literal: String,
+    /// I105 chain discriminant, including zero for dev.
+    pub network_prefix: u16,
+    /// Error correction level M.
+    pub error_correction: String,
+    /// Display height and width in pixels, including the quiet zone.
+    pub modules: u32,
+    /// QR version selected for the UTF-8 payload.
+    pub qr_version: u8,
+    /// Black on white SVG of the exact symbol.
+    pub svg: String,
+}
+
+impl ExplorerAccountQrSnapshot {
+    /// Render one canonical address using the same prefix for the text and metadata.
+    ///
+    /// # Errors
+    /// Returns the underlying QR encoding error if rendering fails.
+    pub fn render(id: &AccountIdBytes, network_prefix: u16) -> Result<Self, QrError> {
+        let literal = id.to_i105(network_prefix);
+        let code = QrCode::utf8(&literal, EcLevel::M)?;
+        let modules = 192;
+        Ok(Self {
+            canonical_id: literal.clone(),
+            literal,
+            network_prefix,
+            error_correction: "M".to_owned(),
+            modules,
+            qr_version: code.version(),
+            svg: code.to_svg(modules, "#000000", "#FFFFFF"),
+        })
+    }
+}
+
 /// Encoded normal QR Code symbol.
 #[derive(Clone, Debug)]
 pub struct QrCode {
@@ -174,8 +226,33 @@ impl QrCode {
     /// Returns [`QrError`] when `data` cannot fit in a supported QR Code version or an internal
     /// QR table invariant is violated.
     pub fn with_error_correction_level(data: &[u8], level: EcLevel) -> Result<Self, QrError> {
-        let version = choose_version(data.len(), level)?;
-        let data_codewords = encode_data_codewords(data, version, level)?;
+        Self::encode(data, level, Segment::Binary, MIN_VERSION)
+    }
+
+    /// Encode text with an explicit UTF-8 ECI segment followed by one byte segment.
+    ///
+    /// # Errors
+    /// Returns an error if the tagged text exceeds the symbol capacity.
+    pub fn utf8(text: &str, level: EcLevel) -> Result<Self, QrError> {
+        Self::encode(text.as_bytes(), level, Segment::Utf8, MIN_VERSION)
+    }
+
+    /// Encode one numeric segment, preserving all leading zeros.
+    ///
+    /// # Errors
+    /// Rejects empty, non-digit or oversized inputs.
+    pub fn numeric(digits: &str, level: EcLevel) -> Result<Self, QrError> {
+        Self::encode(digits.as_bytes(), level, Segment::Numeric, MIN_VERSION)
+    }
+
+    fn encode(
+        data: &[u8],
+        level: EcLevel,
+        segment: Segment,
+        min_version: u8,
+    ) -> Result<Self, QrError> {
+        let version = choose_version(data.len(), level, segment)?.max(min_version);
+        let data_codewords = encode_data_codewords(data, version, level, segment)?;
         let codewords = add_error_correction_and_interleave(&data_codewords, version, level)?;
         let mut base = Self::blank(version);
         base.draw_function_patterns();
@@ -500,23 +577,70 @@ impl QrCode {
         k * 10
     }
 }
-fn choose_version(data_len: usize, level: EcLevel) -> Result<u8, QrError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Segment {
+    Binary,
+    Utf8,
+    Numeric,
+}
+
+impl Segment {
+    const fn count_bits(self, version: u8) -> usize {
+        match (self, version) {
+            (Self::Numeric, 1..=9) => 10,
+            (Self::Numeric, 10..=26) => 12,
+            (Self::Numeric, _) => 14,
+            (_, 1..=9) => 8,
+            _ => 16,
+        }
+    }
+}
+
+fn choose_version(data_len: usize, level: EcLevel, segment: Segment) -> Result<u8, QrError> {
     for version in MIN_VERSION..=MAX_VERSION {
         let capacity_bits = usize::from(num_data_codewords(version, level)) * 8;
-        let required_bits = 4 + char_count_bits(version) + data_len * 8;
-        if required_bits <= capacity_bits {
+        let available = capacity_bits - 4 - segment.count_bits(version);
+        let capacity = match segment {
+            Segment::Binary => available / 8,
+            Segment::Utf8 => (available - UTF8_ECI_BITS) / 8,
+            // Each triple takes ten bits. One or two remaining digits take four or seven.
+            Segment::Numeric => available * 3 / 10,
+        };
+        if data_len <= capacity {
             return Ok(version);
         }
     }
     Err(QrError::DataTooLong { bytes: data_len })
 }
-fn encode_data_codewords(data: &[u8], version: u8, level: EcLevel) -> Result<Vec<u8>, QrError> {
+fn encode_data_codewords(
+    data: &[u8],
+    version: u8,
+    level: EcLevel,
+    segment: Segment,
+) -> Result<Vec<u8>, QrError> {
     let capacity_bits = usize::from(num_data_codewords(version, level)) * 8;
     let mut bits = BitBuffer::default();
-    bits.append_bits(MODE_BYTE, 4);
-    bits.append_bits(data.len() as u32, char_count_bits(version));
-    for &byte in data {
-        bits.append_bits(u32::from(byte), 8);
+    if segment == Segment::Numeric {
+        if data.is_empty() || !data.iter().all(u8::is_ascii_digit) {
+            return Err(QrError::InvalidDigits);
+        }
+        bits.append_bits(MODE_NUMERIC, 4);
+        bits.append_bits(data.len() as u32, segment.count_bits(version));
+        for group in data.chunks(3) {
+            let value = group
+                .iter()
+                .fold(0, |acc, digit| acc * 10 + u32::from(digit - b'0'));
+            bits.append_bits(value, group.len() * 3 + 1);
+        }
+    } else {
+        if segment == Segment::Utf8 {
+            bits.append_bits(UTF8_ECI, UTF8_ECI_BITS);
+        }
+        bits.append_bits(MODE_BYTE, 4);
+        bits.append_bits(data.len() as u32, segment.count_bits(version));
+        for &byte in data {
+            bits.append_bits(u32::from(byte), 8);
+        }
     }
     if bits.len() > capacity_bits {
         return Err(QrError::DataTooLong { bytes: data.len() });
@@ -609,9 +733,6 @@ fn num_raw_data_modules(version: u8) -> usize {
         }
     }
     result
-}
-const fn char_count_bits(version: u8) -> usize {
-    if version <= 9 { 8 } else { 16 }
 }
 #[derive(Default)]
 struct BitBuffer {
@@ -711,6 +832,88 @@ mod tests {
 
     use super::*;
     #[test]
+    fn explorer_account_qr_round_trips_under_each_prefix() {
+        let sample = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sdk/payment_qr_v1.json"
+        ));
+        let fixture: Value = norito::json::from_str(sample).unwrap();
+        let (_, id) = AccountIdBytes::from_i105(fixture["accountId"].as_str().unwrap()).unwrap();
+        for prefix in QR_VECTOR_DISCRIMINANTS {
+            let result = ExplorerAccountQrSnapshot::render(&id, prefix).unwrap();
+            let literal = id.to_i105(prefix);
+            let code = QrCode::utf8(&literal, EcLevel::M).unwrap();
+            assert_eq!(result.network_prefix, prefix);
+            assert_eq!(result.canonical_id, literal);
+            assert_eq!(result.literal, literal);
+            assert_eq!(result.modules, 192);
+            assert_eq!(result.qr_version, code.version());
+            assert_eq!(result.error_correction, "M");
+            assert_eq!(result.svg, code.to_svg(192, "#000000", "#FFFFFF"));
+            let text = norito::json::to_json(&result).unwrap();
+            let decoded: ExplorerAccountQrSnapshot = norito::json::from_str(&text).unwrap();
+            assert_eq!(decoded, result);
+            let extra = text.replacen('{', r#"{"address_format":"i105","#, 1);
+            assert!(norito::json::from_str::<ExplorerAccountQrSnapshot>(&extra).is_err());
+        }
+    }
+
+    #[test]
+    fn text_declares_utf8_and_accounts_for_the_tag_at_capacity() {
+        let encoded = encode_data_codewords("ヰ".as_bytes(), 1, EcLevel::M, Segment::Utf8).unwrap();
+        assert_eq!(&encoded[..6], &[0x71, 0xa4, 3, 0xe3, 0x83, 0xb0]);
+        assert_eq!(
+            QrCode::utf8(&"a".repeat(13), EcLevel::M).unwrap().version(),
+            1
+        );
+        assert_eq!(
+            QrCode::utf8(&"a".repeat(14), EcLevel::M).unwrap().version(),
+            2
+        );
+        assert_eq!(QrCode::new(&[0xff; 14]).unwrap().version(), 1);
+        assert!(QrCode::utf8(&"a".repeat(2331), EcLevel::M).is_err());
+    }
+    #[test]
+    fn numeric_segments_preserve_zeroes_and_choose_the_smallest_version() {
+        for bad in ["", "12 ", "１", "+12"] {
+            assert!(matches!(
+                QrCode::numeric(bad, EcLevel::M),
+                Err(QrError::InvalidDigits)
+            ));
+        }
+        for (digits, expected) in [
+            ("000", &[0x10, 0x0c, 0, 0][..]),
+            ("0123", &[0x10, 0x10, 0x0c, 0x30]),
+            ("01234", &[0x10, 0x14, 0x0c, 0x44]),
+        ] {
+            let words =
+                encode_data_codewords(digits.as_bytes(), 1, EcLevel::M, Segment::Numeric).unwrap();
+            assert_eq!(&words[..4], expected);
+        }
+        assert_eq!(
+            QrCode::numeric(&"0".repeat(34), EcLevel::M)
+                .unwrap()
+                .version(),
+            1
+        );
+        assert_eq!(
+            QrCode::numeric(&"0".repeat(35), EcLevel::M)
+                .unwrap()
+                .version(),
+            2
+        );
+        for (version, count) in [(9, 10), (10, 12), (26, 12), (27, 14)] {
+            assert_eq!(Segment::Numeric.count_bits(version), count);
+        }
+        assert_eq!(
+            choose_version(7089, EcLevel::L, Segment::Numeric).unwrap(),
+            40
+        );
+        assert!(choose_version(7090, EcLevel::L, Segment::Numeric).is_err());
+        assert!(choose_version(usize::MAX, EcLevel::M, Segment::Binary).is_err());
+    }
+
+    #[test]
     fn encodes_basic_payload() {
         let code = QrCode::new(b"iroha").expect("qr");
         assert_eq!(code.version(), 1);
@@ -749,7 +952,7 @@ mod tests {
 
     /// The symbol's rows from the top, each packed most significant bit first and padded with
     /// zero bits to whole bytes.
-    fn module_rows(code: &QrCode) -> Vec<Value> {
+    pub(super) fn module_rows(code: &QrCode) -> Vec<Value> {
         (0..code.width())
             .map(|y| {
                 let mut row = vec![0u8; code.width().div_ceil(8)];
@@ -838,8 +1041,8 @@ mod tests {
                     );
                 }
                 let literal = literal.as_str();
-                let code = QrCode::with_error_correction_level(literal.as_bytes(), EcLevel::M)
-                    .expect("an I105 literal fits a QR symbol");
+                let code =
+                    QrCode::utf8(literal, EcLevel::M).expect("an I105 literal fits a QR symbol");
                 assert_eq!(
                     u64::from(code.version()),
                     expected_version,
@@ -919,7 +1122,7 @@ mod tests {
     #[test]
     fn account_id_literals_stay_within_version_ten() {
         for (utf8_bytes, version) in [(69, 5), (126, 8), (128, 8), (199, 10), (202, 10)] {
-            let code = QrCode::new(&vec![b'1'; utf8_bytes]).expect("qr");
+            let code = QrCode::utf8(&"1".repeat(utf8_bytes), EcLevel::M).expect("qr");
             assert_eq!(code.version(), version, "{utf8_bytes} bytes");
         }
     }

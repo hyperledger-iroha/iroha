@@ -769,3 +769,201 @@ fn a_waiting_round_cannot_be_recovered_as_never_started() {
 
 #[path = "round_continuation_tests.rs"]
 mod round_continuation_tests;
+
+#[test]
+fn explicit_retry_signs_once_per_call_from_fresh_unsigned_and_presign_journals_until_cap() {
+    use super::contract::MAX_TRANSACTION_IDENTITIES_PER_STEP_V1;
+    for initial_phase in 0..=2 {
+        let world = world();
+        let storage = Arc::new(MemoryWorkflowStorage::new());
+        let plan = plan(vec![
+            StepDescriptorV1::transaction("register", fixture_digest("intent:register"))
+                .with_max_transaction_identities(MAX_TRANSACTION_IDENTITIES_PER_STEP_V1),
+        ]);
+        let handle = engine(&world, storage.clone())
+            .workflow(plan.clone())
+            .unwrap();
+        if initial_phase > 0 {
+            let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1).unwrap();
+            journal.sequence = 1;
+            journal
+                .apply_transaction(0, TransactionInputV1::OpenAttempt)
+                .unwrap();
+            journal
+                .apply_transaction(0, TransactionInputV1::BuildStarted)
+                .unwrap();
+            if initial_phase == 2 {
+                journal
+                    .apply_transaction(
+                        0,
+                        TransactionInputV1::PayloadBuilt {
+                            payload: FakeWorkflowWorld::payload("0#1+0"),
+                        },
+                    )
+                    .unwrap();
+            }
+            storage
+                .compare_and_store(&handle.id(), None, &journal.encode_record().unwrap())
+                .unwrap();
+        }
+        let driver = CustodyDriver {
+            secret_share: Vec::new(),
+            custody: Mutex::new(Vec::new()),
+        };
+        let mut retry = options();
+        retry.retry_rejected_step = true;
+        for ordinal in 1..=MAX_TRANSACTION_IDENTITIES_PER_STEP_V1 {
+            // Each fresh handle loads the same bounded plan and original journal.
+            let handle = engine(&world, storage.clone())
+                .workflow(plan.clone())
+                .unwrap();
+            let detail = format!("original rejection of identity {ordinal}");
+            world.script(
+                vec![FakeSign::Ok],
+                vec![FakeDispatch::Outcome(DispatchOutcome::Accepted)],
+                vec![FakeStatus::Outcome(CommittedOutcome::Rejected {
+                    detail: detail.clone(),
+                })],
+            );
+            let error = run_until_interrupted(&world, handle.run(&driver, &retry))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code, WorkflowErrorCode::Rejected);
+            assert_eq!(error.detail, detail);
+            assert_eq!(
+                world.take_trace(),
+                [
+                    format!("sign:0#{ordinal}+0"),
+                    format!("dispatch:0#{ordinal}+0"),
+                    format!("status:0#{ordinal}+0")
+                ],
+                "one call cannot cascade into another paid identity, including after resumed unsigned work"
+            );
+            assert_eq!(world.unconsumed(), 0);
+            let journal = handle.journal_snapshot().unwrap().unwrap();
+            let operation = journal.steps[0].transaction.as_ref().unwrap();
+            assert_eq!(operation.attempts.len(), usize::from(ordinal));
+            assert!(
+                operation
+                    .attempts
+                    .iter()
+                    .all(|attempt| attempt.identity.is_some() && attempt.evidence.is_some())
+            );
+            assert_eq!(
+                error.transaction.as_deref().copied(),
+                operation.current_identity()
+            );
+            assert_eq!(
+                journal.status,
+                if ordinal == MAX_TRANSACTION_IDENTITIES_PER_STEP_V1 {
+                    WorkflowStatusV1::Failed
+                } else {
+                    WorkflowStatusV1::InProgress
+                }
+            );
+            assert!(
+                run_until_interrupted(&world, handle.run(&driver, &options()))
+                    .unwrap()
+                    .is_err(),
+                "default options cannot replace a closed identity"
+            );
+            assert!(world.take_trace().is_empty());
+            run_until_interrupted(&world, handle.recover(Some(&driver), &retry))
+                .unwrap()
+                .unwrap();
+            assert!(
+                world.take_trace().is_empty(),
+                "recovery never signs even with retry requested"
+            );
+        }
+        let handle = engine(&world, storage).workflow(plan).unwrap();
+        let error = run_until_interrupted(&world, handle.run(&driver, &retry))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, WorkflowErrorCode::Rejected);
+        assert_eq!(
+            handle.journal_snapshot().unwrap().unwrap().steps[0]
+                .transaction
+                .as_ref()
+                .unwrap()
+                .attempts
+                .len(),
+            usize::from(MAX_TRANSACTION_IDENTITIES_PER_STEP_V1)
+        );
+        assert!(
+            world.take_trace().is_empty(),
+            "a fresh explicit call cannot reopen exhausted capacity"
+        );
+    }
+}
+
+#[test]
+fn retained_signed_identity_may_authorize_one_replacement_but_not_a_cascade() {
+    let world = world();
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let plan = plan(vec![
+        StepDescriptorV1::transaction("register", fixture_digest("intent:register"))
+            .with_max_transaction_identities(
+                super::contract::MAX_TRANSACTION_IDENTITIES_PER_STEP_V1,
+            ),
+    ]);
+    let driver = CustodyDriver {
+        secret_share: Vec::new(),
+        custody: Mutex::new(Vec::new()),
+    };
+    let handle = engine(&world, storage.clone())
+        .workflow(plan.clone())
+        .unwrap();
+    world.script(
+        vec![FakeSign::Ok],
+        vec![FakeDispatch::Outcome(DispatchOutcome::Accepted)],
+        vec![FakeStatus::Outcome(CommittedOutcome::ObservedNotFinal)],
+    );
+    assert!(
+        run_until_interrupted(&world, handle.run(&driver, &options()))
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        world.take_trace(),
+        ["sign:0#1+0", "dispatch:0#1+0", "status:0#1+0"]
+    );
+    let handle = engine(&world, storage).workflow(plan).unwrap();
+    world.script(
+        vec![FakeSign::Ok],
+        vec![FakeDispatch::Outcome(DispatchOutcome::Accepted)],
+        vec![
+            FakeStatus::Outcome(CommittedOutcome::Rejected {
+                detail: "original closed".into(),
+            }),
+            FakeStatus::Outcome(CommittedOutcome::Rejected {
+                detail: "replacement closed".into(),
+            }),
+        ],
+    );
+    let mut retry = options();
+    retry.retry_rejected_step = true;
+    let error = run_until_interrupted(&world, handle.run(&driver, &retry))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.detail, "replacement closed");
+    assert_eq!(
+        world.take_trace(),
+        [
+            "status:0#1+0",
+            "sign:0#2+0",
+            "dispatch:0#2+0",
+            "status:0#2+0"
+        ]
+    );
+    assert_eq!(
+        handle.journal_snapshot().unwrap().unwrap().steps[0]
+            .transaction
+            .as_ref()
+            .unwrap()
+            .attempts
+            .len(),
+        2
+    );
+    assert_eq!(world.unconsumed(), 0);
+}

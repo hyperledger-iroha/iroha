@@ -48,6 +48,31 @@ fn ordered_transfer(seed: u8, count: usize) -> TransactionEntrypoint {
 }
 
 #[test]
+fn transfer_intent_hash_matches_independent_projection_in_every_layout() {
+    for layout in [
+        norito::core::WireLayout::Dense,
+        norito::core::WireLayout::Fixed,
+        norito::core::WireLayout::Compact,
+    ] {
+        let _layout = norito::core::WireLayoutGuard::enter(layout);
+        for count in [1, 2, 24] {
+            let TransactionEntrypoint::External(tx) = ordered_transfer(66, count) else {
+                unreachable!()
+            };
+            // Independent side uses the ordinary streaming projection under
+            // a decode scope, with a separate, still cold transaction.
+            let reference = tx.clone();
+            let expected = norito::core::with_decode_limits_scope(
+                norito::canonical_decode_limits(65536),
+                || reference.try_hash_as_entrypoint().unwrap(),
+            );
+            assert_eq!(tx.try_hash_as_entrypoint().unwrap(), expected);
+            assert_eq!(norito::core::effective_layout(), layout);
+        }
+    }
+}
+
+#[test]
 fn axt_ordered_transaction_slice_matches_each_exact_transfer_wire_and_cap() {
     let first = ordered_transfer(68, 1);
     let entries = [first.clone(), ordered_transfer(69, 2), first];

@@ -115,6 +115,7 @@ import {
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 import { createNoritoStakingCodecs } from "./noritoStakingCodecs.js";
 import { createNoritoNftMarketCodecs, NFT_MARKET_INSTRUCTION_NAMES_V1, NFT_MARKET_INSTRUCTION_WIRE_IDS_V1 } from "./noritoNftMarketCodecs.js";
+import { accountIdBytes } from "./accountId.js";
 import {createNoritoGameCodecs} from './noritoGameCodecs.js';
 import { GAME_INSTRUCTION_NAMES_V1, GAME_INSTRUCTION_WIRE_IDS_V1, gameValueMaximumBytesV1 } from './noritoGameRegistry.js';
 import {createNoritoGameInstructionCodecs} from './noritoGameInstructionCodecs.js';
@@ -2013,7 +2014,7 @@ function validatePrivacyExact12FixtureRowBindingsCompactV1(
 
   }
 
-  validatePrivacyExact12SignedTransactionV1(row, context);
+  validatePrivacyExact12SignedTransactionV1(row, unsignedFields.authority, context);
 
   const transactionHashPreimage = Buffer.concat([
     u32ToLittleEndianBuffer(0),
@@ -2108,7 +2109,7 @@ const PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1 = Object.freeze([
   "authority_witness",
 ]);
 
-function validatePrivacyExact12SignedTransactionV1(row, context) {
+function validatePrivacyExact12SignedTransactionV1(row, authority, context) {
   const signed = row.signedTransactionVersionedNorito;
   if (signed[0] !== 1) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must use version 1`);
@@ -2141,18 +2142,22 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
   if (multisig !== null) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must not carry multisig signatures`);
   }
-  validatePrivacyExact12AuthorityWitnessV1(fields.authority_witness, row, context);
+  validatePrivacyExact12AuthorityWitnessV1(fields.authority_witness, authority, context);
 }
 
 // The fourth field (specs/account_id_commitment.md section 5.2): a single-key
 // witness that passes step W3 and binds the unsigned payload's authority (W4).
-function validatePrivacyExact12AuthorityWitnessV1(witnessBytes, row, context) {
+function validatePrivacyExact12AuthorityWitnessV1(witnessBytes, authority, context) {
   const witnessContext = `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}authority_witness`;
   let witness;
   try {
     witness = decodeAuthorityWitness(witnessBytes, { context: witnessContext });
     if (witness.kind !== "single") {
       rejectType(`${witnessContext} must be a single-key witness`);
+    }
+    // Rust's exact12_signing_key_pair_v1 uses Ed25519 for every fixture row.
+    if (witness.algorithm !== "ed25519") {
+      rejectType(`${witnessContext} must use Ed25519`);
     }
     checkAuthorityWitnessStructure(witness);
   } catch (error) {
@@ -2161,14 +2166,10 @@ function validatePrivacyExact12AuthorityWitnessV1(witnessBytes, row, context) {
     }
     throw error;
   }
-  const unsignedFields = decodePrivacyExact12TransactionPayloadV1(
-    row.unsignedTransactionPayloadNorito,
-    `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO}payload`,
-  );
   const witnessAccount = withNoritoCompactLengths(() =>
     encodeSingleKeyAccountIdValue(curveIdFromAlgorithm(witness.algorithm), witness.publicKey, witnessContext),
   );
-  if (!witnessAccount.equals(unsignedFields.authority)) {
+  if (!witnessAccount.equals(authority)) {
     rejectType(`${witnessContext} does not bind the transaction authority`);
   }
 }
@@ -3372,6 +3373,83 @@ const gamePrimitivesV1 = {
 };
 const instructionGameCodecsV1 = /* @__PURE__ */ createNoritoGameInstructionCodecs(gamePrimitivesV1);
 const gameCodecsV1 = /* @__PURE__ */ createNoritoGameCodecs(gamePrimitivesV1);
+
+// A signer checks the independently inspected destination literal and bytes.
+// Hashing a previously signed transaction checks only the canonical binary ID,
+// without rendering a new I105 literal or creating a signing capability.
+const SIGNED_GAME_ID_BYTES = Symbol("signed game account bytes");
+function gameArchiveCodecs(name, destination) {
+  if (name !== "ClaimGamePayoutV1" || destination === undefined) return instructionGameCodecsV1;
+  const binary = destination === SIGNED_GAME_ID_BYTES;
+  return createNoritoGameInstructionCodecs({
+    ...gamePrimitivesV1,
+    encodeAccountIdValue(value) {
+      if (!binary && value !== destination.literal) throw new TypeError("unexpected game payout destination");
+      return encodeByteVecValue(accountIdBytes(binary ? value : destination.canonical));
+    },
+    decodeAccountIdValue(payload, context) {
+      const id = Buffer.from(accountIdBytes(decodeByteVecValue(payload, context)));
+      if (binary) return id;
+      if (!id.equals(destination.canonical)) throw new TypeError("game payout destination differs from inspection");
+      return destination.literal;
+    },
+  });
+}
+
+/** @internal Structural validation for an already signed transaction. */
+export function validateSignedGameArchiveV1(bytes) {
+  decodeGameInstructionArchiveV1(bytes, SIGNED_GAME_ID_BYTES);
+}
+
+// This is the closed, typed game catalog. Generic instruction JSON and I105
+// parsing stay with the host. A current-layout InstructionBox carries one
+// fixed-u64 frame field inside its compact outer record.
+export function encodeGameInstructionArchiveV1(instruction, destination) {
+  if (!instruction || typeof instruction !== "object" ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(instruction))) {
+    throw new TypeError("game instruction must be a plain record");
+  }
+  const keys = Reflect.ownKeys(instruction);
+  const name = keys[0];
+  const index = GAME_INSTRUCTION_NAMES_V1.indexOf(name);
+  if (keys.length !== 1 || index < 0) throw new TypeError("expected one known native game instruction");
+  const descriptor = Object.getOwnPropertyDescriptor(instruction, name);
+  if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value")) {
+    throw new TypeError("game instruction requires a data field");
+  }
+  const wireId = GAME_INSTRUCTION_WIRE_IDS_V1[index];
+  return withNoritoCompactLengths(() => {
+    const payload = gameArchiveCodecs(name, destination).encode(name, descriptor.value);
+    const frame = frameNoritoPayload(payload, schemaHashForTypeName(INNER_TYPE_NAME_BY_WIRE_ID[wireId]), COMPACT_LEN_FLAG);
+    return encodeStructValue([
+      [encodeNoritoStringValue(wireId)],
+      [withNoritoLengthFlags(0, () => encodeNoritoField(frame))],
+    ]);
+  });
+}
+
+/** @internal Admit a single current-layout game instruction with its declared native schema. */
+export function decodeGameInstructionArchiveV1(value, destination) {
+  const bytes = toBuffer(value);
+  return withNoritoCompactLengths(() => {
+    const fields = decodeStructFields(bytes, "game instruction", ["wireId", "container"]);
+    const wireId = decodeStringValue(fields.wireId, "game instruction wire ID");
+    const name = GAME_INSTRUCTION_NAMES_V1[GAME_INSTRUCTION_WIRE_IDS_V1.indexOf(wireId)];
+    if (name === undefined) throw new TypeError("unknown game instruction wire ID");
+    const { frame } = withNoritoLengthFlags(0, () =>
+      decodeStructFields(fields.container, "game instruction frame", ["frame"]));
+    const decoded = validateNoritoFrame(frame, {
+      context: name, expectedLayout: "current", expectedTypeName: INNER_TYPE_NAME_BY_WIRE_ID[wireId],
+      expectedPaddingLength: 0, requireNonEmptyPayload: true,
+    });
+    if (decoded.flags !== COMPACT_LEN_FLAG) throw new TypeError("game instruction must use compact fields");
+    const instruction = { [name]: gameArchiveCodecs(name, destination).decode(name, decoded.payload) };
+    if (!encodeGameInstructionArchiveV1(instruction, destination).equals(bytes)) {
+      throw new TypeError("game instruction is not byte-canonical");
+    }
+    return instruction;
+  });
+}
 
 /** Encode one exact native game or compiled adapter value with the consensus bare compact layout. */
 export function noritoEncodeGameValueV1(name, value) {

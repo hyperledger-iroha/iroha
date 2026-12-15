@@ -1003,6 +1003,22 @@ include a positive gas bound in the intent.
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.
 
+### Asset transfer batches
+
+Use `TransferWirePayloadEncoder.encodeAssetTransferBatch(mode, entries)` for
+one `iroha.transfer_batch` instruction. Each `BatchLeg` takes a unique unpadded
+leg ID, source and destination I105 accounts, a Base58 asset definition ID
+and a positive canonical quantity. A scoped balance literal cannot stand in
+for a definition ID. Use a single asset transfer to specify a balance scope.
+
+`BatchMode.ATOMIC` rolls back every leg on failure. With
+`BatchMode.INDEPENDENT`, a leg can fail while others settle. Both modes
+preserve the order and receipt IDs. Governed SBD payment batches require
+atomic settlement. Decode the frame with
+`decodeAssetTransferBatchPayload(bytes, chainDiscriminant)`. Detached
+transaction review uses the same mode and leg types. Check execution receipts
+before treating any leg as settled.
+
 ### Atomic mixed executable batches
 
 Use `Executable.batchBuilder()` when one transaction must interleave native
@@ -1103,6 +1119,72 @@ the first history page in `AccountHistoryStreamListener.onOpen` and
 deduplicating by row id is gap-free. `accountHistorySubscription(...)` returns a
 reconnecting `ToriiEventStreamSubscription.Builder` that calls `onOpen` for
 every connection.
+
+### Payment requests by QR
+
+For account sharing, encode the complete I105 address as UTF-8. For an unsigned
+payment request, use `org.hyperledger.iroha.sdk.client.PaymentQrV1` in
+`core-jvm`. Pass the returned ASCII digits directly to the QR library in
+numeric mode at error correction level M. Keep a four-module quiet zone.
+Use the smallest version that fits starting at version 10. See the
+[payment QR format](../specs/payment_qr.md).
+
+```kotlin
+val digits = PaymentQrV1.encode(
+    networkId, chainDiscriminant, recipientI105,
+    amount = "12.5", assetDefinitionId = tokenDefinition, description = "Coffee",
+)
+val request = PaymentQrV1.decode(scannedDigits, networkId, chainDiscriminant)
+```
+
+Supply both network settings from the wallet configuration. An amount must
+be a positive canonical decimal string and requires a Base58 asset definition.
+Descriptions accept up to 128 UTF-8 bytes. The complete frame is capped at
+512 bytes. The checksum detects accidental edits. Before signing, check the
+asset precision and show the network, recipient, asset, amount and fees to the
+payer for approval. Decoding alone never signs or submits a payment.
+
+### Native payment workflow
+
+Kotlin and Java consumers use `NativePaymentSession` with the same-source
+ABI-34 JNI bridge and a caller-supplied executor for blocking waits. Supply
+independently pinned signed genesis, a runtime software signing key and a separate
+32-byte finality key. Keep that finality key outside configuration and journals.
+Recovery requires the same key, journal and checkpoint directories, intent and
+fee terms. Callers retain responsibility for their own secret copies.
+
+```kotlin
+NativePaymentSession.open(
+    config, genesis, trustedPinsJson, signingKey, bearerToken, checkpointKey, executor,
+).use { session ->
+    session.payment(intentJson, feeJson).use { payment ->
+        payment.submit(NativePaymentRunOptions()).get().use { outcome ->
+            outcome.receipt()?.use { receipt ->
+                inbox.credit(receipt, customer, destinationAsset)
+            }
+        }
+    }
+}
+```
+
+Pass the complete SettleAtomic intent and fee policy as Norito JSON bytes.
+Use try-with-resources in Java. Cancelling the future signals observation and
+leaves accepted work with the executor until native teardown. `resume` keeps
+the existing transaction identity and `recover` only observes it. Only `submit`
+with `retryRejectedStep` can authorize a replacement after authenticated rejection.
+Each submit can sign at most one new transaction. The payment retains up to
+eight transaction identities including the original.
+The allocation budget covers bridge input snapshots and retained output bytes.
+The in-memory verifier window is independent of the three encrypted checkpoints
+for each payment.
+
+`NativePaymentReceiver` verifies consecutive proofs and execution evidence
+against independent pins and expected terms. `NativePaymentInbox` accepts only
+an opaque verified receipt for credit. Deliver `pendingNotification` before
+calling `acknowledge`. For a full return, pass the original receipt, an unsigned
+decimal expiry and explicit fees to `session.fullReturn`. Obtain the verified
+link through `outcome.linkedReturn()` or `NativePaymentVerifiedReturn.verify`.
+The original settlement remains successful.
 
 ### Native privacy bridge
 
@@ -1220,6 +1302,16 @@ and decodes dense payloads. `TransactionBuilder` signs the hash of the bytes tha
 adapter produced, so a dense payload is signed over its dense hash.
 `SignedTransactionEncoder.encode(transaction, layout)` and `decode(bytes, layout)`
 carry the bare signed transaction. Bytes of one layout are refused by the other.
+
+The builder checks the signing algorithm and public key against the payload authority
+before requesting a signature. Both layouts require the exact
+[authority witness](../specs/account_id_commitment.md#52-transactions) as field four.
+The payload carries a 50-byte account commitment. Before emitting an envelope,
+the encoder checks that the supplied witness builds that account. Decoding checks
+the record structure, strictly increasing multisig member indexes and agreement
+between the first bundle signature and the primary signature. The decoded witness
+is untrusted until `AuthorityWitness.binds` succeeds. The ledger verifies signatures
+and enforces the threshold. The transaction identifier covers the external payload alone.
 
 Instructions keep one typed form in both layouts: the framed `WirePayload` that
 the typed builders produce. A dense envelope carries the instruction's bare dense

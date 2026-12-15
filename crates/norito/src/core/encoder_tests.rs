@@ -1091,6 +1091,44 @@ fn immutable_stream_keeps_exact_bounds_and_original_metered_charges() {
 }
 
 #[test]
+fn recorded_prefixes_retain_exact_offsets_and_reject_changed_children() {
+    struct Outer<T>(T);
+    impl<T: SerializePayload> SerializePayload for Outer<T> {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(dst, &self.0)
+        }
+    }
+    for layout in [WireLayout::Compact, WireLayout::Dense, WireLayout::Fixed] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for n in [0, 1, 127, 128, 129, 2016, 2048] {
+            let value = Outer(Outer(Bytes(&[0x81; 2048][..n])));
+            let mut expected = Vec::new();
+            serialize_to_buffer(&value, &mut expected).unwrap();
+            let mut actual = Vec::new();
+            Encoder::new(&mut actual)
+                .write_immutable_payload(&value)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    // The outer length stays the same even though both prefix widths change.
+    struct Swap(Cell<bool>);
+    impl SerializePayload for Swap {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            let n = if self.0.replace(true) { 127 } else { 128 };
+            write_len_prefixed(dst, &Bytes(&[1; 128][..n]))?;
+            write_len_prefixed(dst, &Bytes(&[2; 128][..255 - n]))
+        }
+    }
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let mut out = Vec::new();
+    assert!(matches!(
+        Encoder::new(&mut out).write_immutable_payload(&Outer(Swap(Cell::new(false)))),
+        Err(Error::LengthMismatch)
+    ));
+}
+
+#[test]
 fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
     struct FieldRows(Vec<Vec<u8>>);
     impl SerializePayload for FieldRows {
@@ -1173,7 +1211,29 @@ fn scratch_rejects_suppressed_overflow_and_propagates_codec_errors() {
 }
 
 #[test]
+fn unmetered_root_copy_keeps_exact_capacity_and_allocation_charges() {
+    assert!(unmetered_encode_root());
+    {
+        let _depth = EncodeValueDepthGuard::enter().unwrap();
+        assert!(!unmetered_encode_root());
+    }
+    for bytes in [&[][..], &[5, 6, 7][..], &[0xaa; 141][..]] {
+        let copy = copy_encoded_bytes(bytes).unwrap();
+        assert_eq!(copy, bytes);
+        assert_eq!(copy.capacity(), bytes.len());
+    }
+    with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 3, 64), || {
+        assert!(!unmetered_encode_root());
+        assert_eq!(copy_encoded_bytes(&[1, 2, 3]).unwrap(), [1, 2, 3]);
+        assert!(copy_encoded_bytes(&[4]).is_err());
+    });
+    assert!(unmetered_encode_root());
+}
+
+#[test]
 fn scratch_declines_metered_work_before_touching_the_source_or_destination() {
+    #[derive(crate::NoritoSchema)]
+    #[norito_schema(name = "norito::tests::Unvisited")]
     struct Unvisited;
     impl SerializePayload for Unvisited {
         fn serialize(&self, _: &mut Encoder<'_>) -> Result<(), Error> {
@@ -1181,12 +1241,19 @@ fn scratch_declines_metered_work_before_touching_the_source_or_destination() {
         }
     }
     let attempt = || {
+        assert!(!unmetered_encode_root());
         let mut bytes = [0xaa; 4];
         assert_eq!(
             crate::codec::encode_adaptive_into_scratch(&Unvisited, &mut bytes).unwrap(),
             None
         );
         assert_eq!(bytes, [0xaa; 4]);
+        let mut frame = [0xee; 128];
+        assert_eq!(
+            try_canonical_frame_into_scratch(&Unvisited, &mut frame).unwrap(),
+            None
+        );
+        assert_eq!(frame, [0xee; 128]);
     };
     with_decode_limits_scope(crate::canonical_decode_limits(1024), attempt);
     let mut budget = EncodeWorkBudget::new(1024, 1024);
@@ -1206,4 +1273,298 @@ fn scratch_declines_metered_work_before_touching_the_source_or_destination() {
     .unwrap();
     assert_eq!(budget.remaining_byte_visits(), 1024);
     assert_eq!(budget.remaining_operations(), 1024);
+}
+
+#[test]
+fn canonical_frame_scratch_preserves_header_padding_and_compact_usage() {
+    fn check<T: NoritoSerialize>(value: &T) {
+        let expected = crate::encode_canonical(value).unwrap();
+        let mut bytes = vec![0xa5; expected.len() + 1];
+        for cap in [
+            0,
+            Header::SIZE - 1,
+            expected.len() - 1,
+            expected.len(),
+            expected.len() + 1,
+        ] {
+            bytes.fill(0xa5);
+            let result = try_canonical_frame_into_scratch(value, &mut bytes[..cap]).unwrap();
+            assert_eq!(result, (cap >= expected.len()).then_some(expected.len()));
+            if let Some(n) = result {
+                assert_eq!(&bytes[..n], expected);
+                assert_eq!(bytes[n], 0xa5);
+            }
+        }
+    }
+    let _layout = WireLayoutGuard::enter(WireLayout::Dense);
+    let _context = EncodeContextGuard::enter();
+    check(&0u8);
+    check(&u128::MAX);
+    check(&vec![vec![0x5fu8; 127], vec![1; 128], vec![42; 2048]]);
+    assert_eq!(effective_layout(), WireLayout::Dense);
+    assert!(!compact_len_used());
+}
+
+#[test]
+fn immutable_stream_stages_unrecorded_siblings_and_retries_large_values() {
+    struct Item<'a>(&'a Cell<usize>, &'a [u8]);
+    impl SerializePayload for Item<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            self.0.set(self.0.get() + 1);
+            writer.write_all(self.1)?;
+            Ok(())
+        }
+    }
+    struct Branch<'a>(&'a Cell<usize>);
+    impl SerializePayload for Branch<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            for _ in 0..128 {
+                write_len_prefixed(writer, &Bytes(&[0; 32]))?;
+            }
+            write_fixed_len_prefixed(writer, &Item(self.0, &[0xa1; 2048]))?;
+            write_len_prefixed(writer, &Item(self.0, &[0xb2; 128]))?;
+            write_len_prefixed(writer, &Bytes(&[0xc3; 2049]))?;
+            write_len_prefixed(writer, &Bytes(&[0xd4; 13]))
+        }
+    }
+    struct Root<'a>(Branch<'a>);
+    impl SerializePayload for Root<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(writer, &self.0)
+        }
+    }
+    for layout in [WireLayout::Compact, WireLayout::Dense, WireLayout::Fixed] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let visits = Cell::new(0);
+        let value = Root(Branch(&visits));
+        let mut expected = vec![];
+        serialize_to_buffer(&value, &mut expected).unwrap();
+        visits.set(0);
+        let mut actual = vec![];
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&value)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            visits.get(),
+            4,
+            "measure each in the ancestor and then stage it once"
+        );
+    }
+}
+
+#[test]
+fn repeated_immutable_stream_reuses_only_its_own_complete_measurements() {
+    struct Visits<'a>(&'a Cell<usize>, &'a Cell<usize>);
+    impl SerializePayload for Visits<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            self.0.set(self.0.get() + 1);
+            writer.write_all(&[7; 2050][..self.1.get()])?;
+            Ok(())
+        }
+    }
+    let visits = Cell::new(0);
+    let len = Cell::new(2049);
+    let value = vec![Visits(&visits, &len)];
+    let pair = RepeatedImmutablePayload::new(&value);
+    let run = || {
+        visits.set(0);
+        let mut out = Vec::new();
+        pair.serialize(&mut Encoder::new(&mut out))?;
+        Ok::<_, Error>((out, visits.get()))
+    };
+    let (first, count) = run().unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(run().unwrap(), (first.clone(), 1));
+    assert_eq!(run().unwrap(), (first.clone(), 2));
+    // The retained length cannot authorize even one extra byte. A failed
+    // replay consumes the plan so a later stream measures a fresh value.
+    len.set(2050);
+    assert!(matches!(run(), Err(Error::LengthMismatch)));
+    assert_eq!(run().unwrap().1, 2);
+    {
+        let _layout = WireLayoutGuard::enter(WireLayout::Fixed);
+        assert_eq!(run().unwrap().1, 2);
+    }
+    len.set(2049);
+    assert_eq!(run().unwrap(), (first.clone(), 2));
+    let limits = DecodeLimits::new(10, 10, 10, 10, 10);
+    assert_eq!(
+        with_decode_limits_scope(limits, run).unwrap(),
+        (first.clone(), 2)
+    );
+    assert_eq!(run().unwrap(), (first, 2));
+}
+
+#[test]
+fn repeated_immutable_stream_checks_nested_and_spilled_lengths() {
+    // The large outer vec, the nested vecs and their large rows exceed both
+    // the 16 saved stream lengths and the ordinary 128 preorder slots.
+    let row = vec![vec![3_u8; 3]; 132];
+    let mut rows = vec![row; 20];
+    for child in &mut rows {
+        child.push(vec![1; 2048]);
+        child.push(vec![2; 2049]);
+    }
+    for layout in [WireLayout::Compact, WireLayout::Dense, WireLayout::Fixed] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let mut expected = Vec::new();
+        rows.serialize(&mut Encoder::new(&mut expected)).unwrap();
+        let pair = RepeatedImmutablePayload::new(&rows);
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            pair.serialize(&mut Encoder::new(&mut actual)).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn repeated_immutable_stream_declines_a_warm_plan_under_bounded_work() {
+    let rows = vec![vec![9u8; 4096]; 2];
+    let pair = RepeatedImmutablePayload::new(&rows);
+    pair.serialize(&mut Encoder::new(&mut std::io::sink()))
+        .unwrap();
+    let run = |value: &dyn SerializePayload| {
+        let mut budget = EncodeWorkBudget::new(1_000_000, 1_000_000);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 1_000_000,
+            max_byte_visits: 1_000_000,
+            max_operations: 1_000_000,
+            max_depth: 128,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                value.serialize(&mut Encoder::new(&mut std::io::sink()))
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    assert_eq!(run(&pair), run(&rows));
+}
+
+#[test]
+fn counted_array_children_match_backpatched_bytes_and_retain_limits() {
+    struct ArrayField<const N: usize>;
+    impl<const N: usize> SerializePayload for ArrayField<N> {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            dst.write_array(&[23_u8; N])?;
+            Ok(())
+        }
+    }
+    struct Fields;
+    impl SerializePayload for Fields {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(dst, &ArrayField::<0>)?;
+            write_len_prefixed(dst, &ArrayField::<127>)?;
+            write_len_prefixed(dst, &ArrayField::<128>)?;
+            write_fixed_len_prefixed(dst, &ArrayField::<8>)
+        }
+    }
+    for layout in [WireLayout::Compact, WireLayout::Fixed, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut bytes = Vec::new();
+        Fields
+            .serialize(&mut Encoder::for_buffer(&mut bytes))
+            .unwrap();
+        let size = bytes.len();
+        assert_eq!(encoded_payload_len(&Fields).unwrap(), size);
+        assert_eq!(encoded_payload_len_bounded(&Fields, size).unwrap(), size);
+        assert!(matches!(
+            encoded_payload_len_bounded(&Fields, size - 1),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other
+        ));
+        assert!(matches!(
+            encoded_payload_len_bounded(&ArrayField::<128>, 127),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other
+        ));
+        assert_eq!(encoded_payload_len(&Fields).unwrap(), size);
+    }
+    let measure = |value: &dyn SerializePayload| {
+        let mut budget = EncodeWorkBudget::new(256, 16);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 256,
+            max_byte_visits: 256,
+            max_operations: 16,
+            max_depth: 8,
+        };
+        let len = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || encoded_payload_len(value))
+        })
+        .unwrap()
+        .unwrap();
+        (
+            len,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    assert_eq!(measure(&ArrayField::<0>), measure(&Bytes(&[])));
+    assert_eq!(measure(&ArrayField::<128>), measure(&Bytes(&[23; 128])));
+    let mut counter = LengthCountingWriter::default();
+    counter.len = usize::MAX;
+    let mut dst = Encoder::for_counting(&mut counter);
+    assert!(dst.write_array(&[1]).is_err());
+    assert!(dst.write_array(&[]).is_err());
+    assert!(matches!(counter.finish(), Err(Error::LengthMismatch)));
+}
+
+#[test]
+fn framing_keeps_layout_and_live_compact_marker_across_nested_passes() {
+    struct Nested;
+    impl SerializePayload for Nested {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            let prior = compact_len_used();
+            {
+                let _inner = EncodeContextGuard::enter();
+                let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+                let mut buf = Vec::new();
+                write_len_prefixed(&mut Encoder::for_buffer(&mut buf), &7u8)?;
+                assert_eq!(buf, [1, 7]);
+                assert!(compact_len_used());
+            }
+            assert_eq!(prior, compact_len_used());
+            dst.write_all(&[12; 128])?;
+            Ok(())
+        }
+    }
+    for layout in [WireLayout::Compact, WireLayout::Fixed, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let compact = compact_len_enabled_for_flags(layout.code());
+        let mut expected = if compact {
+            vec![0x80, 1]
+        } else {
+            128u64.to_le_bytes().to_vec()
+        };
+        expected.extend_from_slice(&[12; 128]);
+        for stream in [false, true] {
+            let _outer = EncodeContextGuard::enter();
+            let mut bytes = Vec::new();
+            let mut dst = if stream {
+                Encoder::new(&mut bytes)
+            } else {
+                Encoder::for_buffer(&mut bytes)
+            };
+            write_len_prefixed(&mut dst, &Nested).unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(compact_len_used(), compact);
+        }
+        let _outer = EncodeContextGuard::enter();
+        let (result, cmp) =
+            Encoder::compare_against(&expected, |dst| write_len_prefixed(dst, &Nested));
+        result.unwrap();
+        assert!(cmp.is_complete());
+        assert_eq!(compact_len_used(), compact);
+    }
+    for prefix in [&[0x80u8][..], &[0x80, 0], &[0xff; 10]] {
+        assert!(matches!(
+            decode_varint_from_slice(prefix),
+            Err(Error::LengthMismatch)
+        ));
+    }
 }

@@ -1,3 +1,4 @@
+import { parseAssetBalanceScope } from "./normalizers.js";
 import { connectSignatureLength, connectSignatureTag, verifyConnectSignature, MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD } from "./connectApproval.js";
 import { getCurveEntryById } from "./curveRegistry.js";
 import { accountIdBindsSingleKey, isSingleKeyAccountId, singleKeyAccountCurve } from "./accountId.js";
@@ -760,14 +761,11 @@ function transferSourceAccountId(sourceAssetHoldingId) {
       "transfer source asset must contain one exact canonical owner account",
     );
   }
-  if (parts.length === 3) {
-    const match = /^dataspace:(0|[1-9]\d*)$/u.exec(parts[2]);
-    if (match === null || BigInt(match[1]) > 0xffff_ffff_ffff_ffffn) {
-      throw new NexusAppError(
-        "invalid_account_id",
-        "transfer source asset scope must be a canonical dataspace:<u64> suffix",
-      );
-    }
+  if (parts.length === 3 && parseAssetBalanceScope(parts[2]) === null) {
+    throw new NexusAppError(
+      "invalid_account_id",
+      "transfer source asset scope must be a canonical dataspace:<u64> suffix",
+    );
   }
   return parts[1];
 }

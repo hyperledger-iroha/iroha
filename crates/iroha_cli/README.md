@@ -80,6 +80,64 @@ through the ordinary output formatter. The certificate remains node-supplied
 evidence: independent checkpoint-rooted certificate and inclusion verification is
 required before claiming finality or crediting value.
 
+## Native payments
+
+`iroha app nexus payment` uses the Rust SDK's durable payment journal, finality
+verifier and receiver inbox. Each command takes an independently retained
+`--intent` (complete `SettleAtomic` Norito JSON). All commands except
+`workflow-id` also take `--signed-genesis` (canonical `SignedBlockWire`) and
+`--trust-pins` (strict Norito JSON). The pins contain
+`chain_id`, `network_id`, `genesis_hash`, `signed_genesis_sha256` (64 lowercase hex digits),
+`genesis_public_key`, the complete canonical `roster` of `PeerId` values and
+`mode` encoded as `ConsensusMode`. Obtain these pins independently of the payment
+response.
+
+| Command | Effect |
+| --- | --- |
+| `workflow-id` | Derives the ID offline from the original account, intent and fees without opening journals or signing. |
+| `submit` | Checks for a previous success, then may sign and dispatch one paid transaction. A replacement after a verified rejection requires `--retry-rejected-step`. |
+| `resume` | Reconciles the original transaction. Only `--retransmit` permits sending the same signed bytes again after the SDK checks for absence. |
+| `recover` | Checks the original workflow and receipt without dispatching a transaction. |
+| `credit` | Verifies supplied evidence offline and records one durable customer credit. |
+
+For payer commands, retain the entire private `--journals` directory and the
+separate owner-only `--finality-key-file` (32 raw random bytes, independent of
+the signing key). The SDK encrypts progress under `pending-finality` for each
+request. Preserve the original account, intent, trust and fee choices. On a
+fee-charging network, supply both `--fee-asset` and a positive `--max-fee` for
+the signed Nexus charge. Omitting both authorizes no charge. Use `--wait-ms`
+to set the observation timeout and `--max-proof-reads` to bound the proof count
+(default 64). Save the returned `workflow_id` even on an unresolved submission.
+Both `resume` and `recover` require that value as `--workflow-id`. Derive it
+before submitting, or repeat `workflow-id` after a crash that lost the output.
+This calculation never authorizes dispatch or establishes payment success.
+Use the same account and fee terms for every command. Each explicit retry
+allows at most one new transaction identity, up to eight total for the payment.
+
+```bash
+iroha --config /private/runtime/client.toml --fee-payer authority app nexus payment workflow-id \
+  --intent payment.json --fee-asset '<ASSET_DEFINITION_ID>' --max-fee 1
+
+iroha --config /private/runtime/client.toml --fee-payer authority app nexus payment submit \
+  --intent payment.json --journals /private/runtime/journals \
+  --finality-key-file /private/runtime/payment.key --signed-genesis genesis.nrt \
+  --trust-pins pins.json --fee-asset '<ASSET_DEFINITION_ID>' --max-fee 1
+
+iroha --machine app nexus payment credit --intent payment.json \
+  --signed-genesis genesis.nrt --trust-pins pins.json \
+  --proof finality-1.nrt --proof finality-2.nrt --evidence payment-evidence.nrt \
+  --inbox /private/runtime/inbox --customer customer_7 --destination '<RECIPIENT_ASSET_ID>'
+```
+
+Receiver credit runs before loading any client configuration and rejects payer,
+operator and fee options. It accepts consecutive canonical Norito `SumeragiFinalityProof`
+files from height one through the payment block and a canonical Norito
+`CommittedTransaction` with input and output proofs. Supply `--transaction-hash`
+to pin a known signed transaction. Select the customer and destination asset
+bucket from your own records. A duplicate is verified again and reports
+`new_credit: false`. Acknowledgement of pending notifications belongs to the
+bank application's `PaymentInbox`.
+
 ## Usage
 The CLI will attempt to detect your system language for messages. Use `--language <CODE>` to override this selection.
 `-o/--output-format` selects `text`, `json` (one pretty document) or `jsonl`

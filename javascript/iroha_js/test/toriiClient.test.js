@@ -1,3 +1,4 @@
+import { accountQrResponse } from "./fixtures/explorerAccountQr.js";
 import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
 import { ISO_PAYMENT_INTENT } from "./fixtures/isoNativePayment.js";
 import { withArtifactResponseIdentity } from "./contractArtifactReadTestHelpers.js";
@@ -20725,12 +20726,9 @@ test("getExplorerMetrics rejects unsupported option fields", async () => {
 });
 
 test("getExplorerAccountQr reads the QR for the requested canonical account", async () => {
-  const account = FIXTURE_ALICE_ID;
+  const account = accountQrResponse.literal;
   const signal = new AbortController().signal;
-  const record = {
-    canonical_id: account, literal: account, network_prefix: 753,
-    error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
-  };
+  const record = { ...accountQrResponse };
   const client = new ToriiClient(BASE_URL, {
     fetchImpl: async (url, init) => {
       assert.equal(new URL(url).pathname, `/v1/explorer/accounts/${encodeURIComponent(account)}/qr`);
@@ -20744,7 +20742,7 @@ test("getExplorerAccountQr reads the QR for the requested canonical account", as
   });
   const expected = {
     canonicalId: account, literal: account, networkPrefix: 753,
-    errorCorrection: "M", modules: 192, qrVersion: 5, svg: "<svg />",
+    errorCorrection: "M", modules: 192, qrVersion: record.qr_version, svg: record.svg,
   };
   assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), expected);
   assert.deepEqual(await client.getExplorerAccountQr(account), expected);

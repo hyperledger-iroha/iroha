@@ -32009,6 +32009,10 @@
       {
         "name": "signatures",
         "type": "Vec<GameSlotSignatureV1>"
+      },
+      {
+        "name": "replay",
+        "type": "Vec<u8>"
       }
     ]
   },

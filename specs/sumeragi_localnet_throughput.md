@@ -272,11 +272,82 @@ The constants come from the selected BN254 parameters. Tests compare all
 three coordinates against the dense permutation and check independent
 hash vectors.
 
-Payment authorization streams each canonical frame with its eight-byte
-length delimiter. In ordinary execution the checksum pass measures the
-length before the first write. This removes six counting passes per payment.
-Encode and decode accounting scopes retain the separate length pass and
-the original quota checks.
+The 55 four-term recurrence steps and the 24 full-round matrix rows
+have fixed coefficients. For radix `B = 2^64` and scalar modulus `q`,
+expand each ordinary coefficient `a` once into four integers
+`a B^(j+2) mod q` for `j = 0..3`. Multiplying these by the respective
+limbs of the Montgomery input `x` gives a sum congruent to `a x B²`.
+The four products sum to less than `4 q B < B^5`. Two low-limb
+cancellations recover the Montgomery dot product. The weights add 21,984
+bytes to the fixed parameters and save 158 cancellation steps per
+width-three permutation.
+
+The partial rounds keep the scaled first coordinate with its S-box
+constant already added. For scaled shifts `s_i` and coefficients `a, b`
+on the current and previous coordinates, the row gains a bias
+`s_(i+1) − a s_i − b s_(i−1)`. Set the final shift to zero and remove
+the penultimate shift in the exit matrix offsets. Store the bias times
+`B²` modulo `q` in Montgomery form. These biases and the three initial
+shifts replace 57 shifts at a net cost of 32 bytes. Even with this bias
+the six-limb sum is below `(16B + 1)q`, leaving less than `1.01q`
+after both cancellations.
+
+The fifth power uses two symmetric squares. Each forms four diagonal
+products and doubles six cross products. For a square `T` with low words
+`t0, t1, t2`, set `R = B^4` and `K_i = B^(-i) mod q`. Then
+`floor(T/B^3) + t0 K_3 + t1 K_2 + t2 K_1` is congruent to
+`T/B^3` modulo the BN254 scalar modulus `q`. The three products are
+independent. One Montgomery step cancels the last low word. For input
+below `c q`, the output is below `(0.19 c^2 + 3.05) q` since
+`q/R < 0.19` and `sum(K_i) < 2.05 q`. The two outputs are below
+`3.24 q` and `5.05 q < R`.
+
+For the final product `P` of the fourth power and original input, fold
+its low words `p0, p1` into `floor(P/B²) + p0 K_2 + p1 K_1`. This is
+below `(5.05 · 0.19 + 2/B) q B² < 0.96 q B²`. Two cancellations leave
+a fifth power below `1.96q`, saving two steps for each of 81 S-boxes.
+In each affine step the sum is below `3q < R`, so two conditional
+subtractions normalize the next input. The two saved fifth powers feed
+only limb weights until the final change of coordinates, where both
+are normalized. The loop and its entry and exit together save 107
+conditional subtractions per permutation.
+
+For ordinary payment authorization, each frame that fits in 1 KiB supplies
+its own eight-byte length delimiter. The quota includes the frame before
+any bytes reach the digest. Larger frames use the streaming checksum pass.
+FASTPQ source entries and effect hashes can also consume complete frames
+from bounded scratch. Bare witness and intent hashes retain their own
+projections. Encode and decode accounting scopes preserve the original
+traversals and refusal order.
+
+For a signed transaction containing a single concrete transfer, admission,
+execution and the direct receipt can share one successful measurement of
+the payload and authority witness. The byte count belongs to one immutable
+borrow during one execution attempt. A new or missing instruction wire ID
+requires a fresh measurement. Metered or nested encodings still
+perform the full measurement. Each stage checks the current fee rules,
+and the receipt validates its owner and billed byte count. A retry starts
+with a fresh measurement.
+
+The fee and FX registries and the block gas limit have fixed parameter
+identifiers. Readers reuse those names and look up each value in the current
+transaction or block. A missing, replaced or malformed value and any decode
+refusal remain observable on that read.
+
+Sibling transactions on a thread can reuse the most recent complete block
+header hash after comparing every field. The public reserve digest retains
+at most two full asset identifiers and digests per thread. A hit still
+requires the live custody and uniqueness checks. Both optimizations require
+an unmetered encoding root. Wallet reserve keys can encode the same asset
+frame in a 256-byte buffer. Direct SoraFS operations check the instruction
+type before encoding a pair of instructions for equality when unmetered.
+A matching type still requires complete equality with the signed instruction.
+
+For digest-keyed asset UID, enrollment and retail fee records, the first visible key
+at or above the namespace prefix determines whether the namespace is empty.
+String ordering makes all keys with that prefix contiguous. If any exist,
+execution still constructs and reads the exact canonical key. Retry validation
+checks each recorded read in order, including absences.
 
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
@@ -292,23 +363,111 @@ their respective fee calculations. Each reuses that scope while borrowing the
 same World. The fee calculation checks the typed currency against the signed
 NPoS XOR identity, or the protocol default on a global root without NPoS.
 Private roots check the fee definition's ownership and the debit's data space.
-Balance and supply checks borrow the numeric specification and total quantity
-from the stored definition. These checks avoid copying display metadata or
-resolving an alias for each movement and fee burn.
+Balance, supply and scope checks borrow the stored definition in the current
+overlay. They still reject conflicting home assignments and follow changes
+and rollbacks without copying display metadata or resolving an alias.
+
+For the four nonnegative Nexus fee terms, settlement can align the rates
+to their greatest decimal scale and evaluate the dot product with counts
+`[1, bytes, instructions, gas]` in checked `u128` arithmetic. Every partial
+sum is at most the final aligned sum. If any step does not fit, the ordered
+decimal operations determine the result and the first refusal. The final
+quantity uses the canonical trailing-zero rules. Signed fee caps compare
+mantissas directly at equal scales. At different scales the same checked
+alignment is exact, with full-width comparison on overflow.
+
+For an asset transfer outside codec accounting, the effect byte budget counts
+the complete V1 instruction through its serializer. Only a successful count
+within the remaining allowance advances the counter. A miss runs the bounded
+writer to preserve the first refusal. Even an empty rejection tail goes
+through the source entry frame check.
+
+For public, unsponsored charges outside codec accounting, a thread may retain
+the display text of up to 256 payer IDs and one asset. A hit requires the
+complete ID in the same network and chain discriminant. Settlement still
+checks the live fee policy, payer, balance, supply and burn on each input.
 
 ## Transfer execution costs
 
+In the width-three payment digest, each full Poseidon round passes the
+three fifth powers directly to the weighted matrix rows. The representatives
+fit in four words, and the row bound accepts every four-word input. Only
+the three output residues require normalization. This removes three
+intermediate reductions per full round and keeps the canonical field result.
+
+For partial-round sums below `3q`, the high limb selects the multiple of
+the field modulus to subtract. A tie with the high limb of `q` or `2q`
+uses both full comparisons. A packed 64-bit word enters Montgomery form
+by multiplying by `B⁵ mod q` and cancelling one low limb for `B = 2⁶⁴`.
+The result represents the word times `B⁴ mod q`.
+
+For a multi-group block, workers can order missing Ed25519 equations by
+public key to reuse fixed-base tables for interleaved signers. Each job borrows
+only its original proof slot. Complete batch checks, input order, bisection
+and the first refusal remain on the original groups. Short runs and failed
+scratch reservations keep the original parallel walk.
+
+For runs of at least eight missing equations with the same key, a worker
+tries to reserve a temporary table. If it cannot, the worker uses direct
+multiplication. Each equation still derives its own challenge
+and computes its own point. Groups of up to sixteen points share a field
+inversion when converting projective coordinates to canonical encodings.
+The product of their nonzero Z coordinates has an inverse. Multiplying
+that inverse by the other factors gives each individual reciprocal.
+Padding contributes Z = 1 and has no output. Only the matching canonical
+encoding of an individual point can create its evidence.
+
+The output attachment may borrow the bare payload field of the funded
+proposal wire. This requires a complete canonical comparison against the live
+unmerged proposal. The outer lengths, checksum, signatures, execution results
+and executed identity are still computed from the candidate. A mismatch or
+active codec accounting uses the typed payload.
+
+A quantity tape can extend an immutable prefix using the measured context and
+the appended standalone effect frames. Its compact sequence length follows by
+inverting the strictly increasing function `n + varint_len(n)` and rechecking
+the result. The census independently reconstructs and hashes the complete
+tape. If its context, count and ordered chain exactly equal the live
+journal, both final digests have identical inputs. Other inputs retain
+the separate digest comparison. Active codec budgets and nested encodings
+retain their ordinary work.
+
+The compact empty tape has two fixed framing sizes, one per route shape.
+An unmetered root can reuse these codec measurements. During publication,
+checking each pending baseline also determines whether its key adds a row.
+The census counts explicit journal rows during verification, distinguishing
+an explicitly empty entry from one with no stored row.
+
+When a block's external execution contexts share the same lane, data space,
+routing digest and ordered route legs, the compact encoder can stage one
+canonical row in 256 bytes. It replaces the fixed-width entrypoint hash
+for each row in order. The count and every row length remain in the wire.
+A different route, a scratch miss, another layout or an active codec budget
+uses the ordinary sequence traversal.
+
+At an unmetered encoding root, FASTPQ prefix sizing reuses the fixed
+transcript and statement lengths and a canonical zero quantity at maximum
+scale. Each sizer still reserves its own exact frame. The empty fee evidence
+proof also has a fixed length because the snapshot contains only fixed-width
+values. The executor reads the current head before checking that length
+and sizes every nonempty proof from its actual records.
+
+For a bare single transfer, signature receipt verification can encode the
+complete signed envelope in 2 KiB of local scratch after the preceding
+admission checks. The receipt must match the hash of those exact bytes,
+including the signature and witness. Scratch misses and active accounting
+scopes use the streaming typed hash. Prepared inputs keep their original
+identity checks.
+
 Ordinary storage children keep both checkpoint borrows from the start.
+Inlining their constructors lets the compiler initialize the deferred
+checkpoints directly in the World journal. Only prepaid checkpoints need
+a link to displaced parent buffers.
 A first edit installs the touch set and cleanup guard before cloning a key.
 An untouched child checks the parent and both cursors and confirms both
 checkpoints remain deferred. Only then can it advance the applied count
 without running the two empty rollback paths. Edited children retain
 their cleanup and rollback guards.
-
-The fee evidence check reads the current receipt head and encodes
-the snapshot every time. When there are no records, the fixed sibling
-path and key make the proof length depend only on the snapshot byte count
-in the default layout. Reuse is disabled under codec limits.
 
 Native state keys use account text. The formatter converts each 50-byte ID
 in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a
@@ -582,7 +741,10 @@ inputs). Admission is reported separately because ingress runs off the block pat
 
 Each phase reports wall time, calling-thread CPU (`CLOCK_THREAD_CPUTIME_ID`), process CPU
 (`CLOCK_PROCESS_CPUTIME_ID`) and, on macOS, per-thread CPU from Mach `thread_info`, grouped by
-thread name. Process CPU includes every thread in the process, so a phase's process CPU is an
+thread name. The JSON `threads` array includes every observed group with a positive CPU delta,
+in descending order. Sum all `pipeline-worker-` groups to measure the pool. Thread snapshots
+and process clocks have slightly different boundaries. Process CPU includes every thread in
+the process, so a phase's process CPU is an
 upper bound for its own work. Execution, preparation and publication run on the executor
 thread; append and readback run on the calling thread. Other platforms report wall time only.
 Each phase also reports the process's major and minor page faults. Each block records the

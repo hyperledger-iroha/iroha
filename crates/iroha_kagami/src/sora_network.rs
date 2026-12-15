@@ -4,8 +4,8 @@ use crate::{Outcome, RunArgs};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use iroha_deploy::sora_network::{
-    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, NetworkOptions, SoraProfile,
-    generate_network_with_chain, validate_beacon_launch,
+    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, FaucetSigner, NetworkOptions,
+    SoraProfile, generate_network_with_faucet, validate_beacon_launch,
 };
 use std::{
     io::{BufWriter, Write},
@@ -110,6 +110,9 @@ pub struct Args {
     /// Select an exact restricted dataspace preset for the `dataspace` profile.
     #[arg(long, value_enum, value_name = "DATASPACE")]
     private_dataspace: Option<PrivateDataspaceArg>,
+    /// Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network.
+    #[arg(long)]
+    ed25519_faucet: bool,
     /// Number of validators to generate (an exact `3f + 1` committee, minimum four).
     #[arg(long, short, value_name = "COUNT", default_value_t = NonZeroU16::new(4).unwrap())]
     peers: NonZeroU16,
@@ -150,6 +153,7 @@ impl<T: Write> RunArgs<T> for Args {
         let Self {
             profile,
             private_dataspace,
+            ed25519_faucet,
             peers,
             seed,
             chain_id,
@@ -177,7 +181,12 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             block_cadence_ms,
         };
-        generate_network_with_chain(&opts, writer, Some(&chain_id), chain_discriminant)
+        let signer = if ed25519_faucet {
+            FaucetSigner::Ed25519
+        } else {
+            FaucetSigner::NetworkDefault
+        };
+        generate_network_with_faucet(&opts, writer, Some(&chain_id), chain_discriminant, signer)
     }
 }
 
@@ -318,6 +327,96 @@ mod tests {
                 "Sora networks reject developer-only option {}",
                 developer_only[0]
             );
+        }
+    }
+
+    #[test]
+    fn ed25519_faucet_uses_the_funded_client_on_every_disposable_peer() {
+        use iroha_crypto::{Algorithm, PublicKey};
+        use iroha_data_model::account::AccountId;
+
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let args = [
+            "kagami-sora-network-test",
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--profile",
+            "nexus",
+            "--chain-discriminant",
+            "369",
+            "--bind-host",
+            "127.0.0.1",
+            "--public-host",
+            "127.0.0.1",
+            "--seed",
+            "nexus-local-faucet",
+        ];
+        assert!(
+            !TestArgs::try_parse_from(args)
+                .unwrap()
+                .generate
+                .ed25519_faucet
+        );
+        let parsed = TestArgs::try_parse_from(args.into_iter().chain(["--ed25519-faucet"]))
+            .expect("parse explicit Ed25519 faucet");
+        parsed
+            .generate
+            .run(&mut BufWriter::new(Vec::new()))
+            .unwrap();
+        let read_config = |name: &str| {
+            toml::from_str::<toml::Table>(&std::fs::read_to_string(output.join(name)).unwrap())
+                .unwrap()
+        };
+        let client = read_config("client.toml");
+        let key: PublicKey = client["account"]["public_key"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        let authority = AccountId::new(key).to_i105_for_discriminant(369).unwrap();
+        for index in 0..4 {
+            let config = read_config(&format!("peer{index}.toml"));
+            let torii = &config["torii"];
+            assert_eq!(
+                torii["faucet"]["authority"].as_str(),
+                Some(authority.as_str())
+            );
+            assert_ne!(
+                torii["account_onboarding"]["authority"].as_str(),
+                Some(authority.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn ed25519_faucet_rejects_public_chains_and_data_space_profiles_before_output() {
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        for (profile, chain) in [
+            ("nexus", PUBLIC_TAIRA_CHAIN_ID),
+            ("nexus", PUBLIC_NEXUS_CHAIN_ID),
+            ("dataspace", DEFAULT_CHAIN_ID),
+        ] {
+            let parsed = TestArgs::try_parse_from([
+                "kagami-sora-network-test",
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--profile",
+                profile,
+                "--chain-id",
+                chain,
+                "--ed25519-faucet",
+            ])
+            .unwrap();
+            assert!(
+                parsed
+                    .generate
+                    .run(&mut BufWriter::new(Vec::new()))
+                    .is_err()
+            );
+            assert!(!output.exists());
         }
     }
 

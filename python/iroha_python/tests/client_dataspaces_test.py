@@ -1253,8 +1253,19 @@ def test_nexus_lane_lifecycle_surfaces_stale_transaction_without_refetch(
     assert session.calls[0]["path"] == "/v1/nexus/lifecycle"
 
 
-def test_compose_asset_id_accepts_dataspace_scope_shortcut() -> None:
-    assert (
-        ToriiClient.compose_asset_id("abc", "alice@boi", scope="42")
-        == "abc#alice@boi#dataspace:42"
-    )
+def test_compose_asset_id_uses_exact_asset_account_and_balance_scope() -> None:
+    definition, account = SETTLEMENT_ASSET_DEFINITION_ID, SETTLEMENT_ACCOUNT_ID
+    literal = f"{definition}#{account}"
+    assert ToriiClient.compose_asset_id(definition, account) == literal
+    for scope in ("dataspace:0", "dataspace:42", "dataspace:18446744073709551615"):
+        assert ToriiClient.compose_asset_id(definition, account, scope=scope) == f"{literal}#{scope}"
+    for invalid in (
+        "", "42", "global", "dataspace:", "dataspace:+1", "dataspace:01", "dataspace:１",
+        "dataspace:1\n", "dataspace:18446744073709551616", "dataspace:" + "9" * 5000,
+    ):
+        with pytest.raises(ValueError, match="compose_asset_id.scope"):
+            ToriiClient.compose_asset_id(definition, account, scope=invalid)
+    with pytest.raises(ValueError, match="asset_definition_id"):
+        ToriiClient.compose_asset_id("abc", account)
+    with pytest.raises(ValueError, match="account_id"):
+        ToriiClient.compose_asset_id(definition, "alice@boi")

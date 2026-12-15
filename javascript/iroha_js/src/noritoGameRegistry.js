@@ -1,4 +1,6 @@
 /** Shared instruction identities and exact payload ceilings for native game codecs. */
+export const STOCK_REPLAY_PROFILE_ID_V1 = "5db1cf7c1bb70fa919f9da7afaabe6a8a48d0d2dbf960d7500179a326fd8491b";
+export const STOCK_APPLICATION_ID_V1 = "faeeab588130c3f6175e85d6b82db1704664ed7656a107a475c2de575bd7c695";
 export const EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 = 4 * 1024 * 1024;
 export const GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1 = 32768;
 export const GAME_ADMISSION_MAX_NFT_ENCODED_BYTES_V1 = 1024;
@@ -6,6 +8,8 @@ export const GAME_ADMISSION_MAX_BYTES_V1 = 1024 * 1024;
 const EXECUTION_VALUE_NAMES_V1 = new Set(["ExecutionProofEnvelopeV1", "VerifyExecutionProofV1", "SettleGameSessionV1", "RaceProofPayloadV1"]);
 /** Preserve the exact execution and admission payload corridors for every catalog. */
 export function gameValueMaximumBytesV1(name) {
+  if (name === "ArenaTermsV1" || name === "ArenaResultV1") return 65_536;
+  if (name === "ArenaParticipantV1") return 4096;
   if (name === "GameAdmissionCommitmentV1") return 1024 * 1024 + 64;
   return EXECUTION_VALUE_NAMES_V1.has(name) ? EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 : 1024 * 1024;
 }

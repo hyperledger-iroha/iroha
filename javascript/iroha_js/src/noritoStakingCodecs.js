@@ -30,7 +30,7 @@ const variants = Object.freeze({
   PreparationOperation: [["registration", "PrepareRegistration"], ["bond", "PrepareBond"], ["finalize_unbond", "PrepareUnbond"], ["claim_rewards", "PrepareClaim"]],
   PreparedPlan: [["monetary", "MonetaryPlan"], ["claim", "RewardClaimPlan"]],
   MonetaryScope: [["genesis", null], ["network", "network"]],
-  AssetScope: [["global", null], ["dataspace", "u64"]],
+  AssetScope: [["global", null], ["dataspace", "DataSpaceId"]],
   MonetaryPrecondition: [["registration", "MonetaryRegistration"], ["bond", "MonetaryBond"], ["unbond", "MonetaryUnbond"], ["slash", "MonetarySlash"]],
   BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"]],
   EpochDecision: [["genesis", null], ["activate", null], ["retain", null], ["retain_and_cancel", null]],
@@ -125,6 +125,7 @@ export function createNoritoStakingCodecs(h) {
     }
     switch (name) {
       case "lane": return h.encodeStructValue([[h.encodeU32Value(unsigned(value, 32, context), context)]]);
+      case "DataSpaceId": return h.encodeStructValue([[encode("u64", value, context)]]);
       case "bool": return h.encodeBoolValue(value, context);
       case "u16": return h.encodeU16Value(unsigned(value, 16, context), context);
       case "u64": return h.encodeU64Value(unsigned(value, 64, context), context);
@@ -157,6 +158,7 @@ export function createNoritoStakingCodecs(h) {
     if (name.startsWith("?")) return h.decodeOptionValue(payload, (item) => decode(name.slice(1), item, context), context);
     switch (name) {
       case "lane": return h.decodeU32Value(h.decodeStructFields(payload, context, ["value"]).value, context);
+      case "DataSpaceId": return decode("u64", h.decodeStructFields(payload, context, ["value"]).value, context);
       case "bool": return h.decodeBoolValue(payload, context);
       case "u16": return h.decodeU16Value(payload, context);
       case "u64": return BigInt(h.decodeU64Value(payload, context));

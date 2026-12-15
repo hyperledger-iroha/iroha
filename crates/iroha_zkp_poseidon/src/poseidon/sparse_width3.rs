@@ -18,9 +18,17 @@
 //! Scale x_i by e_i, where e_0 = 1 and e_{i+1} = e_i^5 / m. The scaled
 //! S-box output g_i = e_i^5 f_i already equals e_{i+1} m f_i. The other
 //! four terms now fit one independently reducible dot product per round.
-//! All coefficients are derived once from the canonical field parameters.
+//!
+//! Store the translated coordinate u_i = e_i (x_i + c_i). If A and B
+//! are the two scaled x coefficients, the constant in the affine row
+//! becomes s_(i+1) − A s_i − B s_(i−1), with s_i = e_i c_i and s_n = 0.
+//! The S-box now consumes u_i directly. All coefficients and offsets are
+//! derived once from the canonical field parameters.
 
-use super::{FULL_ROUNDS_HALF, Fe, Fr, WIDTH3_PARTIAL_ROUNDS, poseidon3_params, sbox};
+use super::{
+    FULL_ROUNDS_HALF, Fe, Fr, WIDTH3_PARTIAL_ROUNDS, bn254_limbs::AffineStep, poseidon3_params,
+    sbox,
+};
 use halo2curves::ff::Field;
 
 type Pair = [Fr; 2];
@@ -35,10 +43,10 @@ fn transform(matrix: Matrix, column: Pair) -> Pair {
 }
 
 pub(super) struct PartialRounds {
-    constants: [Fe; WIDTH3_PARTIAL_ROUNDS],
+    initial_shifts: [Fe; 3],
     first: [Fe; 2],
     second: [Fe; 3],
-    steps: [[Fe; 4]; WIDTH3_PARTIAL_ROUNDS - 2],
+    steps: [AffineStep; WIDTH3_PARTIAL_ROUNDS - 2],
     unscale: Fe,
     tail_matrix: [[Fe; 4]; 2],
     final_offset: [Fe; 3],
@@ -67,9 +75,9 @@ impl PartialRounds {
         });
         let mut scale = Fr::ONE;
         let mut offset = [Fr::ZERO; 3];
-        let constants = std::array::from_fn(|i| {
+        let shifts: [Fr; WIDTH3_PARTIAL_ROUNDS] = std::array::from_fn(|i| {
             let rc = constants[FULL_ROUNDS_HALF + i];
-            let constant = Fe::from_fr(scale * (rc[0] + offset[0]));
+            let constant = scale * (rc[0] + offset[0]);
             scale *= ratios[i];
             // Keep the constant part of Y separate until the next S-box or exit.
             let shifted = [rc[1] + offset[1], rc[2] + offset[2]];
@@ -86,13 +94,19 @@ impl PartialRounds {
             let i = j + 2;
             let current = ratios[i];
             let previous = current * ratios[i - 1];
-            [
-                trace * current,
-                -det * previous,
-                (k * inv_m - trace) * current,
-                ((h - trace * k) * inv_m + det) * previous,
-            ]
-            .map(Fe::from_fr)
+            let a = trace * current;
+            let b = -det * previous;
+            let bias =
+                shifts.get(i + 1).copied().unwrap_or(Fr::ZERO) - a * shifts[i] - b * shifts[i - 1];
+            AffineStep::new(
+                [
+                    a,
+                    b,
+                    (k * inv_m - trace) * current,
+                    ((h - trace * k) * inv_m + det) * previous,
+                ],
+                bias,
+            )
         });
 
         // With n rounds and R = [v; v B], recover both tail coordinates from
@@ -114,6 +128,8 @@ impl PartialRounds {
             let [r, s] = [u * a + t * c, u * b + t * d];
             let p = r * inv_r[0][0] + s * inv_r[1][0];
             let q = r * inv_r[0][1] + s * inv_r[1][1];
+            // u_n has no shift, while u_(n−1) still includes s_(n−1).
+            offset[i + 1] -= p * prev_unscale * shifts[WIDTH3_PARTIAL_ROUNDS - 1];
             [
                 p * prev_unscale,
                 q * unscale,
@@ -123,7 +139,7 @@ impl PartialRounds {
             .map(Fe::from_fr)
         });
         Self {
-            constants,
+            initial_shifts: std::array::from_fn(|i| Fe::from_fr(shifts[i])),
             first,
             second,
             steps,
@@ -136,19 +152,14 @@ impl PartialRounds {
     #[inline(always)]
     pub(super) fn permute(&self, state: &mut [Fe; 3]) {
         let [x0, y, z] = *state;
-        let mut older_g = x0.add(self.constants[0]).pow5();
-        let mut prev_x = older_g.add(Fe::dot(self.first, [y, z]));
-        let mut prev_g = prev_x.add(self.constants[1]).pow5();
-        let mut x = prev_g.add(Fe::dot(self.second, [older_g, y, z]));
-        for (&constant, &step) in self.constants[2..].iter().zip(&self.steps) {
-            let g = x.add(constant).pow5();
-            let next = g.add(Fe::dot(step, [x, prev_x, prev_g, older_g]));
-            (prev_x, x) = (x, next);
-            (older_g, prev_g) = (prev_g, g);
-        }
-        let last = [prev_x, x, older_g, prev_g];
+        let [s0, s1, s2] = self.initial_shifts;
+        let g0 = x0.add(s0).pow5();
+        let u1 = g0.add(Fe::dot(self.first, [y, z])).add(s1);
+        let g1 = u1.pow5();
+        let u2 = g1.add(Fe::dot(self.second, [g0, y, z])).add(s2);
+        let last = AffineStep::apply_all(&self.steps, [u1, u2, g0, g1]);
         *state = [
-            x.mul(self.unscale).add(self.final_offset[0]),
+            last[1].mul(self.unscale).add(self.final_offset[0]),
             Fe::dot(self.tail_matrix[0], last).add(self.final_offset[1]),
             Fe::dot(self.tail_matrix[1], last).add(self.final_offset[2]),
         ];

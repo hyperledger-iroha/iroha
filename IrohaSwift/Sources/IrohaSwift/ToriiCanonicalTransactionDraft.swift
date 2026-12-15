@@ -123,10 +123,11 @@ struct ToriiCanonicalTransactionDraft {
     publicKey: Data,
     signature: Data
   ) throws -> DetachedTransactionFinalizationResult {
+    let payloadSigningHash = IrohaHash.hash(transactionPayload)
     guard publicKey.count == 32,
       signature.count == 64,
       let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
-      key.isValidSignature(signature, for: IrohaHash.hash(transactionPayload))
+      key.isValidSignature(signature, for: payloadSigningHash)
     else {
       throw ToriiClientError.invalidPayload(
         "detached signature is not a valid Ed25519 signature of the exact transaction payload."
@@ -135,26 +136,22 @@ struct ToriiCanonicalTransactionDraft {
 
     // The signed transaction carries the signer key as its authority witness, which must
     // build the payload's authority (`specs/account_id_commitment.md` section 5.2).
-    let versioned: Data
+    let envelope: SignedTransactionEnvelope
     do {
-      versioned = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+      envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
         transactionPayload: transactionPayload,
         signature: signature,
         authorityWitness: .single(algorithm: .ed25519, publicKey: publicKey)
-      ).norito
+      )
     } catch {
       throw ToriiClientError.invalidPayload(
         "detached signer key does not build the transaction authority."
       )
     }
 
-    var entrypoint = CompactNoritoWriter()
-    entrypoint.writeUInt32LE(0)
-    entrypoint.writeField(transactionPayload)
-    let payloadSigningHash = IrohaHash.hash(transactionPayload)
-    let transactionHash = IrohaHash.hash(entrypoint.data)
+    let transactionHash = envelope.transactionHash
     return DetachedTransactionFinalizationResult(
-      signedTransaction: versioned,
+      signedTransaction: envelope.norito,
       finalization: DetachedTransactionFinalization(
         payloadSigningHash: payloadSigningHash,
         transactionHash: transactionHash,
@@ -296,7 +293,7 @@ struct ToriiCanonicalTransactionDraft {
     canonicalSigned.writeField(witness.encode(layout: layout))
     guard canonicalSigned.data == signedTransaction else {
       throw ToriiClientError.invalidPayload(
-        "\(context) is not one canonical fixed-V1 signed transaction."
+        "\(context) is not a canonical signed transaction."
       )
     }
     return InspectedSignedTransaction(

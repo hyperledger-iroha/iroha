@@ -4,11 +4,15 @@
 //! The distinction between this equation and comparison modulo the cofactor
 //! matters for consensus. See [Cinal and Sobolewski (2025)].
 //!
-//! Ordinary single verifications, individual equation evidence and batch
+//! Ordinary single verifications, single evidence calls and batch
 //! singletons reuse signed comb tables after eight successful equations per
 //! key. Each thread tracks up to 64 keys. Borrowed admission and strict point
 //! validation use no retained tables. Multi-signature batches keep the original
 //! deterministic transcript and check subgroup membership for every commitment.
+//!
+//! Grouped evidence may build a temporary key table immediately for
+//! eight or more inputs. That table expires at the end of the run.
+//! When a table cannot be reserved, direct arithmetic checks each equation.
 //!
 //! [RFC 8032 §5.1.7]: https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7
 //! [Cinal and Sobolewski (2025)]: https://doi.org/10.24425/ijet.2025.153592
@@ -558,12 +562,21 @@ struct ValidatedPublicPoint<'a> {
     point: EdwardsPoint,
 }
 
+struct EquationTerms {
+    challenge: curve25519_dalek::scalar::Scalar,
+    scalar: curve25519_dalek::scalar::Scalar,
+    #[cfg(feature = "ecc-batch")]
+    digest: [u8; 64],
+}
+
 impl ValidatedPublicPoint<'_> {
-    fn verify_equation<const BATCH_SINGLETON: bool, const REUSE_KEY: bool>(
+    /// Derive the strict equation, retaining the full digest for the
+    /// deterministic singleton weight. Individual proofs never use that weight.
+    fn equation_terms(
         &self,
         message: &[u8],
         signature: &Signature,
-    ) -> Result<(), Error> {
+    ) -> Result<EquationTerms, Error> {
         use curve25519_dalek::{scalar::Scalar, traits::Identity};
         use sha2::Sha512;
 
@@ -585,6 +598,25 @@ impl ValidatedPublicPoint<'_> {
             .finalize()
             .into();
         let challenge = Scalar::from_bytes_mod_order_wide(&digest);
+        Ok(EquationTerms {
+            challenge,
+            scalar,
+            #[cfg(feature = "ecc-batch")]
+            digest,
+        })
+    }
+
+    fn verify_equation<const BATCH_SINGLETON: bool, const REUSE_KEY: bool>(
+        &self,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<(), Error> {
+        let EquationTerms {
+            challenge,
+            scalar,
+            #[cfg(feature = "ecc-batch")]
+            digest,
+        } = self.equation_terms(message, signature)?;
         let matches = if REUSE_KEY {
             comb::matches(
                 self.bytes,

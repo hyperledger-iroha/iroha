@@ -1,7 +1,6 @@
 //! Bounded authenticated progress for the original pending payment only.
 
 use super::*;
-use futures_util::{StreamExt as _, stream};
 use iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint;
 
 pub(super) struct AuthenticatedEntry {
@@ -567,14 +566,13 @@ impl SettlementLedger {
             .checked_add(1)
             .ok_or(PrivateSettlementError::Binding)?
             .min(height);
-        // Overlap at most one additional bounded HTTP read. Each read spends its own
-        // permit in proof_response. Buffered yields responses (and failures) in height
-        // order and drops outstanding futures with this walk, including on cancellation.
-        // Decoding, verification and durable publication remain strictly sequential.
-        let mut responses = stream::iter(first..=height)
-            .map(|at| self.proof_response(at))
-            .buffered(2);
-        while let Some(response) = responses.next().await {
+        // A native finality read can reserve the endpoint's entire working set.
+        // Pipeline the next read with verification, never with another read.
+        // Charge each height once and surface failures in height order.
+        let mut heights = first..=height;
+        let first = heights.next().ok_or(PrivateSettlementError::Binding)?;
+        let mut pending = Some(self.proof_response(first).await);
+        while let Some(response) = pending {
             let response = response?;
             let custody = self.finality.clone();
             let selected = self.verifier.clone();
@@ -586,7 +584,7 @@ impl SettlementLedger {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| PrivateSettlementError::Capacity)?;
-            let (advanced, returned_lease) = run_native_worker(permit, lease, move || {
+            let advance = run_native_worker(permit, lease, move || {
                 let proof = response
                     .decode_checked()
                     .map_err(PrivateSettlementError::Protocol)?;
@@ -624,9 +622,19 @@ impl SettlementLedger {
                 walk.cursor = candidate;
                 walk.saved.digest = Some(digest);
                 Ok::<_, PrivateSettlementError>((walk, result))
-            })
-            .await?;
+            });
+            // Keep a read error as data until publication of the preceding
+            // height finishes. Cancellation also drops the pending read.
+            let read = async {
+                match heights.next() {
+                    Some(at) => Some(self.proof_response(at).await),
+                    None => None,
+                }
+            };
+            let (advanced, next) = tokio::join!(advance, read);
+            let (advanced, returned_lease) = advanced?;
             lease = returned_lease;
+            pending = next;
             let (advanced, result) = advanced?;
             walk = advanced;
             if let Some(result) = result {

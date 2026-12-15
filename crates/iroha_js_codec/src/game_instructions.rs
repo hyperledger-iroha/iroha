@@ -6,7 +6,9 @@
 use iroha_crypto::{Algorithm, Signature};
 use iroha_data_model::{
     execution_proofs::{EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1, ExecutionProofEnvelopeV1},
-    game::{GameAccessV1, GameManifestV1, GameSlotSignatureV1},
+    game::{
+        GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1, GameAccessV1, GameManifestV1, GameSlotSignatureV1,
+    },
     game_resources::{
         GAME_RESOURCE_MAX_SET_BYTES_V1, validate_game_nft_identity_v1, validate_resource_clauses_v1,
     },
@@ -36,16 +38,16 @@ fn bounded_bytes(bytes: &[u8], maximum: usize, label: &str) -> CodecResult<()> {
     Ok(())
 }
 
-fn signature(value: &Signature) -> CodecResult<()> {
-    if value.payload().len() != 64 {
-        return Err(invalid(
-            "game signatures must contain exactly 64 Ed25519 bytes",
-        ));
-    }
-    Ok(())
+// Bare signature fields carry no algorithm tag. This only constrains their wire
+// geometry. Core always selects the key and suite from the retained manifest.
+fn signature(value: &Signature) -> CodecResult<Algorithm> {
+    [Algorithm::Ed25519, Algorithm::MlDsa]
+        .into_iter()
+        .find(|algorithm| value.payload().len() == algorithm.signature_payload_len())
+        .ok_or_else(|| invalid("game signatures require Ed25519 or ML-DSA-65 length"))
 }
 
-fn signatures(values: &[GameSlotSignatureV1]) -> CodecResult<()> {
+fn signatures(values: &[GameSlotSignatureV1]) -> CodecResult<Option<Algorithm>> {
     if values.len() > MAX_VECTOR_ITEMS {
         return Err(invalid("game signatures exceed the 255-item bound"));
     }
@@ -54,9 +56,15 @@ fn signatures(values: &[GameSlotSignatureV1]) -> CodecResult<()> {
             "Race signatures must be unique and ordered by slot",
         ));
     }
-    values
-        .iter()
-        .try_for_each(|value| signature(&value.signature))
+    let mut suite = None;
+    for value in values {
+        let algorithm = signature(&value.signature)?;
+        if suite.is_some_and(|expected| expected != algorithm) {
+            return Err(invalid("game certificate mixes signature algorithms"));
+        }
+        suite = Some(algorithm);
+    }
+    Ok(suite)
 }
 
 fn manifest(value: &GameManifestV1) -> CodecResult<()> {
@@ -71,9 +79,11 @@ fn manifest(value: &GameManifestV1) -> CodecResult<()> {
         return Err(invalid("Game manifest bounds must be positive"));
     }
     if let GameAccessV1::Invite(key) = &value.access
-        && key.algorithm() != Algorithm::Ed25519
+        && key.try_algorithm().ok() != Some(value.gameplay_algorithm())
     {
-        return Err(invalid("game invitation key must use Ed25519"));
+        return Err(invalid(
+            "game invitation key does not match its execution profile",
+        ));
     }
     bounded_bytes(
         &value.application_parameters,
@@ -108,8 +118,14 @@ fn open(value: &OpenGameSessionV1) -> CodecResult<()> {
 }
 
 fn join(value: &JoinGameSessionV1) -> CodecResult<()> {
-    if value.input_key.algorithm() != Algorithm::Ed25519 {
-        return Err(invalid("JoinGameSessionV1.input_key must use Ed25519"));
+    let algorithm = value
+        .input_key
+        .try_algorithm()
+        .map_err(|_| invalid("invalid game input key"))?;
+    if !matches!(algorithm, Algorithm::Ed25519 | Algorithm::MlDsa) {
+        return Err(invalid(
+            "JoinGameSessionV1.input_key must use Ed25519 or ML-DSA-65",
+        ));
     }
     bounded_bytes(
         &value.application_data,
@@ -117,28 +133,47 @@ fn join(value: &JoinGameSessionV1) -> CodecResult<()> {
         "JoinGameSessionV1.application_data",
     )?;
     validate_resource_clauses_v1(&value.resources).map_err(invalid)?;
-    value.invitation.as_ref().map_or(Ok(()), signature)
+    if let Some(invitation) = &value.invitation
+        && signature(invitation)? != algorithm
+    {
+        return Err(invalid(
+            "invitation signature does not match the input key suite",
+        ));
+    }
+    Ok(())
 }
 
 fn checkpoint(value: &CommitGameCheckpointV1) -> CodecResult<()> {
-    signatures(&value.checkpoint.signatures)?;
+    bounded_bytes(
+        &value.checkpoint.replay,
+        GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1,
+        "SignedGameCheckpointV1.replay",
+    )?;
+    let suite = signatures(&value.checkpoint.signatures)?;
+    if !value.checkpoint.replay.is_empty() && suite != Some(Algorithm::MlDsa) {
+        return Err(invalid("Stock replay requires ML-DSA-65 signatures"));
+    }
     if let Some(frontier) = &value.frontier {
         if frontier.commitments.len() > MAX_VECTOR_ITEMS {
             return Err(invalid(
                 "GameCommitmentSetV1.commitments exceeds the 255-item bound",
             ));
         }
-        signatures(&frontier.signatures)?;
+        if signatures(&frontier.signatures)? != suite {
+            return Err(invalid(
+                "frontier and checkpoint must use the same signature suite",
+            ));
+        }
     }
     Ok(())
 }
 
 fn challenge(value: &ChallengeGameSessionV1) -> CodecResult<()> {
-    signature(&value.signature)
+    signature(&value.signature).map(|_| ())
 }
 
 fn commit_inputs(value: &CommitGameInputsV1) -> CodecResult<()> {
-    signature(&value.input.signature)
+    signature(&value.input.signature).map(|_| ())
 }
 
 fn reveal_inputs(value: &RevealGameInputsV1) -> CodecResult<()> {

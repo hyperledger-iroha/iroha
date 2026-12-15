@@ -7399,6 +7399,69 @@ pub(crate) mod valid {
             Ok(())
         }
 
+        /// Group only the speculative arithmetic by public key so repeated signers
+        /// can reuse the worker's fixed-base table. Each job borrows its original
+        /// slot. Batch boundaries, verification inputs and failure order never move.
+        fn fill_ed25519_equations<'a>(
+            pool: &rayon::ThreadPool,
+            keys: &[iroha_crypto::Ed25519ParsedPublicKey],
+            equations: &mut [Option<iroha_crypto::Ed25519EquationEvidence>],
+            inputs: impl Fn(usize) -> (&'a [u8], &'a [u8]) + Sync,
+        ) {
+            use rayon::prelude::*;
+
+            let missing = equations.iter().filter(|proof| proof.is_none()).count();
+            if missing == 0 {
+                return;
+            }
+            let verify = |i: usize| {
+                let (message, signature) = inputs(i);
+                keys[i].verify_equation_for_evidence(message.try_into().ok()?, signature)
+            };
+            let mut jobs = Vec::new();
+            // A short tail or unavailable scratch retains the ordinary parallel
+            // walk. No successful evidence is overwritten on either path.
+            if missing < 32
+                || missing / pool.current_num_threads() < 16
+                || jobs.try_reserve_exact(missing).is_err()
+            {
+                pool.install(|| {
+                    equations.par_iter_mut().enumerate().for_each(|(i, proof)| {
+                        if proof.is_none() {
+                            *proof = verify(i);
+                        }
+                    });
+                });
+                return;
+            }
+            jobs.extend(
+                equations
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, proof)| proof.is_none()),
+            );
+            jobs.sort_unstable_by_key(|(i, _)| keys[*i].as_bytes());
+            // Bound work per chunk even if one signer supplies the entire block.
+            let grain = missing.div_ceil(pool.current_num_threads()).min(256);
+            pool.install(|| {
+                jobs.par_chunks_mut(grain).for_each(|chunk| {
+                    for run in chunk
+                        .chunk_by_mut(|(a, _), (b, _)| keys[*a].as_bytes() == keys[*b].as_bytes())
+                    {
+                        if let [(i, proof)] = run {
+                            **proof = verify(*i);
+                            continue;
+                        }
+                        let key = &keys[run[0].0];
+                        key.verify_equations_for_evidence(run.iter_mut().map(|(i, proof)| {
+                            let (message, signature) = inputs(*i);
+                            (message, signature, &mut **proof)
+                        }));
+                    }
+                });
+            });
+        }
+
         /// Verify every eligible single-Ed25519 input in its original ordered groups of
         /// `batch_cap` and record verified envelopes or the original first refusal.
         /// With a worker pool, missing strict equations of a multi-group block are first
@@ -7413,7 +7476,6 @@ pub(crate) mod valid {
             gate: &crate::tx::BatchGate<'_>,
             verdicts: &mut [Option<crate::tx::SignatureCheck>],
         ) {
-            use rayon::prelude::*;
             struct Ed25519BatchItem {
                 idx: usize,
                 envelope: crate::tx::StatelessValidationCacheKey,
@@ -7466,29 +7528,12 @@ pub(crate) mod valid {
             // A failed speculative equation is never a rejection. The original
             // complete batch, TLS cache and bisection decide failures on the caller.
             if items.len() > ed25519_batch_cap
-                && equations.iter().any(Option::is_none)
                 && let Some(pool) = pool
             {
-                pool.install(|| {
-                    equations
-                        .par_iter_mut()
-                        .zip(items.par_iter())
-                        .for_each(|(proof, item)| {
-                            if proof.is_none() {
-                                // A batch item's key and identities were derived after its
-                                // checks, above, into its own owner's metadata.
-                                *proof = prepared_txs[item.idx]
-                                    .signed
-                                    .as_ref()
-                                    .and_then(crate::tx::PreparedSigned::derived_equation_inputs)
-                                    .and_then(|(key, identities)| {
-                                        key.verify_equation_for_evidence(
-                                            identities.payload_hash.as_ref(),
-                                            signed_txs[item.idx].signature().payload().payload(),
-                                        )
-                                    });
-                            }
-                        });
+                // Borrow the exact inputs admitted by the gate above, including
+                // any key freshly decoded after a retained-key mismatch.
+                Self::fill_ed25519_equations(pool, &public_keys, &mut equations, |i| {
+                    (messages[i], signatures[i])
                 });
             }
             for range_start in (0..items.len()).step_by(ed25519_batch_cap) {

@@ -1027,6 +1027,68 @@ fn assert_same_metadata_and_hits(state: &Arc<State>, block: &SignedBlock, hits: 
 }
 
 #[test]
+fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let signers = [
+        checked_random_keypair(),
+        checked_random_keypair(),
+        checked_random_keypair(),
+    ];
+    let parsed = signers.each_ref().map(|pair| {
+        iroha_crypto::ed25519_parse_public_key(pair.public_key().to_bytes().1).unwrap()
+    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    // Interleave at least two worker chunks, including a short last run and
+    // failures in different key groups. Compare with the serial strict check.
+    let keys: Vec<_> = (0..257).map(|i| parsed[i % signers.len()]).collect();
+    let messages: Vec<[u8; 32]> = (0..keys.len())
+        .map(|i| {
+            let mut message = [0u8; 32];
+            message[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+            message
+        })
+        .collect();
+    let signatures: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, message)| {
+            let offset = usize::from(matches!(i, 5 | 73 | 219));
+            iroha_crypto::Signature::try_new(
+                signers[(i + offset) % signers.len()].private_key(),
+                message,
+            )
+            .unwrap()
+        })
+        .collect();
+    let verify =
+        |i: usize| keys[i].verify_equation_for_evidence(&messages[i], signatures[i].payload());
+    let expected: Vec<_> = (0..keys.len()).map(verify).collect();
+    assert_eq!(expected.iter().position(Option::is_none), Some(5));
+    assert_eq!(expected.iter().filter(|e| e.is_none()).count(), 3);
+    for n in [0, 1, 31, 32, 33, 48, 49, 257] {
+        for stride in [1, 4, 257] {
+            let mut result: Vec<_> = (0..n)
+                .map(|i| if i % stride == 0 { expected[i] } else { None })
+                .collect();
+            let pending: Vec<_> = result.iter().map(Option::is_none).collect();
+            let calls: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            ValidBlock::fill_ed25519_equations(&pool, &keys[..n], &mut result, |i| {
+                calls[i].fetch_add(1, Ordering::Relaxed);
+                (messages[i].as_slice(), signatures[i].payload())
+            });
+            assert_eq!(result, expected[..n]);
+            for (count, missing) in calls.iter().zip(pending) {
+                assert_eq!(count.load(Ordering::Relaxed), usize::from(missing));
+            }
+        }
+    }
+}
+
+#[test]
 fn warm_mixed_and_parallel_cold_preserve_signature_and_first_refusal() {
     let _cache = crate::tx::isolate_ed25519_evidence();
     let wrong = checked_random_keypair();

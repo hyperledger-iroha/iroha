@@ -1425,12 +1425,44 @@ mod tests {
         assert_eq!(step.record(), &original);
         assert!(step.outcome().unwrap().is_none());
         assert!(!step.begin_submission().unwrap());
+    }
+
+    #[test]
+    fn discovery_hint_rejects_a_second_name_for_valid_bytes() {
+        let (temporary, root) = root();
+        let network = root.network(&network_id(0x11)).unwrap();
+        let original = record(&network, 0);
+        let flow = network.flow(&original.flow).unwrap();
+        let step = flow.append(&original).unwrap();
+        step.save_discovery(&75_u64).unwrap();
+        let hint = step.journal.path().join("discovery.json");
+        let alias = temporary.path().join("hint-alias");
+        fs::hard_link(&hint, &alias).expect("create a second name for the discovery hint");
+        assert!(step.discovery::<u64>().is_err());
+        fs::remove_file(alias).unwrap();
+        assert_eq!(step.discovery::<u64>().unwrap(), Some(75));
+        assert_no_submission_or_outcome(&step);
+    }
+
+    #[test]
+    fn discovery_hint_rejects_a_symlink_to_the_original_operation() {
+        let (_dir, root) = root();
+        let network = root.network(&network_id(0x11)).unwrap();
+        let original = record(&network, 0);
+        let flow = network.flow(&original.flow).unwrap();
+        let step = flow.append(&original).unwrap();
+        step.save_discovery(&75_u64).unwrap();
+        assert!(step.begin_submission().unwrap());
+        let path = step.journal.path().join("discovery.json");
         fs::remove_file(&path).unwrap();
-        symlink("operation.json", &path).unwrap();
+        symlink(OPERATION_FILE, &path).expect("replace the hint with a file symlink");
         assert!(
             step.discovery::<u64>().is_err(),
             "unsafe custody is never absent discovery"
         );
+        assert_eq!(step.record(), &original);
+        assert!(step.submission_recorded().unwrap());
+        assert!(step.outcome().unwrap().is_none());
     }
 
     #[test]

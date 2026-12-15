@@ -238,12 +238,6 @@ impl WorkflowStorage for MemoryWorkflowStorage {
 /// dropped. Windows denies deletion or renaming of those native originals until the
 /// lease is dropped. Unix locks coordinate cooperating stores; retained descriptors
 /// and boundary checks do not prevent a same-user namespace change between calls.
-// TODO: Run the complete SDK file-store and engine suites on native Windows. Linux
-// storage and engine execution are recorded in the Windows/Intel completion goals;
-// protected ACL assertions cover every record and lock, but lower-owner native tests
-// do not qualify this SDK integration. Commands on Windows:
-// `cargo test -p iroha --lib workflow::storage` and
-// `cargo test -p iroha --lib workflow::engine_tests` (file-backed resume and custody tests).
 #[derive(Debug)]
 pub struct FileWorkflowStorage {
     directory: Mutex<PrivateDirectory>,

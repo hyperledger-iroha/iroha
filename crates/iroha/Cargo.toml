@@ -68,6 +68,7 @@ tls-rustls-webpki-roots = [
 ]
 
 [dependencies]
+iroha_allocation = { workspace = true }
 rustls = { workspace = true, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
@@ -108,7 +109,6 @@ blake3.workspace = true
 zeroize = { workspace = true }
 
 [dev-dependencies]
-iroha_allocation = { workspace = true }
 iroha_parliament_ballot = { workspace = true }
 iroha_measurement = { workspace = true }
 iroha_sumeragi = { workspace = true }
